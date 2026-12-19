@@ -1,0 +1,6 @@
+{
+  "name": "Biftu Bari Secondary School",
+  "description": "Offline-first and cloud-synced school management PWA for Biftu Bari Secondary School (Kore Woreda, West Arsi Zone, Oromia, Ethiopia).",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

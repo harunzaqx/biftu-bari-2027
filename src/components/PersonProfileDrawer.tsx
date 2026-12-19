@@ -1,0 +1,417 @@
+import React from 'react';
+import {
+  Edit3,
+  FileDown,
+  MessageSquare,
+  Phone,
+  QrCode,
+  Shield,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {useSchool} from '../context/SchoolContext';
+import type {StudentRecord, TeacherRecord} from '../types/school';
+import {computeAgeFromDob, formatDateByMode} from '../utils/ethiopianDate';
+import {formatAddressParts, getMissingProfileFields} from '../utils/identity';
+import {exportOfficialTranscriptPdf} from '../utils/transcriptPdf';
+
+interface StudentDrawerProps {
+  student: StudentRecord;
+  onClose: () => void;
+  onEdit?: () => void;
+  onDelete?: () => void;
+  onShowQr: () => void;
+}
+
+export const StudentProfileDrawer: React.FC<StudentDrawerProps> = ({
+  student,
+  onClose,
+  onEdit,
+  onDelete,
+  onShowQr,
+}) => {
+  const {isAdmin, settings, setFolderMonitor, snapshot} = useSchool();
+  const missing = getMissingProfileFields(student, 'Student');
+  const age = computeAgeFromDob(student.dateOfBirth);
+  const fullAddr = student.address || formatAddressParts(student.addressParts);
+  const historyEntries = Object.values(student.schoolYearHistory || {}).sort(
+    (a, b) => Number(b.yearEc) - Number(a.yearEc),
+  );
+  const extGeneral = student.previousTranscripts?.general || [];
+  const extNat = student.previousTranscripts?.naturalScience || [];
+  const extSoc = student.previousTranscripts?.socialScience || [];
+  const folderLabel =
+    snapshot.classFolders.find((f) => f.id === student.folderId)?.label ||
+    student.folderId;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/50 flex items-end sm:items-stretch sm:justify-end"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Profile for ${student.fullName}`}
+      onClick={onClose}
+    >
+      <div
+        className="bb-card w-full sm:w-[460px] sm:max-w-[92vw] max-h-[90dvh] sm:max-h-[100dvh] rounded-t-3xl sm:rounded-none sm:rounded-l-2xl flex flex-col overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="sm:hidden w-10 h-1.5 rounded-full mx-auto mt-2.5 bg-slate-300 dark:bg-slate-600" />
+        <div
+          className="px-5 py-4 border-b flex items-start justify-between gap-3 shrink-0"
+          style={{borderColor: 'var(--border-subtle)', backgroundColor: 'var(--surface-elevated)'}}
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <div
+              className="w-12 h-12 rounded-full flex items-center justify-center font-bold text-sm shrink-0 overflow-hidden border"
+              style={{
+                backgroundColor: 'var(--brand-soft)',
+                color: 'var(--brand-primary)',
+                borderColor: 'var(--border-subtle)',
+              }}
+            >
+              {student.identityPhotoRaw ? (
+                <img src={student.identityPhotoRaw} alt="" className="w-full h-full object-cover" />
+              ) : (
+                student.fullName.slice(0, 2).toUpperCase()
+              )}
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-base font-bold truncate">{student.fullName}</h2>
+              <p className="text-xs tabular-data" style={{color: 'var(--text-muted)'}}>
+                {student.id} · {folderLabel}
+              </p>
+              <div className="flex flex-wrap gap-2 mt-1 text-[11px] font-semibold">
+                <span
+                  style={{
+                    color:
+                      student.registrationStatus === 'Active'
+                        ? 'var(--status-success-text)'
+                        : student.registrationStatus === 'Graduated'
+                          ? 'var(--brand-primary)'
+                          : 'var(--status-warning-text)',
+                  }}
+                >
+                  {student.registrationStatus}
+                </span>
+                {student.isMonitor && <span style={{color: 'var(--brand-accent)'}}>· Class Monitor</span>}
+                {student.repeating && <span style={{color: 'var(--status-warning-text)'}}>· Repeating</span>}
+                {missing.length > 0 && (
+                  <span style={{color: 'var(--status-danger-text)'}}>· Incomplete Profile</span>
+                )}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close drawer"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-[var(--brand-soft)]"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="p-5 overflow-y-auto space-y-5 flex-1 text-sm">
+          {/* 1-tap call / SMS */}
+          {student.phone && (
+            <div className="grid grid-cols-2 gap-2.5">
+              <a
+                href={`tel:${student.phone}`}
+                className="bb-btn-secondary inline-flex items-center justify-center gap-2 text-xs"
+              >
+                <Phone className="w-4 h-4" />
+                <span>Call {student.phone}</span>
+              </a>
+              <a
+                href={`sms:${student.phone}`}
+                className="bb-btn-secondary inline-flex items-center justify-center gap-2 text-xs"
+              >
+                <MessageSquare className="w-4 h-4" />
+                <span>SMS Guardian</span>
+              </a>
+            </div>
+          )}
+
+          {/* Core Identity */}
+          <dl className="divide-y text-xs" style={{borderColor: 'var(--border-subtle)'}}>
+            <DrawerRow label="Gender / Age" value={`${student.gender}${age !== null ? ` · ${age} yrs` : ''}`} />
+            <DrawerRow label="DOB" value={formatDateByMode(student.dateOfBirth, settings.calendarDisplayMode)} />
+            <DrawerRow label="Mother's Name" value={student.motherName || '—'} />
+            <DrawerRow label="Guardian" value={student.guardianName || '—'} />
+            <DrawerRow label="Emergency Phone" value={student.emergencyPhone || '—'} mono />
+            <DrawerRow label="FIN (12-digit)" value={student.fin || '—'} mono />
+            <DrawerRow label="FAN (16-digit)" value={student.fan || '—'} mono />
+            <DrawerRow label="Address" value={fullAddr || '—'} />
+          </dl>
+
+          {/* Origin / Transfer History */}
+          {student.origin && (
+            <section className="space-y-2 pt-3 border-t" style={{borderColor: 'var(--border-subtle)'}}>
+              <h3 className="text-xs font-bold" style={{color: 'var(--brand-primary)'}}>
+                Origin & Previous School
+              </h3>
+              <dl className="divide-y text-xs" style={{borderColor: 'var(--border-subtle)'}}>
+                <DrawerRow label="Previous School" value={student.origin.previousSchoolName || '—'} />
+                <DrawerRow label="Last Grade / Stream" value={`Grade ${student.origin.lastGradeCompleted || '—'} · ${student.origin.previousStream || '—'}`} />
+                <DrawerRow label="Transfer Cert No" value={student.origin.transferCertNo || '—'} mono />
+                <DrawerRow label="Origin Address" value={formatAddressParts(student.origin) || '—'} />
+              </dl>
+            </section>
+          )}
+
+          {/* Internal Biftu Bari Year History */}
+          <section className="space-y-2 pt-3 border-t" style={{borderColor: 'var(--border-subtle)'}}>
+            <h3 className="text-xs font-bold" style={{color: 'var(--brand-primary)'}}>
+              Biftu Bari Academic History (Isolated from Active Ranks)
+            </h3>
+            {historyEntries.length === 0 ? (
+              <p className="text-xs" style={{color: 'var(--text-muted)'}}>
+                No closed Biftu Bari academic years yet.
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {historyEntries.map((h) => (
+                  <div
+                    key={h.yearEc}
+                    className="p-3 rounded-xl border text-xs flex justify-between gap-2"
+                    style={{borderColor: 'var(--border-subtle)', backgroundColor: 'var(--surface-elevated)'}}
+                  >
+                    <div>
+                      <div className="font-bold">{h.yearEc} E.C. · Grade {h.grade}{h.section} ({h.stream})</div>
+                      <div style={{color: 'var(--text-muted)'}}>{h.decision}</div>
+                    </div>
+                    <div className="font-bold tabular-data">{h.yearlyAverage.toFixed(1)}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          {/* Outside-school Previous Transcripts separated by stream */}
+          <section className="space-y-2 pt-3 border-t" style={{borderColor: 'var(--border-subtle)'}}>
+            <h3 className="text-xs font-bold" style={{color: 'var(--brand-primary)'}}>
+              Outside-School Transcripts (By Stream)
+            </h3>
+            {extGeneral.length + extNat.length + extSoc.length === 0 ? (
+              <p className="text-xs" style={{color: 'var(--text-muted)'}}>
+                No outside-school transcripts attached.
+              </p>
+            ) : (
+              <div className="space-y-1.5 text-xs">
+                {[
+                  {label: 'General (G9–10)', list: extGeneral},
+                  {label: 'Natural Science', list: extNat},
+                  {label: 'Social Science', list: extSoc},
+                ].map((group) =>
+                  group.list.map((e) => (
+                    <div
+                      key={e.id}
+                      className="p-2.5 rounded-lg border flex justify-between gap-2"
+                      style={{borderColor: 'var(--border-subtle)'}}
+                    >
+                      <div>
+                        <span className="font-semibold">{group.label} · G{e.grade} ({e.academicYearEc} E.C.)</span>
+                        <div style={{color: 'var(--text-muted)'}}>{e.schoolName}</div>
+                      </div>
+                      <span className="tabular-data font-bold">{e.average.toFixed(1)}</span>
+                    </div>
+                  )),
+                )}
+              </div>
+            )}
+          </section>
+        </div>
+
+        <div
+          className="px-5 py-3.5 border-t flex flex-wrap gap-2 shrink-0 pb-safe"
+          style={{borderColor: 'var(--border-subtle)', backgroundColor: 'var(--surface-elevated)'}}
+        >
+          <button type="button" onClick={onShowQr} className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs">
+            <QrCode className="w-4 h-4" />
+            <span>QR ID</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => exportOfficialTranscriptPdf(student, snapshot)}
+            className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs"
+          >
+            <FileDown className="w-4 h-4" />
+            <span>Official Transcript PDF</span>
+          </button>
+          {isAdmin && (
+            <>
+              <button
+                type="button"
+                onClick={() =>
+                  setFolderMonitor(
+                    student.folderId,
+                    student.isMonitor ? undefined : student.id,
+                  )
+                }
+                className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs"
+              >
+                <Shield className="w-4 h-4" />
+                <span>{student.isMonitor ? 'Unset Monitor' : 'Set Monitor'}</span>
+              </button>
+              {onEdit && (
+                <button type="button" onClick={onEdit} className="bb-btn-primary inline-flex items-center gap-1.5 text-xs">
+                  <Edit3 className="w-4 h-4" />
+                  <span>Edit</span>
+                </button>
+              )}
+              {onDelete && (
+                <button
+                  type="button"
+                  onClick={onDelete}
+                  className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs"
+                  style={{color: 'var(--status-danger-text)'}}
+                >
+                  <Trash2 className="w-4 h-4" />
+                  <span>Delete</span>
+                </button>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+interface TeacherDrawerProps {
+  teacher: TeacherRecord;
+  onClose: () => void;
+  onEdit?: () => void;
+  onDelete?: () => void;
+  onShowQr: () => void;
+}
+
+export const TeacherProfileDrawer: React.FC<TeacherDrawerProps> = ({
+  teacher,
+  onClose,
+  onEdit,
+  onDelete,
+  onShowQr,
+}) => {
+  const {isAdmin, snapshot} = useSchool();
+  const missing = getMissingProfileFields(teacher, 'Teacher');
+  const subjectName = (id: string) =>
+    snapshot.subjects.find((s) => s.id === id)?.name || id;
+  const folderLabel = (id: string) =>
+    snapshot.classFolders.find((f) => f.id === id)?.label || id;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/50 flex items-end sm:items-stretch sm:justify-end"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Profile for ${teacher.fullName}`}
+      onClick={onClose}
+    >
+      <div
+        className="bb-card w-full sm:w-[440px] sm:max-w-[92vw] max-h-[88dvh] sm:max-h-[100dvh] rounded-t-3xl sm:rounded-none sm:rounded-l-2xl flex flex-col overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="sm:hidden w-10 h-1.5 rounded-full mx-auto mt-2.5 bg-slate-300 dark:bg-slate-600" />
+        <div
+          className="px-5 py-4 border-b flex items-start justify-between gap-3 shrink-0"
+          style={{borderColor: 'var(--border-subtle)', backgroundColor: 'var(--surface-elevated)'}}
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <div
+              className="w-12 h-12 rounded-full flex items-center justify-center font-bold text-sm shrink-0 overflow-hidden border"
+              style={{
+                backgroundColor: 'var(--brand-soft)',
+                color: 'var(--brand-primary)',
+                borderColor: 'var(--border-subtle)',
+              }}
+            >
+              {teacher.identityPhotoRaw ? (
+                <img src={teacher.identityPhotoRaw} alt="" className="w-full h-full object-cover" />
+              ) : (
+                teacher.fullName.slice(0, 2).toUpperCase()
+              )}
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-base font-bold truncate">{teacher.fullName}</h2>
+              <p className="text-xs tabular-data" style={{color: 'var(--text-muted)'}}>
+                {teacher.id} · {teacher.assignedRole}
+              </p>
+              <div className="flex flex-wrap gap-2 mt-1 text-[11px] font-semibold">
+                <span style={{color: teacher.registrationStatus === 'Active' ? 'var(--status-success-text)' : 'var(--status-warning-text)'}}>
+                  {teacher.registrationStatus}
+                </span>
+                {teacher.homeroomFolderId && <span style={{color: 'var(--brand-accent)'}}>· Homeroom</span>}
+                {missing.length > 0 && <span style={{color: 'var(--status-danger-text)'}}>· Incomplete Profile</span>}
+              </div>
+            </div>
+          </div>
+          <button type="button" onClick={onClose} className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-[var(--brand-soft)]">
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="p-5 overflow-y-auto space-y-4 flex-1 text-xs">
+          {teacher.phone && (
+            <div className="grid grid-cols-2 gap-2.5">
+              <a href={`tel:${teacher.phone}`} className="bb-btn-secondary inline-flex items-center justify-center gap-2 text-xs">
+                <Phone className="w-4 h-4" />
+                <span>Call {teacher.phone}</span>
+              </a>
+              <a href={`sms:${teacher.phone}`} className="bb-btn-secondary inline-flex items-center justify-center gap-2 text-xs">
+                <MessageSquare className="w-4 h-4" />
+                <span>SMS</span>
+              </a>
+            </div>
+          )}
+
+          <dl className="divide-y" style={{borderColor: 'var(--border-subtle)'}}>
+            <DrawerRow label="Qualification" value={teacher.qualification || '—'} />
+            <DrawerRow label="Gender" value={teacher.gender} />
+            <DrawerRow label="Weekly Periods" value={String(teacher.weeklyPeriods ?? 0)} mono />
+            <DrawerRow label="Card Status" value={teacher.cardStatus} />
+            <DrawerRow label="Homeroom Section" value={teacher.homeroomFolderId ? folderLabel(teacher.homeroomFolderId) : 'None'} />
+            <DrawerRow label="Subjects" value={teacher.subjects.map(subjectName).join(', ') || 'None'} />
+            <DrawerRow label="Assigned Sections" value={teacher.assignedFolderIds.map(folderLabel).join(', ') || 'None'} />
+          </dl>
+        </div>
+
+        <div
+          className="px-5 py-3.5 border-t flex flex-wrap gap-2 shrink-0 pb-safe"
+          style={{borderColor: 'var(--border-subtle)', backgroundColor: 'var(--surface-elevated)'}}
+        >
+          <button type="button" onClick={onShowQr} className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs">
+            <QrCode className="w-4 h-4" />
+            <span>QR ID</span>
+          </button>
+          {isAdmin && onEdit && (
+            <button type="button" onClick={onEdit} className="bb-btn-primary inline-flex items-center gap-1.5 text-xs">
+              <Edit3 className="w-4 h-4" />
+              <span>Edit</span>
+            </button>
+          )}
+          {isAdmin && onDelete && (
+            <button type="button" onClick={onDelete} className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs" style={{color: 'var(--status-danger-text)'}}>
+              <Trash2 className="w-4 h-4" />
+              <span>Delete</span>
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+const DrawerRow: React.FC<{label: string; value: string; mono?: boolean}> = ({
+  label,
+  value,
+  mono,
+}) => (
+  <div className="py-2 flex flex-col sm:flex-row sm:justify-between gap-0.5">
+    <dt style={{color: 'var(--text-muted)'}}>{label}</dt>
+    <dd className={`font-medium sm:text-right break-words ${mono ? 'tabular-data' : ''}`}>
+      {value}
+    </dd>
+  </div>
+);

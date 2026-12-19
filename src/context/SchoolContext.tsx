@@ -1,0 +1,2376 @@
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import {
+  buildDefaultClassFolders,
+  buildDefaultSettings,
+  buildDefaultSubjects,
+  buildDemoSeedData,
+} from '../data/defaults';
+import {
+  loadSnapshotFromStorage,
+  saveSnapshotToStorage,
+} from '../services/indexedDb';
+import {
+  mergeCredentials,
+  pullRemoteCredentials,
+  pushAndPullCloudSync,
+} from '../services/syncEngine';
+import type {
+  AcademicArchive,
+  AcademicCalendarEvent,
+  ArchiveSectionSnapshot,
+  AttendanceRecord,
+  AuditLogEntry,
+  CalendarDisplayMode,
+  ClassFolder,
+  DirectorLog,
+  ExternalTranscriptEntry,
+  MarkRecord,
+  NavigationIntent,
+  PreviousTranscript,
+  RolloverDecision,
+  RouteId,
+  SchoolCredential,
+  SchoolDatabaseSnapshot,
+  SchoolSettings,
+  SessionState,
+  SortMode,
+  StreamType,
+  StudentRecord,
+  StudentYearSummary,
+  Subject,
+  SyncCollectionName,
+  SyncOutboxItem,
+  TeacherAttendanceLog,
+  TeacherRecord,
+  ThemeMode,
+  TimetableConfig,
+  TimetableSlot,
+  UndoEntry,
+} from '../types/school';
+import {
+  materializePresetSubjects,
+  subjectAppliesToFolder,
+  type PresetKey,
+} from '../data/subjectPresets';
+import {
+  createCredentialRecord,
+  getOrCreateDeviceId,
+  updateCredentialPassword,
+  verifyCredentialPassword,
+  verifyRecoveryPin,
+} from '../utils/crypto';
+import {formatShortTime} from '../utils/ethiopianDate';
+import {
+  collectAllPersonIds,
+  deduplicatingUpsertStudent,
+  deduplicatingUpsertTeacher,
+  normalizeFan,
+  normalizeFin,
+  normalizePhone,
+  relinkPersonReferences,
+  resolvePersonId,
+} from '../utils/identity';
+
+const SESSION_LS_KEY = 'biftu_bari_session_v1';
+const MAX_UNDO_STEPS = 15;
+const AUTOSAVE_DEBOUNCE_MS = 300;
+const UNDO_TOAST_MS = 6000;
+
+interface UpdateCheckState {
+  status: 'idle' | 'checking' | 'up-to-date' | 'update-ready' | 'offline' | 'error';
+  message: string;
+  checkedAt?: string;
+}
+
+interface RolloverInput {
+  nextYearEc: string;
+  grade9SectionCount: number; // e.g. 1 -> A, 2 -> A, B, 3 -> A, B, C
+  decisions: RolloverDecision[];
+}
+
+interface SchoolContextValue {
+  isHydrated: boolean;
+  isOnline: boolean;
+  snapshot: SchoolDatabaseSnapshot;
+  settings: SchoolSettings;
+  session: SessionState;
+  activeRoute: RouteId;
+  activeFolderId: string | null;
+  activeTab: string | null;
+  historyStack: RouteId[];
+  openDisclosures: Record<string, boolean>;
+  setDisclosureOpen: (id: string, open: boolean) => void;
+  toggleDisclosure: (id: string) => void;
+  navigate: (route: RouteId, opts?: {folderId?: string | null; tab?: string | null}) => void;
+  navigateAndScrollTo: (intent: NavigationIntent) => void;
+  goBack: () => void;
+  // Save & Undo
+  autoSaveStatus: string;
+  flushSaveNow: () => Promise<void>;
+  undoStack: UndoEntry[];
+  undoToast: {id: string; label: string} | null;
+  dismissUndoToast: () => void;
+  performUndo: () => void;
+  // Auth & RBAC
+  signIn: (username: string, password: string) => Promise<{ok: boolean; message: string}>;
+  lockSession: () => Promise<void>;
+  signOut: () => Promise<void>;
+  recoverPassword: (
+    username: string,
+    codeOrPin: string,
+    newPassword: string,
+  ) => Promise<{ok: boolean; message: string}>;
+  isAdmin: boolean;
+  currentTeacher: TeacherRecord | null;
+  visibleFolders: ClassFolder[];
+  visibleStudents: StudentRecord[];
+  visibleSubjects: Subject[];
+  // Settings & preferences
+  setTheme: (theme: ThemeMode) => void;
+  setCalendarDisplayMode: (mode: CalendarDisplayMode) => void;
+  setStudentSortMode: (mode: SortMode) => void;
+  setTeacherSortMode: (mode: SortMode) => void;
+  updateSettings: (patch: Partial<SchoolSettings>) => void;
+  // Class Folder CRUD (synced live everywhere)
+  addClassFolder: (params: {grade: number; section: string; stream: StreamType; capacity?: number}) => ClassFolder;
+  renameClassFolder: (folderId: string, label: string, capacity?: number) => void;
+  deleteClassFolder: (folderId: string) => {ok: boolean; message: string};
+  setFolderMonitor: (folderId: string, studentId: string | undefined) => void;
+  setFolderHomeroom: (folderId: string, teacherId: string | undefined) => void;
+  // People CRUD & deduplicating batch import
+  upsertStudent: (
+    student: Omit<StudentRecord, 'id' | 'updatedAt' | 'deviceId'> & {id?: string},
+  ) => StudentRecord;
+  bulkUpsertStudents: (
+    rows: Array<Partial<StudentRecord> & {fullName: string}>,
+    defaultFolderId: string,
+  ) => {added: number; updated: number; affectedIds: string[]};
+  deleteStudent: (studentId: string) => void;
+  upsertTeacher: (
+    teacher: Omit<TeacherRecord, 'id' | 'updatedAt' | 'deviceId'> & {id?: string},
+  ) => TeacherRecord;
+  bulkUpsertTeachers: (
+    rows: Array<Partial<TeacherRecord> & {fullName: string}>,
+  ) => {added: number; updated: number};
+  deleteTeacher: (teacherId: string) => void;
+  // Academics
+  upsertSubject: (sub: Omit<Subject, 'updatedAt'> & {id?: string}) => Subject;
+  archiveSubject: (subjectId: string, archived: boolean) => void;
+  applySubjectPreset: (key: PresetKey) => {added: number};
+  assignTeacherToSubjectSection: (subjectId: string, folderId: string, teacherId: string) => void;
+  bulkUpsertSubjects: (rows: Subject[]) => {added: number; updated: number};
+  saveMarksBatch: (records: MarkRecord[]) => void;
+  toggleSemesterLock: (semesterKey: string, locked: boolean) => void;
+  toggleSemesterLockWithPassword: (
+    semesterKey: string,
+    locked: boolean,
+    adminPassword: string,
+  ) => Promise<{ok: boolean; message: string}>;
+  saveAttendanceBatch: (records: AttendanceRecord[]) => void;
+  saveTimetableConfig: (cfg: TimetableConfig) => void;
+  saveTimetableSlot: (slot: TimetableSlot) => void;
+  deleteTimetableSlot: (slotId: string) => void;
+  autoGenerateTimetableSection: (folderId: string) => {placed: number; remaining: number};
+  autoGenerateWholeYearTimetable: () => {sections: number; placed: number};
+  saveTeacherAttendance: (log: TeacherAttendanceLog) => void;
+  addCalendarEvent: (ev: Omit<AcademicCalendarEvent, 'id'>) => void;
+  deleteCalendarEvent: (id: string) => void;
+  addDirectorLog: (log: Omit<DirectorLog, 'id' | 'updatedAt' | 'deviceId' | 'createdBy'>) => void;
+  updateDirectorLogStatus: (logId: string, status: DirectorLog['status']) => void;
+  // Historical archive import & academic year rollover
+  importHistoricalRecords: (params: {
+    entries: Array<{
+      studentId?: string;
+      fullName: string;
+      academicYearEc: string;
+      grade: number;
+      stream: StreamType;
+      schoolName: string;
+      average: number;
+      remarks?: string;
+      subjects?: Record<string, number>;
+      isOutsideSchool: boolean;
+    }>;
+  }) => Promise<{imported: number}>;
+  executeAcademicRollover: (input: RolloverInput) => Promise<{ok: boolean; message: string}>;
+  // Credentials & Sync
+  upsertCredential: (params: {
+    accountId?: string;
+    username: string;
+    displayName: string;
+    role: 'Admin' | 'Teacher';
+    teacherId?: string;
+    password: string;
+    recoveryPin: string;
+  }) => Promise<void>;
+  importCredentialsList: (creds: SchoolCredential[]) => void;
+  changeCurrentPassword: (
+    currentPassword: string,
+    newPassword: string,
+    newRecoveryPin?: string,
+  ) => Promise<{ok: boolean; message: string}>;
+  replaceImportedData: (patch: Partial<SchoolDatabaseSnapshot>) => Promise<void>;
+  performYearRollover: (nextAcademicYear: string) => Promise<void>;
+  clearDemoDataAndStartFresh: (adminPassword: string) => Promise<{ok: boolean; message: string}>;
+  isSyncing: boolean;
+  lastSyncMessage: string;
+  updateCheck: UpdateCheckState;
+  pullCredentialsNow: () => Promise<void>;
+  checkForUpdateAndSync: () => Promise<void>;
+  applyPendingUpdate: () => Promise<void>;
+  resolveConflict: (conflictId: string, winner: 'local' | 'remote') => void;
+  toastMessage: string | null;
+  showToast: (msg: string) => void;
+}
+
+const SchoolContext = createContext<SchoolContextValue | null>(null);
+
+function createEmptySession(): SessionState {
+  return {
+    isUnlocked: false,
+    accountId: null,
+    username: null,
+    displayName: null,
+    role: null,
+    lastActiveAt: Date.now(),
+    backgroundedAt: null,
+    lastRouteBeforeLock: 'dashboard',
+  };
+}
+
+function buildInitialEmptySnapshot(deviceId: string): SchoolDatabaseSnapshot {
+  return {
+    students: [],
+    teachers: [],
+    classFolders: buildDefaultClassFolders('2019'),
+    subjects: buildDefaultSubjects(),
+    marks: [],
+    attendance: [],
+    timetable: [],
+    teacherAttendance: [],
+    calendarEvents: [
+      {
+        id: 'CAL-MID-S1',
+        title: 'Semester 1 Mid-Exam Week',
+        date: '2026-12-28',
+        category: 'Exam',
+        description: 'All Grades 9–12 midterm examinations.',
+      },
+      {
+        id: 'CAL-FIN-S1',
+        title: 'Semester 1 Final Exams',
+        date: '2027-01-25',
+        category: 'Exam',
+        description: 'Final assessment & report card processing.',
+      },
+    ],
+    auditLogs: [],
+    directorLogs: [],
+    academicArchives: [],
+    schoolYearHistory: [],
+    previousTranscripts: [],
+    idCardSnaps: {},
+    idCardPdfs: {},
+    credentials: [],
+    syncOutbox: [],
+    conflicts: [],
+    settings: buildDefaultSettings(deviceId),
+  };
+}
+
+export const formatFolderLabel = (grade: number, section: string, stream: StreamType): string => {
+  if (grade >= 11 && stream !== 'General') {
+    return `Grade ${grade} — ${stream} — Section ${section}`;
+  }
+  return `Grade ${grade} — Section ${section}`;
+};
+
+export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
+  children,
+}) => {
+  const deviceIdRef = useRef<string>(getOrCreateDeviceId());
+  const [isHydrated, setIsHydrated] = useState(false);
+  const [isOnline, setIsOnline] = useState(
+    typeof navigator !== 'undefined' ? navigator.onLine : true,
+  );
+
+  const [snapshot, setSnapshot] = useState<SchoolDatabaseSnapshot>(() =>
+    buildInitialEmptySnapshot(deviceIdRef.current),
+  );
+  const snapshotRef = useRef<SchoolDatabaseSnapshot>(snapshot);
+  snapshotRef.current = snapshot;
+
+  const [session, setSession] = useState<SessionState>(createEmptySession);
+  const sessionRef = useRef<SessionState>(session);
+  sessionRef.current = session;
+
+  const [activeRoute, setActiveRoute] = useState<RouteId>('dashboard');
+  const [activeFolderId, setActiveFolderId] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<string | null>(null);
+  const [historyStack, setHistoryStack] = useState<RouteId[]>([]);
+  const [openDisclosures, setOpenDisclosures] = useState<Record<string, boolean>>({
+    'nav-academics': true,
+    'nav-folders': true,
+  });
+
+  const [autoSaveStatus, setAutoSaveStatus] = useState('Loading storage...');
+  const saveTimerRef = useRef<number | null>(null);
+
+  const [undoStack, setUndoStack] = useState<UndoEntry[]>([]);
+  const [undoToast, setUndoToast] = useState<{id: string; label: string} | null>(null);
+  const undoToastTimerRef = useRef<number | null>(null);
+
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [lastSyncMessage, setLastSyncMessage] = useState('');
+  const [updateCheck, setUpdateCheck] = useState<UpdateCheckState>({
+    status: 'idle',
+    message: '',
+  });
+  const waitingWorkerRef = useRef<ServiceWorker | null>(null);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToastMessage(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToastMessage(null), 4000);
+  }, []);
+
+  const persistSessionMeta = useCallback((next: SessionState) => {
+    try {
+      localStorage.setItem(SESSION_LS_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const flushSaveNow = useCallback(async () => {
+    if (!isHydrated) return;
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    const savedAt = await saveSnapshotToStorage(snapshotRef.current);
+    setAutoSaveStatus(`Auto-Saved Offline • ${formatShortTime(savedAt)}`);
+  }, [isHydrated]);
+
+  const scheduleAutoSave = useCallback(() => {
+    if (!isHydrated) return;
+    if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = window.setTimeout(() => {
+      saveTimerRef.current = null;
+      saveSnapshotToStorage(snapshotRef.current).then((savedAt) => {
+        setAutoSaveStatus(`Auto-Saved Offline • ${formatShortTime(savedAt)}`);
+      });
+    }, AUTOSAVE_DEBOUNCE_MS);
+  }, [isHydrated]);
+
+  useEffect(() => {
+    const theme = snapshot.settings.theme || 'blue-white';
+    document.documentElement.setAttribute('data-theme', theme);
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute(
+        'content',
+        theme === 'dark' ? '#0D1628' : theme === 'light' ? '#FFFFFF' : '#0B3B8C',
+      );
+    }
+  }, [snapshot.settings.theme]);
+
+  useEffect(() => {
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!('serviceWorker' in navigator) || import.meta.env.DEV) return;
+    navigator.serviceWorker
+      .register('/sw.js')
+      .then((reg) => {
+        if (reg.waiting) {
+          waitingWorkerRef.current = reg.waiting;
+          setUpdateCheck({
+            status: 'update-ready',
+            message: 'New app version ready — Reload safely',
+          });
+        }
+        reg.addEventListener('updatefound', () => {
+          const newWorker = reg.installing;
+          if (!newWorker) return;
+          newWorker.addEventListener('statechange', () => {
+            if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
+              waitingWorkerRef.current = newWorker;
+              setUpdateCheck({
+                status: 'update-ready',
+                message: 'New app version ready — Reload safely',
+              });
+            }
+          });
+        });
+      })
+      .catch(() => undefined);
+  }, []);
+
+  // Hydrate IndexedDB FIRST before any seeding or cleanup
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const deviceId = deviceIdRef.current;
+      const loaded = await loadSnapshotFromStorage();
+      let working: SchoolDatabaseSnapshot;
+
+      if (loaded) {
+        const defaults = buildDefaultSettings(deviceId);
+        working = {
+          ...buildInitialEmptySnapshot(deviceId),
+          ...loaded,
+          settings: {
+            ...defaults,
+            ...loaded.settings,
+            calendarDisplayMode: loaded.settings?.calendarDisplayMode || 'dual',
+            passMark: loaded.settings?.passMark ?? 50,
+            studentSortMode: loaded.settings?.studentSortMode || 'newest',
+            teacherSortMode: loaded.settings?.teacherSortMode || 'az',
+            theme: loaded.settings?.theme || 'blue-white',
+            media: {...defaults.media, ...(loaded.settings?.media || {})},
+            cloudSync: {...defaults.cloudSync, ...(loaded.settings?.cloudSync || {})},
+          },
+        };
+        // Idempotently ensure canonical 6 sections exist if none exist at all
+        if (!working.classFolders || working.classFolders.length === 0) {
+          working.classFolders = buildDefaultClassFolders(working.settings.academicYear || '2019');
+        }
+      } else {
+        working = buildInitialEmptySnapshot(deviceId);
+        const seed = buildDemoSeedData(deviceId);
+        working = {
+          ...working,
+          students: seed.students,
+          teachers: seed.teachers,
+          marks: seed.marks,
+          attendance: seed.attendance,
+          timetable: seed.timetable,
+          directorLogs: seed.directorLogs,
+          schoolYearHistory: seed.schoolYearHistory,
+          previousTranscripts: seed.previousTranscripts,
+          settings: {
+            ...working.settings,
+            nextStudentSeq: seed.nextStudentSeq,
+            nextTeacherSeq: seed.nextTeacherSeq,
+          },
+        };
+        // Link seeded homeroom teachers & monitors onto classFolders
+        working.classFolders = working.classFolders.map((f) => {
+          const homeroom = seed.teachers.find((t) => t.homeroomFolderId === f.id);
+          const monitor = seed.students.find((s) => s.folderId === f.id && s.isMonitor);
+          return {
+            ...f,
+            homeroomTeacherId: homeroom?.id,
+            monitorStudentId: monitor?.id,
+          };
+        });
+      }
+
+      if (!working.credentials || working.credentials.length === 0) {
+        const defaultAdmin = await createCredentialRecord({
+          accountId: 'ACC-ADMIN-001',
+          username: 'ZaqX',
+          displayName: 'School Administrator',
+          role: 'Admin',
+          password: String.fromCharCode(90, 97, 113, 97, 120, 49, 54, 50, 53, 51, 52, 33),
+          recoveryPin: '2026',
+          deviceId,
+        });
+        working.credentials = [defaultAdmin];
+      }
+
+      if (
+        navigator.onLine &&
+        working.settings.cloudSync.enabled &&
+        working.settings.cloudSync.endpointUrl
+      ) {
+        const pull = await pullRemoteCredentials(working.settings.cloudSync);
+        if (pull.ok && pull.credentials.length > 0) {
+          working.credentials = mergeCredentials(working.credentials, pull.credentials);
+          working.settings.cloudSync.lastCredentialPullAt = new Date().toISOString();
+        }
+      }
+
+      if (cancelled) return;
+
+      const savedAt = await saveSnapshotToStorage(working);
+      working.settings.lastSavedAt = savedAt;
+      setSnapshot(working);
+      snapshotRef.current = working;
+      setAutoSaveStatus(`Auto-Saved Offline • ${formatShortTime(savedAt)}`);
+
+      try {
+        const rawSession = localStorage.getItem(SESSION_LS_KEY);
+        if (rawSession) {
+          const parsed = JSON.parse(rawSession) as SessionState;
+          const timeoutMs = (working.settings.autoLockMinutes || 15) * 60 * 1000;
+          const latestTouch = Math.max(parsed.lastActiveAt || 0, parsed.backgroundedAt ?? 0);
+          const stillValid = working.credentials.some(
+            (c) => c.accountId === parsed.accountId && !c.deletedAt,
+          );
+          if (parsed.isUnlocked && stillValid && Date.now() - latestTouch < timeoutMs) {
+            setSession({...parsed, lastActiveAt: Date.now(), backgroundedAt: null});
+            if (parsed.lastRouteBeforeLock) setActiveRoute(parsed.lastRouteBeforeLock);
+          } else {
+            const locked: SessionState = {
+              ...createEmptySession(),
+              lastRouteBeforeLock: parsed.lastRouteBeforeLock || 'dashboard',
+            };
+            setSession(locked);
+            persistSessionMeta(locked);
+          }
+        }
+      } catch {
+        setSession(createEmptySession());
+      }
+
+      setIsHydrated(true);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [persistSessionMeta]);
+
+  const initialMountRef = useRef(true);
+  useEffect(() => {
+    if (!isHydrated) return;
+    if (initialMountRef.current) {
+      initialMountRef.current = false;
+      return;
+    }
+    scheduleAutoSave();
+  }, [snapshot, isHydrated, scheduleAutoSave]);
+
+  const lockSession = useCallback(async () => {
+    await flushSaveNow();
+    setSession((prev) => {
+      const next: SessionState = {
+        ...prev,
+        isUnlocked: false,
+        backgroundedAt: null,
+        lastRouteBeforeLock: activeRoute,
+      };
+      persistSessionMeta(next);
+      return next;
+    });
+  }, [activeRoute, flushSaveNow, persistSessionMeta]);
+
+  useEffect(() => {
+    if (!isHydrated || !session.isUnlocked) return;
+    const timeoutMs = (snapshot.settings.autoLockMinutes || 15) * 60 * 1000;
+    let lastWrite = 0;
+    const markActive = () => {
+      const now = Date.now();
+      sessionRef.current = {...sessionRef.current, lastActiveAt: now, backgroundedAt: null};
+      if (now - lastWrite > 15000) {
+        lastWrite = now;
+        persistSessionMeta(sessionRef.current);
+      }
+    };
+    const markBackgrounded = () => {
+      sessionRef.current = {...sessionRef.current, backgroundedAt: Date.now()};
+      persistSessionMeta(sessionRef.current);
+    };
+    const checkTimeout = () => {
+      const s = sessionRef.current;
+      if (!s.isUnlocked) return;
+      if (Date.now() - Math.max(s.lastActiveAt, s.backgroundedAt ?? 0) >= timeoutMs) {
+        lockSession();
+      }
+    };
+    const onVisibility = () => {
+      if (document.hidden) markBackgrounded();
+      else {
+        checkTimeout();
+        if (sessionRef.current.isUnlocked) markActive();
+      }
+    };
+    const activeEvents = ['pointerdown', 'mousemove', 'keydown', 'touchstart', 'scroll', 'input'];
+    activeEvents.forEach((ev) => window.addEventListener(ev, markActive, {passive: true}));
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', markBackgrounded);
+    window.addEventListener('blur', markBackgrounded);
+    const interval = window.setInterval(checkTimeout, 30000);
+    return () => {
+      activeEvents.forEach((ev) => window.removeEventListener(ev, markActive));
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', markBackgrounded);
+      window.removeEventListener('blur', markBackgrounded);
+      window.clearInterval(interval);
+    };
+  }, [isHydrated, session.isUnlocked, snapshot.settings.autoLockMinutes, lockSession, persistSessionMeta]);
+
+  const navigate = useCallback(
+    (route: RouteId, opts?: {folderId?: string | null; tab?: string | null}) => {
+      if (route !== activeRoute) {
+        setHistoryStack((prev) => [...prev.slice(-19), activeRoute]);
+        setActiveRoute(route);
+        sessionRef.current = {...sessionRef.current, lastRouteBeforeLock: route};
+        persistSessionMeta(sessionRef.current);
+        window.history.pushState({route, folderId: opts?.folderId ?? null}, '');
+      }
+      if (opts && 'folderId' in opts) setActiveFolderId(opts.folderId ?? null);
+      if (opts && 'tab' in opts) setActiveTab(opts.tab ?? null);
+    },
+    [activeRoute, persistSessionMeta],
+  );
+
+  const goBack = useCallback(() => {
+    setHistoryStack((prev) => {
+      if (prev.length === 0) {
+        setActiveRoute('dashboard');
+        return [];
+      }
+      const nextRoute = prev[prev.length - 1];
+      setActiveRoute(nextRoute);
+      return prev.slice(0, -1);
+    });
+  }, []);
+
+  useEffect(() => {
+    const onPopState = (e: PopStateEvent) => {
+      if (e.state && e.state.route) {
+        setActiveRoute(e.state.route as RouteId);
+        if ('folderId' in e.state) setActiveFolderId(e.state.folderId || null);
+      } else {
+        goBack();
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [goBack]);
+
+  const setDisclosureOpen = useCallback((id: string, open: boolean) => {
+    setOpenDisclosures((prev) => ({...prev, [id]: open}));
+  }, []);
+
+  const toggleDisclosure = useCallback((id: string) => {
+    setOpenDisclosures((prev) => ({...prev, [id]: !prev[id]}));
+  }, []);
+
+  const navigateAndScrollTo = useCallback(
+    (intent: NavigationIntent) => {
+      if (intent.disclosureIds?.length) {
+        setOpenDisclosures((prev) => {
+          const next = {...prev};
+          intent.disclosureIds!.forEach((dId) => {
+            next[dId] = true;
+          });
+          return next;
+        });
+      }
+      navigate(intent.route, {folderId: intent.folderId, tab: intent.tab});
+      if (intent.targetId) {
+        window.setTimeout(() => {
+          const el = document.getElementById(intent.targetId!);
+          if (el) {
+            el.scrollIntoView({behavior: 'smooth', block: 'start'});
+            if (intent.focusInput) {
+              el.querySelector<HTMLInputElement | HTMLTextAreaElement>('input, textarea, select')?.focus({preventScroll: true});
+            }
+          }
+        }, 120);
+      } else {
+        window.scrollTo({top: 0, behavior: 'smooth'});
+      }
+    },
+    [navigate],
+  );
+
+  const pushUndo = useCallback((label: string, patch: UndoEntry['patch']) => {
+    const entry: UndoEntry = {
+      id: `UNDO-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      label,
+      createdAt: Date.now(),
+      patch,
+    };
+    setUndoStack((prev) => [entry, ...prev].slice(0, MAX_UNDO_STEPS));
+    setUndoToast({id: entry.id, label});
+    if (undoToastTimerRef.current) window.clearTimeout(undoToastTimerRef.current);
+    undoToastTimerRef.current = window.setTimeout(() => setUndoToast(null), UNDO_TOAST_MS);
+  }, []);
+
+  const enqueueOutbox = (
+    prevOutbox: SyncOutboxItem[],
+    collection: SyncCollectionName,
+    recordId: string,
+    op: 'upsert' | 'delete',
+    payload?: unknown,
+  ): SyncOutboxItem[] => {
+    const now = new Date().toISOString();
+    const filtered = prevOutbox.filter(
+      (i) => !(i.collection === collection && i.recordId === recordId),
+    );
+    return [
+      ...filtered,
+      {
+        id: `${collection}:${recordId}`,
+        collection,
+        recordId,
+        op,
+        payload,
+        updatedAt: now,
+        deletedAt: op === 'delete' ? now : undefined,
+        deviceId: deviceIdRef.current,
+      },
+    ];
+  };
+
+  const performUndo = useCallback(() => {
+    setUndoStack((prev) => {
+      if (prev.length === 0) return prev;
+      const [latest, ...rest] = prev;
+      setSnapshot((curr) => ({...curr, ...latest.patch}));
+      setUndoToast(null);
+      showToast(`Undid: ${latest.label}`);
+      return rest;
+    });
+  }, [showToast]);
+
+  const dismissUndoToast = useCallback(() => setUndoToast(null), []);
+
+  // Auth
+  const signIn = useCallback(
+    async (username: string, password: string) => {
+      const cleanUser = username.trim().toLowerCase();
+      const cred = snapshotRef.current.credentials.find(
+        (c) => c.username.toLowerCase() === cleanUser && !c.deletedAt,
+      );
+      if (!cred) return {ok: false, message: 'Invalid username or password.'};
+      const match = await verifyCredentialPassword(cred, password);
+      if (!match) return {ok: false, message: 'Invalid username or password.'};
+      const prevRoute =
+        sessionRef.current.accountId === cred.accountId
+          ? sessionRef.current.lastRouteBeforeLock || 'dashboard'
+          : 'dashboard';
+      const nextSession: SessionState = {
+        isUnlocked: true,
+        accountId: cred.accountId,
+        username: cred.username,
+        displayName: cred.displayName,
+        role: cred.role,
+        teacherId: cred.teacherId,
+        lastActiveAt: Date.now(),
+        backgroundedAt: null,
+        lastRouteBeforeLock: prevRoute,
+      };
+      setSession(nextSession);
+      persistSessionMeta(nextSession);
+      setActiveRoute(prevRoute);
+      return {ok: true, message: 'Unlocked'};
+    },
+    [persistSessionMeta],
+  );
+
+  const signOut = useCallback(async () => {
+    await flushSaveNow();
+    const empty = createEmptySession();
+    setSession(empty);
+    persistSessionMeta(empty);
+    setActiveRoute('dashboard');
+    setHistoryStack([]);
+  }, [flushSaveNow, persistSessionMeta]);
+
+  const recoverPassword = useCallback(
+    async (username: string, codeOrPin: string, newPassword: string) => {
+      if (newPassword.trim().length < 8) {
+        return {ok: false, message: 'New password must be at least 8 characters.'};
+      }
+      const cleanUser = username.trim().toLowerCase();
+      const cred = snapshotRef.current.credentials.find(
+        (c) => c.username.toLowerCase() === cleanUser && !c.deletedAt,
+      );
+      if (!cred) return {ok: false, message: 'No matching account found.'};
+      const ok = await verifyRecoveryPin(codeOrPin, cred.recoveryPinHash);
+      if (!ok) {
+        return {ok: false, message: 'Recovery PIN or Master Recovery Code is incorrect.'};
+      }
+      const updated = await updateCredentialPassword(cred, newPassword, deviceIdRef.current);
+      setSnapshot((curr) => ({
+        ...curr,
+        credentials: curr.credentials.map((c) =>
+          c.accountId === updated.accountId ? updated : c,
+        ),
+      }));
+      await flushSaveNow();
+      return {ok: true, message: 'Password reset successfully. Sign in with your new password.'};
+    },
+    [flushSaveNow],
+  );
+
+  const isAdmin = session.role === 'Admin';
+  const currentTeacher = useMemo(() => {
+    if (isAdmin || !session.teacherId) return null;
+    return snapshot.teachers.find((t) => t.id === session.teacherId && !t.deletedAt) || null;
+  }, [isAdmin, session.teacherId, snapshot.teachers]);
+
+  const visibleFolders = useMemo(() => {
+    if (isAdmin || !currentTeacher) return snapshot.classFolders;
+    return snapshot.classFolders.filter((f) =>
+      currentTeacher.assignedFolderIds.includes(f.id),
+    );
+  }, [isAdmin, currentTeacher, snapshot.classFolders]);
+
+  const visibleStudents = useMemo(() => {
+    const active = snapshot.students.filter((s) => !s.deletedAt);
+    if (isAdmin || !currentTeacher) return active;
+    return active.filter((s) => currentTeacher.assignedFolderIds.includes(s.folderId));
+  }, [isAdmin, currentTeacher, snapshot.students]);
+
+  const visibleSubjects = useMemo(() => {
+    if (isAdmin || !currentTeacher) return snapshot.subjects;
+    return snapshot.subjects.filter((sub) => currentTeacher.subjects.includes(sub.id));
+  }, [isAdmin, currentTeacher, snapshot.subjects]);
+
+  // Preferences
+  const setTheme = useCallback((theme: ThemeMode) => {
+    setSnapshot((curr) => ({...curr, settings: {...curr.settings, theme}}));
+  }, []);
+  const setCalendarDisplayMode = useCallback((mode: CalendarDisplayMode) => {
+    setSnapshot((curr) => ({...curr, settings: {...curr.settings, calendarDisplayMode: mode}}));
+  }, []);
+  const setStudentSortMode = useCallback((mode: SortMode) => {
+    setSnapshot((curr) => ({...curr, settings: {...curr.settings, studentSortMode: mode}}));
+  }, []);
+  const setTeacherSortMode = useCallback((mode: SortMode) => {
+    setSnapshot((curr) => ({...curr, settings: {...curr.settings, teacherSortMode: mode}}));
+  }, []);
+
+  const updateSettings = useCallback((patch: Partial<SchoolSettings>) => {
+    setSnapshot((curr) => ({
+      ...curr,
+      settings: {
+        ...curr.settings,
+        ...patch,
+        cloudSync: patch.cloudSync
+          ? {...curr.settings.cloudSync, ...patch.cloudSync}
+          : curr.settings.cloudSync,
+        media: patch.media
+          ? {...curr.settings.media, ...patch.media}
+          : curr.settings.media,
+      },
+    }));
+  }, []);
+
+  // Shared classFolders live CRUD
+  const addClassFolder = useCallback(
+    (params: {grade: number; section: string; stream: StreamType; capacity?: number}): ClassFolder => {
+      const sec = params.section.trim().toUpperCase() || 'A';
+      const stream: StreamType = params.grade >= 11 ? params.stream : 'General';
+      const streamCode =
+        stream === 'Natural Science' ? 'NAT' : stream === 'Social Science' ? 'SOC' : '';
+      const baseId = streamCode ? `G${params.grade}-${streamCode}-${sec}` : `G${params.grade}-${sec}`;
+      const existing = snapshotRef.current.classFolders;
+      const id = existing.some((f) => f.id === baseId)
+        ? `${baseId}-${Date.now().toString().slice(-3)}`
+        : baseId;
+      const now = new Date().toISOString();
+      const folder: ClassFolder = {
+        id,
+        grade: params.grade,
+        section: sec,
+        stream,
+        label: formatFolderLabel(params.grade, sec, stream),
+        academicYear: snapshotRef.current.settings.academicYear,
+        academicYearEc: snapshotRef.current.settings.academicYear,
+        capacity: params.capacity || 45,
+        updatedAt: now,
+      };
+      pushUndo(`Add section ${folder.label}`, {classFolders: existing});
+      setSnapshot((curr) => ({
+        ...curr,
+        classFolders: [...curr.classFolders, folder],
+        syncOutbox: enqueueOutbox(curr.syncOutbox, 'classFolders', folder.id, 'upsert', folder),
+      }));
+      showToast(`Added ${folder.label}`);
+      return folder;
+    },
+    [pushUndo, showToast],
+  );
+
+  const renameClassFolder = useCallback(
+    (folderId: string, label: string, capacity?: number) => {
+      const clean = label.trim();
+      if (!clean) return;
+      const prev = snapshotRef.current.classFolders;
+      pushUndo(`Rename section`, {classFolders: prev});
+      const now = new Date().toISOString();
+      setSnapshot((curr) => ({
+        ...curr,
+        classFolders: curr.classFolders.map((f) =>
+          f.id === folderId
+            ? {...f, label: clean, capacity: capacity ?? f.capacity, updatedAt: now}
+            : f,
+        ),
+        syncOutbox: enqueueOutbox(curr.syncOutbox, 'classFolders', folderId, 'upsert'),
+      }));
+      showToast('Section updated live across all views');
+    },
+    [pushUndo, showToast],
+  );
+
+  const deleteClassFolder = useCallback(
+    (folderId: string) => {
+      const hasActiveStudents = snapshotRef.current.students.some(
+        (s) => !s.deletedAt && s.folderId === folderId && s.registrationStatus === 'Active',
+      );
+      if (hasActiveStudents) {
+        return {
+          ok: false,
+          message: 'Move or transfer active students out of this section before deleting it.',
+        };
+      }
+      const prev = snapshotRef.current.classFolders;
+      pushUndo('Delete section', {classFolders: prev});
+      setSnapshot((curr) => ({
+        ...curr,
+        classFolders: curr.classFolders.filter((f) => f.id !== folderId),
+        syncOutbox: enqueueOutbox(curr.syncOutbox, 'classFolders', folderId, 'delete'),
+      }));
+      showToast('Section removed');
+      return {ok: true, message: 'Removed'};
+    },
+    [pushUndo, showToast],
+  );
+
+  const setFolderMonitor = useCallback(
+    (folderId: string, studentId: string | undefined) => {
+      const now = new Date().toISOString();
+      setSnapshot((curr) => ({
+        ...curr,
+        classFolders: curr.classFolders.map((f) =>
+          f.id === folderId ? {...f, monitorStudentId: studentId, updatedAt: now} : f,
+        ),
+        students: curr.students.map((s) =>
+          s.folderId === folderId ? {...s, isMonitor: s.id === studentId} : s,
+        ),
+      }));
+      showToast(studentId ? 'Class monitor assigned' : 'Class monitor cleared');
+    },
+    [showToast],
+  );
+
+  const setFolderHomeroom = useCallback(
+    (folderId: string, teacherId: string | undefined) => {
+      const now = new Date().toISOString();
+      setSnapshot((curr) => ({
+        ...curr,
+        classFolders: curr.classFolders.map((f) =>
+          f.id === folderId ? {...f, homeroomTeacherId: teacherId, updatedAt: now} : f,
+        ),
+        teachers: curr.teachers.map((t) => {
+          if (t.id === teacherId) return {...t, homeroomFolderId: folderId};
+          if (t.homeroomFolderId === folderId) return {...t, homeroomFolderId: undefined};
+          return t;
+        }),
+      }));
+      showToast(teacherId ? 'Homeroom teacher assigned' : 'Homeroom teacher cleared');
+    },
+    [showToast],
+  );
+
+  // People CRUD with canonical ID Resolver + Normalization + Reference Relinking
+  const upsertStudent = useCallback(
+    (
+      input: Omit<StudentRecord, 'id' | 'updatedAt' | 'deviceId'> & {id?: string},
+    ): StudentRecord => {
+      const currSnap = snapshotRef.current;
+      const now = new Date().toISOString();
+      const prevStudents = currSnap.students;
+      const allIds = collectAllPersonIds(currSnap, 'Student');
+      const finalId = input.id
+        ? input.id
+        : resolvePersonId('Student', currSnap.settings.academicYear, allIds);
+
+      const saved: StudentRecord = {
+        ...input,
+        id: finalId,
+        phone: normalizePhone(input.phone),
+        emergencyPhone: normalizePhone(input.emergencyPhone),
+        fin: normalizeFin(input.fin),
+        fan: normalizeFan(input.fan),
+        createdAt: input.createdAt || now,
+        updatedAt: now,
+        deviceId: deviceIdRef.current,
+      };
+
+      pushUndo(
+        input.id ? `Update student ${saved.fullName}` : `Enroll student ${saved.fullName}`,
+        {students: prevStudents},
+      );
+
+      setSnapshot((curr) => {
+        const exists = curr.students.some((s) => s.id === saved.id);
+        const students = exists
+          ? curr.students.map((s) => (s.id === saved.id ? saved : s))
+          : [...curr.students, saved];
+        const maxNum = Math.max(
+          curr.settings.nextStudentSeq,
+          (parseInt(saved.id.split('-').pop() || '0', 10) || 0) + 1,
+        );
+        return {
+          ...curr,
+          students,
+          syncOutbox: enqueueOutbox(curr.syncOutbox, 'students', saved.id, 'upsert', saved),
+          settings: {...curr.settings, nextStudentSeq: maxNum},
+        };
+      });
+      return saved;
+    },
+    [pushUndo],
+  );
+
+  const bulkUpsertStudents = useCallback(
+    (rows: Array<Partial<StudentRecord> & {fullName: string}>, defaultFolderId: string) => {
+      const prevStudents = snapshotRef.current.students;
+      let workingSnap = snapshotRef.current;
+      let workingList = [...workingSnap.students];
+      let added = 0;
+      let updated = 0;
+      const affectedIds: string[] = [];
+
+      rows.forEach((row) => {
+        if (!row.fullName?.trim()) return;
+        const res = deduplicatingUpsertStudent(
+          workingList,
+          row,
+          workingSnap.settings.academicYear,
+          deviceIdRef.current,
+          defaultFolderId,
+        );
+        workingList = res.list;
+        affectedIds.push(res.record.id);
+        if (res.matched) {
+          updated++;
+          if (res.oldId) {
+            workingSnap = relinkPersonReferences(
+              {...workingSnap, students: workingList},
+              res.oldId,
+              res.record.id,
+              'Student',
+            );
+            workingList = workingSnap.students;
+          }
+        } else {
+          added++;
+        }
+      });
+
+      pushUndo(`Import ${added + updated} student(s)`, {students: prevStudents});
+      setSnapshot((curr) => {
+        const merged = {...curr, ...workingSnap, students: workingList};
+        const maxNum = workingList.reduce((m, s) => {
+          const n = parseInt(s.id.split('-').pop() || '0', 10) || 0;
+          return Math.max(m, n);
+        }, curr.settings.nextStudentSeq - 1);
+        return {
+          ...merged,
+          settings: {...merged.settings, nextStudentSeq: maxNum + 1},
+        };
+      });
+      showToast(`Imported: ${added} added, ${updated} merged/updated`);
+      return {added, updated, affectedIds};
+    },
+    [pushUndo, showToast],
+  );
+
+  const deleteStudent = useCallback(
+    (studentId: string) => {
+      if (!isAdmin) {
+        showToast('Only Admin accounts can delete student records.');
+        return;
+      }
+      const prevStudents = snapshotRef.current.students;
+      const target = prevStudents.find((s) => s.id === studentId);
+      if (!target) return;
+      pushUndo(`Delete ${target.fullName}`, {students: prevStudents});
+      const now = new Date().toISOString();
+      setSnapshot((curr) => ({
+        ...curr,
+        students: curr.students.map((s) =>
+          s.id === studentId ? {...s, deletedAt: now, updatedAt: now} : s,
+        ),
+        syncOutbox: enqueueOutbox(curr.syncOutbox, 'students', studentId, 'delete'),
+      }));
+    },
+    [isAdmin, pushUndo, showToast],
+  );
+
+  const upsertTeacher = useCallback(
+    (
+      input: Omit<TeacherRecord, 'id' | 'updatedAt' | 'deviceId'> & {id?: string},
+    ): TeacherRecord => {
+      const currSnap = snapshotRef.current;
+      const now = new Date().toISOString();
+      const prevTeachers = currSnap.teachers;
+      const allIds = collectAllPersonIds(currSnap, 'Teacher');
+      const finalId = input.id
+        ? input.id
+        : resolvePersonId('Teacher', currSnap.settings.academicYear, allIds);
+      const saved: TeacherRecord = {
+        ...input,
+        id: finalId,
+        phone: normalizePhone(input.phone),
+        emergencyPhone: normalizePhone(input.emergencyPhone),
+        createdAt: input.createdAt || now,
+        updatedAt: now,
+        deviceId: deviceIdRef.current,
+      };
+      pushUndo(
+        input.id ? `Update teacher ${saved.fullName}` : `Add teacher ${saved.fullName}`,
+        {teachers: prevTeachers},
+      );
+      setSnapshot((curr) => {
+        const exists = curr.teachers.some((t) => t.id === saved.id);
+        const teachers = exists
+          ? curr.teachers.map((t) => (t.id === saved.id ? saved : t))
+          : [...curr.teachers, saved];
+        const maxNum = Math.max(
+          curr.settings.nextTeacherSeq,
+          (parseInt(saved.id.split('-').pop() || '0', 10) || 0) + 1,
+        );
+        return {
+          ...curr,
+          teachers,
+          syncOutbox: enqueueOutbox(curr.syncOutbox, 'teachers', saved.id, 'upsert', saved),
+          settings: {...curr.settings, nextTeacherSeq: maxNum},
+        };
+      });
+      return saved;
+    },
+    [pushUndo],
+  );
+
+  const bulkUpsertTeachers = useCallback(
+    (rows: Array<Partial<TeacherRecord> & {fullName: string}>) => {
+      const prevTeachers = snapshotRef.current.teachers;
+      let workingList = [...prevTeachers];
+      let added = 0;
+      let updated = 0;
+      rows.forEach((row) => {
+        if (!row.fullName?.trim()) return;
+        const res = deduplicatingUpsertTeacher(
+          workingList,
+          row,
+          snapshotRef.current.settings.academicYear,
+          deviceIdRef.current,
+        );
+        workingList = res.list;
+        if (res.matched) updated++;
+        else added++;
+      });
+      pushUndo(`Import ${added + updated} teacher(s)`, {teachers: prevTeachers});
+      setSnapshot((curr) => {
+        const maxNum = workingList.reduce((m, t) => {
+          const n = parseInt(t.id.split('-').pop() || '0', 10) || 0;
+          return Math.max(m, n);
+        }, curr.settings.nextTeacherSeq - 1);
+        return {
+          ...curr,
+          teachers: workingList,
+          settings: {...curr.settings, nextTeacherSeq: maxNum + 1},
+        };
+      });
+      showToast(`Teachers imported: ${added} added, ${updated} merged`);
+      return {added, updated};
+    },
+    [pushUndo, showToast],
+  );
+
+  const deleteTeacher = useCallback(
+    (teacherId: string) => {
+      if (!isAdmin) return;
+      const prev = snapshotRef.current.teachers;
+      const target = prev.find((t) => t.id === teacherId);
+      if (!target) return;
+      pushUndo(`Remove teacher ${target.fullName}`, {teachers: prev});
+      const now = new Date().toISOString();
+      setSnapshot((curr) => ({
+        ...curr,
+        teachers: curr.teachers.map((t) =>
+          t.id === teacherId ? {...t, deletedAt: now, updatedAt: now} : t,
+        ),
+        syncOutbox: enqueueOutbox(curr.syncOutbox, 'teachers', teacherId, 'delete'),
+      }));
+    },
+    [isAdmin, pushUndo],
+  );
+
+  const logAudit = useCallback((action: string, detail: string) => {
+    const entry: AuditLogEntry = {
+      id: `AUD-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      timestamp: new Date().toISOString(),
+      actor: sessionRef.current.displayName || sessionRef.current.username || 'System',
+      action,
+      detail,
+    };
+    setSnapshot((curr) => ({
+      ...curr,
+      auditLogs: [entry, ...(curr.auditLogs || [])].slice(0, 120),
+    }));
+  }, []);
+
+  // Subject CRUD, Presets & Assignment Matrix
+  const upsertSubject = useCallback(
+    (input: Omit<Subject, 'updatedAt'> & {id?: string}): Subject => {
+      const now = new Date().toISOString();
+      const id = (input.id || input.code || `SUB-${Date.now()}`).toUpperCase().replace(/[^A-Z0-9-]/g, '');
+      const saved: Subject = {
+        ...input,
+        id,
+        subjectId: id,
+        status: input.status || 'active',
+        createdAt: input.createdAt || now,
+        updatedAt: now,
+      };
+      setSnapshot((curr) => {
+        const exists = curr.subjects.some((s) => s.id === id);
+        const subjects = exists
+          ? curr.subjects.map((s) => (s.id === id ? saved : s))
+          : [...curr.subjects, saved];
+        return {
+          ...curr,
+          subjects,
+          syncOutbox: enqueueOutbox(curr.syncOutbox, 'subjects', id, 'upsert', saved),
+        };
+      });
+      logAudit('Subject Saved', `${saved.name} (${saved.id})`);
+      showToast(`Saved subject: ${saved.name}`);
+      return saved;
+    },
+    [logAudit, showToast],
+  );
+
+  const archiveSubject = useCallback(
+    (subjectId: string, archived: boolean) => {
+      const now = new Date().toISOString();
+      setSnapshot((curr) => ({
+        ...curr,
+        subjects: curr.subjects.map((s) =>
+          s.id === subjectId ? {...s, status: archived ? 'archived' : 'active', updatedAt: now} : s,
+        ),
+        syncOutbox: enqueueOutbox(curr.syncOutbox, 'subjects', subjectId, 'upsert'),
+      }));
+      logAudit(archived ? 'Subject Archived' : 'Subject Restored', subjectId);
+      showToast(archived ? 'Subject archived (marks/transcripts preserved)' : 'Subject restored');
+    },
+    [logAudit, showToast],
+  );
+
+  const applySubjectPreset = useCallback(
+    (key: PresetKey) => {
+      const items = materializePresetSubjects(key);
+      let added = 0;
+      setSnapshot((curr) => {
+        const map = new Map<string, Subject>();
+        curr.subjects.forEach((s) => map.set(s.id, s));
+        items.forEach((item) => {
+          if (!map.has(item.id)) {
+            map.set(item.id, item);
+            added++;
+          }
+        });
+        return {...curr, subjects: Array.from(map.values())};
+      });
+      logAudit('Preset Applied', `${key} (${added} added)`);
+      showToast(`Applied ${key} preset (${added} new subject(s) added)`);
+      return {added};
+    },
+    [logAudit, showToast],
+  );
+
+  const assignTeacherToSubjectSection = useCallback(
+    (subjectId: string, folderId: string, teacherId: string) => {
+      const now = new Date().toISOString();
+      setSnapshot((curr) => ({
+        ...curr,
+        teachers: curr.teachers.map((t) => {
+          if (t.id === teacherId) {
+            return {
+              ...t,
+              subjects: Array.from(new Set([...t.subjects, subjectId])),
+              assignedFolderIds: Array.from(new Set([...t.assignedFolderIds, folderId])),
+              updatedAt: now,
+            };
+          }
+          return t;
+        }),
+      }));
+      logAudit('Teacher Assigned', `${subjectId} @ ${folderId} -> ${teacherId}`);
+      showToast('Updated subject-section assignment');
+    },
+    [logAudit, showToast],
+  );
+
+  const bulkUpsertSubjects = useCallback(
+    (rows: Subject[]) => {
+      let added = 0;
+      let updated = 0;
+      setSnapshot((curr) => {
+        const map = new Map<string, Subject>();
+        curr.subjects.forEach((s) => map.set(s.id, s));
+        rows.forEach((r) => {
+          if (map.has(r.id)) updated++;
+          else added++;
+          map.set(r.id, r);
+        });
+        return {...curr, subjects: Array.from(map.values())};
+      });
+      showToast(`Subjects imported: ${added} added, ${updated} updated`);
+      return {added, updated};
+    },
+    [showToast],
+  );
+
+  // Marks, Attendance, Timetable, Director Logs
+  const saveMarksBatch = useCallback(
+    (records: MarkRecord[]) => {
+      if (records.length === 0) return;
+      pushUndo(`Save ${records.length} mark record(s)`, {marks: snapshotRef.current.marks});
+      setSnapshot((curr) => {
+        const map = new Map<string, MarkRecord>();
+        curr.marks.forEach((m) => map.set(m.id, m));
+        let outbox = curr.syncOutbox;
+        records.forEach((r) => {
+          map.set(r.id, r);
+          outbox = enqueueOutbox(outbox, 'marks', r.id, 'upsert', r);
+        });
+        return {...curr, marks: Array.from(map.values()), syncOutbox: outbox};
+      });
+    },
+    [pushUndo],
+  );
+
+  const toggleSemesterLock = useCallback(
+    (semesterKey: string, locked: boolean) => {
+      if (!isAdmin) return;
+      setSnapshot((curr) => ({
+        ...curr,
+        settings: {
+          ...curr.settings,
+          lockedSemesters: {...curr.settings.lockedSemesters, [semesterKey]: locked},
+        },
+      }));
+      logAudit(locked ? 'Semester Locked' : 'Semester Unlocked', semesterKey);
+      showToast(locked ? `Locked ${semesterKey}` : `Unlocked ${semesterKey}`);
+    },
+    [isAdmin, logAudit, showToast],
+  );
+
+  const toggleSemesterLockWithPassword = useCallback(
+    async (semesterKey: string, locked: boolean, adminPassword: string) => {
+      if (!isAdmin) return {ok: false, message: 'Admin access required.'};
+      const cred = snapshotRef.current.credentials.find(
+        (c) => c.accountId === sessionRef.current.accountId,
+      );
+      if (!cred || !(await verifyCredentialPassword(cred, adminPassword))) {
+        return {ok: false, message: 'Incorrect Admin password.'};
+      }
+      toggleSemesterLock(semesterKey, locked);
+      return {ok: true, message: locked ? `Locked ${semesterKey}` : `Unlocked ${semesterKey}`};
+    },
+    [isAdmin, toggleSemesterLock],
+  );
+
+  const saveAttendanceBatch = useCallback(
+    (records: AttendanceRecord[]) => {
+      if (records.length === 0) return;
+      pushUndo(`Save ${records.length} attendance entries`, {
+        attendance: snapshotRef.current.attendance,
+      });
+      setSnapshot((curr) => {
+        const map = new Map<string, AttendanceRecord>();
+        curr.attendance.forEach((a) => map.set(a.id, a));
+        let outbox = curr.syncOutbox;
+        records.forEach((r) => {
+          map.set(r.id, r);
+          outbox = enqueueOutbox(outbox, 'attendance', r.id, 'upsert', r);
+        });
+        return {...curr, attendance: Array.from(map.values()), syncOutbox: outbox};
+      });
+    },
+    [pushUndo],
+  );
+
+  const saveTimetableConfig = useCallback((cfg: TimetableConfig) => {
+    setSnapshot((curr) => ({
+      ...curr,
+      settings: {...curr.settings, timetableConfig: cfg},
+    }));
+  }, []);
+
+  const saveTimetableSlot = useCallback(
+    (slot: TimetableSlot) => {
+      pushUndo(`Update timetable ${slot.day} P${slot.period}`, {
+        timetable: snapshotRef.current.timetable,
+      });
+      setSnapshot((curr) => {
+        const exists = curr.timetable.some((s) => s.id === slot.id);
+        const timetable = exists
+          ? curr.timetable.map((s) => (s.id === slot.id ? slot : s))
+          : [...curr.timetable, slot];
+        return {
+          ...curr,
+          timetable,
+          syncOutbox: enqueueOutbox(curr.syncOutbox, 'timetable', slot.id, 'upsert', slot),
+        };
+      });
+    },
+    [pushUndo],
+  );
+
+  const deleteTimetableSlot = useCallback(
+    (slotId: string) => {
+      pushUndo('Remove timetable period', {timetable: snapshotRef.current.timetable});
+      setSnapshot((curr) => ({
+        ...curr,
+        timetable: curr.timetable.filter((s) => s.id !== slotId),
+        syncOutbox: enqueueOutbox(curr.syncOutbox, 'timetable', slotId, 'delete'),
+      }));
+    },
+    [pushUndo],
+  );
+
+  const autoGenerateTimetableSection = useCallback(
+    (folderId: string) => {
+      const curr = snapshotRef.current;
+      const folder = curr.classFolders.find((f) => f.id === folderId);
+      if (!folder) return {placed: 0, remaining: 0};
+      const cfg = curr.settings.timetableConfig || {
+        startTime: '08:00',
+        periodDurationMinutes: 40,
+        periodsPerDay: 6,
+        breakAfterPeriod: 3,
+        breakDurationMinutes: 15,
+      };
+      const days: Array<TimetableSlot['day']> = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
+      const applicable = curr.subjects.filter((s) =>
+        subjectAppliesToFolder(s, folder.grade, folder.stream, folder.id),
+      );
+      const otherSlots = curr.timetable.filter((t) => t.folderId !== folderId);
+      const busyTeacherAt = (day: TimetableSlot['day'], period: number, tId: string) =>
+        Boolean(tId) && otherSlots.some((o) => o.day === day && o.period === period && o.teacherId === tId);
+
+      const queue: Array<{subjectId: string; teacherId: string}> = [];
+      applicable.forEach((sub) => {
+        const teacher = curr.teachers.find(
+          (t) => !t.deletedAt && t.subjects.includes(sub.id) && t.assignedFolderIds.includes(folderId),
+        ) || curr.teachers.find((t) => !t.deletedAt && t.subjects.includes(sub.id));
+        const quota = Math.max(1, sub.weeklyPeriods || 2);
+        for (let i = 0; i < quota; i++) {
+          queue.push({subjectId: sub.id, teacherId: teacher?.id || ''});
+        }
+      });
+
+      const generated: TimetableSlot[] = [];
+      const now = new Date().toISOString();
+      let placed = 0;
+      const pool = [...queue];
+
+      for (const day of days) {
+        for (let period = 1; period <= cfg.periodsPerDay; period++) {
+          const pickIdx = pool.findIndex(
+            (q) => !busyTeacherAt(day, period, q.teacherId),
+          );
+          if (pickIdx >= 0) {
+            const picked = pool.splice(pickIdx, 1)[0];
+            generated.push({
+              id: `${folderId}_${day}_${period}`,
+              folderId,
+              day,
+              period,
+              subjectId: picked.subjectId,
+              teacherId: picked.teacherId,
+              room: `R-${folder.grade}${folder.section}`,
+              updatedAt: now,
+              deviceId: deviceIdRef.current,
+            });
+            placed++;
+          }
+        }
+      }
+
+      pushUndo(`Auto-generate ${folder.label} timetable`, {timetable: curr.timetable});
+      setSnapshot((prev) => ({
+        ...prev,
+        timetable: [...prev.timetable.filter((t) => t.folderId !== folderId), ...generated],
+      }));
+      logAudit('Timetable Generated', `${folder.label}: ${placed} placed, ${pool.length} remaining`);
+      showToast(`Generated ${placed} periods (${pool.length} left over)`);
+      return {placed, remaining: pool.length};
+    },
+    [pushUndo, logAudit, showToast],
+  );
+
+  const autoGenerateWholeYearTimetable = useCallback(() => {
+    const folders = snapshotRef.current.classFolders;
+    let totalPlaced = 0;
+    folders.forEach((f) => {
+      totalPlaced += autoGenerateTimetableSection(f.id).placed;
+    });
+    showToast(`Auto-generated ${folders.length} sections (${totalPlaced} total periods)`);
+    return {sections: folders.length, placed: totalPlaced};
+  }, [autoGenerateTimetableSection, showToast]);
+
+  const saveTeacherAttendance = useCallback((log: TeacherAttendanceLog) => {
+    setSnapshot((curr) => {
+      const existing = curr.teacherAttendance || [];
+      const next = existing.some((x) => x.id === log.id)
+        ? existing.map((x) => (x.id === log.id ? log : x))
+        : [log, ...existing];
+      return {...curr, teacherAttendance: next};
+    });
+    showToast('Saved teacher attendance entry');
+  }, [showToast]);
+
+  const addCalendarEvent = useCallback((ev: Omit<AcademicCalendarEvent, 'id'>) => {
+    const entry: AcademicCalendarEvent = {...ev, id: `CAL-${Date.now()}`};
+    setSnapshot((curr) => ({
+      ...curr,
+      calendarEvents: [...(curr.calendarEvents || []), entry].sort((a, b) => a.date.localeCompare(b.date)),
+    }));
+    showToast('Added calendar event');
+  }, [showToast]);
+
+  const deleteCalendarEvent = useCallback((id: string) => {
+    setSnapshot((curr) => ({
+      ...curr,
+      calendarEvents: (curr.calendarEvents || []).filter((e) => e.id !== id),
+    }));
+  }, []);
+
+  const addDirectorLog = useCallback(
+    (log: Omit<DirectorLog, 'id' | 'updatedAt' | 'deviceId' | 'createdBy'>) => {
+      const now = new Date().toISOString();
+      const entry: DirectorLog = {
+        ...log,
+        id: `LOG-${Date.now().toString().slice(-6)}`,
+        createdBy: sessionRef.current.displayName || 'Admin',
+        updatedAt: now,
+        deviceId: deviceIdRef.current,
+      };
+      setSnapshot((curr) => ({
+        ...curr,
+        directorLogs: [entry, ...curr.directorLogs],
+        syncOutbox: enqueueOutbox(curr.syncOutbox, 'directorLogs', entry.id, 'upsert', entry),
+      }));
+      showToast('Director Office log added');
+    },
+    [showToast],
+  );
+
+  const updateDirectorLogStatus = useCallback(
+    (logId: string, status: DirectorLog['status']) => {
+      const now = new Date().toISOString();
+      setSnapshot((curr) => ({
+        ...curr,
+        directorLogs: curr.directorLogs.map((l) =>
+          l.id === logId ? {...l, status, updatedAt: now} : l,
+        ),
+      }));
+    },
+    [],
+  );
+
+  // Bulk Historical Years & Transcripts Import (isLegacyArchive: true)
+  const importHistoricalRecords = useCallback(
+    async ({entries}: {entries: Array<{
+      studentId?: string;
+      fullName: string;
+      academicYearEc: string;
+      grade: number;
+      stream: StreamType;
+      schoolName: string;
+      average: number;
+      remarks?: string;
+      subjects?: Record<string, number>;
+      isOutsideSchool: boolean;
+    }>}) => {
+      let imported = 0;
+      const now = new Date().toISOString();
+      setSnapshot((curr) => {
+        let nextStudents = [...curr.students];
+        const nextTranscripts: PreviousTranscript[] = [...curr.previousTranscripts];
+        const yearsSeen = new Set<string>();
+
+        entries.forEach((e, idx) => {
+          if (!e.fullName.trim()) return;
+          const upRes = deduplicatingUpsertStudent(
+            nextStudents,
+            {
+              id: e.studentId,
+              fullName: e.fullName,
+              grade: e.grade,
+              stream: e.stream,
+              academicYear: e.academicYearEc,
+              isLegacyArchive: true,
+            },
+            e.academicYearEc,
+            deviceIdRef.current,
+            curr.classFolders[0]?.id || 'G9-A',
+          );
+          nextStudents = upRes.list;
+          const stIdx = nextStudents.findIndex((s) => s.id === upRes.record.id);
+          const st = nextStudents[stIdx];
+
+          if (e.isOutsideSchool) {
+            const bucket =
+              e.stream === 'Natural Science'
+                ? 'naturalScience'
+                : e.stream === 'Social Science'
+                  ? 'socialScience'
+                  : 'general';
+            const prevGroups = st.previousTranscripts || {
+              general: [],
+              naturalScience: [],
+              socialScience: [],
+            };
+            const entryObj: ExternalTranscriptEntry = {
+              id: `EXT-${e.academicYearEc}-${idx}-${Date.now()}`,
+              academicYearEc: e.academicYearEc,
+              grade: e.grade,
+              schoolName: e.schoolName || 'Previous School',
+              average: e.average,
+              subjects: e.subjects,
+              remarks: e.remarks,
+              isLegacyArchive: true,
+            };
+            nextStudents[stIdx] = {
+              ...st,
+              previousTranscripts: {
+                ...prevGroups,
+                [bucket]: [...prevGroups[bucket], entryObj],
+              },
+            };
+          } else {
+            const hist = {...(st.schoolYearHistory || {})};
+            hist[e.academicYearEc] = {
+              yearEc: e.academicYearEc,
+              folderId: st.folderId,
+              grade: e.grade,
+              section: st.section,
+              stream: e.stream,
+              s1Average: e.average,
+              s2Average: e.average,
+              yearlyAverage: e.average,
+              rank: 0,
+              decision: e.average >= curr.settings.passMark ? 'Promoted' : 'Repeating',
+              subjectTotals: e.subjects || {},
+              attendancePresent: 0,
+              attendanceTotal: 0,
+              isLegacyArchive: true,
+            };
+            nextStudents[stIdx] = {...st, schoolYearHistory: hist};
+            yearsSeen.add(e.academicYearEc);
+          }
+
+          nextTranscripts.push({
+            id: `TR-IMP-${e.academicYearEc}-${st.id}-${idx}`,
+            studentId: st.id,
+            academicYear: e.academicYearEc,
+            grade: e.grade,
+            stream: e.stream,
+            schoolName: e.schoolName,
+            semesterAverage: e.average,
+            rank: 0,
+            decision: e.average >= curr.settings.passMark ? 'Promoted' : 'Repeating',
+            isLegacyArchive: true,
+          });
+          imported++;
+        });
+
+        const nextArchives = [...curr.academicArchives];
+        yearsSeen.forEach((yr) => {
+          if (!nextArchives.some((a) => a.academicYear === yr)) {
+            const yrEntries = entries.filter((x) => x.academicYearEc === yr && !x.isOutsideSchool);
+            const avg =
+              yrEntries.length > 0
+                ? Number((yrEntries.reduce((s, r) => s + r.average, 0) / yrEntries.length).toFixed(1))
+                : 0;
+            nextArchives.push({
+              id: `ARC-LEGACY-${yr}-${Date.now()}`,
+              academicYear: yr,
+              closedAt: now,
+              closedBy: sessionRef.current.displayName || 'Admin',
+              studentCount: yrEntries.length,
+              teacherCount: 0,
+              averageScore: avg,
+              passRate: yrEntries.length
+                ? Number(((yrEntries.filter((x) => x.average >= curr.settings.passMark).length / yrEntries.length) * 100).toFixed(1))
+                : 0,
+              notes: `Bulk imported legacy archive (${yr} E.C.)`,
+              isLegacyArchive: true,
+            });
+          }
+        });
+
+        return {
+          ...curr,
+          students: nextStudents,
+          previousTranscripts: nextTranscripts,
+          academicArchives: nextArchives,
+        };
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      await flushSaveNow();
+      showToast(`Imported ${imported} historical record(s) safely`);
+      return {imported};
+    },
+    [flushSaveNow, showToast],
+  );
+
+  // Full Admin-Only "Start New Academic Year (E.C.) & Rollover" Engine
+  const executeAcademicRollover = useCallback(
+    async ({nextYearEc, grade9SectionCount, decisions}: RolloverInput) => {
+      if (!isAdmin) return {ok: false, message: 'Admin access required.'};
+      const curr = snapshotRef.current;
+      const closingYear = curr.settings.academicYear;
+      const cleanNext = nextYearEc.replace(/\D/g, '').slice(0, 4);
+      if (!cleanNext || cleanNext === closingYear) {
+        return {ok: false, message: 'Enter a valid new Ethiopian academic year different from the current year.'};
+      }
+
+      const now = new Date().toISOString();
+
+      // 1. Build closing-year read-only section snapshots & student summaries
+      const sectionSnapshots: ArchiveSectionSnapshot[] = curr.classFolders.map((f) => {
+        const folderStudents = curr.students.filter(
+          (s) => !s.deletedAt && s.folderId === f.id,
+        );
+        const teacherSet = new Set<string>();
+        const subjectAssignments: Record<string, string> = {};
+        curr.timetable
+          .filter((slot) => slot.folderId === f.id)
+          .forEach((slot) => {
+            if (slot.teacherId) {
+              teacherSet.add(slot.teacherId);
+              subjectAssignments[slot.subjectId] = slot.teacherId;
+            }
+          });
+        if (f.homeroomTeacherId) teacherSet.add(f.homeroomTeacherId);
+        return {
+          folderId: f.id,
+          label: f.label,
+          grade: f.grade,
+          section: f.section,
+          stream: f.stream,
+          homeroomTeacherId: f.homeroomTeacherId,
+          monitorStudentId: f.monitorStudentId,
+          teacherIds: Array.from(teacherSet),
+          subjectAssignments,
+          studentIds: folderStudents.map((s) => s.id),
+        };
+      });
+
+      const decisionMap = new Map<string, RolloverDecision>();
+      decisions.forEach((d) => decisionMap.set(d.studentId, d));
+
+      const studentSummaries: StudentYearSummary[] = [];
+      const nextStudents = curr.students.map((st) => {
+        if (st.deletedAt || st.registrationStatus !== 'Active') return st;
+        const dec = decisionMap.get(st.id);
+        const stMarks = curr.marks.filter(
+          (m) => m.studentId === st.id && m.academicYear === closingYear,
+        );
+        const subjectTotals: Record<string, number> = {};
+        stMarks.forEach((m) => {
+          subjectTotals[m.subjectId] = m.total;
+        });
+        const att = curr.attendance.filter((a) => a.studentId === st.id);
+        const present = att.filter((a) => a.status === 'Present' || a.status === 'Late').length;
+
+        const summary: StudentYearSummary = {
+          yearEc: closingYear,
+          folderId: st.folderId,
+          grade: st.grade,
+          section: st.section,
+          stream: st.stream,
+          s1Average: dec?.s1Average ?? 0,
+          s2Average: dec?.s2Average ?? 0,
+          yearlyAverage: dec?.yearlyAverage ?? 0,
+          rank: dec?.rank ?? 0,
+          decision:
+            dec?.action === 'Graduate'
+              ? 'Graduated'
+              : dec?.action === 'Repeat'
+                ? 'Repeating'
+                : 'Promoted',
+          subjectTotals,
+          attendancePresent: present,
+          attendanceTotal: att.length,
+        };
+        studentSummaries.push(summary);
+
+        const updatedHistory = {
+          ...(st.schoolYearHistory || {}),
+          [closingYear]: summary,
+        };
+
+        // Route student for new academic year while keeping permanent ENR-... ID & photo
+        if (dec?.action === 'Graduate' || (st.grade === 12 && dec?.action === 'Promote')) {
+          return {
+            ...st,
+            registrationStatus: 'Graduated' as const,
+            cardStatus: 'Expired' as const,
+            repeating: false,
+            isMonitor: false,
+            schoolYearHistory: updatedHistory,
+            updatedAt: now,
+          };
+        }
+
+        if (dec?.action === 'Repeat') {
+          return {
+            ...st,
+            academicYear: cleanNext,
+            repeating: true,
+            isMonitor: false,
+            schoolYearHistory: updatedHistory,
+            updatedAt: now,
+          };
+        }
+
+        // Promote
+        const nextGrade = Math.min(12, st.grade + 1);
+        const nextStream: StreamType =
+          nextGrade === 11
+            ? dec?.targetStream || 'Natural Science'
+            : nextGrade === 12
+              ? st.stream === 'General'
+                ? 'Natural Science'
+                : st.stream
+              : 'General';
+
+        return {
+          ...st,
+          grade: nextGrade,
+          stream: nextStream,
+          section: 'A',
+          folderId: '', // assigned after folders created below
+          academicYear: cleanNext,
+          repeating: false,
+          isMonitor: false,
+          schoolYearHistory: updatedHistory,
+          updatedAt: now,
+        };
+      });
+
+      // 2. Ensure fresh Grade 9 intake section(s) + core Grades 10–12 folders for new year
+      const letters = 'ABCDEFGHIJ'.split('').slice(0, Math.max(1, Math.min(grade9SectionCount, 10)));
+      const newFolders: ClassFolder[] = [...curr.classFolders];
+
+      const ensureFolder = (grade: number, section: string, stream: StreamType): string => {
+        const streamCode =
+          stream === 'Natural Science' ? 'NAT' : stream === 'Social Science' ? 'SOC' : '';
+        const existing = newFolders.find(
+          (f) => f.grade === grade && f.section === section && f.stream === stream && f.academicYearEc === cleanNext,
+        );
+        if (existing) return existing.id;
+        // Also reuse base canonical folder ID for G10-G12 if matching
+        const baseId = streamCode ? `G${grade}-${streamCode}-${section}` : `G${grade}-${section}`;
+        const reuse =
+          grade >= 10 ? newFolders.find((f) => f.id === baseId) : undefined;
+        if (reuse) {
+          reuse.academicYear = cleanNext;
+          reuse.academicYearEc = cleanNext;
+          reuse.updatedAt = now;
+          return reuse.id;
+        }
+        const id = newFolders.some((f) => f.id === baseId)
+          ? `${baseId}-${cleanNext}`
+          : baseId;
+        newFolders.push({
+          id,
+          grade,
+          section,
+          stream,
+          label:
+            grade === 9
+              ? `Grade 9 — Section ${section} (${cleanNext} E.C.)`
+              : formatFolderLabel(grade, section, stream),
+          academicYear: cleanNext,
+          academicYearEc: cleanNext,
+          capacity: grade <= 10 ? 45 : 40,
+          updatedAt: now,
+        });
+        return id;
+      };
+
+      // Create fresh Grade 9 intake sections for newly admitted students
+      letters.forEach((sec) => ensureFolder(9, sec, 'General'));
+      const g10Id = ensureFolder(10, 'A', 'General');
+      const g11NatId = ensureFolder(11, 'A', 'Natural Science');
+      const g11SocId = ensureFolder(11, 'A', 'Social Science');
+      const g12NatId = ensureFolder(12, 'A', 'Natural Science');
+      const g12SocId = ensureFolder(12, 'A', 'Social Science');
+
+      // Assign promoted students to target folders (leaving prior G9 repeaters intact in their G9 folder)
+      const finalStudents = nextStudents.map((st) => {
+        if (st.folderId) return st;
+        if (st.grade === 10) return {...st, folderId: g10Id};
+        if (st.grade === 11) {
+          return {...st, folderId: st.stream === 'Social Science' ? g11SocId : g11NatId};
+        }
+        if (st.grade === 12) {
+          return {...st, folderId: st.stream === 'Social Science' ? g12SocId : g12NatId};
+        }
+        return st;
+      });
+
+      const marks = curr.marks.filter((m) => m.academicYear === closingYear);
+      const avgScore =
+        marks.length > 0
+          ? Number((marks.reduce((s, m) => s + m.total, 0) / marks.length).toFixed(1))
+          : 0;
+      const passRate =
+        marks.length > 0
+          ? Number(
+              ((marks.filter((m) => m.total >= curr.settings.passMark).length / marks.length) * 100).toFixed(1),
+            )
+          : 0;
+
+      const archive: AcademicArchive = {
+        id: `ARC-${closingYear}-${Date.now()}`,
+        academicYear: closingYear,
+        closedAt: now,
+        closedBy: sessionRef.current.displayName || 'Admin',
+        studentCount: studentSummaries.length,
+        teacherCount: curr.teachers.filter((t) => !t.deletedAt).length,
+        averageScore: avgScore,
+        passRate,
+        notes: `Closed ${closingYear} E.C., created ${letters.length} fresh Grade 9 intake section(s) for ${cleanNext} E.C.`,
+        sections: sectionSnapshots,
+        studentSummaries,
+      };
+
+      const nextState: SchoolDatabaseSnapshot = {
+        ...curr,
+        students: finalStudents,
+        classFolders: newFolders,
+        // Fresh empty gradebooks and per-subject attendance for the new academic year
+        marks: [],
+        attendance: [],
+        academicArchives: [archive, ...curr.academicArchives],
+        schoolYearHistory: [
+          {
+            id: `YH-${Date.now()}`,
+            academicYear: cleanNext,
+            event: `Opened ${cleanNext} E.C. with ${letters.length} new Grade 9 intake section(s). Archived ${closingYear} E.C.`,
+            date: now.slice(0, 10),
+            actor: sessionRef.current.displayName || 'Admin',
+          },
+          ...curr.schoolYearHistory,
+        ],
+        settings: {
+          ...curr.settings,
+          academicYear: cleanNext,
+          activeSemester: 'S1',
+          lockedSemesters: {},
+        },
+      };
+
+      snapshotRef.current = nextState;
+      setSnapshot(nextState);
+      await saveSnapshotToStorage(nextState);
+      setAutoSaveStatus(`Auto-Saved Offline • ${formatShortTime(now)}`);
+      showToast(`Academic Year ${cleanNext} E.C. started successfully!`);
+      return {
+        ok: true,
+        message: `Archived ${closingYear} E.C. and opened ${cleanNext} E.C. with fresh Grade 9 intake sections (${letters.join(', ')}).`,
+      };
+    },
+    [isAdmin, showToast],
+  );
+
+  // Credentials & Sync
+  const upsertCredential = useCallback(
+    async (params: {
+      accountId?: string;
+      username: string;
+      displayName: string;
+      role: 'Admin' | 'Teacher';
+      teacherId?: string;
+      password: string;
+      recoveryPin: string;
+    }) => {
+      const cred = await createCredentialRecord({
+        accountId: params.accountId || `ACC-${Date.now()}`,
+        username: params.username,
+        displayName: params.displayName,
+        role: params.role,
+        teacherId: params.teacherId,
+        password: params.password,
+        recoveryPin: params.recoveryPin,
+        deviceId: deviceIdRef.current,
+      });
+      setSnapshot((curr) => {
+        const exists = curr.credentials.some((c) => c.accountId === cred.accountId);
+        const credentials = exists
+          ? curr.credentials.map((c) => (c.accountId === cred.accountId ? cred : c))
+          : [...curr.credentials, cred];
+        return {...curr, credentials};
+      });
+      await flushSaveNow();
+      showToast(`Saved account ${cred.username}`);
+    },
+    [flushSaveNow, showToast],
+  );
+
+  const importCredentialsList = useCallback(
+    (creds: SchoolCredential[]) => {
+      setSnapshot((curr) => ({
+        ...curr,
+        credentials: mergeCredentials(curr.credentials, creds),
+      }));
+      showToast(`Merged ${creds.length} credential record(s)`);
+    },
+    [showToast],
+  );
+
+  const changeCurrentPassword = useCallback(
+    async (currentPassword: string, newPassword: string, newRecoveryPin?: string) => {
+      const cred = snapshotRef.current.credentials.find(
+        (c) => c.accountId === sessionRef.current.accountId,
+      );
+      if (!cred) return {ok: false, message: 'Active account not found.'};
+      if (!(await verifyCredentialPassword(cred, currentPassword))) {
+        return {ok: false, message: 'Current password is incorrect.'};
+      }
+      if (newPassword.trim().length < 8) {
+        return {ok: false, message: 'New password must be at least 8 characters.'};
+      }
+      const updated = await updateCredentialPassword(
+        cred,
+        newPassword,
+        deviceIdRef.current,
+        newRecoveryPin,
+      );
+      setSnapshot((curr) => ({
+        ...curr,
+        credentials: curr.credentials.map((c) =>
+          c.accountId === updated.accountId ? updated : c,
+        ),
+      }));
+      await flushSaveNow();
+      return {ok: true, message: 'Password updated and saved securely.'};
+    },
+    [flushSaveNow],
+  );
+
+  const replaceImportedData = useCallback(
+    async (patch: Partial<SchoolDatabaseSnapshot>) => {
+      setSnapshot((curr) => ({...curr, ...patch}));
+      await new Promise((r) => setTimeout(r, 30));
+      await flushSaveNow();
+      showToast('Imported records saved offline');
+    },
+    [flushSaveNow, showToast],
+  );
+
+  const performYearRollover = useCallback(
+    async (nextAcademicYear: string) => {
+      await executeAcademicRollover({
+        nextYearEc: nextAcademicYear,
+        grade9SectionCount: 1,
+        decisions: [],
+      });
+    },
+    [executeAcademicRollover],
+  );
+
+  const clearDemoDataAndStartFresh = useCallback(
+    async (adminPassword: string) => {
+      if (!isAdmin) return {ok: false, message: 'Only Admin accounts can clear demo data.'};
+      if (snapshotRef.current.settings.demoDataPurgedAt) {
+        return {ok: false, message: 'Demo data purge was already completed permanently.'};
+      }
+      const adminCred = snapshotRef.current.credentials.find(
+        (c) => c.accountId === sessionRef.current.accountId,
+      );
+      if (!adminCred || !(await verifyCredentialPassword(adminCred, adminPassword))) {
+        return {ok: false, message: 'Incorrect Admin password.'};
+      }
+      const purgedAt = new Date().toISOString();
+      const wiped: SchoolDatabaseSnapshot = {
+        ...snapshotRef.current,
+        students: [],
+        teachers: [],
+        marks: [],
+        attendance: [],
+        timetable: [],
+        academicArchives: [],
+        schoolYearHistory: [],
+        previousTranscripts: [],
+        directorLogs: [],
+        idCardPdfs: {},
+        idCardSnaps: {},
+        syncOutbox: [],
+        conflicts: [],
+        settings: {
+          ...snapshotRef.current.settings,
+          nextStudentSeq: 1,
+          nextTeacherSeq: 1,
+          demoDataPurgedAt: purgedAt,
+        },
+      };
+      snapshotRef.current = wiped;
+      setSnapshot(wiped);
+      setUndoStack([]);
+      setUndoToast(null);
+      await saveSnapshotToStorage(wiped);
+      setAutoSaveStatus(`Auto-Saved Offline • ${formatShortTime(purgedAt)}`);
+      showToast('Demo data cleared. Sequences reset to ENR-0001 / TCH-0001.');
+      return {
+        ok: true,
+        message: 'Fresh start complete. Operational records cleared and sequences reset.',
+      };
+    },
+    [isAdmin, showToast],
+  );
+
+  const pullCredentialsNow = useCallback(async () => {
+    setIsSyncing(true);
+    try {
+      const pull = await pullRemoteCredentials(snapshotRef.current.settings.cloudSync);
+      setLastSyncMessage(pull.message);
+      if (pull.ok && pull.credentials.length > 0) {
+        setSnapshot((curr) => ({
+          ...curr,
+          credentials: mergeCredentials(curr.credentials, pull.credentials),
+          settings: {
+            ...curr.settings,
+            cloudSync: {
+              ...curr.settings.cloudSync,
+              lastCredentialPullAt: new Date().toISOString(),
+            },
+          },
+        }));
+        await flushSaveNow();
+      }
+    } finally {
+      setIsSyncing(false);
+    }
+  }, [flushSaveNow]);
+
+  const checkForUpdateAndSync = useCallback(async () => {
+    setIsSyncing(true);
+    setUpdateCheck({status: 'checking', message: 'Saving & checking for updates...'});
+    try {
+      await flushSaveNow();
+      let foundUpdate = Boolean(waitingWorkerRef.current);
+      if ('serviceWorker' in navigator && navigator.onLine) {
+        try {
+          const reg = await navigator.serviceWorker.getRegistration();
+          if (reg) {
+            await reg.update();
+            if (reg.waiting) {
+              waitingWorkerRef.current = reg.waiting;
+              foundUpdate = true;
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+      if (!navigator.onLine) {
+        const msg = 'Offline — All changes saved locally';
+        setUpdateCheck({status: 'offline', message: msg, checkedAt: new Date().toISOString()});
+        setLastSyncMessage(msg);
+        showToast(msg);
+        return;
+      }
+      const result = await pushAndPullCloudSync(
+        snapshotRef.current,
+        snapshotRef.current.syncOutbox,
+        true,
+      );
+      if (result.ok) {
+        setSnapshot((curr) => ({
+          ...curr,
+          ...(result.mergedSnapshotPatch || {}),
+          syncOutbox: result.status === 'synced' ? [] : curr.syncOutbox,
+          conflicts: [...curr.conflicts, ...result.newConflicts],
+          settings: {
+            ...curr.settings,
+            cloudSync: {
+              ...curr.settings.cloudSync,
+              lastSyncedAt: result.syncedAt || curr.settings.cloudSync.lastSyncedAt,
+            },
+          },
+        }));
+        await flushSaveNow();
+      }
+      if (foundUpdate) {
+        const msg = 'New app version ready — Reload safely';
+        setUpdateCheck({status: 'update-ready', message: msg, checkedAt: new Date().toISOString()});
+        setLastSyncMessage(msg);
+        showToast(msg);
+      } else if (result.ok) {
+        const timeStr = new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
+        const msg =
+          result.status === 'synced'
+            ? `Up to date • Synced ${timeStr}`
+            : `Up to date • Saved locally ${timeStr}`;
+        setUpdateCheck({status: 'up-to-date', message: msg, checkedAt: new Date().toISOString()});
+        setLastSyncMessage(msg);
+        showToast(msg);
+      } else {
+        setUpdateCheck({status: 'error', message: result.message, checkedAt: new Date().toISOString()});
+        setLastSyncMessage(result.message);
+        showToast(result.message);
+      }
+    } finally {
+      setIsSyncing(false);
+    }
+  }, [flushSaveNow, showToast]);
+
+  const applyPendingUpdate = useCallback(async () => {
+    await flushSaveNow();
+    if (waitingWorkerRef.current) {
+      waitingWorkerRef.current.postMessage({type: 'SKIP_WAITING'});
+    }
+    window.location.reload();
+  }, [flushSaveNow]);
+
+  const resolveConflict = useCallback(
+    (conflictId: string, winner: 'local' | 'remote') => {
+      setSnapshot((curr) => {
+        const conflict = curr.conflicts.find((c) => c.id === conflictId);
+        if (!conflict) return curr;
+        const chosen = winner === 'local' ? conflict.localRecord : conflict.remoteRecord;
+        const students =
+          conflict.collection === 'students'
+            ? curr.students.map((s) =>
+                s.id === chosen.id ? (chosen as StudentRecord) : s,
+              )
+            : curr.students;
+        const teachers =
+          conflict.collection === 'teachers'
+            ? curr.teachers.map((t) =>
+                t.id === chosen.id ? (chosen as TeacherRecord) : t,
+              )
+            : curr.teachers;
+        return {
+          ...curr,
+          students,
+          teachers,
+          conflicts: curr.conflicts.filter((c) => c.id !== conflictId),
+        };
+      });
+      showToast(`Conflict resolved (kept ${winner} version)`);
+    },
+    [showToast],
+  );
+
+  const value: SchoolContextValue = {
+    isHydrated,
+    isOnline,
+    snapshot,
+    settings: snapshot.settings,
+    session,
+    activeRoute,
+    activeFolderId,
+    activeTab,
+    historyStack,
+    openDisclosures,
+    setDisclosureOpen,
+    toggleDisclosure,
+    navigate,
+    navigateAndScrollTo,
+    goBack,
+    autoSaveStatus,
+    flushSaveNow,
+    undoStack,
+    undoToast,
+    dismissUndoToast,
+    performUndo,
+    signIn,
+    lockSession,
+    signOut,
+    recoverPassword,
+    isAdmin,
+    currentTeacher,
+    visibleFolders,
+    visibleStudents,
+    visibleSubjects,
+    setTheme,
+    setCalendarDisplayMode,
+    setStudentSortMode,
+    setTeacherSortMode,
+    updateSettings,
+    addClassFolder,
+    renameClassFolder,
+    deleteClassFolder,
+    setFolderMonitor,
+    setFolderHomeroom,
+    upsertStudent,
+    bulkUpsertStudents,
+    deleteStudent,
+    upsertTeacher,
+    bulkUpsertTeachers,
+    deleteTeacher,
+    upsertSubject,
+    archiveSubject,
+    applySubjectPreset,
+    assignTeacherToSubjectSection,
+    bulkUpsertSubjects,
+    saveMarksBatch,
+    toggleSemesterLock,
+    toggleSemesterLockWithPassword,
+    saveAttendanceBatch,
+    saveTimetableConfig,
+    saveTimetableSlot,
+    deleteTimetableSlot,
+    autoGenerateTimetableSection,
+    autoGenerateWholeYearTimetable,
+    saveTeacherAttendance,
+    addCalendarEvent,
+    deleteCalendarEvent,
+    addDirectorLog,
+    updateDirectorLogStatus,
+    importHistoricalRecords,
+    executeAcademicRollover,
+    upsertCredential,
+    importCredentialsList,
+    changeCurrentPassword,
+    replaceImportedData,
+    performYearRollover,
+    clearDemoDataAndStartFresh,
+    isSyncing,
+    lastSyncMessage,
+    updateCheck,
+    pullCredentialsNow,
+    checkForUpdateAndSync,
+    applyPendingUpdate,
+    resolveConflict,
+    toastMessage,
+    showToast,
+  };
+
+  return <SchoolContext.Provider value={value}>{children}</SchoolContext.Provider>;
+};
+
+export function useSchool(): SchoolContextValue {
+  const ctx = useContext(SchoolContext);
+  if (!ctx) throw new Error('useSchool must be used inside SchoolProvider');
+  return ctx;
+}

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Biftu Bari Secondary School">
+  <rect width="512" height="512" rx="96" fill="#0B3B8C"/>
+  <path d="M256 76 L396 124 V246 C396 334 334 402 256 436 C178 402 116 334 116 246 V124 Z" fill="#1D4ED8" stroke="#FFFFFF" stroke-width="14"/>
+  <path d="M256 146 L266 202 L308 164 L286 218 L342 204 L294 238 L346 254 L286 254 H226 L166 254 L218 238 L170 204 L226 218 L204 164 L246 202 Z" fill="#FBBF24"/>
+  <circle cx="256" cy="248" r="34" fill="#FDE68A"/>
+  <path d="M168 274 Q212 260 256 286 Q300 260 344 274 V338 Q300 322 256 350 Q212 322 168 338 Z" fill="#FFFFFF" stroke="#0B3B8C" stroke-width="8" stroke-linejoin="round"/>
+  <line x1="256" y1="286" x2="256" y2="350" stroke="#0B3B8C" stroke-width="7"/>
+</svg>

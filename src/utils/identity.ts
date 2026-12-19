@@ -1,0 +1,530 @@
+import type {
+  AddressInfo,
+  SchoolDatabaseSnapshot,
+  StudentRecord,
+  TeacherRecord,
+} from '../types/school';
+
+/**
+ * Normalize phone numbers: digits + optional leading '+'.
+ * Valid Ethiopian shapes: 10 digits starting with 09/07, or 13 chars starting with +251.
+ */
+export function normalizePhone(raw?: string): string {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  const hasPlus = trimmed.startsWith('+');
+  const digits = trimmed.replace(/\D/g, '');
+  if (!digits) return '';
+  if (hasPlus) return `+${digits.slice(0, 12)}`;
+  if (digits.startsWith('251') && digits.length >= 12) {
+    return `+${digits.slice(0, 12)}`;
+  }
+  return digits.slice(0, 10);
+}
+
+export function isValidEthiopianPhone(raw?: string): boolean {
+  if (!raw) return true; // optional
+  const norm = normalizePhone(raw);
+  if (!norm) return true;
+  if (/^(09|07)\d{8}$/.test(norm)) return true;
+  if (/^\+251(9|7)\d{8}$/.test(norm)) return true;
+  return false;
+}
+
+/** FIN: digits only, max 12 */
+export function normalizeFin(raw?: string): string {
+  return (raw || '').replace(/\D/g, '').slice(0, 12);
+}
+
+/** FAN: digits only, max 16 */
+export function normalizeFan(raw?: string): string {
+  return (raw || '').replace(/\D/g, '').slice(0, 16);
+}
+
+export function formatFinGrouped(raw?: string): string {
+  const digits = normalizeFin(raw);
+  return digits.replace(/(.{4})/g, '$1 ').trim();
+}
+
+export function formatFanGrouped(raw?: string): string {
+  const digits = normalizeFan(raw);
+  return digits.replace(/(.{4})/g, '$1 ').trim();
+}
+
+export function findMatchingStudent(
+  existingList: StudentRecord[],
+  incoming: {
+    id?: string;
+    fin?: string;
+    fan?: string;
+    fullName?: string;
+    motherName?: string;
+    grade?: number;
+    stream?: string;
+    phone?: string;
+  },
+  excludeId?: string,
+): {record: StudentRecord; reason: string} | null {
+  const pool = existingList.filter((s) => !s.deletedAt && (!excludeId || s.id !== excludeId));
+  const fin = normalizeFin(incoming.fin);
+  const fan = normalizeFan(incoming.fan);
+  const phone = normalizePhone(incoming.phone);
+  const nameN = (incoming.fullName || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  const motherN = (incoming.motherName || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  const streamN = (incoming.stream || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  const idN = (incoming.id || '').trim().toUpperCase();
+
+  if (fin && fin.length >= 6) {
+    const m = pool.find((s) => normalizeFin(s.fin) === fin);
+    if (m) return {record: m, reason: 'Matched by FIN'};
+  }
+  if (fan && fan.length >= 6) {
+    const m = pool.find((s) => normalizeFan(s.fan) === fan);
+    if (m) return {record: m, reason: 'Matched by FAN'};
+  }
+  if (idN && /^ENR-\d{4}-\d{4}$/.test(idN)) {
+    const m = pool.find((s) => s.id.toUpperCase() === idN);
+    if (m) return {record: m, reason: 'Matched by Student ID'};
+  }
+  if (nameN && motherN) {
+    const m = pool.find(
+      (s) =>
+        s.fullName.trim().toLowerCase().replace(/\s+/g, ' ') === nameN &&
+        (s.motherName || '').trim().toLowerCase().replace(/\s+/g, ' ') === motherN &&
+        (!incoming.grade || s.grade === incoming.grade) &&
+        (!streamN || s.stream.trim().toLowerCase().replace(/\s+/g, ' ') === streamN),
+    );
+    if (m) return {record: m, reason: 'Matched by Name, Mother & Class/Stream'};
+  }
+  if (nameN && phone) {
+    const m = pool.find(
+      (s) =>
+        s.fullName.trim().toLowerCase().replace(/\s+/g, ' ') === nameN &&
+        normalizePhone(s.phone) === phone,
+    );
+    if (m) return {record: m, reason: 'Matched by Name & Phone'};
+  }
+  return null;
+}
+
+export function findMatchingTeacher(
+  existingList: TeacherRecord[],
+  incoming: {id?: string; phone?: string; fullName?: string},
+  excludeId?: string,
+): {record: TeacherRecord; reason: string} | null {
+  const pool = existingList.filter((t) => !t.deletedAt && (!excludeId || t.id !== excludeId));
+  const phone = normalizePhone(incoming.phone);
+  const nameN = (incoming.fullName || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  const idN = (incoming.id || '').trim().toUpperCase();
+
+  if (idN && /^TCH-\d{4}-\d{4}$/.test(idN)) {
+    const m = pool.find((t) => t.id.toUpperCase() === idN);
+    if (m) return {record: m, reason: 'Matched by Teacher ID'};
+  }
+  if (phone && phone.length >= 9) {
+    const m = pool.find((t) => normalizePhone(t.phone) === phone);
+    if (m) return {record: m, reason: 'Matched by Phone Number'};
+  }
+  if (nameN) {
+    const m = pool.find(
+      (t) => t.fullName.trim().toLowerCase().replace(/\s+/g, ' ') === nameN,
+    );
+    if (m) return {record: m, reason: 'Matched by Full Name'};
+  }
+  return null;
+}
+
+/** Parse comma-separated pasted address: "Oromia, West Arsi Zone, Kore Woreda, Kore Town, 01 Kebele" */
+export function parsePastedAddress(raw: string): AddressInfo {
+  const parts = raw
+    .split(',')
+    .map((p) => p.trim())
+    .filter(Boolean);
+  return {
+    region: parts[0] || '',
+    zone: parts[1] || '',
+    woreda: parts[2] || '',
+    town: parts[3] || '',
+    kebele: parts[4] || '',
+  };
+}
+
+export function formatAddressParts(a?: AddressInfo): string {
+  if (!a) return '';
+  return [a.region, a.zone, a.woreda, a.town, a.kebele]
+    .map((x) => (x || '').trim())
+    .filter(Boolean)
+    .join(', ');
+}
+
+function extractSuffix(id: string): number {
+  const match = id.match(/(\d+)$/);
+  return match ? parseInt(match[1], 10) : 0;
+}
+
+/**
+ * Issues canonical ENR-[Year]-XXXX or TCH-[Year]-XXXX from
+ * Math.max(...allExistingSuffixes, 0) + 1 across active, transferred, archived, and graduated records.
+ */
+export function resolvePersonId(
+  role: 'Student' | 'Teacher',
+  yearEc: string,
+  allExistingIds: string[],
+  preferredId?: string,
+): string {
+  const prefix = role === 'Student' ? 'ENR' : 'TCH';
+  const cleanYear = yearEc.replace(/\D/g, '').slice(0, 4) || '2019';
+  const pattern = new RegExp(`^${prefix}-\\d{4}-\\d{4}$`);
+
+  if (preferredId && pattern.test(preferredId.trim().toUpperCase())) {
+    return preferredId.trim().toUpperCase();
+  }
+
+  const maxSuffix = allExistingIds
+    .filter((id) => id.toUpperCase().startsWith(`${prefix}-`))
+    .reduce((max, id) => Math.max(max, extractSuffix(id)), 0);
+
+  return `${prefix}-${cleanYear}-${String(maxSuffix + 1).padStart(4, '0')}`;
+}
+
+export function collectAllPersonIds(
+  snapshot: SchoolDatabaseSnapshot,
+  role: 'Student' | 'Teacher',
+): string[] {
+  const ids = new Set<string>();
+  if (role === 'Student') {
+    snapshot.students.forEach((s) => ids.add(s.id));
+    snapshot.marks.forEach((m) => ids.add(m.studentId));
+    snapshot.previousTranscripts.forEach((t) => ids.add(t.studentId));
+    snapshot.academicArchives.forEach((a) => {
+      a.studentSummaries?.forEach((s) => {
+        // archive summaries reference student via folder snapshots too
+        if (s.yearEc) {
+          /* handled below */
+        }
+      });
+      a.sections?.forEach((sec) => sec.studentIds.forEach((id) => ids.add(id)));
+    });
+  } else {
+    snapshot.teachers.forEach((t) => ids.add(t.id));
+    snapshot.classFolders.forEach((f) => {
+      if (f.homeroomTeacherId) ids.add(f.homeroomTeacherId);
+    });
+    snapshot.academicArchives.forEach((a) => {
+      a.sections?.forEach((sec) => {
+        if (sec.homeroomTeacherId) ids.add(sec.homeroomTeacherId);
+        sec.teacherIds.forEach((id) => ids.add(id));
+      });
+    });
+  }
+  return Array.from(ids);
+}
+
+/**
+ * Auto-relinks any reassigned person ID references across marks, attendance,
+ * timetable, monitors, homerooms, director logs, and cached PDFs.
+ */
+export function relinkPersonReferences(
+  snapshot: SchoolDatabaseSnapshot,
+  oldId: string,
+  newId: string,
+  role: 'Student' | 'Teacher',
+): SchoolDatabaseSnapshot {
+  if (!oldId || !newId || oldId === newId) return snapshot;
+
+  const nextPdfs = {...snapshot.idCardPdfs};
+  if (nextPdfs[oldId]) {
+    nextPdfs[newId] = nextPdfs[oldId];
+    delete nextPdfs[oldId];
+  }
+  const nextSnaps = {...snapshot.idCardSnaps};
+  if (nextSnaps[oldId]) {
+    nextSnaps[newId] = nextSnaps[oldId];
+    delete nextSnaps[oldId];
+  }
+
+  return {
+    ...snapshot,
+    marks:
+      role === 'Student'
+        ? snapshot.marks.map((m) =>
+            m.studentId === oldId
+              ? {
+                  ...m,
+                  studentId: newId,
+                  id: `${m.academicYear}_${m.semester}_${newId}_${m.subjectId}`,
+                }
+              : m,
+          )
+        : snapshot.marks,
+    attendance:
+      role === 'Student'
+        ? snapshot.attendance.map((a) =>
+            a.studentId === oldId
+              ? {
+                  ...a,
+                  studentId: newId,
+                  id: `${a.date}_${a.folderId}_${a.subjectId}_${newId}`,
+                }
+              : a,
+          )
+        : snapshot.attendance,
+    timetable:
+      role === 'Teacher'
+        ? snapshot.timetable.map((t) =>
+            t.teacherId === oldId ? {...t, teacherId: newId} : t,
+          )
+        : snapshot.timetable,
+    classFolders: snapshot.classFolders.map((f) => ({
+      ...f,
+      monitorStudentId:
+        role === 'Student' && f.monitorStudentId === oldId
+          ? newId
+          : f.monitorStudentId,
+      homeroomTeacherId:
+        role === 'Teacher' && f.homeroomTeacherId === oldId
+          ? newId
+          : f.homeroomTeacherId,
+    })),
+    directorLogs: snapshot.directorLogs.map((l) =>
+      l.relatedPersonId === oldId ? {...l, relatedPersonId: newId} : l,
+    ),
+    previousTranscripts:
+      role === 'Student'
+        ? snapshot.previousTranscripts.map((t) =>
+            t.studentId === oldId ? {...t, studentId: newId} : t,
+          )
+        : snapshot.previousTranscripts,
+    idCardPdfs: nextPdfs,
+    idCardSnaps: nextSnaps,
+  };
+}
+
+function normText(s?: string): string {
+  return (s || '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+/**
+ * Deduplicating upsert for Student records:
+ * Match priority: FIN -> FAN -> ENR-... -> fullName + motherName + class/stream -> fullName + phone.
+ */
+export function deduplicatingUpsertStudent(
+  existingList: StudentRecord[],
+  incoming: Partial<StudentRecord> & {fullName: string},
+  yearEc: string,
+  deviceId: string,
+  defaultFolderId: string,
+): {list: StudentRecord[]; record: StudentRecord; matched: boolean; oldId?: string} {
+  const fin = normalizeFin(incoming.fin);
+  const fan = normalizeFan(incoming.fan);
+  const phone = normalizePhone(incoming.phone);
+  const emPhone = normalizePhone(incoming.emergencyPhone);
+  const nameN = normText(incoming.fullName);
+  const motherN = normText(incoming.motherName);
+  const streamN = normText(incoming.stream);
+  const incomingId = (incoming.id || '').trim().toUpperCase();
+
+  let matchIdx = -1;
+
+  if (fin && fin.length >= 6) {
+    matchIdx = existingList.findIndex((s) => normalizeFin(s.fin) === fin);
+  }
+  if (matchIdx === -1 && fan && fan.length >= 6) {
+    matchIdx = existingList.findIndex((s) => normalizeFan(s.fan) === fan);
+  }
+  if (matchIdx === -1 && incomingId && /^ENR-\d{4}-\d{4}$/.test(incomingId)) {
+    matchIdx = existingList.findIndex((s) => s.id.toUpperCase() === incomingId);
+  }
+  if (matchIdx === -1 && nameN && motherN) {
+    matchIdx = existingList.findIndex(
+      (s) =>
+        normText(s.fullName) === nameN &&
+        normText(s.motherName) === motherN &&
+        (!incoming.grade || s.grade === incoming.grade) &&
+        (!streamN || normText(s.stream) === streamN),
+    );
+  }
+  if (matchIdx === -1 && nameN && phone) {
+    matchIdx = existingList.findIndex(
+      (s) => normText(s.fullName) === nameN && normalizePhone(s.phone) === phone,
+    );
+  }
+
+  const now = new Date().toISOString();
+  if (matchIdx >= 0) {
+    const prev = existingList[matchIdx];
+    const upgraded: StudentRecord = {
+      ...prev,
+      ...incoming,
+      id: prev.id, // keep canonical permanent ID
+      fin: fin || prev.fin,
+      fan: fan || prev.fan,
+      phone: phone || prev.phone,
+      emergencyPhone: emPhone || prev.emergencyPhone,
+      updatedAt: now,
+      deviceId,
+      deletedAt: undefined,
+    };
+    const nextList = [...existingList];
+    nextList[matchIdx] = upgraded;
+    return {
+      list: nextList,
+      record: upgraded,
+      matched: true,
+      oldId: incomingId && incomingId !== prev.id ? incomingId : undefined,
+    };
+  }
+
+  const newId = resolvePersonId(
+    'Student',
+    yearEc,
+    existingList.map((s) => s.id),
+    incomingId || undefined,
+  );
+  const created: StudentRecord = {
+    id: newId,
+    fullName: incoming.fullName.trim(),
+    gender: incoming.gender === 'Female' ? 'Female' : 'Male',
+    dateOfBirth: incoming.dateOfBirth || '2010-01-01',
+    grade: incoming.grade || 9,
+    section: incoming.section || 'A',
+    stream: incoming.stream || 'General',
+    folderId: incoming.folderId || defaultFolderId,
+    academicYear: incoming.academicYear || yearEc,
+    registrationStatus: incoming.registrationStatus || 'Active',
+    cardStatus: incoming.cardStatus || 'Active',
+    repeating: incoming.repeating,
+    isMonitor: incoming.isMonitor,
+    isLegacyArchive: incoming.isLegacyArchive,
+    guardianName: incoming.guardianName || 'Parent / Guardian',
+    motherName: incoming.motherName || '',
+    phone,
+    emergencyPhone: emPhone,
+    address:
+      incoming.address || formatAddressParts(incoming.addressParts) || '',
+    addressParts: incoming.addressParts,
+    emergencyAddress: incoming.emergencyAddress,
+    origin: incoming.origin,
+    fin,
+    fan,
+    identityPhotoRaw: incoming.identityPhotoRaw,
+    previousTranscripts: incoming.previousTranscripts || {
+      general: [],
+      naturalScience: [],
+      socialScience: [],
+    },
+    schoolYearHistory: incoming.schoolYearHistory || {},
+    enrolledAt: incoming.enrolledAt || now.slice(0, 10),
+    createdAt: incoming.createdAt || now,
+    updatedAt: now,
+    deviceId,
+  };
+  return {
+    list: [...existingList, created],
+    record: created,
+    matched: false,
+  };
+}
+
+/**
+ * Deduplicating upsert for Teacher records:
+ * Match priority: TCH-... -> phone -> fullName.
+ */
+export function deduplicatingUpsertTeacher(
+  existingList: TeacherRecord[],
+  incoming: Partial<TeacherRecord> & {fullName: string},
+  yearEc: string,
+  deviceId: string,
+): {list: TeacherRecord[]; record: TeacherRecord; matched: boolean} {
+  const phone = normalizePhone(incoming.phone);
+  const nameN = normText(incoming.fullName);
+  const incomingId = (incoming.id || '').trim().toUpperCase();
+
+  let matchIdx = -1;
+  if (incomingId && /^TCH-\d{4}-\d{4}$/.test(incomingId)) {
+    matchIdx = existingList.findIndex((t) => t.id.toUpperCase() === incomingId);
+  }
+  if (matchIdx === -1 && phone) {
+    matchIdx = existingList.findIndex((t) => normalizePhone(t.phone) === phone);
+  }
+  if (matchIdx === -1 && nameN) {
+    matchIdx = existingList.findIndex((t) => normText(t.fullName) === nameN);
+  }
+
+  const now = new Date().toISOString();
+  if (matchIdx >= 0) {
+    const prev = existingList[matchIdx];
+    const upgraded: TeacherRecord = {
+      ...prev,
+      ...incoming,
+      id: prev.id,
+      phone: phone || prev.phone,
+      updatedAt: now,
+      deviceId,
+      deletedAt: undefined,
+    };
+    const nextList = [...existingList];
+    nextList[matchIdx] = upgraded;
+    return {list: nextList, record: upgraded, matched: true};
+  }
+
+  const newId = resolvePersonId(
+    'Teacher',
+    yearEc,
+    existingList.map((t) => t.id),
+    incomingId || undefined,
+  );
+  const created: TeacherRecord = {
+    id: newId,
+    fullName: incoming.fullName.trim(),
+    gender: incoming.gender === 'Female' ? 'Female' : 'Male',
+    assignedRole: incoming.assignedRole || 'Subject Teacher',
+    subjects: incoming.subjects || [],
+    assignedFolderIds: incoming.assignedFolderIds || [],
+    homeroomFolderId: incoming.homeroomFolderId,
+    weeklyPeriods: incoming.weeklyPeriods ?? 0,
+    academicYear: incoming.academicYear || yearEc,
+    registrationStatus: incoming.registrationStatus || 'Active',
+    cardStatus: incoming.cardStatus || 'Active',
+    phone,
+    emergencyPhone: normalizePhone(incoming.emergencyPhone),
+    qualification: incoming.qualification || 'B.Ed.',
+    identityPhotoRaw: incoming.identityPhotoRaw,
+    isLegacyArchive: incoming.isLegacyArchive,
+    createdAt: incoming.createdAt || now,
+    updatedAt: now,
+    deviceId,
+  };
+  return {
+    list: [...existingList, created],
+    record: created,
+    matched: false,
+  };
+}
+
+/**
+ * Checks strictly identity/profile completeness.
+ * NEVER flags Incomplete for missing marks or legacy archives!
+ */
+export function getMissingProfileFields(
+  person: StudentRecord | TeacherRecord,
+  role: 'Student' | 'Teacher',
+): string[] {
+  if (person.isLegacyArchive) return [];
+  const missing: string[] = [];
+  if (!person.phone || !normalizePhone(person.phone)) missing.push('Phone');
+  if (role === 'Student') {
+    const s = person as StudentRecord;
+    if (!s.motherName?.trim()) missing.push('Mother Name');
+    if (!s.guardianName?.trim() || s.guardianName === 'Parent / Guardian') {
+      missing.push('Guardian');
+    }
+    if (!s.fin || s.fin.length < 6) missing.push('FIN');
+    if (!s.address && !formatAddressParts(s.addressParts)) missing.push('Address');
+  } else {
+    const t = person as TeacherRecord;
+    if (!t.qualification?.trim()) missing.push('Qualification');
+    if (!t.assignedFolderIds?.length) missing.push('Assigned Sections');
+  }
+  return missing;
+}
