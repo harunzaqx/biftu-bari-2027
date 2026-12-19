@@ -1,4 +1,4 @@
-name = "biftu-bari-sync-worker"
+name = "biftu-bari-2027"
 main = "src/index.ts"
 compatibility_date = "2025-11-01"
 
@@ -11,7 +11,7 @@ ALLOWED_ORIGINS = "https://biftu-bar.vercel.app,http://localhost:3000,http://127
 [[d1_databases]]
 binding = "DB"
 database_name = "biftu-bari-db"
-database_id = "REPLACE_WITH_D1_DATABASE_ID"
+database_id = "96a02be0-93f4-4003-8942-fa5f013c7459"
 
 # Provision with:
 #   npx wrangler r2 bucket create biftu-bari-media
