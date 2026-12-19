@@ -1,0 +1,9 @@
+User-agent: *
+Allow: /$
+Disallow: /*?verify=
+Disallow: /api/
+Disallow: /print
+Disallow: /database
+Disallow: /settings
+
+Sitemap: https://biftu-bar.vercel.app/sitemap.xml

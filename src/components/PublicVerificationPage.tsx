@@ -38,6 +38,14 @@ export const PublicVerificationPage: React.FC = () => {
   const [statusCaption, setStatusCaption] = useState('');
 
   useEffect(() => {
+    let robotsMeta = document.querySelector('meta[name="robots"]');
+    if (!robotsMeta) {
+      robotsMeta = document.createElement('meta');
+      robotsMeta.setAttribute('name', 'robots');
+      document.head.appendChild(robotsMeta);
+    }
+    robotsMeta.setAttribute('content', 'noindex, nofollow');
+
     const params = new URLSearchParams(window.location.search);
     const idParam = params.get('id')?.trim();
     const parsed = parseVerificationToken(params.get('t'));
