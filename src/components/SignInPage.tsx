@@ -1,7 +1,9 @@
 import React, {useCallback, useEffect, useMemo, useState} from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
   Calendar,
+  CloudDownload,
   Eye,
   EyeOff,
   FileBadge2,
@@ -11,11 +13,16 @@ import {
   Lock,
   RefreshCw,
   ShieldCheck,
+  Upload,
   User,
   Wifi,
   WifiOff,
 } from 'lucide-react';
 import {useSchool} from '../context/SchoolContext';
+import {
+  decryptCredentialBundle,
+  type EncryptedCredentialBundle,
+} from '../utils/crypto';
 import {
   formatDualDateWithWeekday,
   msUntilNextLocalMidnight,
@@ -34,19 +41,31 @@ export const SignInPage: React.FC = () => {
     signIn,
     recoverPassword,
     pullCredentialsNow,
+    importCredentialsList,
+    remoteAuthNotice,
+    clearRemoteAuthNotice,
+    isDeviceBanned,
+    deviceBanReason,
     lastSyncMessage,
     isSyncing,
   } = useSchool();
 
   const [mode, setMode] = useState<'signin' | 'forgot'>('signin');
+  const [recoveryPath, setRecoveryPath] = useState<'pin' | 'cloud' | 'bundle'>('pin');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
 
-  // Forgot password state
+  // Forgot / Restore password state
   const [recoveryCode, setRecoveryCode] = useState('');
+  const [showRecoveryCode, setShowRecoveryCode] = useState(false);
   const [newPassword, setNewPassword] = useState('');
   const [showNewPassword, setShowNewPassword] = useState(false);
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [showConfirmNewPassword, setShowConfirmNewPassword] = useState(false);
+  const [signOutOthersOnRecover, setSignOutOthersOnRecover] = useState(true);
+  const [bundlePassphrase, setBundlePassphrase] = useState('');
+  const [showBundlePassphrase, setShowBundlePassphrase] = useState(false);
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -92,27 +111,31 @@ export const SignInPage: React.FC = () => {
     };
   }, [syncClock]);
 
+  const hideAllSensitive = useCallback(() => {
+    setShowPassword(false);
+    setShowRecoveryCode(false);
+    setShowNewPassword(false);
+    setShowConfirmNewPassword(false);
+    setShowBundlePassphrase(false);
+  }, []);
+
   // Strictly reset password visibility on blur, tab hide, and unmount
   useEffect(() => {
-    const resetVisibility = () => {
-      setShowPassword(false);
-      setShowNewPassword(false);
-    };
-    window.addEventListener('blur', resetVisibility);
-    document.addEventListener('visibilitychange', resetVisibility);
+    window.addEventListener('blur', hideAllSensitive);
+    document.addEventListener('visibilitychange', hideAllSensitive);
     return () => {
-      window.removeEventListener('blur', resetVisibility);
-      document.removeEventListener('visibilitychange', resetVisibility);
-      setShowPassword(false);
-      setShowNewPassword(false);
+      window.removeEventListener('blur', hideAllSensitive);
+      document.removeEventListener('visibilitychange', hideAllSensitive);
+      hideAllSensitive();
     };
-  }, []);
+  }, [hideAllSensitive]);
 
   const liveDate = useMemo(() => formatDualDateWithWeekday(now), [now]);
 
   const handleSignInSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setShowPassword(false);
+    hideAllSensitive();
+    clearRemoteAuthNotice();
     setError('');
     setSuccess('');
     setBusy(true);
@@ -130,24 +153,85 @@ export const SignInPage: React.FC = () => {
 
   const handleRecoverSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setShowNewPassword(false);
+    hideAllSensitive();
     setError('');
     setSuccess('');
+    if (newPassword !== confirmNewPassword) {
+      setError('New password and confirmation do not match.');
+      return;
+    }
     setBusy(true);
     try {
-      const result = await recoverPassword(username, recoveryCode, newPassword);
+      const result = await recoverPassword(
+        username,
+        recoveryCode,
+        newPassword,
+        signOutOthersOnRecover,
+      );
       if (!result.ok) {
         setError(result.message);
       } else {
         setSuccess(result.message);
         setRecoveryCode('');
         setNewPassword('');
+        setConfirmNewPassword('');
         setPassword('');
         setMode('signin');
       }
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleCloudCredentialRestore = async () => {
+    hideAllSensitive();
+    setError('');
+    setSuccess('');
+    setBusy(true);
+    try {
+      const res = await pullCredentialsNow();
+      if (!res.ok) {
+        setError(res.message);
+      } else if (res.count === 0) {
+        setError('No credential verifiers were found in the cloud database.');
+      } else {
+        setSuccess(`Restored ${res.count} account credential verifier(s) from Cloud. Sign in now.`);
+        setMode('signin');
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleBundleFileRestore = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    hideAllSensitive();
+    setError('');
+    setSuccess('');
+    if (bundlePassphrase.length < 6) {
+      setError('Enter the bundle encryption passphrase (6+ chars) before choosing a file.');
+      e.target.value = '';
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = async () => {
+      setBusy(true);
+      try {
+        const parsed = JSON.parse(String(reader.result)) as EncryptedCredentialBundle;
+        const creds = await decryptCredentialBundle(parsed, bundlePassphrase);
+        await importCredentialsList(creds);
+        setBundlePassphrase('');
+        setSuccess(`Restored ${creds.length} encrypted account credential(s). Sign in now.`);
+        setMode('signin');
+      } catch {
+        setError('Failed to decrypt credential bundle. Check file and passphrase.');
+      } finally {
+        setBusy(false);
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
   };
 
   const capabilityChips = [
@@ -348,19 +432,42 @@ export const SignInPage: React.FC = () => {
             <div className="h-[1px] w-full bg-[#D99B26]/85" aria-hidden="true" />
 
             <div className="p-6 sm:p-8">
-              <div className="mb-6">
+              <div className="mb-5">
                 <h2
                   className="text-xl sm:text-[22px] font-bold tracking-tight"
                   style={{color: 'var(--text-primary)'}}
                 >
-                  {mode === 'signin' ? 'Staff & Admin Sign In' : 'Reset Account Password'}
+                  {mode === 'signin' ? 'Staff & Admin Sign In' : 'Restore or Reset Password'}
                 </h2>
                 <p className="text-sm mt-1" style={{color: 'var(--text-secondary)'}}>
                   {mode === 'signin'
                     ? 'Enter your existing school portal credentials to continue.'
-                    : 'Verify with your Recovery PIN or Master Recovery Code.'}
+                    : 'Reset with Recovery PIN/Code, restore from Cloud, or import an Encrypted Bundle.'}
                 </p>
               </div>
+
+              {(remoteAuthNotice || isDeviceBanned) && !error && (
+                <div
+                  role="alert"
+                  className="bb-view-enter mb-4 px-3.5 py-2.5 rounded-xl border text-sm font-medium flex items-start gap-2.5"
+                  style={{
+                    backgroundColor: 'var(--status-danger-bg)',
+                    color: 'var(--status-danger-text)',
+                    borderColor: 'var(--status-danger-border)',
+                    animationDuration: '200ms',
+                  }}
+                >
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                  <div className="space-y-0.5">
+                    <div>
+                      {remoteAuthNotice || 'This device has been banned by the school Admin.'}
+                    </div>
+                    {isDeviceBanned && deviceBanReason && (
+                      <div className="text-xs opacity-90">Reason: {deviceBanReason}</div>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {error && (
                 <div
@@ -420,6 +527,7 @@ export const SignInPage: React.FC = () => {
                         type="text"
                         value={username}
                         onChange={(e) => setUsername(e.target.value)}
+                        onBlur={hideAllSensitive}
                         className="flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 text-[16px] leading-normal text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
                         placeholder="Enter username"
                         autoComplete="username"
@@ -457,6 +565,7 @@ export const SignInPage: React.FC = () => {
                         type={showPassword ? 'text' : 'password'}
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
+                        onBlur={hideAllSensitive}
                         className="flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 text-[16px] leading-normal text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
                         placeholder="Enter password"
                         autoComplete="current-password"
@@ -498,7 +607,8 @@ export const SignInPage: React.FC = () => {
                       onClick={() => {
                         setError('');
                         setSuccess('');
-                        setShowPassword(false);
+                        hideAllSensitive();
+                        setRecoveryPath('pin');
                         setMode('forgot');
                       }}
                       className="min-h-[44px] px-1 font-medium hover:underline rounded-md"
@@ -509,8 +619,8 @@ export const SignInPage: React.FC = () => {
 
                     <button
                       type="button"
-                      onClick={() => pullCredentialsNow()}
-                      disabled={isSyncing}
+                      onClick={() => handleCloudCredentialRestore()}
+                      disabled={isSyncing || busy}
                       className="min-h-[44px] px-1.5 inline-flex items-center gap-1.5 text-xs font-medium hover:underline rounded-md disabled:opacity-60"
                       style={{color: 'var(--text-secondary)'}}
                     >
@@ -533,139 +643,414 @@ export const SignInPage: React.FC = () => {
                   )}
                 </form>
               ) : (
-                <form onSubmit={handleRecoverSubmit} className="space-y-4" autoComplete="off">
-                  <div>
-                    <label
-                      htmlFor="recover-username"
-                      className="block text-sm font-medium mb-1.5"
-                      style={{color: 'var(--text-primary)'}}
-                    >
-                      Username
-                    </label>
-                    <div
-                      className="flex items-center gap-2.5 min-h-[48px] w-full rounded-lg border px-3 transition-colors focus-within:ring-2 focus-within:ring-[var(--ring-focus)] focus-within:border-[var(--brand-accent)]"
-                      style={{
-                        backgroundColor: 'var(--surface-elevated)',
-                        borderColor: 'var(--border-strong)',
+                <div className="space-y-4">
+                  {/* Recovery Path Switcher */}
+                  <div
+                    role="tablist"
+                    aria-label="Password recovery options"
+                    className="grid grid-cols-3 gap-1.5 p-1 rounded-xl border"
+                    style={{
+                      backgroundColor: 'var(--surface-elevated)',
+                      borderColor: 'var(--border-subtle)',
+                    }}
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={recoveryPath === 'pin'}
+                      onClick={() => {
+                        setError('');
+                        setSuccess('');
+                        hideAllSensitive();
+                        setRecoveryPath('pin');
                       }}
+                      className="min-h-[44px] px-2 rounded-lg text-xs font-semibold transition-colors"
+                      style={
+                        recoveryPath === 'pin'
+                          ? {backgroundColor: 'var(--brand-primary)', color: '#FFFFFF'}
+                          : {color: 'var(--text-secondary)'}
+                      }
                     >
-                      <User
-                        className="w-4 h-4 shrink-0 pointer-events-none"
-                        style={{color: 'var(--text-secondary)'}}
-                        aria-hidden="true"
-                      />
-                      <input
-                        id="recover-username"
-                        type="text"
-                        value={username}
-                        onChange={(e) => setUsername(e.target.value)}
-                        className="flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 text-[16px] leading-normal text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
-                        placeholder="Account username"
-                        autoCapitalize="none"
-                        spellCheck={false}
-                        required
-                      />
-                    </div>
+                      PIN / Code
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={recoveryPath === 'cloud'}
+                      onClick={() => {
+                        setError('');
+                        setSuccess('');
+                        hideAllSensitive();
+                        setRecoveryPath('cloud');
+                      }}
+                      className="min-h-[44px] px-2 rounded-lg text-xs font-semibold transition-colors"
+                      style={
+                        recoveryPath === 'cloud'
+                          ? {backgroundColor: 'var(--brand-primary)', color: '#FFFFFF'}
+                          : {color: 'var(--text-secondary)'}
+                      }
+                    >
+                      Cloud Restore
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={recoveryPath === 'bundle'}
+                      onClick={() => {
+                        setError('');
+                        setSuccess('');
+                        hideAllSensitive();
+                        setRecoveryPath('bundle');
+                      }}
+                      className="min-h-[44px] px-2 rounded-lg text-xs font-semibold transition-colors"
+                      style={
+                        recoveryPath === 'bundle'
+                          ? {backgroundColor: 'var(--brand-primary)', color: '#FFFFFF'}
+                          : {color: 'var(--text-secondary)'}
+                      }
+                    >
+                      Encrypted File
+                    </button>
                   </div>
 
-                  <div>
-                    <label
-                      htmlFor="recover-code"
-                      className="block text-sm font-medium mb-1.5"
-                      style={{color: 'var(--text-primary)'}}
-                    >
-                      Recovery PIN or Master Recovery Code
-                    </label>
-                    <div
-                      className="flex items-center gap-2.5 min-h-[48px] w-full rounded-lg border px-3 transition-colors focus-within:ring-2 focus-within:ring-[var(--ring-focus)] focus-within:border-[var(--brand-accent)]"
-                      style={{
-                        backgroundColor: 'var(--surface-elevated)',
-                        borderColor: 'var(--border-strong)',
-                      }}
-                    >
-                      <KeyRound
-                        className="w-4 h-4 shrink-0 pointer-events-none"
-                        style={{color: 'var(--text-secondary)'}}
-                        aria-hidden="true"
-                      />
-                      <input
-                        id="recover-code"
-                        type="password"
-                        value={recoveryCode}
-                        onChange={(e) => setRecoveryCode(e.target.value)}
-                        className="flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 text-[16px] leading-normal text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
-                        placeholder="Enter Recovery PIN or Code"
-                        required
-                      />
-                    </div>
-                  </div>
+                  {recoveryPath === 'pin' && (
+                    <form onSubmit={handleRecoverSubmit} className="space-y-3.5" autoComplete="off">
+                      <div>
+                        <label
+                          htmlFor="recover-username"
+                          className="block text-sm font-medium mb-1"
+                          style={{color: 'var(--text-primary)'}}
+                        >
+                          Username
+                        </label>
+                        <div
+                          className="flex items-center gap-2.5 min-h-[48px] w-full rounded-lg border px-3 transition-colors focus-within:ring-2 focus-within:ring-[var(--ring-focus)] focus-within:border-[var(--brand-accent)]"
+                          style={{
+                            backgroundColor: 'var(--surface-elevated)',
+                            borderColor: 'var(--border-strong)',
+                          }}
+                        >
+                          <User
+                            className="w-4 h-4 shrink-0 pointer-events-none"
+                            style={{color: 'var(--text-secondary)'}}
+                            aria-hidden="true"
+                          />
+                          <input
+                            id="recover-username"
+                            type="text"
+                            value={username}
+                            onChange={(e) => setUsername(e.target.value)}
+                            className="flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 text-[16px] leading-normal text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+                            placeholder="Account username"
+                            autoCapitalize="none"
+                            spellCheck={false}
+                            required
+                          />
+                        </div>
+                      </div>
 
-                  <div>
-                    <label
-                      htmlFor="recover-new-password"
-                      className="block text-sm font-medium mb-1.5"
-                      style={{color: 'var(--text-primary)'}}
-                    >
-                      New Password (min 8 chars)
-                    </label>
-                    <div
-                      className="flex items-center gap-2 min-h-[48px] w-full rounded-lg border pl-3 pr-1 transition-colors focus-within:ring-2 focus-within:ring-[var(--ring-focus)] focus-within:border-[var(--brand-accent)]"
-                      style={{
-                        backgroundColor: 'var(--surface-elevated)',
-                        borderColor: 'var(--border-strong)',
-                      }}
-                    >
-                      <Lock
-                        className="w-4 h-4 shrink-0 pointer-events-none"
-                        style={{color: 'var(--text-secondary)'}}
-                        aria-hidden="true"
-                      />
-                      <input
-                        id="recover-new-password"
-                        type={showNewPassword ? 'text' : 'password'}
-                        value={newPassword}
-                        onChange={(e) => setNewPassword(e.target.value)}
-                        className="flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 text-[16px] leading-normal text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
-                        placeholder="Choose new password"
-                        minLength={8}
-                        required
-                      />
+                      <div>
+                        <label
+                          htmlFor="recover-code"
+                          className="block text-sm font-medium mb-1"
+                          style={{color: 'var(--text-primary)'}}
+                        >
+                          Recovery PIN or Master Recovery Code
+                        </label>
+                        <div
+                          className="flex items-center gap-2 min-h-[48px] w-full rounded-lg border pl-3 pr-1 transition-colors focus-within:ring-2 focus-within:ring-[var(--ring-focus)] focus-within:border-[var(--brand-accent)]"
+                          style={{
+                            backgroundColor: 'var(--surface-elevated)',
+                            borderColor: 'var(--border-strong)',
+                          }}
+                        >
+                          <KeyRound
+                            className="w-4 h-4 shrink-0 pointer-events-none"
+                            style={{color: 'var(--text-secondary)'}}
+                            aria-hidden="true"
+                          />
+                          <input
+                            id="recover-code"
+                            type={showRecoveryCode ? 'text' : 'password'}
+                            value={recoveryCode}
+                            onChange={(e) => setRecoveryCode(e.target.value)}
+                            onBlur={hideAllSensitive}
+                            className="flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 text-[16px] leading-normal text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+                            placeholder="Enter Recovery PIN or Code"
+                            required
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowRecoveryCode((prev) => !prev)}
+                            aria-label={showRecoveryCode ? 'Hide recovery code' : 'Show recovery code'}
+                            aria-pressed={showRecoveryCode}
+                            className="shrink-0 h-[44px] w-[44px] inline-flex items-center justify-center rounded-md hover:bg-[var(--brand-soft)] transition-colors"
+                            style={{color: 'var(--text-secondary)'}}
+                          >
+                            {showRecoveryCode ? (
+                              <EyeOff className="w-[18px] h-[18px]" aria-hidden="true" />
+                            ) : (
+                              <Eye className="w-[18px] h-[18px]" aria-hidden="true" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="recover-new-password"
+                          className="block text-sm font-medium mb-1"
+                          style={{color: 'var(--text-primary)'}}
+                        >
+                          New Password (min 8 chars)
+                        </label>
+                        <div
+                          className="flex items-center gap-2 min-h-[48px] w-full rounded-lg border pl-3 pr-1 transition-colors focus-within:ring-2 focus-within:ring-[var(--ring-focus)] focus-within:border-[var(--brand-accent)]"
+                          style={{
+                            backgroundColor: 'var(--surface-elevated)',
+                            borderColor: 'var(--border-strong)',
+                          }}
+                        >
+                          <Lock
+                            className="w-4 h-4 shrink-0 pointer-events-none"
+                            style={{color: 'var(--text-secondary)'}}
+                            aria-hidden="true"
+                          />
+                          <input
+                            id="recover-new-password"
+                            type={showNewPassword ? 'text' : 'password'}
+                            value={newPassword}
+                            onChange={(e) => setNewPassword(e.target.value)}
+                            onBlur={hideAllSensitive}
+                            className="flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 text-[16px] leading-normal text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+                            placeholder="Choose new password"
+                            minLength={8}
+                            required
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowNewPassword((prev) => !prev)}
+                            aria-label={showNewPassword ? 'Hide new password' : 'Show new password'}
+                            aria-pressed={showNewPassword}
+                            className="shrink-0 h-[44px] w-[44px] inline-flex items-center justify-center rounded-md hover:bg-[var(--brand-soft)] transition-colors"
+                            style={{color: 'var(--text-secondary)'}}
+                          >
+                            {showNewPassword ? (
+                              <EyeOff className="w-[18px] h-[18px]" aria-hidden="true" />
+                            ) : (
+                              <Eye className="w-[18px] h-[18px]" aria-hidden="true" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="recover-confirm-password"
+                          className="block text-sm font-medium mb-1"
+                          style={{color: 'var(--text-primary)'}}
+                        >
+                          Confirm New Password
+                        </label>
+                        <div
+                          className="flex items-center gap-2 min-h-[48px] w-full rounded-lg border pl-3 pr-1 transition-colors focus-within:ring-2 focus-within:ring-[var(--ring-focus)] focus-within:border-[var(--brand-accent)]"
+                          style={{
+                            backgroundColor: 'var(--surface-elevated)',
+                            borderColor: 'var(--border-strong)',
+                          }}
+                        >
+                          <Lock
+                            className="w-4 h-4 shrink-0 pointer-events-none"
+                            style={{color: 'var(--text-secondary)'}}
+                            aria-hidden="true"
+                          />
+                          <input
+                            id="recover-confirm-password"
+                            type={showConfirmNewPassword ? 'text' : 'password'}
+                            value={confirmNewPassword}
+                            onChange={(e) => setConfirmNewPassword(e.target.value)}
+                            onBlur={hideAllSensitive}
+                            className="flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 text-[16px] leading-normal text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+                            placeholder="Re-enter new password"
+                            minLength={8}
+                            required
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowConfirmNewPassword((prev) => !prev)}
+                            aria-label={
+                              showConfirmNewPassword
+                                ? 'Hide confirm password'
+                                : 'Show confirm password'
+                            }
+                            aria-pressed={showConfirmNewPassword}
+                            className="shrink-0 h-[44px] w-[44px] inline-flex items-center justify-center rounded-md hover:bg-[var(--brand-soft)] transition-colors"
+                            style={{color: 'var(--text-secondary)'}}
+                          >
+                            {showConfirmNewPassword ? (
+                              <EyeOff className="w-[18px] h-[18px]" aria-hidden="true" />
+                            ) : (
+                              <Eye className="w-[18px] h-[18px]" aria-hidden="true" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      {settings.cloudSync.enabled &&
+                        settings.cloudSync.provider === 'cloudflare-worker' && (
+                          <label className="flex items-center gap-2.5 text-xs min-h-[44px] cursor-pointer select-none">
+                            <input
+                              type="checkbox"
+                              checked={signOutOthersOnRecover}
+                              onChange={(e) => setSignOutOthersOnRecover(e.target.checked)}
+                              className="w-4 h-4 rounded accent-[#0B3B8C]"
+                            />
+                            <span style={{color: 'var(--text-secondary)'}}>
+                              Sign out all other active devices after reset
+                            </span>
+                          </label>
+                        )}
+
+                      <button
+                        type="submit"
+                        disabled={busy}
+                        className="w-full min-h-[48px] px-4 rounded-lg font-semibold text-white bg-[#0B3B8C] hover:bg-[#0B2545] active:scale-[0.99] disabled:opacity-60 disabled:cursor-not-allowed transition-[background-color,transform,opacity] duration-200 inline-flex items-center justify-center gap-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring-focus)]"
+                      >
+                        {busy ? (
+                          <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <KeyRound className="w-4 h-4" aria-hidden="true" />
+                        )}
+                        <span>{busy ? 'Resetting...' : 'Reset Account Password'}</span>
+                      </button>
+                    </form>
+                  )}
+
+                  {recoveryPath === 'cloud' && (
+                    <div className="space-y-3.5">
+                      <div
+                        className="p-3.5 rounded-xl border text-xs space-y-1.5"
+                        style={{
+                          backgroundColor: 'var(--surface-elevated)',
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-secondary)',
+                        }}
+                      >
+                        <div className="font-semibold text-sm" style={{color: 'var(--text-primary)'}}>
+                          Restore Salted Verifiers from Cloud
+                        </div>
+                        <p>
+                          Pulls the latest PBKDF2-SHA256 credential records from the school
+                          cloud database without affecting local school records.
+                        </p>
+                      </div>
                       <button
                         type="button"
-                        onClick={() => setShowNewPassword((prev) => !prev)}
-                        aria-label={showNewPassword ? 'Hide new password' : 'Show new password'}
-                        aria-pressed={showNewPassword}
-                        className="shrink-0 h-[44px] w-[44px] inline-flex items-center justify-center rounded-md hover:bg-[var(--brand-soft)] transition-colors"
-                        style={{color: 'var(--text-secondary)'}}
+                        onClick={handleCloudCredentialRestore}
+                        disabled={busy || isSyncing || !isOnline}
+                        className="w-full min-h-[48px] px-4 rounded-lg font-semibold text-white bg-[#0B3B8C] hover:bg-[#0B2545] disabled:opacity-60 disabled:cursor-not-allowed inline-flex items-center justify-center gap-2"
                       >
-                        {showNewPassword ? (
-                          <EyeOff className="w-[18px] h-[18px]" aria-hidden="true" />
+                        {busy || isSyncing ? (
+                          <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
                         ) : (
-                          <Eye className="w-[18px] h-[18px]" aria-hidden="true" />
+                          <CloudDownload className="w-4 h-4" aria-hidden="true" />
                         )}
+                        <span>
+                          {isOnline
+                            ? 'Pull Latest Credentials from Cloud'
+                            : 'Connect to Internet to Restore'}
+                        </span>
                       </button>
                     </div>
-                  </div>
+                  )}
 
-                  <button
-                    type="submit"
-                    disabled={busy}
-                    className="w-full min-h-[48px] px-4 rounded-lg font-semibold text-white bg-[#0B3B8C] hover:bg-[#0B2545] active:scale-[0.99] disabled:opacity-60 disabled:cursor-not-allowed transition-[background-color,transform,opacity] duration-200 inline-flex items-center justify-center gap-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring-focus)]"
-                  >
-                    {busy ? (
-                      <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-                    ) : (
-                      <KeyRound className="w-4 h-4" aria-hidden="true" />
-                    )}
-                    <span>{busy ? 'Resetting...' : 'Reset Account Password'}</span>
-                  </button>
+                  {recoveryPath === 'bundle' && (
+                    <div className="space-y-3.5">
+                      <div
+                        className="p-3.5 rounded-xl border text-xs space-y-1"
+                        style={{
+                          backgroundColor: 'var(--surface-elevated)',
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-secondary)',
+                        }}
+                      >
+                        <div className="font-semibold text-sm" style={{color: 'var(--text-primary)'}}>
+                          Restore from Encrypted Credential Bundle (.json)
+                        </div>
+                        <p>
+                          Enter the passphrase used when exporting the school credential bundle,
+                          then select the <code>.json</code> file to restore salted verifiers offline.
+                        </p>
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="recover-bundle-passphrase"
+                          className="block text-sm font-medium mb-1"
+                          style={{color: 'var(--text-primary)'}}
+                        >
+                          Bundle Passphrase (min 6 chars)
+                        </label>
+                        <div
+                          className="flex items-center gap-2 min-h-[48px] w-full rounded-lg border pl-3 pr-1 transition-colors focus-within:ring-2 focus-within:ring-[var(--ring-focus)] focus-within:border-[var(--brand-accent)]"
+                          style={{
+                            backgroundColor: 'var(--surface-elevated)',
+                            borderColor: 'var(--border-strong)',
+                          }}
+                        >
+                          <Lock
+                            className="w-4 h-4 shrink-0 pointer-events-none"
+                            style={{color: 'var(--text-secondary)'}}
+                            aria-hidden="true"
+                          />
+                          <input
+                            id="recover-bundle-passphrase"
+                            type={showBundlePassphrase ? 'text' : 'password'}
+                            value={bundlePassphrase}
+                            onChange={(e) => setBundlePassphrase(e.target.value)}
+                            onBlur={hideAllSensitive}
+                            className="flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 text-[16px] leading-normal text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+                            placeholder="Enter bundle passphrase"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowBundlePassphrase((prev) => !prev)}
+                            aria-label={
+                              showBundlePassphrase
+                                ? 'Hide bundle passphrase'
+                                : 'Show bundle passphrase'
+                            }
+                            aria-pressed={showBundlePassphrase}
+                            className="shrink-0 h-[44px] w-[44px] inline-flex items-center justify-center rounded-md hover:bg-[var(--brand-soft)] transition-colors"
+                            style={{color: 'var(--text-secondary)'}}
+                          >
+                            {showBundlePassphrase ? (
+                              <EyeOff className="w-[18px] h-[18px]" aria-hidden="true" />
+                            ) : (
+                              <Eye className="w-[18px] h-[18px]" aria-hidden="true" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      <label className="w-full min-h-[48px] px-4 rounded-lg font-semibold text-white bg-[#0B3B8C] hover:bg-[#0B2545] cursor-pointer inline-flex items-center justify-center gap-2">
+                        <Upload className="w-4 h-4 shrink-0" aria-hidden="true" />
+                        <span>Select Encrypted .json Bundle</span>
+                        <input
+                          type="file"
+                          accept=".json,application/json"
+                          onChange={handleBundleFileRestore}
+                          className="hidden"
+                        />
+                      </label>
+                    </div>
+                  )}
 
                   <button
                     type="button"
                     onClick={() => {
                       setError('');
                       setSuccess('');
-                      setShowNewPassword(false);
+                      hideAllSensitive();
                       setMode('signin');
                     }}
                     className="bb-btn-secondary w-full min-h-[48px] flex items-center justify-center gap-2"
@@ -673,7 +1058,7 @@ export const SignInPage: React.FC = () => {
                     <ArrowLeft className="w-4 h-4" aria-hidden="true" />
                     <span>Back to Sign In</span>
                   </button>
-                </form>
+                </div>
               )}
 
               {/* Card footer strip */}

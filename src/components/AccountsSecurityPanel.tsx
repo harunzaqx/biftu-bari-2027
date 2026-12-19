@@ -1,0 +1,1350 @@
+import React, {useCallback, useEffect, useState} from 'react';
+import {
+  Ban,
+  Check,
+  CloudDownload,
+  Download,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Laptop,
+  LogOut,
+  Pencil,
+  RefreshCw,
+  RotateCcw,
+  Shield,
+  ShieldAlert,
+  ShieldCheck,
+  Smartphone,
+  Tablet,
+  Trash2,
+  Upload,
+  UserPlus,
+  X,
+} from 'lucide-react';
+import {useSchool} from '../context/SchoolContext';
+import {
+  decryptCredentialBundle,
+  encryptCredentialBundle,
+  type EncryptedCredentialBundle,
+} from '../utils/crypto';
+import {formatDualDate, formatShortTime} from '../utils/ethiopianDate';
+
+interface PasswordInputRowProps {
+  id: string;
+  label?: string;
+  value: string;
+  onChange: (val: string) => void;
+  show: boolean;
+  onToggleShow: () => void;
+  onBlurReset: () => void;
+  placeholder: string;
+  minLength?: number;
+  required?: boolean;
+  autoComplete?: string;
+}
+
+const PasswordInputRow: React.FC<PasswordInputRowProps> = ({
+  id,
+  label,
+  value,
+  onChange,
+  show,
+  onToggleShow,
+  onBlurReset,
+  placeholder,
+  minLength,
+  required,
+  autoComplete = 'new-password',
+}) => (
+  <div className="min-w-0">
+    {label && (
+      <label
+        htmlFor={id}
+        className="block text-xs font-semibold mb-1"
+        style={{color: 'var(--text-secondary)'}}
+      >
+        {label}
+      </label>
+    )}
+    <div
+      className="flex items-center gap-1 min-h-[44px] w-full rounded-xl border pl-3 pr-1 transition-colors focus-within:ring-2 focus-within:ring-[var(--ring-focus)] focus-within:border-[var(--brand-accent)]"
+      style={{
+        backgroundColor: 'var(--surface-elevated)',
+        borderColor: 'var(--border-strong)',
+      }}
+    >
+      <input
+        id={id}
+        type={show ? 'text' : 'password'}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        onBlur={onBlurReset}
+        placeholder={placeholder}
+        minLength={minLength}
+        required={required}
+        autoComplete={autoComplete}
+        className="flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 text-[16px] leading-normal text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+      />
+      <button
+        type="button"
+        onClick={onToggleShow}
+        aria-label={show ? 'Hide secret' : 'Show secret'}
+        aria-pressed={show}
+        className="shrink-0 h-[44px] w-[44px] inline-flex items-center justify-center rounded-lg hover:bg-[var(--brand-soft)] transition-colors"
+        style={{color: 'var(--text-secondary)'}}
+      >
+        {show ? (
+          <EyeOff className="w-4 h-4" aria-hidden="true" />
+        ) : (
+          <Eye className="w-4 h-4" aria-hidden="true" />
+        )}
+      </button>
+    </div>
+  </div>
+);
+
+function renderDeviceIcon(platformSummary: string) {
+  const lower = platformSummary.toLowerCase();
+  if (lower.includes('iphone') || lower.includes('android')) {
+    return <Smartphone className="w-4 h-4 shrink-0" aria-hidden="true" />;
+  }
+  if (lower.includes('ipad')) {
+    return <Tablet className="w-4 h-4 shrink-0" aria-hidden="true" />;
+  }
+  return <Laptop className="w-4 h-4 shrink-0" aria-hidden="true" />;
+}
+
+export const AccountsSecurityPanel: React.FC = () => {
+  const {
+    settings,
+    snapshot,
+    session,
+    isAdmin,
+    isOnline,
+    isSyncing,
+    connectedDevices,
+    deviceCounts,
+    isLoadingDevices,
+    devicesError,
+    refreshConnectedDevices,
+    manageDeviceSession,
+    changeCurrentPassword,
+    adminResetAccountPassword,
+    upsertCredential,
+    importCredentialsList,
+    pullCredentialsNow,
+    showToast,
+  } = useSchool();
+
+  const isWorkerCloudEnabled =
+    settings.cloudSync.enabled &&
+    settings.cloudSync.provider === 'cloudflare-worker' &&
+    Boolean(settings.cloudSync.endpointUrl.trim());
+
+  // Device management inline interaction state
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [banConfirmId, setBanConfirmId] = useState<string | null>(null);
+  const [banReasonDraft, setBanReasonDraft] = useState('');
+  const [removeConfirmId, setRemoveConfirmId] = useState<string | null>(null);
+  const [logoutOthersConfirm, setLogoutOthersConfirm] = useState(false);
+  const [deviceBusyId, setDeviceBusyId] = useState<string | null>(null);
+
+  // Change active account password
+  const [currPwd, setCurrPwd] = useState('');
+  const [showCurrPwd, setShowCurrPwd] = useState(false);
+  const [newPwd, setNewPwd] = useState('');
+  const [showNewPwd, setShowNewPwd] = useState(false);
+  const [confirmPwd, setConfirmPwd] = useState('');
+  const [showConfirmPwd, setShowConfirmPwd] = useState(false);
+  const [newPin, setNewPin] = useState('');
+  const [showNewPin, setShowNewPin] = useState(false);
+  const [signOutOtherAfterChange, setSignOutOtherAfterChange] = useState(true);
+  const [pwdBusy, setPwdBusy] = useState(false);
+  const [pwdResult, setPwdResult] = useState<{ok: boolean; message: string} | null>(null);
+
+  // Restore / Reset password section
+  const activeAccounts = snapshot.credentials.filter((c) => !c.deletedAt);
+  const [restoreTab, setRestoreTab] = useState<'reset' | 'cloud' | 'bundle'>('reset');
+  const [targetAccountId, setTargetAccountId] = useState<string>(
+    () => activeAccounts[0]?.accountId || '',
+  );
+  const [resetPwd, setResetPwd] = useState('');
+  const [showResetPwd, setShowResetPwd] = useState(false);
+  const [resetConfirmPwd, setResetConfirmPwd] = useState('');
+  const [showResetConfirmPwd, setShowResetConfirmPwd] = useState(false);
+  const [resetPin, setResetPin] = useState('');
+  const [showResetPin, setShowResetPin] = useState(false);
+  const [signOutOthersAfterReset, setSignOutOthersAfterReset] = useState(true);
+  const [resetBusy, setResetBusy] = useState(false);
+  const [restoreResult, setRestoreResult] = useState<{ok: boolean; message: string} | null>(
+    null,
+  );
+
+  // Encrypted credential bundle passphrase
+  const [bundlePass, setBundlePass] = useState('');
+  const [showBundlePass, setShowBundlePass] = useState(false);
+
+  // Create Teacher account (RBAC)
+  const [tUser, setTUser] = useState('');
+  const [tName, setTName] = useState('');
+  const [tTeacherId, setTTeacherId] = useState('');
+  const [tPwd, setTPwd] = useState('');
+  const [showTPwd, setShowTPwd] = useState(false);
+  const [tPin, setTPin] = useState('');
+  const [showTPin, setShowTPin] = useState(false);
+
+  const hideAllSensitive = useCallback(() => {
+    setShowCurrPwd(false);
+    setShowNewPwd(false);
+    setShowConfirmPwd(false);
+    setShowNewPin(false);
+    setShowResetPwd(false);
+    setShowResetConfirmPwd(false);
+    setShowResetPin(false);
+    setShowBundlePass(false);
+    setShowTPwd(false);
+    setShowTPin(false);
+  }, []);
+
+  useEffect(() => {
+    window.addEventListener('blur', hideAllSensitive);
+    document.addEventListener('visibilitychange', hideAllSensitive);
+    return () => {
+      window.removeEventListener('blur', hideAllSensitive);
+      document.removeEventListener('visibilitychange', hideAllSensitive);
+      hideAllSensitive();
+    };
+  }, [hideAllSensitive]);
+
+  useEffect(() => {
+    if (!targetAccountId && activeAccounts[0]?.accountId) {
+      setTargetAccountId(activeAccounts[0].accountId);
+    }
+  }, [activeAccounts, targetAccountId]);
+
+  useEffect(() => {
+    if (isAdmin && isOnline && isWorkerCloudEnabled) {
+      void refreshConnectedDevices();
+    }
+  }, [isAdmin, isOnline, isWorkerCloudEnabled, refreshConnectedDevices]);
+
+  const handlePasswordChange = async (e: React.FormEvent) => {
+    e.preventDefault();
+    hideAllSensitive();
+    setPwdResult(null);
+    if (newPwd !== confirmPwd) {
+      setPwdResult({ok: false, message: 'New password and confirm password do not match.'});
+      return;
+    }
+    setPwdBusy(true);
+    try {
+      const res = await changeCurrentPassword(
+        currPwd,
+        newPwd,
+        newPin.trim() || undefined,
+        signOutOtherAfterChange,
+      );
+      setPwdResult(res);
+      if (res.ok) {
+        setCurrPwd('');
+        setNewPwd('');
+        setConfirmPwd('');
+        setNewPin('');
+      }
+    } finally {
+      setPwdBusy(false);
+    }
+  };
+
+  const handleAdminResetPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    hideAllSensitive();
+    setRestoreResult(null);
+    if (!targetAccountId) {
+      setRestoreResult({ok: false, message: 'Select an account to reset.'});
+      return;
+    }
+    if (resetPwd !== resetConfirmPwd) {
+      setRestoreResult({ok: false, message: 'New password and confirm password do not match.'});
+      return;
+    }
+    setResetBusy(true);
+    try {
+      const res = await adminResetAccountPassword({
+        accountId: targetAccountId,
+        newPassword: resetPwd,
+        newRecoveryPin: resetPin.trim() || undefined,
+        signOutOtherDevices: signOutOthersAfterReset,
+      });
+      setRestoreResult(res);
+      if (res.ok) {
+        setResetPwd('');
+        setResetConfirmPwd('');
+        setResetPin('');
+      }
+    } finally {
+      setResetBusy(false);
+    }
+  };
+
+  const handleRestoreFromCloud = async () => {
+    hideAllSensitive();
+    setRestoreResult(null);
+    const res = await pullCredentialsNow();
+    if (!res.ok) {
+      setRestoreResult({ok: false, message: res.message});
+    } else if (res.count === 0) {
+      setRestoreResult({ok: false, message: 'No credential verifiers found in cloud D1.'});
+    } else {
+      setRestoreResult({
+        ok: true,
+        message: `Merged ${res.count} salted credential verifier(s) from Cloud into local IndexedDB.`,
+      });
+    }
+  };
+
+  const handleExportBundle = async () => {
+    hideAllSensitive();
+    if (bundlePass.length < 6) {
+      setRestoreResult({
+        ok: false,
+        message: 'Enter an encryption passphrase of at least 6 characters.',
+      });
+      return;
+    }
+    const encrypted = await encryptCredentialBundle(snapshot.credentials, bundlePass);
+    const blob = new Blob([JSON.stringify(encrypted, null, 2)], {type: 'application/json'});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `BiftuBari_Credentials_${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setRestoreResult({
+      ok: true,
+      message: 'Exported passphrase-encrypted credential bundle (.json).',
+    });
+    showToast('Exported passphrase-encrypted credential bundle');
+  };
+
+  const handleImportBundle = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    hideAllSensitive();
+    setRestoreResult(null);
+    if (bundlePass.length < 6) {
+      setRestoreResult({
+        ok: false,
+        message: 'Enter the bundle passphrase (6+ chars) before selecting a file.',
+      });
+      e.target.value = '';
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const parsed = JSON.parse(String(reader.result)) as EncryptedCredentialBundle;
+        const creds = await decryptCredentialBundle(parsed, bundlePass);
+        await importCredentialsList(creds);
+        setRestoreResult({
+          ok: true,
+          message: `Verified & merged ${creds.length} salted credential verifier(s) without altering school records.`,
+        });
+      } catch {
+        setRestoreResult({
+          ok: false,
+          message: 'Failed to decrypt bundle. Check passphrase and file format.',
+        });
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  };
+
+  return (
+    <div className="p-4 pt-2 space-y-6">
+      {/* 1. Admin Connected Devices & Login Activity */}
+      {isAdmin && (
+        <section
+          id="connected-devices-section"
+          className="rounded-2xl border p-4 space-y-4"
+          style={{
+            borderColor: 'var(--border-subtle)',
+            backgroundColor: 'var(--surface-elevated)',
+          }}
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div className="min-w-0">
+              <h4 className="text-sm font-bold flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 shrink-0" style={{color: 'var(--brand-accent)'}} />
+                <span>Connected Devices & Login Activity</span>
+              </h4>
+              <p className="text-xs mt-0.5" style={{color: 'var(--text-secondary)'}}>
+                Monitor devices using this school database, sign out stale sessions, or ban compromised devices.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {isWorkerCloudEnabled && deviceCounts.active > 1 && !logoutOthersConfirm && (
+                <button
+                  type="button"
+                  onClick={() => setLogoutOthersConfirm(true)}
+                  className="bb-btn-secondary min-h-[44px] text-xs inline-flex items-center gap-1.5"
+                >
+                  <LogOut className="w-3.5 h-3.5 shrink-0" />
+                  <span>Log Out Other Devices</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void refreshConnectedDevices()}
+                disabled={isLoadingDevices || !isOnline || !isWorkerCloudEnabled}
+                className="bb-btn-secondary min-h-[44px] text-xs inline-flex items-center gap-1.5 disabled:opacity-60"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 shrink-0 ${isLoadingDevices ? 'animate-spin' : ''}`}
+                />
+                <span>Refresh Devices</span>
+              </button>
+            </div>
+          </div>
+
+          {logoutOthersConfirm && (
+            <div
+              className="p-3 rounded-xl border flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5"
+              style={{
+                borderColor: 'var(--status-warning-border)',
+                backgroundColor: 'var(--status-warning-bg)',
+              }}
+            >
+              <span className="text-xs font-semibold">
+                Sign out all other active devices on the next sync or unlock check?
+              </span>
+              <div className="flex flex-wrap gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setDeviceBusyId('__others__');
+                    try {
+                      await manageDeviceSession('logout_others', {
+                        excludeDeviceId: settings.deviceId,
+                      });
+                      setLogoutOthersConfirm(false);
+                    } finally {
+                      setDeviceBusyId(null);
+                    }
+                  }}
+                  disabled={deviceBusyId === '__others__'}
+                  className="min-h-[44px] px-3 rounded-xl text-xs font-bold text-white bg-[#B91C1C]"
+                >
+                  Confirm Sign Out Others
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLogoutOthersConfirm(false)}
+                  className="bb-btn-secondary min-h-[44px] text-xs"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Summary counters */}
+          <div className="grid grid-cols-3 gap-2">
+            <div
+              className="rounded-xl border px-3 py-2.5 text-center"
+              style={{
+                backgroundColor: 'var(--surface-card)',
+                borderColor: 'var(--border-subtle)',
+              }}
+            >
+              <div
+                className="text-lg font-extrabold tabular-data"
+                style={{color: 'var(--status-success-text)'}}
+              >
+                {deviceCounts.active}
+              </div>
+              <div className="text-[11px] font-semibold" style={{color: 'var(--text-secondary)'}}>
+                Active
+              </div>
+            </div>
+            <div
+              className="rounded-xl border px-3 py-2.5 text-center"
+              style={{
+                backgroundColor: 'var(--surface-card)',
+                borderColor: 'var(--border-subtle)',
+              }}
+            >
+              <div className="text-lg font-extrabold tabular-data" style={{color: 'var(--text-primary)'}}>
+                {deviceCounts.loggedOut}
+              </div>
+              <div className="text-[11px] font-semibold" style={{color: 'var(--text-secondary)'}}>
+                Logged Out
+              </div>
+            </div>
+            <div
+              className="rounded-xl border px-3 py-2.5 text-center"
+              style={{
+                backgroundColor: 'var(--surface-card)',
+                borderColor: 'var(--border-subtle)',
+              }}
+            >
+              <div
+                className="text-lg font-extrabold tabular-data"
+                style={{color: 'var(--status-danger-text)'}}
+              >
+                {deviceCounts.banned}
+              </div>
+              <div className="text-[11px] font-semibold" style={{color: 'var(--text-secondary)'}}>
+                Banned
+              </div>
+            </div>
+          </div>
+
+          {!isWorkerCloudEnabled ? (
+            <p className="text-xs" style={{color: 'var(--text-muted)'}}>
+              Connect your Cloudflare Worker endpoint under Cloud & Device Sync above to view connected devices across the school.
+            </p>
+          ) : devicesError ? (
+            <p className="text-xs font-medium" style={{color: 'var(--status-danger-text)'}}>
+              {devicesError}
+            </p>
+          ) : connectedDevices.length === 0 ? (
+            <p className="text-xs" style={{color: 'var(--text-muted)'}}>
+              {isLoadingDevices
+                ? 'Loading connected devices...'
+                : 'No device logins recorded yet. Devices register automatically on sign-in and cloud sync.'}
+            </p>
+          ) : (
+            <div className="space-y-3">
+              {connectedDevices.map((dev) => {
+                const isThisDevice = dev.deviceId === settings.deviceId;
+                const isRenaming = renamingId === dev.deviceId;
+                const isBanPrompt = banConfirmId === dev.deviceId;
+                const isRemovePrompt = removeConfirmId === dev.deviceId;
+                const isBusy = deviceBusyId === dev.deviceId;
+
+                const statusStyles =
+                  dev.status === 'active'
+                    ? {
+                        bg: 'var(--status-success-bg)',
+                        text: 'var(--status-success-text)',
+                        border: 'var(--status-success-border)',
+                        label: 'Active',
+                      }
+                    : dev.status === 'banned'
+                      ? {
+                          bg: 'var(--status-danger-bg)',
+                          text: 'var(--status-danger-text)',
+                          border: 'var(--status-danger-border)',
+                          label: 'Banned',
+                        }
+                      : {
+                          bg: 'var(--surface-elevated)',
+                          text: 'var(--text-secondary)',
+                          border: 'var(--border-subtle)',
+                          label: 'Logged Out',
+                        };
+
+                return (
+                  <div
+                    key={dev.deviceId}
+                    className="rounded-xl border p-3.5 space-y-3"
+                    style={{
+                      backgroundColor: 'var(--surface-card)',
+                      borderColor: isThisDevice
+                        ? 'var(--brand-accent)'
+                        : 'var(--border-subtle)',
+                    }}
+                  >
+                    {/* Header Row */}
+                    <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2">
+                      <div className="min-w-0 flex-1 space-y-1">
+                        {isRenaming ? (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <input
+                              type="text"
+                              value={renameDraft}
+                              onChange={(e) => setRenameDraft(e.target.value)}
+                              maxLength={60}
+                              aria-label="New device label"
+                              className="bb-input flex-1 min-w-[160px] text-[16px]"
+                            />
+                            <button
+                              type="button"
+                              disabled={isBusy || !renameDraft.trim()}
+                              onClick={async () => {
+                                setDeviceBusyId(dev.deviceId);
+                                try {
+                                  const res = await manageDeviceSession('rename', {
+                                    deviceId: dev.deviceId,
+                                    deviceLabel: renameDraft.trim(),
+                                  });
+                                  if (res.ok) setRenamingId(null);
+                                } finally {
+                                  setDeviceBusyId(null);
+                                }
+                              }}
+                              className="bb-btn-primary min-h-[44px] px-3 text-xs inline-flex items-center gap-1"
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                              <span>Save</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setRenamingId(null)}
+                              className="bb-btn-secondary min-h-[44px] px-3 text-xs inline-flex items-center gap-1"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                              <span>Cancel</span>
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className="inline-flex items-center gap-1.5 font-bold text-sm"
+                              style={{color: 'var(--text-primary)'}}
+                            >
+                              {renderDeviceIcon(dev.platformSummary)}
+                              <span className="break-words">{dev.deviceLabel}</span>
+                            </span>
+                            {isThisDevice && (
+                              <span
+                                className="px-2 py-0.5 rounded-md text-[11px] font-bold border"
+                                style={{
+                                  backgroundColor: 'var(--brand-soft)',
+                                  color: 'var(--brand-primary)',
+                                  borderColor: 'var(--border-subtle)',
+                                }}
+                              >
+                                This Device
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRenamingId(dev.deviceId);
+                                setRenameDraft(dev.deviceLabel);
+                              }}
+                              aria-label={`Rename ${dev.deviceLabel}`}
+                              className="min-h-[36px] px-2 rounded-lg text-xs inline-flex items-center gap-1 hover:bg-[var(--brand-soft)]"
+                              style={{color: 'var(--text-secondary)'}}
+                            >
+                              <Pencil className="w-3 h-3" />
+                              <span>Rename</span>
+                            </button>
+                          </div>
+                        )}
+
+                        <div
+                          className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs"
+                          style={{color: 'var(--text-secondary)'}}
+                        >
+                          <span className="font-semibold" style={{color: 'var(--text-primary)'}}>
+                            {dev.username}
+                          </span>
+                          <span>({dev.role})</span>
+                          <span aria-hidden="true">•</span>
+                          <span>{dev.platformSummary}</span>
+                          <span aria-hidden="true">•</span>
+                          <span className="font-mono text-[11px]">{dev.deviceId}</span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span
+                          className="px-2.5 py-1 rounded-lg text-[11px] font-bold border"
+                          style={{
+                            backgroundColor: statusStyles.bg,
+                            color: statusStyles.text,
+                            borderColor: statusStyles.border,
+                          }}
+                        >
+                          {statusStyles.label}
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Dual E.C. / G.C. Login & Sync Details */}
+                    <div
+                      className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-xs pt-2 border-t tabular-data"
+                      style={{
+                        borderColor: 'var(--border-subtle)',
+                        color: 'var(--text-secondary)',
+                      }}
+                    >
+                      <div>
+                        <span className="font-semibold" style={{color: 'var(--text-primary)'}}>
+                          Last Login:{' '}
+                        </span>
+                        <span>
+                          {formatDualDate(dev.lastLoginAt)} • {formatShortTime(dev.lastLoginAt)}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="font-semibold" style={{color: 'var(--text-primary)'}}>
+                          Last Sync:{' '}
+                        </span>
+                        <span>
+                          {dev.lastSyncAt
+                            ? `${formatDualDate(dev.lastSyncAt)} • ${formatShortTime(dev.lastSyncAt)}`
+                            : 'Not synced yet'}
+                        </span>
+                      </div>
+                    </div>
+
+                    {dev.status === 'banned' && dev.banReason && (
+                      <div
+                        className="px-3 py-2 rounded-lg border text-xs font-medium"
+                        style={{
+                          backgroundColor: 'var(--status-danger-bg)',
+                          color: 'var(--status-danger-text)',
+                          borderColor: 'var(--status-danger-border)',
+                        }}
+                      >
+                        Ban Reason: {dev.banReason}
+                      </div>
+                    )}
+
+                    {/* Inline Ban Reason Prompt */}
+                    {isBanPrompt && (
+                      <div
+                        className="p-3 rounded-xl border space-y-2"
+                        style={{
+                          backgroundColor: 'var(--status-danger-bg)',
+                          borderColor: 'var(--status-danger-border)',
+                        }}
+                      >
+                        <div className="text-xs font-bold" style={{color: 'var(--status-danger-text)'}}>
+                          Ban this device from signing in or syncing?
+                        </div>
+                        <input
+                          type="text"
+                          value={banReasonDraft}
+                          onChange={(e) => setBanReasonDraft(e.target.value)}
+                          placeholder="Optional ban reason (e.g. Lost phone / unauthorized device)"
+                          className="bb-input w-full text-[16px]"
+                        />
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={async () => {
+                              setDeviceBusyId(dev.deviceId);
+                              try {
+                                const res = await manageDeviceSession('ban', {
+                                  deviceId: dev.deviceId,
+                                  banReason: banReasonDraft.trim() || undefined,
+                                });
+                                if (res.ok) {
+                                  setBanConfirmId(null);
+                                  setBanReasonDraft('');
+                                }
+                              } finally {
+                                setDeviceBusyId(null);
+                              }
+                            }}
+                            className="min-h-[44px] px-3.5 rounded-xl text-xs font-bold text-white bg-[#B91C1C]"
+                          >
+                            Confirm Ban Device
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setBanConfirmId(null);
+                              setBanReasonDraft('');
+                            }}
+                            className="bb-btn-secondary min-h-[44px] text-xs"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Inline Remove Prompt */}
+                    {isRemovePrompt && (
+                      <div
+                        className="p-3 rounded-xl border flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
+                        style={{
+                          backgroundColor: 'var(--status-warning-bg)',
+                          borderColor: 'var(--status-warning-border)',
+                        }}
+                      >
+                        <span className="text-xs font-semibold">
+                          Remove this retired device record from the device list?
+                        </span>
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={async () => {
+                              setDeviceBusyId(dev.deviceId);
+                              try {
+                                const res = await manageDeviceSession('remove', {
+                                  deviceId: dev.deviceId,
+                                });
+                                if (res.ok) setRemoveConfirmId(null);
+                              } finally {
+                                setDeviceBusyId(null);
+                              }
+                            }}
+                            className="min-h-[44px] px-3 rounded-xl text-xs font-bold text-white bg-[#B91C1C]"
+                          >
+                            Confirm Remove
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setRemoveConfirmId(null)}
+                            className="bb-btn-secondary min-h-[44px] text-xs"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Action Row */}
+                    {!isBanPrompt && !isRemovePrompt && (
+                      <div className="flex flex-wrap gap-2 pt-1">
+                        {dev.status === 'active' && (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={async () => {
+                              setDeviceBusyId(dev.deviceId);
+                              try {
+                                await manageDeviceSession('logout', {deviceId: dev.deviceId});
+                              } finally {
+                                setDeviceBusyId(null);
+                              }
+                            }}
+                            className="bb-btn-secondary min-h-[44px] text-xs inline-flex items-center gap-1.5"
+                          >
+                            <LogOut className="w-3.5 h-3.5 shrink-0" />
+                            <span>Log Out Device</span>
+                          </button>
+                        )}
+                        {dev.status !== 'banned' ? (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => {
+                              setRemoveConfirmId(null);
+                              setBanConfirmId(dev.deviceId);
+                              setBanReasonDraft('');
+                            }}
+                            className="min-h-[44px] px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5"
+                            style={{
+                              backgroundColor: 'var(--status-danger-bg)',
+                              color: 'var(--status-danger-text)',
+                              borderColor: 'var(--status-danger-border)',
+                            }}
+                          >
+                            <Ban className="w-3.5 h-3.5 shrink-0" />
+                            <span>Ban Device</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={async () => {
+                              setDeviceBusyId(dev.deviceId);
+                              try {
+                                await manageDeviceSession('unban', {deviceId: dev.deviceId});
+                              } finally {
+                                setDeviceBusyId(null);
+                              }
+                            }}
+                            className="min-h-[44px] px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5"
+                            style={{
+                              backgroundColor: 'var(--status-success-bg)',
+                              color: 'var(--status-success-text)',
+                              borderColor: 'var(--status-success-border)',
+                            }}
+                          >
+                            <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                            <span>Unban</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => {
+                            setBanConfirmId(null);
+                            setRemoveConfirmId(dev.deviceId);
+                          }}
+                          className="bb-btn-secondary min-h-[44px] text-xs inline-flex items-center gap-1.5"
+                        >
+                          <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                          <span>Remove</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* 2. Change Active Password Card */}
+      <form
+        onSubmit={handlePasswordChange}
+        className="rounded-2xl border p-4 space-y-4"
+        style={{
+          borderColor: 'var(--border-subtle)',
+          backgroundColor: 'var(--surface-card)',
+        }}
+        autoComplete="off"
+      >
+        <div className="space-y-0.5">
+          <h4 className="text-sm font-bold flex items-center gap-2">
+            <Shield className="w-4 h-4 shrink-0" style={{color: 'var(--brand-accent)'}} />
+            <span>Change Password ({session.username || 'Active Account'})</span>
+          </h4>
+          <p className="text-xs" style={{color: 'var(--text-secondary)'}}>
+            Generates a fresh 16-byte random salt and PBKDF2-SHA256 verifier, saves locally, and updates Cloud D1 when online.
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <PasswordInputRow
+            id="chg-curr-pwd"
+            label="Current Password"
+            value={currPwd}
+            onChange={setCurrPwd}
+            show={showCurrPwd}
+            onToggleShow={() => setShowCurrPwd((p) => !p)}
+            onBlurReset={hideAllSensitive}
+            placeholder="Enter current password"
+            required
+            autoComplete="current-password"
+          />
+          <PasswordInputRow
+            id="chg-new-pin"
+            label="New Recovery PIN (optional)"
+            value={newPin}
+            onChange={setNewPin}
+            show={showNewPin}
+            onToggleShow={() => setShowNewPin((p) => !p)}
+            onBlurReset={hideAllSensitive}
+            placeholder="Leave blank to keep existing PIN"
+          />
+          <PasswordInputRow
+            id="chg-new-pwd"
+            label="New Password (min 8 chars)"
+            value={newPwd}
+            onChange={setNewPwd}
+            show={showNewPwd}
+            onToggleShow={() => setShowNewPwd((p) => !p)}
+            onBlurReset={hideAllSensitive}
+            placeholder="Enter new password"
+            minLength={8}
+            required
+          />
+          <PasswordInputRow
+            id="chg-confirm-pwd"
+            label="Confirm New Password"
+            value={confirmPwd}
+            onChange={setConfirmPwd}
+            show={showConfirmPwd}
+            onToggleShow={() => setShowConfirmPwd((p) => !p)}
+            onBlurReset={hideAllSensitive}
+            placeholder="Re-enter new password"
+            minLength={8}
+            required
+          />
+        </div>
+
+        {isWorkerCloudEnabled && (
+          <label className="flex items-center gap-2.5 text-xs min-h-[44px] cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={signOutOtherAfterChange}
+              onChange={(e) => setSignOutOtherAfterChange(e.target.checked)}
+              className="w-4 h-4 rounded accent-[#0B3B8C]"
+            />
+            <span style={{color: 'var(--text-secondary)'}}>
+              Sign out all other active devices immediately after password change
+            </span>
+          </label>
+        )}
+
+        {pwdResult && (
+          <div
+            role="status"
+            className="px-3 py-2 rounded-xl border text-xs font-medium"
+            style={
+              pwdResult.ok
+                ? {
+                    backgroundColor: 'var(--status-success-bg)',
+                    color: 'var(--status-success-text)',
+                    borderColor: 'var(--status-success-border)',
+                  }
+                : {
+                    backgroundColor: 'var(--status-danger-bg)',
+                    color: 'var(--status-danger-text)',
+                    borderColor: 'var(--status-danger-border)',
+                  }
+            }
+          >
+            {pwdResult.message}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="submit"
+            disabled={pwdBusy}
+            className="bb-btn-primary min-h-[44px] text-xs inline-flex items-center gap-1.5"
+          >
+            <KeyRound className="w-3.5 h-3.5 shrink-0" />
+            <span>{pwdBusy ? 'Updating...' : 'Update Password'}</span>
+          </button>
+        </div>
+      </form>
+
+      {/* 3. Restore / Reset Password Card */}
+      <section
+        id="restore-reset-password-section"
+        className="rounded-2xl border p-4 space-y-4"
+        style={{
+          borderColor: 'var(--border-subtle)',
+          backgroundColor: 'var(--surface-card)',
+        }}
+      >
+        <div className="space-y-0.5">
+          <h4 className="text-sm font-bold flex items-center gap-2">
+            <RotateCcw className="w-4 h-4 shrink-0" style={{color: 'var(--brand-accent)'}} />
+            <span>Restore / Reset Password</span>
+          </h4>
+          <p className="text-xs" style={{color: 'var(--text-secondary)'}}>
+            Reset any Admin or Teacher password, pull latest salted verifiers from Cloud D1, or restore from an encrypted backup bundle.
+          </p>
+        </div>
+
+        <div
+          role="tablist"
+          aria-label="Password restore methods"
+          className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 p-1 rounded-xl border"
+          style={{
+            backgroundColor: 'var(--surface-elevated)',
+            borderColor: 'var(--border-subtle)',
+          }}
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={restoreTab === 'reset'}
+            onClick={() => {
+              setRestoreResult(null);
+              hideAllSensitive();
+              setRestoreTab('reset');
+            }}
+            className="min-h-[44px] px-3 rounded-lg text-xs font-semibold transition-colors"
+            style={
+              restoreTab === 'reset'
+                ? {backgroundColor: 'var(--brand-primary)', color: '#FFFFFF'}
+                : {color: 'var(--text-secondary)'}
+            }
+          >
+            Reset Account Password
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={restoreTab === 'cloud'}
+            onClick={() => {
+              setRestoreResult(null);
+              hideAllSensitive();
+              setRestoreTab('cloud');
+            }}
+            className="min-h-[44px] px-3 rounded-lg text-xs font-semibold transition-colors"
+            style={
+              restoreTab === 'cloud'
+                ? {backgroundColor: 'var(--brand-primary)', color: '#FFFFFF'}
+                : {color: 'var(--text-secondary)'}
+            }
+          >
+            Restore from Cloud
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={restoreTab === 'bundle'}
+            onClick={() => {
+              setRestoreResult(null);
+              hideAllSensitive();
+              setRestoreTab('bundle');
+            }}
+            className="min-h-[44px] px-3 rounded-lg text-xs font-semibold transition-colors"
+            style={
+              restoreTab === 'bundle'
+                ? {backgroundColor: 'var(--brand-primary)', color: '#FFFFFF'}
+                : {color: 'var(--text-secondary)'}
+            }
+          >
+            Encrypted .json Bundle
+          </button>
+        </div>
+
+        {restoreResult && (
+          <div
+            role="status"
+            className="px-3 py-2 rounded-xl border text-xs font-medium"
+            style={
+              restoreResult.ok
+                ? {
+                    backgroundColor: 'var(--status-success-bg)',
+                    color: 'var(--status-success-text)',
+                    borderColor: 'var(--status-success-border)',
+                  }
+                : {
+                    backgroundColor: 'var(--status-danger-bg)',
+                    color: 'var(--status-danger-text)',
+                    borderColor: 'var(--status-danger-border)',
+                  }
+            }
+          >
+            {restoreResult.message}
+          </div>
+        )}
+
+        {restoreTab === 'reset' && (
+          <form onSubmit={handleAdminResetPassword} className="space-y-3" autoComplete="off">
+            <div>
+              <label
+                htmlFor="reset-account-select"
+                className="block text-xs font-semibold mb-1"
+                style={{color: 'var(--text-secondary)'}}
+              >
+                Target Admin / Teacher Account
+              </label>
+              <select
+                id="reset-account-select"
+                value={targetAccountId}
+                onChange={(e) => setTargetAccountId(e.target.value)}
+                className="bb-input w-full text-[16px]"
+              >
+                {activeAccounts.map((acc) => (
+                  <option key={acc.accountId} value={acc.accountId}>
+                    {acc.displayName} ({acc.username}) — {acc.role}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <PasswordInputRow
+                id="reset-new-pwd"
+                label="New Password (min 8 chars)"
+                value={resetPwd}
+                onChange={setResetPwd}
+                show={showResetPwd}
+                onToggleShow={() => setShowResetPwd((p) => !p)}
+                onBlurReset={hideAllSensitive}
+                placeholder="Choose new password"
+                minLength={8}
+                required
+              />
+              <PasswordInputRow
+                id="reset-confirm-pwd"
+                label="Confirm New Password"
+                value={resetConfirmPwd}
+                onChange={setResetConfirmPwd}
+                show={showResetConfirmPwd}
+                onToggleShow={() => setShowResetConfirmPwd((p) => !p)}
+                onBlurReset={hideAllSensitive}
+                placeholder="Re-enter new password"
+                minLength={8}
+                required
+              />
+              <PasswordInputRow
+                id="reset-new-pin"
+                label="New Recovery PIN (optional)"
+                value={resetPin}
+                onChange={setResetPin}
+                show={showResetPin}
+                onToggleShow={() => setShowResetPin((p) => !p)}
+                onBlurReset={hideAllSensitive}
+                placeholder="Leave blank to keep PIN"
+              />
+            </div>
+
+            {isWorkerCloudEnabled && (
+              <label className="flex items-center gap-2.5 text-xs min-h-[44px] cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={signOutOthersAfterReset}
+                  onChange={(e) => setSignOutOthersAfterReset(e.target.checked)}
+                  className="w-4 h-4 rounded accent-[#0B3B8C]"
+                />
+                <span style={{color: 'var(--text-secondary)'}}>
+                  Sign out all other active devices when resetting password
+                </span>
+              </label>
+            )}
+
+            <button
+              type="submit"
+              disabled={resetBusy || !isAdmin}
+              className="bb-btn-primary min-h-[44px] text-xs inline-flex items-center gap-1.5"
+            >
+              <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+              <span>{resetBusy ? 'Resetting...' : 'Reset Account Password'}</span>
+            </button>
+          </form>
+        )}
+
+        {restoreTab === 'cloud' && (
+          <div className="space-y-3">
+            <p className="text-xs" style={{color: 'var(--text-secondary)'}}>
+              Pulls the latest salted PBKDF2-SHA256 credential verifiers from Cloudflare D1 (<code>school_credentials</code>) and merges them safely into local IndexedDB. Unrelated student, teacher, marks, and attendance records stay untouched.
+            </p>
+            <button
+              type="button"
+              onClick={() => void handleRestoreFromCloud()}
+              disabled={isSyncing || !isOnline || !settings.cloudSync.enabled}
+              className="bb-btn-primary min-h-[44px] text-xs inline-flex items-center gap-1.5 disabled:opacity-60"
+            >
+              <CloudDownload className="w-4 h-4 shrink-0" />
+              <span>
+                {isOnline
+                  ? 'Restore Credentials from Cloud (school_credentials)'
+                  : 'Connect to Internet to Restore from Cloud'}
+              </span>
+            </button>
+          </div>
+        )}
+
+        {restoreTab === 'bundle' && (
+          <div className="space-y-3">
+            <p className="text-xs" style={{color: 'var(--text-secondary)'}}>
+              Export or restore salted PBKDF2 credential verifiers using a passphrase-encrypted AES-GCM <code>.json</code> file. Restoring merges account verifiers without overwriting student or academic data.
+            </p>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-end">
+              <PasswordInputRow
+                id="bundle-passphrase"
+                label="Bundle Encryption Passphrase (min 6 chars)"
+                value={bundlePass}
+                onChange={setBundlePass}
+                show={showBundlePass}
+                onToggleShow={() => setShowBundlePass((p) => !p)}
+                onBlurReset={hideAllSensitive}
+                placeholder="Enter encryption passphrase"
+              />
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={handleExportBundle}
+                  className="bb-btn-secondary min-h-[44px] text-xs inline-flex items-center gap-1.5"
+                >
+                  <Download className="w-4 h-4 shrink-0" />
+                  <span>Export Bundle</span>
+                </button>
+                <label className="bb-btn-primary min-h-[44px] text-xs inline-flex items-center gap-1.5 cursor-pointer">
+                  <Upload className="w-4 h-4 shrink-0" />
+                  <span>Restore Encrypted .json</span>
+                  <input
+                    type="file"
+                    accept=".json,application/json"
+                    onChange={handleImportBundle}
+                    className="hidden"
+                  />
+                </label>
+              </div>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* 4. Create Teacher Account (RBAC) */}
+      <form
+        onSubmit={async (e) => {
+          e.preventDefault();
+          hideAllSensitive();
+          if (!tUser || !tName || tPwd.length < 8) return;
+          await upsertCredential({
+            username: tUser,
+            displayName: tName,
+            role: 'Teacher',
+            teacherId: tTeacherId || undefined,
+            password: tPwd,
+            recoveryPin: tPin || '1234',
+          });
+          setTUser('');
+          setTName('');
+          setTTeacherId('');
+          setTPwd('');
+          setTPin('');
+        }}
+        className="rounded-2xl border p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3"
+        style={{
+          borderColor: 'var(--border-subtle)',
+          backgroundColor: 'var(--surface-card)',
+        }}
+        autoComplete="off"
+      >
+        <h4 className="sm:col-span-2 lg:col-span-3 text-sm font-bold flex items-center gap-2">
+          <UserPlus className="w-4 h-4 shrink-0" style={{color: 'var(--brand-accent)'}} />
+          <span>Create Teacher Account (RBAC)</span>
+        </h4>
+        <input
+          required
+          placeholder="Username"
+          value={tUser}
+          onChange={(e) => setTUser(e.target.value)}
+          className="bb-input text-[16px]"
+        />
+        <input
+          required
+          placeholder="Display Name"
+          value={tName}
+          onChange={(e) => setTName(e.target.value)}
+          className="bb-input text-[16px]"
+        />
+        <select
+          value={tTeacherId}
+          onChange={(e) => setTTeacherId(e.target.value)}
+          className="bb-input text-[16px]"
+        >
+          <option value="">Link Teacher Profile</option>
+          {snapshot.teachers
+            .filter((t) => !t.deletedAt)
+            .map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.fullName} ({t.id})
+              </option>
+            ))}
+        </select>
+        <PasswordInputRow
+          id="teacher-new-pwd"
+          value={tPwd}
+          onChange={setTPwd}
+          show={showTPwd}
+          onToggleShow={() => setShowTPwd((p) => !p)}
+          onBlurReset={hideAllSensitive}
+          placeholder="Password (8+ chars)"
+          minLength={8}
+          required
+        />
+        <PasswordInputRow
+          id="teacher-new-pin"
+          value={tPin}
+          onChange={setTPin}
+          show={showTPin}
+          onToggleShow={() => setShowTPin((p) => !p)}
+          onBlurReset={hideAllSensitive}
+          placeholder="Recovery PIN (default 1234)"
+        />
+        <button type="submit" className="bb-btn-secondary min-h-[44px] text-xs">
+          Add Teacher Account
+        </button>
+      </form>
+    </div>
+  );
+};

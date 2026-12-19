@@ -18,9 +18,16 @@ import {
   saveSnapshotToStorage,
 } from '../services/indexedDb';
 import {
+  fetchConnectedDevices,
+  manageConnectedDevice,
   mergeCredentials,
+  normalizeEndpoint,
   pullRemoteCredentials,
   pushAndPullCloudSync,
+  pushRemoteCredentials,
+  runFullInitialCloudSync,
+  sendDeviceHeartbeat,
+  type SyncProgressInfo,
 } from '../services/syncEngine';
 import type {
   AcademicArchive,
@@ -30,6 +37,9 @@ import type {
   AuditLogEntry,
   CalendarDisplayMode,
   ClassFolder,
+  CloudSyncConfig,
+  DeviceManageAction,
+  DeviceSessionRecord,
   DirectorLog,
   DrawerRestoreTarget,
   ExternalTranscriptEntry,
@@ -83,9 +93,64 @@ import {
 } from '../utils/identity';
 
 const SESSION_LS_KEY = 'biftu_bari_session_v1';
+const DEVICE_BAN_LS_KEY = 'biftu_bari_device_ban_v1';
+const SESSION_EPOCH_LS_KEY = 'biftu_bari_session_epoch_v1';
 const MAX_UNDO_STEPS = 15;
 const AUTOSAVE_DEBOUNCE_MS = 300;
 const UNDO_TOAST_MS = 6000;
+
+function readLocalDeviceBan(): {banned: boolean; reason?: string} {
+  try {
+    const raw = localStorage.getItem(DEVICE_BAN_LS_KEY);
+    if (!raw) return {banned: false};
+    const parsed = JSON.parse(raw) as {banned?: boolean; reason?: string};
+    return {
+      banned: Boolean(parsed?.banned),
+      reason: typeof parsed?.reason === 'string' ? parsed.reason : undefined,
+    };
+  } catch {
+    return {banned: false};
+  }
+}
+
+function writeLocalDeviceBan(banned: boolean, reason?: string | null): void {
+  try {
+    if (!banned) {
+      localStorage.removeItem(DEVICE_BAN_LS_KEY);
+    } else {
+      localStorage.setItem(
+        DEVICE_BAN_LS_KEY,
+        JSON.stringify({
+          banned: true,
+          reason: reason || '',
+          updatedAt: new Date().toISOString(),
+        }),
+      );
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function readLocalSessionEpoch(): number {
+  try {
+    const raw = localStorage.getItem(SESSION_EPOCH_LS_KEY);
+    const n = raw ? Number(raw) : 0;
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function writeLocalSessionEpoch(epoch: number): void {
+  try {
+    if (Number.isFinite(epoch) && epoch > 0) {
+      localStorage.setItem(SESSION_EPOCH_LS_KEY, String(epoch));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 interface UpdateCheckState {
   status: 'idle' | 'checking' | 'up-to-date' | 'update-ready' | 'offline' | 'error';
@@ -141,7 +206,12 @@ interface SchoolContextValue {
     username: string,
     codeOrPin: string,
     newPassword: string,
+    signOutOtherDevices?: boolean,
   ) => Promise<{ok: boolean; message: string}>;
+  remoteAuthNotice: string | null;
+  clearRemoteAuthNotice: () => void;
+  isDeviceBanned: boolean;
+  deviceBanReason: string;
   isAdmin: boolean;
   currentTeacher: TeacherRecord | null;
   visibleFolders: ClassFolder[];
@@ -225,19 +295,43 @@ interface SchoolContextValue {
     password: string;
     recoveryPin: string;
   }) => Promise<void>;
-  importCredentialsList: (creds: SchoolCredential[]) => void;
+  importCredentialsList: (creds: SchoolCredential[]) => Promise<void>;
   changeCurrentPassword: (
     currentPassword: string,
     newPassword: string,
     newRecoveryPin?: string,
+    signOutOtherDevices?: boolean,
+  ) => Promise<{ok: boolean; message: string}>;
+  adminResetAccountPassword: (params: {
+    accountId: string;
+    newPassword: string;
+    newRecoveryPin?: string;
+    signOutOtherDevices?: boolean;
+  }) => Promise<{ok: boolean; message: string}>;
+  // Connected Devices (Admin)
+  connectedDevices: DeviceSessionRecord[];
+  deviceCounts: {active: number; loggedOut: number; banned: number};
+  isLoadingDevices: boolean;
+  devicesError: string;
+  refreshConnectedDevices: () => Promise<void>;
+  manageDeviceSession: (
+    action: DeviceManageAction,
+    opts?: {
+      deviceId?: string;
+      banReason?: string;
+      deviceLabel?: string;
+      excludeDeviceId?: string;
+    },
   ) => Promise<{ok: boolean; message: string}>;
   replaceImportedData: (patch: Partial<SchoolDatabaseSnapshot>) => Promise<void>;
   performYearRollover: (nextAcademicYear: string) => Promise<void>;
   clearDemoDataAndStartFresh: (adminPassword: string) => Promise<{ok: boolean; message: string}>;
   isSyncing: boolean;
+  syncProgress: SyncProgressInfo | null;
   lastSyncMessage: string;
   updateCheck: UpdateCheckState;
-  pullCredentialsNow: () => Promise<void>;
+  pullCredentialsNow: () => Promise<{ok: boolean; count: number; message: string}>;
+  uploadAllLocalDataToCloud: (configOverride?: CloudSyncConfig) => Promise<void>;
   checkForUpdateAndSync: () => Promise<void>;
   applyPendingUpdate: () => Promise<void>;
   resolveConflict: (conflictId: string, winner: 'local' | 'remote') => void;
@@ -347,6 +441,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   const undoToastTimerRef = useRef<number | null>(null);
 
   const [isSyncing, setIsSyncing] = useState(false);
+  const [syncProgress, setSyncProgress] = useState<SyncProgressInfo | null>(null);
   const [lastSyncMessage, setLastSyncMessage] = useState('');
   const [updateCheck, setUpdateCheck] = useState<UpdateCheckState>({
     status: 'idle',
@@ -355,6 +450,29 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   const waitingWorkerRef = useRef<ServiceWorker | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+
+  const [isDeviceBanned, setIsDeviceBanned] = useState<boolean>(
+    () => readLocalDeviceBan().banned,
+  );
+  const [deviceBanReason, setDeviceBanReason] = useState<string>(
+    () => readLocalDeviceBan().reason || '',
+  );
+  const [remoteAuthNotice, setRemoteAuthNotice] = useState<string | null>(() =>
+    readLocalDeviceBan().banned
+      ? 'This device has been banned by the school Admin.'
+      : null,
+  );
+  const [connectedDevices, setConnectedDevices] = useState<DeviceSessionRecord[]>([]);
+  const [deviceCounts, setDeviceCounts] = useState<{
+    active: number;
+    loggedOut: number;
+    banned: number;
+  }>({active: 0, loggedOut: 0, banned: 0});
+  const [isLoadingDevices, setIsLoadingDevices] = useState(false);
+  const [devicesError, setDevicesError] = useState('');
+  const lastHeartbeatAtRef = useRef<number>(0);
+
+  const clearRemoteAuthNotice = useCallback(() => setRemoteAuthNotice(null), []);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -536,29 +654,39 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       snapshotRef.current = working;
       setAutoSaveStatus(`Auto-Saved Offline • ${formatShortTime(savedAt)}`);
 
-      try {
-        const rawSession = localStorage.getItem(SESSION_LS_KEY);
-        if (rawSession) {
-          const parsed = JSON.parse(rawSession) as SessionState;
-          const timeoutMs = (working.settings.autoLockMinutes || 15) * 60 * 1000;
-          const latestTouch = Math.max(parsed.lastActiveAt || 0, parsed.backgroundedAt ?? 0);
-          const stillValid = working.credentials.some(
-            (c) => c.accountId === parsed.accountId && !c.deletedAt,
-          );
-          if (parsed.isUnlocked && stillValid && Date.now() - latestTouch < timeoutMs) {
-            setSession({...parsed, lastActiveAt: Date.now(), backgroundedAt: null});
-            if (parsed.lastRouteBeforeLock) setActiveRoute(parsed.lastRouteBeforeLock);
-          } else {
-            const locked: SessionState = {
-              ...createEmptySession(),
-              lastRouteBeforeLock: parsed.lastRouteBeforeLock || 'dashboard',
-            };
-            setSession(locked);
-            persistSessionMeta(locked);
+      const localBan = readLocalDeviceBan();
+      if (localBan.banned) {
+        setIsDeviceBanned(true);
+        setDeviceBanReason(localBan.reason || '');
+        setRemoteAuthNotice('This device has been banned by the school Admin.');
+        const empty = createEmptySession();
+        setSession(empty);
+        persistSessionMeta(empty);
+      } else {
+        try {
+          const rawSession = localStorage.getItem(SESSION_LS_KEY);
+          if (rawSession) {
+            const parsed = JSON.parse(rawSession) as SessionState;
+            const timeoutMs = (working.settings.autoLockMinutes || 15) * 60 * 1000;
+            const latestTouch = Math.max(parsed.lastActiveAt || 0, parsed.backgroundedAt ?? 0);
+            const stillValid = working.credentials.some(
+              (c) => c.accountId === parsed.accountId && !c.deletedAt,
+            );
+            if (parsed.isUnlocked && stillValid && Date.now() - latestTouch < timeoutMs) {
+              setSession({...parsed, lastActiveAt: Date.now(), backgroundedAt: null});
+              if (parsed.lastRouteBeforeLock) setActiveRoute(parsed.lastRouteBeforeLock);
+            } else {
+              const locked: SessionState = {
+                ...createEmptySession(),
+                lastRouteBeforeLock: parsed.lastRouteBeforeLock || 'dashboard',
+              };
+              setSession(locked);
+              persistSessionMeta(locked);
+            }
           }
+        } catch {
+          setSession(createEmptySession());
         }
-      } catch {
-        setSession(createEmptySession());
       }
 
       setIsHydrated(true);
@@ -872,9 +1000,166 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
 
   const dismissUndoToast = useCallback(() => setUndoToast(null), []);
 
+  const forceRemoteLogout = useCallback(
+    async (notice: string) => {
+      await saveSnapshotToStorage(snapshotRef.current);
+      const empty = createEmptySession();
+      sessionRef.current = empty;
+      setSession(empty);
+      persistSessionMeta(empty);
+      setActiveRoute('dashboard');
+      setHistoryStack([]);
+      setRemoteAuthNotice(notice);
+    },
+    [persistSessionMeta],
+  );
+
+  const enforceDeviceBan = useCallback(
+    async (reason?: string | null) => {
+      writeLocalDeviceBan(true, reason);
+      setIsDeviceBanned(true);
+      setDeviceBanReason(reason || '');
+      await forceRemoteLogout('This device has been banned by the school Admin.');
+    },
+    [forceRemoteLogout],
+  );
+
+  const verifyDeviceSessionWithCloud = useCallback(
+    async (
+      event: 'signin' | 'unlock' | 'sync',
+      accountOverride?: {accountId: string; username: string; role: 'Admin' | 'Teacher'},
+    ): Promise<{
+      allowed: boolean;
+      banned: boolean;
+      loggedOut: boolean;
+      sessionEpoch?: number;
+    }> => {
+      const target = accountOverride ?? (
+        sessionRef.current.accountId &&
+        sessionRef.current.username &&
+        sessionRef.current.role
+          ? {
+              accountId: sessionRef.current.accountId,
+              username: sessionRef.current.username,
+              role: sessionRef.current.role,
+            }
+          : null
+      );
+
+      if (!target || !navigator.onLine) {
+        return {allowed: true, banned: false, loggedOut: false};
+      }
+
+      const cloudCfg = snapshotRef.current.settings.cloudSync;
+      if (
+        !cloudCfg.enabled ||
+        cloudCfg.provider !== 'cloudflare-worker' ||
+        !normalizeEndpoint(cloudCfg.endpointUrl)
+      ) {
+        return {allowed: true, banned: false, loggedOut: false};
+      }
+
+      lastHeartbeatAtRef.current = Date.now();
+      const res = await sendDeviceHeartbeat(cloudCfg, {
+        deviceId: deviceIdRef.current,
+        accountId: target.accountId,
+        username: target.username,
+        role: target.role,
+        event,
+      });
+
+      if (res.status === 'banned') {
+        await enforceDeviceBan(res.banReason);
+        return {
+          allowed: false,
+          banned: true,
+          loggedOut: false,
+          sessionEpoch: res.sessionEpoch,
+        };
+      }
+
+      if (event === 'signin') {
+        if (res.ok) {
+          writeLocalDeviceBan(false);
+          setIsDeviceBanned(false);
+          setDeviceBanReason('');
+          if (typeof res.sessionEpoch === 'number') {
+            writeLocalSessionEpoch(res.sessionEpoch);
+          }
+        }
+        return {
+          allowed: true,
+          banned: false,
+          loggedOut: false,
+          sessionEpoch: res.sessionEpoch,
+        };
+      }
+
+      const localEpoch = readLocalSessionEpoch();
+      const serverEpoch =
+        typeof res.sessionEpoch === 'number' ? res.sessionEpoch : localEpoch;
+
+      if (
+        res.status === 'logged_out' ||
+        (localEpoch > 0 && serverEpoch > localEpoch)
+      ) {
+        await forceRemoteLogout(
+          'Signed out remotely by Admin. Sign in again to continue.',
+        );
+        return {
+          allowed: false,
+          banned: false,
+          loggedOut: true,
+          sessionEpoch: serverEpoch,
+        };
+      }
+
+      if (res.ok && serverEpoch > 0 && localEpoch === 0) {
+        writeLocalSessionEpoch(serverEpoch);
+      }
+
+      return {
+        allowed: true,
+        banned: false,
+        loggedOut: false,
+        sessionEpoch: serverEpoch,
+      };
+    },
+    [enforceDeviceBan, forceRemoteLogout],
+  );
+
+  // Verify active unlocked sessions with cloud heartbeat on unlock & wake
+  useEffect(() => {
+    if (!isHydrated || !session.isUnlocked || !isOnline) return;
+    void verifyDeviceSessionWithCloud('unlock');
+
+    const handleWakeCheck = () => {
+      if (document.hidden || !sessionRef.current.isUnlocked) return;
+      if (Date.now() - lastHeartbeatAtRef.current < 15000) return;
+      void verifyDeviceSessionWithCloud('unlock');
+    };
+    document.addEventListener('visibilitychange', handleWakeCheck);
+    window.addEventListener('focus', handleWakeCheck);
+    return () => {
+      document.removeEventListener('visibilitychange', handleWakeCheck);
+      window.removeEventListener('focus', handleWakeCheck);
+    };
+  }, [isHydrated, session.isUnlocked, isOnline, verifyDeviceSessionWithCloud]);
+
   // Auth
   const signIn = useCallback(
     async (username: string, password: string) => {
+      const localBan = readLocalDeviceBan();
+      if (localBan.banned && !navigator.onLine) {
+        setIsDeviceBanned(true);
+        setDeviceBanReason(localBan.reason || '');
+        setRemoteAuthNotice('This device has been banned by the school Admin.');
+        return {
+          ok: false,
+          message: 'This device has been banned by the school Admin.',
+        };
+      }
+
       const cleanUser = username.trim().toLowerCase();
       const cred = snapshotRef.current.credentials.find(
         (c) => c.username.toLowerCase() === cleanUser && !c.deletedAt,
@@ -882,10 +1167,25 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       if (!cred) return {ok: false, message: 'Invalid username or password.'};
       const match = await verifyCredentialPassword(cred, password);
       if (!match) return {ok: false, message: 'Invalid username or password.'};
+
+      const cloudCheck = await verifyDeviceSessionWithCloud('signin', {
+        accountId: cred.accountId,
+        username: cred.username,
+        role: cred.role,
+      });
+      if (!cloudCheck.allowed && cloudCheck.banned) {
+        return {
+          ok: false,
+          message: 'This device has been banned by the school Admin.',
+        };
+      }
+
       const prevRoute =
         sessionRef.current.accountId === cred.accountId
           ? sessionRef.current.lastRouteBeforeLock || 'dashboard'
           : 'dashboard';
+      const nextEpoch = cloudCheck.sessionEpoch ?? (readLocalSessionEpoch() || 1);
+      writeLocalSessionEpoch(nextEpoch);
       const nextSession: SessionState = {
         isUnlocked: true,
         accountId: cred.accountId,
@@ -893,16 +1193,18 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         displayName: cred.displayName,
         role: cred.role,
         teacherId: cred.teacherId,
+        sessionEpoch: nextEpoch,
         lastActiveAt: Date.now(),
         backgroundedAt: null,
         lastRouteBeforeLock: prevRoute,
       };
+      setRemoteAuthNotice(null);
       setSession(nextSession);
       persistSessionMeta(nextSession);
       setActiveRoute(prevRoute);
       return {ok: true, message: 'Unlocked'};
     },
-    [persistSessionMeta],
+    [persistSessionMeta, verifyDeviceSessionWithCloud],
   );
 
   const signOut = useCallback(async () => {
@@ -915,7 +1217,12 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   }, [flushSaveNow, persistSessionMeta]);
 
   const recoverPassword = useCallback(
-    async (username: string, codeOrPin: string, newPassword: string) => {
+    async (
+      username: string,
+      codeOrPin: string,
+      newPassword: string,
+      signOutOtherDevices = false,
+    ) => {
       if (newPassword.trim().length < 8) {
         return {ok: false, message: 'New password must be at least 8 characters.'};
       }
@@ -929,16 +1236,35 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         return {ok: false, message: 'Recovery PIN or Master Recovery Code is incorrect.'};
       }
       const updated = await updateCredentialPassword(cred, newPassword, deviceIdRef.current);
-      setSnapshot((curr) => ({
-        ...curr,
-        credentials: curr.credentials.map((c) =>
+      const nextSnapshot: SchoolDatabaseSnapshot = {
+        ...snapshotRef.current,
+        credentials: snapshotRef.current.credentials.map((c) =>
           c.accountId === updated.accountId ? updated : c,
         ),
-      }));
+      };
+      snapshotRef.current = nextSnapshot;
+      setSnapshot(nextSnapshot);
       await flushSaveNow();
+
+      const cloudCfg = snapshotRef.current.settings.cloudSync;
+      if (navigator.onLine && cloudCfg.enabled && normalizeEndpoint(cloudCfg.endpointUrl)) {
+        const pushRes = await pushRemoteCredentials(cloudCfg, [updated], deviceIdRef.current);
+        if (pushRes.banned) {
+          await enforceDeviceBan(pushRes.banReason);
+          return {ok: false, message: 'This device has been banned by the school Admin.'};
+        }
+        if (signOutOtherDevices && cloudCfg.provider === 'cloudflare-worker') {
+          await manageConnectedDevice(
+            cloudCfg,
+            {action: 'logout_others', excludeDeviceId: deviceIdRef.current},
+            deviceIdRef.current,
+          );
+        }
+      }
+
       return {ok: true, message: 'Password reset successfully. Sign in with your new password.'};
     },
-    [flushSaveNow],
+    [enforceDeviceBan, flushSaveNow],
   );
 
   const isAdmin = session.role === 'Admin';
@@ -2125,6 +2451,96 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   );
 
   // Credentials & Sync
+  const refreshConnectedDevices = useCallback(async () => {
+    const cloudCfg = snapshotRef.current.settings.cloudSync;
+    if (
+      !cloudCfg.enabled ||
+      cloudCfg.provider !== 'cloudflare-worker' ||
+      !normalizeEndpoint(cloudCfg.endpointUrl)
+    ) {
+      setConnectedDevices([]);
+      setDeviceCounts({active: 0, loggedOut: 0, banned: 0});
+      setDevicesError('Configure Cloudflare Worker sync above to track connected devices.');
+      return;
+    }
+    setIsLoadingDevices(true);
+    setDevicesError('');
+    try {
+      const res = await fetchConnectedDevices(cloudCfg, deviceIdRef.current);
+      if (res.ok) {
+        setConnectedDevices(res.devices);
+        setDeviceCounts({
+          active: res.activeCount,
+          loggedOut: res.loggedOutCount,
+          banned: res.bannedCount,
+        });
+      } else {
+        setDevicesError(res.message || 'Unable to load connected devices.');
+      }
+    } finally {
+      setIsLoadingDevices(false);
+    }
+  }, []);
+
+  const manageDeviceSession = useCallback(
+    async (
+      action: DeviceManageAction,
+      opts?: {
+        deviceId?: string;
+        banReason?: string;
+        deviceLabel?: string;
+        excludeDeviceId?: string;
+      },
+    ): Promise<{ok: boolean; message: string}> => {
+      if (!isAdmin) {
+        return {ok: false, message: 'Only Admin accounts can manage devices.'};
+      }
+      const cloudCfg = snapshotRef.current.settings.cloudSync;
+      const res = await manageConnectedDevice(
+        cloudCfg,
+        {
+          action,
+          deviceId: opts?.deviceId,
+          banReason: opts?.banReason,
+          deviceLabel: opts?.deviceLabel,
+          excludeDeviceId: opts?.excludeDeviceId ?? deviceIdRef.current,
+        },
+        deviceIdRef.current,
+      );
+      if (!res.ok) {
+        showToast(res.message);
+        return {ok: false, message: res.message};
+      }
+      if (res.overview) {
+        setConnectedDevices(res.overview.devices);
+        setDeviceCounts({
+          active: res.overview.activeCount,
+          loggedOut: res.overview.loggedOutCount,
+          banned: res.overview.bannedCount,
+        });
+      }
+      if (opts?.deviceId === deviceIdRef.current) {
+        if (action === 'ban') {
+          await enforceDeviceBan(opts.banReason);
+        } else if (action === 'logout') {
+          await forceRemoteLogout('Signed out remotely by Admin. Sign in again to continue.');
+        }
+      }
+      const labelByAction: Record<DeviceManageAction, string> = {
+        logout: 'Device signed out remotely.',
+        logout_others: 'All other active devices signed out.',
+        ban: 'Device banned.',
+        unban: 'Device unbanned.',
+        rename: 'Device label updated.',
+        remove: 'Device removed from log.',
+      };
+      const msg = labelByAction[action] || res.message;
+      showToast(msg);
+      return {ok: true, message: msg};
+    },
+    [enforceDeviceBan, forceRemoteLogout, isAdmin, showToast],
+  );
+
   const upsertCredential = useCallback(
     async (params: {
       accountId?: string;
@@ -2145,32 +2561,49 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         recoveryPin: params.recoveryPin,
         deviceId: deviceIdRef.current,
       });
-      setSnapshot((curr) => {
-        const exists = curr.credentials.some((c) => c.accountId === cred.accountId);
-        const credentials = exists
-          ? curr.credentials.map((c) => (c.accountId === cred.accountId ? cred : c))
-          : [...curr.credentials, cred];
-        return {...curr, credentials};
-      });
+      const exists = snapshotRef.current.credentials.some(
+        (c) => c.accountId === cred.accountId,
+      );
+      const nextCredentials = exists
+        ? snapshotRef.current.credentials.map((c) =>
+            c.accountId === cred.accountId ? cred : c,
+          )
+        : [...snapshotRef.current.credentials, cred];
+      snapshotRef.current = {...snapshotRef.current, credentials: nextCredentials};
+      setSnapshot(snapshotRef.current);
       await flushSaveNow();
+
+      const cloudCfg = snapshotRef.current.settings.cloudSync;
+      if (navigator.onLine && cloudCfg.enabled && normalizeEndpoint(cloudCfg.endpointUrl)) {
+        const pushRes = await pushRemoteCredentials(cloudCfg, [cred], deviceIdRef.current);
+        if (pushRes.banned) {
+          await enforceDeviceBan(pushRes.banReason);
+          return;
+        }
+      }
       showToast(`Saved account ${cred.username}`);
+    },
+    [enforceDeviceBan, flushSaveNow, showToast],
+  );
+
+  const importCredentialsList = useCallback(
+    async (creds: SchoolCredential[]) => {
+      const merged = mergeCredentials(snapshotRef.current.credentials, creds);
+      snapshotRef.current = {...snapshotRef.current, credentials: merged};
+      setSnapshot(snapshotRef.current);
+      await flushSaveNow();
+      showToast(`Merged ${creds.length} credential record(s)`);
     },
     [flushSaveNow, showToast],
   );
 
-  const importCredentialsList = useCallback(
-    (creds: SchoolCredential[]) => {
-      setSnapshot((curr) => ({
-        ...curr,
-        credentials: mergeCredentials(curr.credentials, creds),
-      }));
-      showToast(`Merged ${creds.length} credential record(s)`);
-    },
-    [showToast],
-  );
-
   const changeCurrentPassword = useCallback(
-    async (currentPassword: string, newPassword: string, newRecoveryPin?: string) => {
+    async (
+      currentPassword: string,
+      newPassword: string,
+      newRecoveryPin?: string,
+      signOutOtherDevices = false,
+    ) => {
       const cred = snapshotRef.current.credentials.find(
         (c) => c.accountId === sessionRef.current.accountId,
       );
@@ -2185,18 +2618,104 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         cred,
         newPassword,
         deviceIdRef.current,
-        newRecoveryPin,
+        newRecoveryPin?.trim() ? newRecoveryPin.trim() : undefined,
       );
-      setSnapshot((curr) => ({
-        ...curr,
-        credentials: curr.credentials.map((c) =>
+      snapshotRef.current = {
+        ...snapshotRef.current,
+        credentials: snapshotRef.current.credentials.map((c) =>
           c.accountId === updated.accountId ? updated : c,
         ),
-      }));
+      };
+      setSnapshot(snapshotRef.current);
       await flushSaveNow();
-      return {ok: true, message: 'Password updated and saved securely.'};
+
+      const cloudCfg = snapshotRef.current.settings.cloudSync;
+      let cloudSuffix = '';
+      if (navigator.onLine && cloudCfg.enabled && normalizeEndpoint(cloudCfg.endpointUrl)) {
+        const pushRes = await pushRemoteCredentials(cloudCfg, [updated], deviceIdRef.current);
+        if (pushRes.banned) {
+          await enforceDeviceBan(pushRes.banReason);
+          return {ok: false, message: 'This device has been banned by the school Admin.'};
+        }
+        cloudSuffix = pushRes.ok ? ' • Synced to Cloud' : ' • Saved offline (cloud push pending)';
+        if (pushRes.ok && signOutOtherDevices && cloudCfg.provider === 'cloudflare-worker') {
+          await manageConnectedDevice(
+            cloudCfg,
+            {action: 'logout_others', excludeDeviceId: deviceIdRef.current},
+            deviceIdRef.current,
+          );
+          if (isAdmin) void refreshConnectedDevices();
+          cloudSuffix += ' • Other devices signed out';
+        }
+      }
+      return {ok: true, message: `Password updated securely${cloudSuffix}.`};
     },
-    [flushSaveNow],
+    [enforceDeviceBan, flushSaveNow, isAdmin, refreshConnectedDevices],
+  );
+
+  const adminResetAccountPassword = useCallback(
+    async (params: {
+      accountId: string;
+      newPassword: string;
+      newRecoveryPin?: string;
+      signOutOtherDevices?: boolean;
+    }) => {
+      if (!isAdmin) {
+        return {ok: false, message: 'Only Admin accounts can reset account passwords.'};
+      }
+      if (params.newPassword.trim().length < 8) {
+        return {ok: false, message: 'New password must be at least 8 characters.'};
+      }
+      const target = snapshotRef.current.credentials.find(
+        (c) => c.accountId === params.accountId && !c.deletedAt,
+      );
+      if (!target) return {ok: false, message: 'Selected account not found.'};
+
+      const updated = await updateCredentialPassword(
+        target,
+        params.newPassword,
+        deviceIdRef.current,
+        params.newRecoveryPin?.trim() ? params.newRecoveryPin.trim() : undefined,
+      );
+      snapshotRef.current = {
+        ...snapshotRef.current,
+        credentials: snapshotRef.current.credentials.map((c) =>
+          c.accountId === updated.accountId ? updated : c,
+        ),
+      };
+      setSnapshot(snapshotRef.current);
+      await flushSaveNow();
+
+      const cloudCfg = snapshotRef.current.settings.cloudSync;
+      let cloudSuffix = '';
+      if (navigator.onLine && cloudCfg.enabled && normalizeEndpoint(cloudCfg.endpointUrl)) {
+        const pushRes = await pushRemoteCredentials(cloudCfg, [updated], deviceIdRef.current);
+        if (pushRes.banned) {
+          await enforceDeviceBan(pushRes.banReason);
+          return {ok: false, message: 'This device has been banned by the school Admin.'};
+        }
+        cloudSuffix = pushRes.ok ? ' • Synced to Cloud' : ' • Saved offline';
+        if (
+          pushRes.ok &&
+          params.signOutOtherDevices &&
+          cloudCfg.provider === 'cloudflare-worker'
+        ) {
+          await manageConnectedDevice(
+            cloudCfg,
+            {action: 'logout_others', excludeDeviceId: deviceIdRef.current},
+            deviceIdRef.current,
+          );
+          void refreshConnectedDevices();
+          cloudSuffix += ' • Other active devices signed out';
+        }
+      }
+      showToast(`Reset password for ${target.username}`);
+      return {
+        ok: true,
+        message: `Password reset for ${target.username}${cloudSuffix}.`,
+      };
+    },
+    [enforceDeviceBan, flushSaveNow, isAdmin, refreshConnectedDevices, showToast],
   );
 
   const replaceImportedData = useCallback(
@@ -2276,23 +2795,124 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       const pull = await pullRemoteCredentials(snapshotRef.current.settings.cloudSync);
       setLastSyncMessage(pull.message);
       if (pull.ok && pull.credentials.length > 0) {
-        setSnapshot((curr) => ({
-          ...curr,
-          credentials: mergeCredentials(curr.credentials, pull.credentials),
+        const merged = mergeCredentials(
+          snapshotRef.current.credentials,
+          pull.credentials,
+        );
+        snapshotRef.current = {
+          ...snapshotRef.current,
+          credentials: merged,
           settings: {
-            ...curr.settings,
+            ...snapshotRef.current.settings,
             cloudSync: {
-              ...curr.settings.cloudSync,
+              ...snapshotRef.current.settings.cloudSync,
               lastCredentialPullAt: new Date().toISOString(),
             },
           },
-        }));
+        };
+        setSnapshot(snapshotRef.current);
         await flushSaveNow();
+        showToast(`Restored ${pull.credentials.length} account verifier(s) from Cloud.`);
       }
+      return {
+        ok: pull.ok,
+        count: pull.credentials.length,
+        message: pull.message,
+      };
     } finally {
       setIsSyncing(false);
     }
-  }, [flushSaveNow]);
+  }, [flushSaveNow, showToast]);
+
+  const uploadAllLocalDataToCloud = useCallback(
+    async (configOverride?: CloudSyncConfig) => {
+      setIsSyncing(true);
+      setSyncProgress({
+        phase: 'seeding',
+        completed: 0,
+        total: 1,
+        detail: 'Preparing local IndexedDB records & media...',
+      });
+      setUpdateCheck({
+        status: 'checking',
+        message: 'Uploading all local records, credentials & media to cloud...',
+      });
+
+      try {
+        await flushSaveNow();
+        const effectiveConfig = configOverride ?? snapshotRef.current.settings.cloudSync;
+        const normalizedEndpoint = normalizeEndpoint(effectiveConfig.endpointUrl);
+
+        if (configOverride) {
+          setSnapshot((curr) => ({
+            ...curr,
+            settings: {
+              ...curr.settings,
+              cloudSync: effectiveConfig,
+            },
+          }));
+        }
+
+        const effectiveSnapshot = {
+          ...snapshotRef.current,
+          settings: {
+            ...snapshotRef.current.settings,
+            cloudSync: effectiveConfig,
+          },
+        };
+
+        const result = await runFullInitialCloudSync(effectiveSnapshot, {
+          configOverride: effectiveConfig,
+          onProgress: (p) => setSyncProgress(p),
+        });
+
+        if (result.banned) {
+          await enforceDeviceBan(result.banReason);
+          return;
+        }
+        if (result.ok && result.status === 'synced') {
+          const syncedAt = result.syncedAt || new Date().toISOString();
+          setSnapshot((curr) => ({
+            ...curr,
+            ...(result.mergedSnapshotPatch || {}),
+            syncOutbox: [],
+            conflicts: [...curr.conflicts, ...result.newConflicts],
+            settings: {
+              ...curr.settings,
+              cloudSync: {
+                ...effectiveConfig,
+                lastSyncedAt: syncedAt,
+                lastCloudSyncAt: syncedAt,
+                lastSyncedEndpoint: normalizedEndpoint,
+              },
+            },
+          }));
+          await flushSaveNow();
+          await verifyDeviceSessionWithCloud('sync');
+          setUpdateCheck({
+            status: 'up-to-date',
+            message: result.message,
+            checkedAt: syncedAt,
+          });
+          setLastSyncMessage(result.message);
+          showToast(result.message);
+        } else {
+          const status = result.status === 'offline' ? 'offline' : 'error';
+          setUpdateCheck({
+            status,
+            message: result.message,
+            checkedAt: new Date().toISOString(),
+          });
+          setLastSyncMessage(result.message);
+          showToast(result.message);
+        }
+      } finally {
+        setIsSyncing(false);
+        setSyncProgress(null);
+      }
+    },
+    [enforceDeviceBan, flushSaveNow, showToast, verifyDeviceSessionWithCloud],
+  );
 
   const checkForUpdateAndSync = useCallback(async () => {
     setIsSyncing(true);
@@ -2321,12 +2941,37 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         showToast(msg);
         return;
       }
-      const result = await pushAndPullCloudSync(
-        snapshotRef.current,
-        snapshotRef.current.syncOutbox,
-        true,
-      );
+
+      const heartbeatCheck = await verifyDeviceSessionWithCloud('sync');
+      if (!heartbeatCheck.allowed) {
+        return;
+      }
+
+      const cloudCfg = snapshotRef.current.settings.cloudSync;
+      const currentEndpoint = normalizeEndpoint(cloudCfg.endpointUrl);
+      const isCloudConfigured =
+        cloudCfg.enabled && cloudCfg.provider !== 'none' && Boolean(currentEndpoint);
+      const needsInitialFullSync =
+        isCloudConfigured &&
+        (!cloudCfg.lastCloudSyncAt || cloudCfg.lastSyncedEndpoint !== currentEndpoint);
+
+      const result = needsInitialFullSync
+        ? await runFullInitialCloudSync(snapshotRef.current, {
+            onProgress: (p) => setSyncProgress(p),
+          })
+        : await pushAndPullCloudSync(
+            snapshotRef.current,
+            snapshotRef.current.syncOutbox,
+            true,
+          );
+
+      if (result.banned) {
+        await enforceDeviceBan(result.banReason);
+        return;
+      }
+
       if (result.ok) {
+        const syncedAt = result.syncedAt || cloudCfg.lastSyncedAt;
         setSnapshot((curr) => ({
           ...curr,
           ...(result.mergedSnapshotPatch || {}),
@@ -2336,35 +2981,59 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
             ...curr.settings,
             cloudSync: {
               ...curr.settings.cloudSync,
-              lastSyncedAt: result.syncedAt || curr.settings.cloudSync.lastSyncedAt,
+              lastSyncedAt: syncedAt,
+              lastCloudSyncAt:
+                result.status === 'synced'
+                  ? syncedAt
+                  : curr.settings.cloudSync.lastCloudSyncAt,
+              lastSyncedEndpoint:
+                result.status === 'synced'
+                  ? currentEndpoint
+                  : curr.settings.cloudSync.lastSyncedEndpoint,
             },
           },
         }));
         await flushSaveNow();
+        if (isAdmin) void refreshConnectedDevices();
       }
-      if (foundUpdate) {
+
+      if (!result.ok) {
+        setUpdateCheck({
+          status: result.status === 'offline' ? 'offline' : 'error',
+          message: result.message,
+          checkedAt: new Date().toISOString(),
+        });
+        setLastSyncMessage(result.message);
+        showToast(result.message);
+      } else if (foundUpdate) {
         const msg = 'New app version ready — Reload safely';
         setUpdateCheck({status: 'update-ready', message: msg, checkedAt: new Date().toISOString()});
         setLastSyncMessage(msg);
         showToast(msg);
-      } else if (result.ok) {
+      } else {
         const timeStr = new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
         const msg =
           result.status === 'synced'
-            ? `Up to date • Synced ${timeStr}`
+            ? needsInitialFullSync
+              ? result.message
+              : `Up to date • Synced ${timeStr}`
             : `Up to date • Saved locally ${timeStr}`;
         setUpdateCheck({status: 'up-to-date', message: msg, checkedAt: new Date().toISOString()});
         setLastSyncMessage(msg);
         showToast(msg);
-      } else {
-        setUpdateCheck({status: 'error', message: result.message, checkedAt: new Date().toISOString()});
-        setLastSyncMessage(result.message);
-        showToast(result.message);
       }
     } finally {
       setIsSyncing(false);
+      setSyncProgress(null);
     }
-  }, [flushSaveNow, showToast]);
+  }, [
+    enforceDeviceBan,
+    flushSaveNow,
+    isAdmin,
+    refreshConnectedDevices,
+    showToast,
+    verifyDeviceSessionWithCloud,
+  ]);
 
   const applyPendingUpdate = useCallback(async () => {
     await flushSaveNow();
@@ -2434,6 +3103,10 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     lockSession,
     signOut,
     recoverPassword,
+    remoteAuthNotice,
+    clearRemoteAuthNotice,
+    isDeviceBanned,
+    deviceBanReason,
     isAdmin,
     currentTeacher,
     visibleFolders,
@@ -2479,13 +3152,22 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     upsertCredential,
     importCredentialsList,
     changeCurrentPassword,
+    adminResetAccountPassword,
+    connectedDevices,
+    deviceCounts,
+    isLoadingDevices,
+    devicesError,
+    refreshConnectedDevices,
+    manageDeviceSession,
     replaceImportedData,
     performYearRollover,
     clearDemoDataAndStartFresh,
     isSyncing,
+    syncProgress,
     lastSyncMessage,
     updateCheck,
     pullCredentialsNow,
+    uploadAllLocalDataToCloud,
     checkForUpdateAndSync,
     applyPendingUpdate,
     resolveConflict,

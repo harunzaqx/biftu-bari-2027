@@ -4,15 +4,15 @@ import {
   ArrowRight,
   Building2,
   Cloud,
-  Download,
+  CloudUpload,
   GraduationCap,
   KeyRound,
   RefreshCw,
-  Shield,
   Stethoscope,
   Trash2,
   Upload,
 } from 'lucide-react';
+import {AccountsSecurityPanel} from '../components/AccountsSecurityPanel';
 import {RolloverWizardModal} from '../components/RolloverWizardModal';
 import {HighlightText, SearchBox} from '../components/SearchBox';
 import {StampStudio} from '../components/StampStudio';
@@ -20,11 +20,7 @@ import {TreeDisclosure} from '../components/TreeDisclosure';
 import {useSchool} from '../context/SchoolContext';
 import {subjectAppliesToFolder} from '../data/subjectPresets';
 import type {CalendarDisplayMode, SyncProvider, ThemeMode} from '../types/school';
-import {
-  decryptCredentialBundle,
-  encryptCredentialBundle,
-  type EncryptedCredentialBundle,
-} from '../utils/crypto';
+import {normalizeEndpoint} from '../services/syncEngine';
 import {getMissingProfileFields, resolveDirectorSignatory} from '../utils/identity';
 
 export const SettingsView: React.FC = () => {
@@ -35,13 +31,12 @@ export const SettingsView: React.FC = () => {
     setTheme,
     setCalendarDisplayMode,
     updateSettings,
-    changeCurrentPassword,
-    upsertCredential,
-    importCredentialsList,
     clearDemoDataAndStartFresh,
     pullCredentialsNow,
+    uploadAllLocalDataToCloud,
     checkForUpdateAndSync,
     isSyncing,
+    syncProgress,
     lastSyncMessage,
     updateCheck,
     resolveConflict,
@@ -69,22 +64,6 @@ export const SettingsView: React.FC = () => {
     }
   }, [activeTab, setDisclosureOpen]);
 
-  // Password change
-  const [currPwd, setCurrPwd] = useState('');
-  const [newPwd, setNewPwd] = useState('');
-  const [newPin, setNewPin] = useState('');
-  const [pwdMsg, setPwdMsg] = useState('');
-
-  // Add Teacher credential
-  const [tUser, setTUser] = useState('');
-  const [tName, setTName] = useState('');
-  const [tTeacherId, setTTeacherId] = useState('');
-  const [tPwd, setTPwd] = useState('');
-  const [tPin, setTPin] = useState('');
-
-  // Encrypted credential bundle
-  const [bundlePass, setBundlePass] = useState('');
-
   // Cloud Sync fields
   const [provider, setProvider] = useState<SyncProvider>(settings.cloudSync.provider);
   const [endpointUrl, setEndpointUrl] = useState(settings.cloudSync.endpointUrl);
@@ -96,65 +75,31 @@ export const SettingsView: React.FC = () => {
   const [purging, setPurging] = useState(false);
   const [rolloverOpen, setRolloverOpen] = useState(false);
 
-  const handlePasswordChange = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const res = await changeCurrentPassword(currPwd, newPwd, newPin || undefined);
-    setPwdMsg(res.message);
-    if (res.ok) {
-      setCurrPwd('');
-      setNewPwd('');
-      setNewPin('');
-    }
-  };
-
-  const handleExportBundle = async () => {
-    if (bundlePass.length < 6) {
-      showToast('Enter a passphrase of at least 6 characters.');
-      return;
-    }
-    const encrypted = await encryptCredentialBundle(snapshot.credentials, bundlePass);
-    const blob = new Blob([JSON.stringify(encrypted, null, 2)], {type: 'application/json'});
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `BiftuBari_Credentials_${new Date().toISOString().slice(0, 10)}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-    showToast('Exported passphrase-encrypted credential bundle');
-  };
-
-  const handleImportBundle = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (bundlePass.length < 6) {
-      showToast('Enter the bundle passphrase before importing.');
-      e.target.value = '';
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = async () => {
-      try {
-        const parsed = JSON.parse(String(reader.result)) as EncryptedCredentialBundle;
-        const creds = await decryptCredentialBundle(parsed, bundlePass);
-        importCredentialsList(creds);
-      } catch {
-        showToast('Failed to decrypt bundle. Check passphrase.');
-      }
+  const buildCloudSyncFromForm = () => {
+    const trimmedUrl = endpointUrl.trim();
+    const endpointChanged =
+      normalizeEndpoint(trimmedUrl) !== normalizeEndpoint(settings.cloudSync.endpointUrl) ||
+      provider !== settings.cloudSync.provider;
+    return {
+      ...settings.cloudSync,
+      provider,
+      endpointUrl: trimmedUrl,
+      publicKey: publicKey.trim(),
+      enabled: provider !== 'none' && Boolean(trimmedUrl),
+      ...(endpointChanged
+        ? {
+            lastSyncedAt: undefined,
+            lastCloudSyncAt: undefined,
+            lastSyncedEndpoint: undefined,
+          }
+        : {}),
     };
-    reader.readAsText(file);
-    e.target.value = '';
   };
 
   const handleSaveCloudSync = (e: React.FormEvent) => {
     e.preventDefault();
     updateSettings({
-      cloudSync: {
-        ...settings.cloudSync,
-        provider,
-        endpointUrl: endpointUrl.trim(),
-        publicKey: publicKey.trim(),
-        enabled: provider !== 'none' && Boolean(endpointUrl.trim()),
-      },
+      cloudSync: buildCloudSyncFromForm(),
     });
     showToast('Cloud sync settings saved offline');
   };
@@ -223,9 +168,11 @@ export const SettingsView: React.FC = () => {
       {
         disclosureId: 'settings-credentials',
         targetId: 'settings-credentials',
-        label: 'Accounts & Encrypted Credential Bundle',
-        description: 'Change Admin password, create Teacher accounts, recovery PIN, encrypted JSON credential bundle',
-        keywords: 'password pin recovery teacher account rbac pbkdf2 credential bundle encrypt json',
+        label: 'Accounts & Security',
+        description:
+          'Connected devices & login activity, remote logout, ban/unban devices, change password, restore/reset password, teacher RBAC accounts, and encrypted JSON credential bundle',
+        keywords:
+          'connected devices login activity remote logout ban unban remove rename password change restore reset pin recovery teacher account rbac pbkdf2 credential bundle encrypt json',
       },
       {
         disclosureId: 'settings-storage',
@@ -859,31 +806,79 @@ export const SettingsView: React.FC = () => {
                 className="bb-input w-full"
               />
             </div>
-            <div className="md:col-span-3 flex flex-wrap gap-2">
-              <button type="submit" className="bb-btn-secondary text-xs">
-                Save Sync Config
-              </button>
-              <button
-                type="button"
-                onClick={() => pullCredentialsNow()}
-                disabled={isSyncing}
-                className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
-                <span>Refresh Login Credentials</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => checkForUpdateAndSync()}
-                disabled={isSyncing}
-                className="bb-btn-primary inline-flex items-center gap-1.5 text-xs"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
-                <span>Check for Update & Sync</span>
-              </button>
+            <div className="md:col-span-3 space-y-2.5">
+              <div className="flex flex-wrap gap-2">
+                <button type="submit" className="bb-btn-secondary text-xs min-h-[44px]">
+                  Save Sync Config
+                </button>
+                <button
+                  type="button"
+                  onClick={() => pullCredentialsNow()}
+                  disabled={isSyncing}
+                  className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs min-h-[44px]"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+                  <span>Refresh Login Credentials</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => checkForUpdateAndSync()}
+                  disabled={isSyncing}
+                  className="bb-btn-primary inline-flex items-center gap-1.5 text-xs min-h-[44px]"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+                  <span>Check for Update & Sync</span>
+                </button>
+              </div>
+              <div>
+                <button
+                  type="button"
+                  onClick={() => uploadAllLocalDataToCloud(buildCloudSyncFromForm())}
+                  disabled={isSyncing}
+                  className="bb-btn-secondary w-full sm:w-auto inline-flex items-center justify-center gap-2 text-xs min-h-[44px] font-semibold"
+                >
+                  <CloudUpload className="w-4 h-4 shrink-0" />
+                  <span>Upload All Local Data to Cloud</span>
+                </button>
+              </div>
             </div>
-            {(updateCheck.message || lastSyncMessage) && (
-              <p className="md:col-span-3 text-xs" style={{color: 'var(--text-muted)'}}>
+            {syncProgress && (
+              <div className="md:col-span-3 space-y-1.5 p-3 rounded-xl border" style={{borderColor: 'var(--border-subtle)', backgroundColor: 'var(--surface-elevated)'}}>
+                <div className="flex items-center justify-between gap-2 text-xs font-medium tabular-data">
+                  <span>{syncProgress.detail}</span>
+                  <span>
+                    {syncProgress.total > 0
+                      ? `${Math.min(syncProgress.completed, syncProgress.total)} / ${syncProgress.total}`
+                      : ''}
+                  </span>
+                </div>
+                <div className="w-full h-1.5 rounded-full overflow-hidden" style={{backgroundColor: 'var(--border-subtle)'}}>
+                  <div
+                    className="h-full transition-all"
+                    style={{
+                      backgroundColor: 'var(--brand-primary)',
+                      width: `${
+                        syncProgress.total > 0
+                          ? Math.min(100, Math.round((syncProgress.completed / syncProgress.total) * 100))
+                          : 35
+                      }%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+            {(updateCheck.message || lastSyncMessage) && !syncProgress && (
+              <p
+                className="md:col-span-3 text-xs font-medium"
+                style={{
+                  color:
+                    updateCheck.status === 'error'
+                      ? 'var(--status-danger-text)'
+                      : updateCheck.status === 'up-to-date'
+                        ? 'var(--status-success-text)'
+                        : 'var(--text-muted)',
+                }}
+              >
                 {updateCheck.message || lastSyncMessage}
               </p>
             )}
@@ -936,87 +931,20 @@ export const SettingsView: React.FC = () => {
         </div>
       )}
 
-      {/* Accounts, PBKDF2 Credentials & Encrypted Sync Bundle */}
+      {/* Accounts & Security — Connected Devices, Password Change & Restore */}
       {sectionMatched('settings-credentials') && (
         <div id="settings-credentials" className="scroll-target">
           <TreeDisclosure
             id="settings-credentials"
-            title={<HighlightText text="Accounts & Encrypted Credential Bundle" query={normalizedQuery} />}
-            subtitle={`${snapshot.credentials.length} local salted PBKDF2 account(s)`}
+            title={<HighlightText text="Accounts & Security" query={normalizedQuery} />}
+            subtitle={`${snapshot.credentials.filter((c) => !c.deletedAt).length} local salted PBKDF2 account(s)`}
             icon={<KeyRound className="w-4 h-4" style={{color: 'var(--brand-accent)'}} />}
             isOpen={isGroupOpen('settings-credentials', false)}
             onToggle={() => toggleGroup('settings-credentials', false)}
             className="bb-card"
           >
-        <div className="p-4 pt-2 space-y-6">
-          <form onSubmit={handlePasswordChange} className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <h4 className="sm:col-span-3 text-sm font-bold flex items-center gap-2">
-              <Shield className="w-4 h-4" />
-              Change Active Admin Password
-            </h4>
-            <input type="password" required placeholder="Current password" value={currPwd} onChange={(e) => setCurrPwd(e.target.value)} className="bb-input" />
-            <input type="password" required minLength={8} placeholder="New password (8+)" value={newPwd} onChange={(e) => setNewPwd(e.target.value)} className="bb-input" />
-            <input type="password" placeholder="New Recovery PIN (opt)" value={newPin} onChange={(e) => setNewPin(e.target.value)} className="bb-input" />
-            <div className="sm:col-span-3 flex items-center gap-3">
-              <button type="submit" className="bb-btn-primary text-xs">Update Password</button>
-              {pwdMsg && <span className="text-xs" style={{color: 'var(--text-secondary)'}}>{pwdMsg}</span>}
-            </div>
-          </form>
-
-          <form
-            onSubmit={async (e) => {
-              e.preventDefault();
-              if (!tUser || !tName || tPwd.length < 8) return;
-              await upsertCredential({
-                username: tUser,
-                displayName: tName,
-                role: 'Teacher',
-                teacherId: tTeacherId || undefined,
-                password: tPwd,
-                recoveryPin: tPin || '1234',
-              });
-              setTUser(''); setTName(''); setTTeacherId(''); setTPwd(''); setTPin('');
-            }}
-            className="pt-4 border-t grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3"
-            style={{borderColor: 'var(--border-subtle)'}}
-          >
-            <h4 className="sm:col-span-2 lg:col-span-3 text-sm font-bold">Create Teacher Account (RBAC)</h4>
-            <input required placeholder="Username" value={tUser} onChange={(e) => setTUser(e.target.value)} className="bb-input" />
-            <input required placeholder="Display Name" value={tName} onChange={(e) => setTName(e.target.value)} className="bb-input" />
-            <select value={tTeacherId} onChange={(e) => setTTeacherId(e.target.value)} className="bb-input">
-              <option value="">Link Teacher Profile</option>
-              {snapshot.teachers.filter((t) => !t.deletedAt).map((t) => (
-                <option key={t.id} value={t.id}>{t.fullName} ({t.id})</option>
-              ))}
-            </select>
-            <input required type="password" minLength={8} placeholder="Password (8+)" value={tPwd} onChange={(e) => setTPwd(e.target.value)} className="bb-input" />
-            <input type="password" placeholder="Recovery PIN" value={tPin} onChange={(e) => setTPin(e.target.value)} className="bb-input" />
-            <button type="submit" className="bb-btn-secondary text-xs">Add Teacher Account</button>
-          </form>
-
-          <div className="pt-4 border-t space-y-3" style={{borderColor: 'var(--border-subtle)'}}>
-            <h4 className="text-sm font-bold">Passphrase-Encrypted Credential Sync Bundle (.json)</h4>
-            <div className="flex flex-wrap gap-2">
-              <input
-                type="password"
-                value={bundlePass}
-                onChange={(e) => setBundlePass(e.target.value)}
-                placeholder="Encryption passphrase (6+ chars)"
-                className="bb-input flex-1 min-w-[220px]"
-              />
-              <button type="button" onClick={handleExportBundle} className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs">
-                <Download className="w-4 h-4" />
-                <span>Export Bundle</span>
-              </button>
-              <label className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs cursor-pointer">
-                <Upload className="w-4 h-4" />
-                <span>Import Bundle</span>
-                <input type="file" accept=".json" onChange={handleImportBundle} className="hidden" />
-              </label>
-            </div>
-          </div>
-        </div>
-      </TreeDisclosure>
+            <AccountsSecurityPanel />
+          </TreeDisclosure>
         </div>
       )}
 

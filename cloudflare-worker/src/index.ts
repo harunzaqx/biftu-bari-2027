@@ -99,6 +99,22 @@ interface CredentialPayload {
   deletedAt?: string;
 }
 
+interface DeviceSessionRow {
+  device_id: string;
+  account_id: string;
+  username: string;
+  role: 'Admin' | 'Teacher';
+  device_label: string;
+  platform_summary: string;
+  status: 'active' | 'logged_out' | 'banned';
+  session_epoch: number;
+  ban_reason: string | null;
+  first_seen_at: string;
+  last_login_at: string;
+  last_sync_at: string | null;
+  app_version: string;
+}
+
 const textEncoder = new TextEncoder();
 
 function parseAllowedOrigins(env: Env): Set<string> {
@@ -118,7 +134,7 @@ function buildCorsHeaders(request: Request, env: Env): Record<string, string> {
   const headers: Record<string, string> = {
     Vary: 'Origin',
     'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, X-School-Sync-Key',
+    'Access-Control-Allow-Headers': 'Content-Type, X-School-Sync-Key, X-School-Device-Id',
     'Access-Control-Max-Age': '86400',
   };
   if (origin && allowed.has(origin)) {
@@ -162,6 +178,79 @@ async function isAuthorized(request: Request, env: Env): Promise<boolean> {
   const provided = request.headers.get('X-School-Sync-Key') ?? '';
   if (!expected || !provided) return false;
   return constantTimeEqual(provided, expected);
+}
+
+function sanitizeShortText(value: unknown, fallback: string, maxLen = 120): string {
+  if (typeof value !== 'string') return fallback;
+  const trimmed = value.trim();
+  return trimmed ? trimmed.slice(0, maxLen) : fallback;
+}
+
+function resolveRequestDeviceId(request: Request, explicitDeviceId?: unknown): string | null {
+  if (typeof explicitDeviceId === 'string' && explicitDeviceId.trim()) {
+    return explicitDeviceId.trim().slice(0, 120);
+  }
+  const headerId = request.headers.get('X-School-Device-Id');
+  if (headerId && headerId.trim()) {
+    return headerId.trim().slice(0, 120);
+  }
+  return null;
+}
+
+async function getDeviceSessionRow(
+  db: D1Database,
+  deviceId: string,
+): Promise<DeviceSessionRow | null> {
+  const res = await db
+    .prepare(
+      `SELECT device_id, account_id, username, role, device_label, platform_summary,
+              status, session_epoch, ban_reason, first_seen_at, last_login_at,
+              last_sync_at, app_version
+       FROM device_sessions
+       WHERE device_id = ?`,
+    )
+    .bind(deviceId)
+    .all<DeviceSessionRow>();
+  return res.results?.[0] ?? null;
+}
+
+async function getBannedDeviceResponse(
+  db: D1Database,
+  deviceId: string | null,
+  corsHeaders: Record<string, string>,
+): Promise<Response | null> {
+  if (!deviceId) return null;
+  const row = await getDeviceSessionRow(db, deviceId);
+  if (!row || row.status !== 'banned') return null;
+  return jsonResponse(
+    {
+      ok: false,
+      status: 'banned',
+      sessionEpoch: row.session_epoch,
+      banReason: row.ban_reason,
+      error: 'This device has been banned by the school Admin.',
+    },
+    403,
+    corsHeaders,
+  );
+}
+
+function mapDeviceRow(row: DeviceSessionRow): Record<string, unknown> {
+  return {
+    deviceId: row.device_id,
+    accountId: row.account_id,
+    username: row.username,
+    role: row.role,
+    deviceLabel: row.device_label,
+    platformSummary: row.platform_summary,
+    status: row.status,
+    sessionEpoch: Number(row.session_epoch || 1),
+    banReason: row.ban_reason,
+    firstSeenAt: row.first_seen_at,
+    lastLoginAt: row.last_login_at,
+    lastSyncAt: row.last_sync_at,
+    appVersion: row.app_version,
+  };
 }
 
 function isValidIsoOrEmpty(value: string | null | undefined): boolean {
@@ -371,9 +460,14 @@ async function handlePostSync(
   }
 
   const requestDeviceId =
-    typeof body?.deviceId === 'string' && body.deviceId.trim()
-      ? body.deviceId.trim().slice(0, 120)
-      : 'unknown-device';
+    resolveRequestDeviceId(request, body?.deviceId) ?? 'unknown-device';
+
+  const bannedResp = await getBannedDeviceResponse(
+    env.DB,
+    requestDeviceId === 'unknown-device' ? null : requestDeviceId,
+    corsHeaders,
+  );
+  if (bannedResp) return bannedResp;
 
   const rawSince =
     typeof body?.since === 'string' && body.since.trim() ? body.since.trim() : null;
@@ -489,6 +583,14 @@ async function handlePostSync(
     await runBatchChunked(env.DB, statements);
   }
 
+  if (requestDeviceId !== 'unknown-device') {
+    await env.DB.prepare(
+      `UPDATE device_sessions SET last_sync_at = ? WHERE device_id = ? AND status != 'banned'`,
+    )
+      .bind(now, requestDeviceId)
+      .run();
+  }
+
   const rows = await queryModifiedSyncRecords(env.DB, since);
   return jsonResponse(
     buildGroupedSyncResponse(rows, since, now, statements.length),
@@ -598,6 +700,13 @@ async function handlePostCredentials(
   env: Env,
   corsHeaders: Record<string, string>,
 ): Promise<Response> {
+  const headerBanned = await getBannedDeviceResponse(
+    env.DB,
+    resolveRequestDeviceId(request),
+    corsHeaders,
+  );
+  if (headerBanned) return headerBanned;
+
   let body: unknown;
   try {
     body = await request.json();
@@ -679,6 +788,13 @@ async function handlePutMedia(
   assetKey: string,
   corsHeaders: Record<string, string>,
 ): Promise<Response> {
+  const headerBanned = await getBannedDeviceResponse(
+    env.DB,
+    resolveRequestDeviceId(request),
+    corsHeaders,
+  );
+  if (headerBanned) return headerBanned;
+
   const rawType = (request.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
   let binaryBytes: ArrayBuffer | Uint8Array;
   let storedContentType: string;
@@ -768,6 +884,313 @@ async function handleGetMedia(
   return new Response(obj.body, {status: 200, headers});
 }
 
+async function buildDevicesOverview(db: D1Database): Promise<{
+  ok: boolean;
+  activeCount: number;
+  loggedOutCount: number;
+  bannedCount: number;
+  devices: Array<Record<string, unknown>>;
+}> {
+  const res = await db
+    .prepare(
+      `SELECT device_id, account_id, username, role, device_label, platform_summary,
+              status, session_epoch, ban_reason, first_seen_at, last_login_at,
+              last_sync_at, app_version
+       FROM device_sessions
+       ORDER BY last_login_at DESC`,
+    )
+    .all<DeviceSessionRow>();
+
+  const rows = res.results || [];
+  let activeCount = 0;
+  let loggedOutCount = 0;
+  let bannedCount = 0;
+  for (const r of rows) {
+    if (r.status === 'active') activeCount++;
+    else if (r.status === 'logged_out') loggedOutCount++;
+    else if (r.status === 'banned') bannedCount++;
+  }
+
+  return {
+    ok: true,
+    activeCount,
+    loggedOutCount,
+    bannedCount,
+    devices: rows.map(mapDeviceRow),
+  };
+}
+
+async function handleGetDevices(
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  const overview = await buildDevicesOverview(env.DB);
+  return jsonResponse(overview, 200, corsHeaders);
+}
+
+async function handlePostDevicesHeartbeat(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  let body: {
+    deviceId?: unknown;
+    accountId?: unknown;
+    username?: unknown;
+    role?: unknown;
+    deviceLabel?: unknown;
+    platformSummary?: unknown;
+    event?: unknown;
+    appVersion?: unknown;
+  };
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return jsonResponse({error: 'Invalid JSON request body'}, 400, corsHeaders);
+  }
+
+  const deviceId = sanitizeShortText(
+    body?.deviceId ?? request.headers.get('X-School-Device-Id'),
+    '',
+    120,
+  );
+  const accountId = sanitizeShortText(body?.accountId, '', 120);
+  const username = sanitizeShortText(body?.username, '', 120);
+  const role = body?.role === 'Admin' || body?.role === 'Teacher' ? body.role : null;
+  const event =
+    body?.event === 'signin' || body?.event === 'unlock' || body?.event === 'sync'
+      ? body.event
+      : 'unlock';
+
+  if (!deviceId || !accountId || !username || !role) {
+    return jsonResponse(
+      {error: 'Missing required deviceId, accountId, username, or role.'},
+      400,
+      corsHeaders,
+    );
+  }
+
+  const defaultLabel = sanitizeShortText(body?.deviceLabel, deviceId, 80);
+  const platformSummary = sanitizeShortText(body?.platformSummary, 'Web Browser', 120);
+  const appVersion = sanitizeShortText(body?.appVersion, '1.0.0', 32);
+  const now = new Date().toISOString();
+
+  const existing = await getDeviceSessionRow(env.DB, deviceId);
+
+  if (existing && existing.status === 'banned') {
+    await env.DB.prepare(
+      `UPDATE device_sessions
+       SET platform_summary = ?, app_version = ?
+       WHERE device_id = ?`,
+    )
+      .bind(platformSummary, appVersion, deviceId)
+      .run();
+    return jsonResponse(
+      {
+        ok: false,
+        status: 'banned',
+        sessionEpoch: Number(existing.session_epoch || 1),
+        banReason: existing.ban_reason,
+        error: 'This device has been banned by the school Admin.',
+      },
+      403,
+      corsHeaders,
+    );
+  }
+
+  if (!existing) {
+    const initialSyncAt = event === 'sync' ? now : null;
+    await env.DB.prepare(
+      `INSERT INTO device_sessions (
+         device_id, account_id, username, role, device_label, platform_summary,
+         status, session_epoch, ban_reason, first_seen_at, last_login_at,
+         last_sync_at, app_version
+       ) VALUES (?, ?, ?, ?, ?, ?, 'active', 1, NULL, ?, ?, ?, ?)`,
+    )
+      .bind(
+        deviceId,
+        accountId,
+        username,
+        role,
+        defaultLabel,
+        platformSummary,
+        now,
+        now,
+        initialSyncAt,
+        appVersion,
+      )
+      .run();
+
+    return jsonResponse(
+      {
+        ok: true,
+        status: 'active',
+        sessionEpoch: 1,
+        banReason: null,
+      },
+      200,
+      corsHeaders,
+    );
+  }
+
+  // Remotely logged out devices stay logged_out during unlock/sync checks so the client locks immediately.
+  // Only a fresh authenticated 'signin' restores status to 'active'.
+  if (existing.status === 'logged_out' && event !== 'signin') {
+    return jsonResponse(
+      {
+        ok: true,
+        status: 'logged_out',
+        sessionEpoch: Number(existing.session_epoch || 1),
+        banReason: null,
+      },
+      200,
+      corsHeaders,
+    );
+  }
+
+  const nextLoginAt = event === 'signin' ? now : existing.last_login_at;
+  const nextSyncAt = event === 'sync' ? now : existing.last_sync_at;
+  const nextStatus = event === 'signin' ? 'active' : existing.status;
+
+  await env.DB.prepare(
+    `UPDATE device_sessions
+     SET account_id = ?,
+         username = ?,
+         role = ?,
+         platform_summary = ?,
+         status = ?,
+         last_login_at = ?,
+         last_sync_at = ?,
+         app_version = ?
+     WHERE device_id = ?`,
+  )
+    .bind(
+      accountId,
+      username,
+      role,
+      platformSummary,
+      nextStatus,
+      nextLoginAt,
+      nextSyncAt,
+      appVersion,
+      deviceId,
+    )
+    .run();
+
+  return jsonResponse(
+    {
+      ok: true,
+      status: nextStatus,
+      sessionEpoch: Number(existing.session_epoch || 1),
+      banReason: null,
+    },
+    200,
+    corsHeaders,
+  );
+}
+
+async function handlePostDevicesManage(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  let body: {
+    action?: unknown;
+    deviceId?: unknown;
+    excludeDeviceId?: unknown;
+    banReason?: unknown;
+    deviceLabel?: unknown;
+  };
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return jsonResponse({error: 'Invalid JSON request body'}, 400, corsHeaders);
+  }
+
+  const action = typeof body?.action === 'string' ? body.action.trim() : '';
+  const targetDeviceId = sanitizeShortText(body?.deviceId, '', 120);
+  const excludeDeviceId = sanitizeShortText(
+    body?.excludeDeviceId ?? request.headers.get('X-School-Device-Id'),
+    '',
+    120,
+  );
+
+  if (action === 'logout_others') {
+    if (!excludeDeviceId) {
+      return jsonResponse({error: 'Missing excludeDeviceId'}, 400, corsHeaders);
+    }
+    await env.DB.prepare(
+      `UPDATE device_sessions
+       SET status = 'logged_out',
+           session_epoch = session_epoch + 1
+       WHERE device_id != ? AND status = 'active'`,
+    )
+      .bind(excludeDeviceId)
+      .run();
+    const overview = await buildDevicesOverview(env.DB);
+    return jsonResponse({...overview, action}, 200, corsHeaders);
+  }
+
+  if (!targetDeviceId) {
+    return jsonResponse({error: 'Missing target deviceId'}, 400, corsHeaders);
+  }
+
+  if (action === 'logout') {
+    await env.DB.prepare(
+      `UPDATE device_sessions
+       SET status = 'logged_out',
+           session_epoch = session_epoch + 1
+       WHERE device_id = ?`,
+    )
+      .bind(targetDeviceId)
+      .run();
+  } else if (action === 'ban') {
+    const rawReason =
+      typeof body?.banReason === 'string' && body.banReason.trim()
+        ? body.banReason.trim().slice(0, 240)
+        : null;
+    await env.DB.prepare(
+      `UPDATE device_sessions
+       SET status = 'banned',
+           session_epoch = session_epoch + 1,
+           ban_reason = ?
+       WHERE device_id = ?`,
+    )
+      .bind(rawReason, targetDeviceId)
+      .run();
+  } else if (action === 'unban') {
+    await env.DB.prepare(
+      `UPDATE device_sessions
+       SET status = 'active',
+           ban_reason = NULL
+       WHERE device_id = ?`,
+    )
+      .bind(targetDeviceId)
+      .run();
+  } else if (action === 'rename') {
+    const nextLabel = sanitizeShortText(body?.deviceLabel, '', 80);
+    if (!nextLabel) {
+      return jsonResponse({error: 'Device label cannot be empty'}, 400, corsHeaders);
+    }
+    await env.DB.prepare(
+      `UPDATE device_sessions
+       SET device_label = ?
+       WHERE device_id = ?`,
+    )
+      .bind(nextLabel, targetDeviceId)
+      .run();
+  } else if (action === 'remove') {
+    await env.DB.prepare(`DELETE FROM device_sessions WHERE device_id = ?`)
+      .bind(targetDeviceId)
+      .run();
+  } else {
+    return jsonResponse({error: `Unsupported device action "${action}"`}, 400, corsHeaders);
+  }
+
+  const overview = await buildDevicesOverview(env.DB);
+  return jsonResponse({...overview, action}, 200, corsHeaders);
+}
+
 export default {
   async fetch(
     request: Request,
@@ -804,6 +1227,27 @@ export default {
         }
         if (request.method === 'POST') {
           return await handlePostCredentials(request, env, corsHeaders);
+        }
+        return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
+      }
+
+      if (pathname === '/devices') {
+        if (request.method === 'GET') {
+          return await handleGetDevices(env, corsHeaders);
+        }
+        return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
+      }
+
+      if (pathname === '/devices/heartbeat') {
+        if (request.method === 'POST') {
+          return await handlePostDevicesHeartbeat(request, env, corsHeaders);
+        }
+        return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
+      }
+
+      if (pathname === '/devices/manage') {
+        if (request.method === 'POST') {
+          return await handlePostDevicesManage(request, env, corsHeaders);
         }
         return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
       }

@@ -61,3 +61,27 @@ CREATE INDEX IF NOT EXISTS idx_school_credentials_username
 
 CREATE INDEX IF NOT EXISTS idx_school_credentials_updated_at
   ON school_credentials (updated_at);
+
+-- Connected devices & login activity (browser/OS class only, never store IP addresses).
+CREATE TABLE IF NOT EXISTS device_sessions (
+  device_id TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL,
+  username TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('Admin', 'Teacher')),
+  device_label TEXT NOT NULL,
+  platform_summary TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'logged_out', 'banned')),
+  session_epoch INTEGER NOT NULL DEFAULT 1,
+  ban_reason TEXT,
+  first_seen_at TEXT NOT NULL,
+  last_login_at TEXT NOT NULL,
+  last_sync_at TEXT,
+  app_version TEXT NOT NULL DEFAULT '1.0.0'
+);
+
+CREATE INDEX IF NOT EXISTS idx_device_sessions_last_login
+  ON device_sessions (last_login_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_device_sessions_status
+  ON device_sessions (status);
+

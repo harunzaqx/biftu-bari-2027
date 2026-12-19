@@ -371,12 +371,17 @@ export interface SyncOutboxItem {
 export type SyncCollectionName =
   | 'students'
   | 'teachers'
+  | 'classFolders'
+  | 'subjects'
   | 'marks'
   | 'attendance'
   | 'timetable'
+  | 'academicArchives'
+  | 'schoolYearHistory'
+  | 'previousTranscripts'
   | 'directorLogs'
-  | 'classFolders'
-  | 'subjects'
+  | 'directorOffice'
+  | 'settings'
   | 'media';
 
 export interface SyncConflict {
@@ -395,6 +400,8 @@ export interface CloudSyncConfig {
   firebaseProjectId?: string;
   enabled: boolean;
   lastSyncedAt?: string;
+  lastCloudSyncAt?: string;
+  lastSyncedEndpoint?: string;
   lastCredentialPullAt?: string;
 }
 
@@ -530,6 +537,40 @@ export interface NavigationIntent {
   returnDrawer?: DrawerRestoreTarget | null;
 }
 
+export type DeviceSessionStatus = 'active' | 'logged_out' | 'banned';
+
+export type DeviceManageAction =
+  | 'logout'
+  | 'logout_others'
+  | 'ban'
+  | 'unban'
+  | 'rename'
+  | 'remove';
+
+export interface DeviceSessionRecord {
+  deviceId: string;
+  accountId: string;
+  username: string;
+  role: UserRole;
+  deviceLabel: string;
+  platformSummary: string;
+  status: DeviceSessionStatus;
+  sessionEpoch: number;
+  banReason?: string | null;
+  firstSeenAt: string;
+  lastLoginAt: string;
+  lastSyncAt?: string | null;
+  appVersion: string;
+}
+
+export interface DevicesOverviewResponse {
+  ok: boolean;
+  activeCount: number;
+  loggedOutCount: number;
+  bannedCount: number;
+  devices: DeviceSessionRecord[];
+}
+
 export interface SessionState {
   isUnlocked: boolean;
   accountId: string | null;
@@ -537,6 +578,7 @@ export interface SessionState {
   displayName: string | null;
   role: UserRole | null;
   teacherId?: string;
+  sessionEpoch?: number;
   lastActiveAt: number;
   backgroundedAt: number | null;
   lastRouteBeforeLock: RouteId | null;
