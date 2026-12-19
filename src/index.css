@@ -380,6 +380,65 @@
   opacity: 1;
 }
 
+/* Hide raw horizontal scrollbar chrome while keeping touch swipe smooth */
+.scrollbar-none {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.scrollbar-none::-webkit-scrollbar {
+  display: none;
+}
+
+/* GPU-composited Enrollment Complete seal ring & checkmark draw (honors prefers-reduced-motion) */
+@keyframes bbSealPop {
+  0% {
+    opacity: 0;
+    transform: scale(0.76);
+  }
+  60% {
+    opacity: 1;
+    transform: scale(1.06);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes bbRingDraw {
+  from {
+    stroke-dashoffset: 226;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes bbCheckDraw {
+  from {
+    stroke-dashoffset: 48;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.bb-seal-pop {
+  animation: bbSealPop 520ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.bb-ring-draw {
+  stroke-dasharray: 226;
+  stroke-dashoffset: 226;
+  animation: bbRingDraw 480ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.bb-check-draw {
+  stroke-dasharray: 48;
+  stroke-dashoffset: 48;
+  animation: bbCheckDraw 360ms 200ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
 /* Isolated print styling: always crisp #FFFFFF paper & #0F172A text */
 @media print {
   :root,

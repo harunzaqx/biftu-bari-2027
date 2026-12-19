@@ -31,7 +31,10 @@ import type {
   CalendarDisplayMode,
   ClassFolder,
   DirectorLog,
+  DrawerRestoreTarget,
   ExternalTranscriptEntry,
+  HistoryEntry,
+  IdCardTarget,
   MarkRecord,
   NavigationIntent,
   PreviousTranscript,
@@ -105,11 +108,22 @@ interface SchoolContextValue {
   activeRoute: RouteId;
   activeFolderId: string | null;
   activeTab: string | null;
-  historyStack: RouteId[];
+  historyStack: HistoryEntry[];
+  idCardTarget: IdCardTarget | null;
+  clearIdCardTarget: () => void;
+  pendingDrawerRestore: DrawerRestoreTarget | null;
+  clearPendingDrawerRestore: () => void;
   openDisclosures: Record<string, boolean>;
   setDisclosureOpen: (id: string, open: boolean) => void;
   toggleDisclosure: (id: string) => void;
-  navigate: (route: RouteId, opts?: {folderId?: string | null; tab?: string | null}) => void;
+  navigate: (
+    route: RouteId,
+    opts?: {
+      folderId?: string | null;
+      tab?: string | null;
+      returnDrawer?: DrawerRestoreTarget | null;
+    },
+  ) => void;
   navigateAndScrollTo: (intent: NavigationIntent) => void;
   goBack: () => void;
   // Save & Undo
@@ -315,7 +329,11 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   const [activeRoute, setActiveRoute] = useState<RouteId>('dashboard');
   const [activeFolderId, setActiveFolderId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<string | null>(null);
-  const [historyStack, setHistoryStack] = useState<RouteId[]>([]);
+  const [historyStack, setHistoryStack] = useState<HistoryEntry[]>([]);
+  const historyStackRef = useRef<HistoryEntry[]>(historyStack);
+  historyStackRef.current = historyStack;
+  const [idCardTarget, setIdCardTarget] = useState<IdCardTarget | null>(null);
+  const [pendingDrawerRestore, setPendingDrawerRestore] = useState<DrawerRestoreTarget | null>(null);
   const [openDisclosures, setOpenDisclosures] = useState<Record<string, boolean>>({
     'nav-academics': true,
     'nav-folders': true,
@@ -663,38 +681,89 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     };
   }, [isHydrated, session.isUnlocked, snapshot.settings.autoLockMinutes, lockSession, persistSessionMeta]);
 
+  const clearIdCardTarget = useCallback(() => {
+    setIdCardTarget(null);
+  }, []);
+
+  const clearPendingDrawerRestore = useCallback(() => {
+    setPendingDrawerRestore(null);
+  }, []);
+
   const navigate = useCallback(
-    (route: RouteId, opts?: {folderId?: string | null; tab?: string | null}) => {
-      if (route !== activeRoute) {
-        setHistoryStack((prev) => [...prev.slice(-19), activeRoute]);
+    (
+      route: RouteId,
+      opts?: {
+        folderId?: string | null;
+        tab?: string | null;
+        returnDrawer?: DrawerRestoreTarget | null;
+      },
+    ) => {
+      const nextFolderId =
+        opts && 'folderId' in opts ? (opts.folderId ?? null) : activeFolderId;
+      const nextTab = opts && 'tab' in opts ? (opts.tab ?? null) : activeTab;
+
+      if (route !== activeRoute || opts?.returnDrawer) {
+        const prevEntry: HistoryEntry = {
+          route: activeRoute,
+          folderId: activeFolderId,
+          tab: activeTab,
+          drawer: opts?.returnDrawer ?? null,
+        };
+        setHistoryStack((prev) => [...prev.slice(-19), prevEntry]);
+        if (opts?.returnDrawer && typeof window !== 'undefined') {
+          window.history.replaceState(
+            {
+              route: activeRoute,
+              folderId: activeFolderId,
+              tab: activeTab,
+              drawer: opts.returnDrawer,
+            },
+            '',
+          );
+        }
         setActiveRoute(route);
         sessionRef.current = {...sessionRef.current, lastRouteBeforeLock: route};
         persistSessionMeta(sessionRef.current);
-        window.history.pushState({route, folderId: opts?.folderId ?? null}, '');
+        if (typeof window !== 'undefined') {
+          window.history.pushState(
+            {route, folderId: nextFolderId, tab: nextTab},
+            '',
+          );
+        }
       }
       if (opts && 'folderId' in opts) setActiveFolderId(opts.folderId ?? null);
       if (opts && 'tab' in opts) setActiveTab(opts.tab ?? null);
     },
-    [activeRoute, persistSessionMeta],
+    [activeRoute, activeFolderId, activeTab, persistSessionMeta],
   );
 
   const goBack = useCallback(() => {
-    setHistoryStack((prev) => {
-      if (prev.length === 0) {
-        setActiveRoute('dashboard');
-        return [];
-      }
-      const nextRoute = prev[prev.length - 1];
-      setActiveRoute(nextRoute);
-      return prev.slice(0, -1);
-    });
-  }, []);
+    const prev = historyStackRef.current;
+    if (prev.length === 0) {
+      setActiveRoute('dashboard');
+      setActiveFolderId(null);
+      setActiveTab(null);
+      setPendingDrawerRestore(null);
+      return;
+    }
+    const last = prev[prev.length - 1];
+    setHistoryStack(prev.slice(0, -1));
+    setActiveRoute(last.route);
+    setActiveFolderId(last.folderId ?? null);
+    setActiveTab(last.tab ?? null);
+    setPendingDrawerRestore(last.drawer ?? null);
+    sessionRef.current = {...sessionRef.current, lastRouteBeforeLock: last.route};
+    persistSessionMeta(sessionRef.current);
+  }, [persistSessionMeta]);
 
   useEffect(() => {
     const onPopState = (e: PopStateEvent) => {
       if (e.state && e.state.route) {
         setActiveRoute(e.state.route as RouteId);
-        if ('folderId' in e.state) setActiveFolderId(e.state.folderId || null);
+        setActiveFolderId('folderId' in e.state ? (e.state.folderId ?? null) : null);
+        setActiveTab('tab' in e.state ? (e.state.tab ?? null) : null);
+        setPendingDrawerRestore(e.state.drawer ?? null);
+        setHistoryStack((prev) => prev.slice(0, -1));
       } else {
         goBack();
       }
@@ -722,7 +791,18 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           return next;
         });
       }
-      navigate(intent.route, {folderId: intent.folderId, tab: intent.tab});
+      if (intent.personId && intent.personKind) {
+        setIdCardTarget({
+          id: intent.personId,
+          kind: intent.personKind,
+          nonce: Date.now(),
+        });
+      }
+      navigate(intent.route, {
+        folderId: intent.folderId,
+        tab: intent.tab,
+        returnDrawer: intent.returnDrawer,
+      });
       if (intent.targetId) {
         window.setTimeout(() => {
           const el = document.getElementById(intent.targetId!);
@@ -1544,7 +1624,6 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
               period,
               subjectId: picked.subjectId,
               teacherId: picked.teacherId,
-              room: `R-${folder.grade}${folder.section}`,
               updatedAt: now,
               deviceId: deviceIdRef.current,
             });
@@ -2335,6 +2414,10 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     activeFolderId,
     activeTab,
     historyStack,
+    idCardTarget,
+    clearIdCardTarget,
+    pendingDrawerRestore,
+    clearPendingDrawerRestore,
     openDisclosures,
     setDisclosureOpen,
     toggleDisclosure,

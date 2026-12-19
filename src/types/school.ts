@@ -288,7 +288,7 @@ export interface TimetableSlot {
   subjectId: string;
   teacherId: string;
   substituteTeacherId?: string;
-  room: string;
+  room?: string;
   updatedAt: string;
   deletedAt?: string;
   deviceId: string;
@@ -415,6 +415,7 @@ export interface SchoolMediaAssets {
   schoolStamp: string;
   directorStamp: string;
   directorSignature: string;
+  includeDirectorStampOnCardBack?: boolean;
   schoolStampTransform?: StampTransform;
   directorStampTransform?: StampTransform;
 }
@@ -423,6 +424,7 @@ export interface SchoolSettings {
   schoolName: string;
   locationLine: string;
   regionLine: string;
+  schoolPhone?: string;
   academicYear: string; // E.C. year string e.g. "2019"
   activeSemester: SemesterId;
   calendarDisplayMode: CalendarDisplayMode;
@@ -436,6 +438,7 @@ export interface SchoolSettings {
   demoDataPurgedAt?: string;
   lockedSemesters: Record<string, boolean>;
   directorName: string;
+  directorTitle?: string;
   deviceId: string;
   timetableConfig?: TimetableConfig;
   cloudSync: CloudSyncConfig;
@@ -497,6 +500,24 @@ export interface PublicVerificationPayload {
   school: string;
 }
 
+export interface DrawerRestoreTarget {
+  kind: 'Student' | 'Teacher';
+  id: string;
+}
+
+export interface HistoryEntry {
+  route: RouteId;
+  folderId: string | null;
+  tab: string | null;
+  drawer?: DrawerRestoreTarget | null;
+}
+
+export interface IdCardTarget {
+  id: string;
+  kind: 'Student' | 'Teacher';
+  nonce: number;
+}
+
 export interface NavigationIntent {
   route: RouteId;
   folderId?: string;
@@ -504,6 +525,9 @@ export interface NavigationIntent {
   disclosureIds?: string[];
   targetId?: string;
   focusInput?: boolean;
+  personId?: string;
+  personKind?: 'Student' | 'Teacher';
+  returnDrawer?: DrawerRestoreTarget | null;
 }
 
 export interface SessionState {

@@ -1,7 +1,8 @@
-import React from 'react';
+import React, {useEffect} from 'react';
 import {
   Edit3,
   FileDown,
+  IdCard,
   MessageSquare,
   Phone,
   QrCode,
@@ -30,7 +31,7 @@ export const StudentProfileDrawer: React.FC<StudentDrawerProps> = ({
   onDelete,
   onShowQr,
 }) => {
-  const {isAdmin, settings, setFolderMonitor, snapshot} = useSchool();
+  const {isAdmin, settings, setFolderMonitor, snapshot, navigateAndScrollTo} = useSchool();
   const missing = getMissingProfileFields(student, 'Student');
   const age = computeAgeFromDob(student.dateOfBirth);
   const fullAddr = student.address || formatAddressParts(student.addressParts);
@@ -43,6 +44,30 @@ export const StudentProfileDrawer: React.FC<StudentDrawerProps> = ({
   const folderLabel =
     snapshot.classFolders.find((f) => f.id === student.folderId)?.label ||
     student.folderId;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [onClose]);
+
+  const handleShowId = () => {
+    onClose();
+    navigateAndScrollTo({
+      route: 'print',
+      tab: 'show-id',
+      disclosureIds: ['nav-id'],
+      targetId: 'print-show-id',
+      personId: student.id,
+      personKind: 'Student',
+      returnDrawer: {kind: 'Student', id: student.id},
+    });
+  };
 
   return (
     <div
@@ -140,8 +165,8 @@ export const StudentProfileDrawer: React.FC<StudentDrawerProps> = ({
             <DrawerRow label="Mother's Name" value={student.motherName || '—'} />
             <DrawerRow label="Guardian" value={student.guardianName || '—'} />
             <DrawerRow label="Emergency Phone" value={student.emergencyPhone || '—'} mono />
-            <DrawerRow label="FIN (12-digit)" value={student.fin || '—'} mono />
-            <DrawerRow label="FAN (16-digit)" value={student.fan || '—'} mono />
+            <DrawerRow label="FIN" value={student.fin || '—'} mono />
+            <DrawerRow label="FAN" value={student.fan || '—'} mono />
             <DrawerRow label="Address" value={fullAddr || '—'} />
           </dl>
 
@@ -227,16 +252,28 @@ export const StudentProfileDrawer: React.FC<StudentDrawerProps> = ({
           className="px-5 py-3.5 border-t flex flex-wrap gap-2 shrink-0 pb-safe"
           style={{borderColor: 'var(--border-subtle)', backgroundColor: 'var(--surface-elevated)'}}
         >
-          <button type="button" onClick={onShowQr} className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs">
-            <QrCode className="w-4 h-4" />
+          <button
+            type="button"
+            onClick={onShowQr}
+            className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs min-h-[44px] whitespace-nowrap"
+          >
+            <QrCode className="w-4 h-4 shrink-0" />
             <span>QR ID</span>
           </button>
           <button
             type="button"
-            onClick={() => exportOfficialTranscriptPdf(student, snapshot)}
-            className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs"
+            onClick={handleShowId}
+            className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs min-h-[44px] whitespace-nowrap"
           >
-            <FileDown className="w-4 h-4" />
+            <IdCard className="w-4 h-4 shrink-0" />
+            <span>Show ID</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => exportOfficialTranscriptPdf(student, snapshot)}
+            className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs min-h-[44px] whitespace-nowrap"
+          >
+            <FileDown className="w-4 h-4 shrink-0" />
             <span>Official Transcript PDF</span>
           </button>
           {isAdmin && (
@@ -294,12 +331,36 @@ export const TeacherProfileDrawer: React.FC<TeacherDrawerProps> = ({
   onDelete,
   onShowQr,
 }) => {
-  const {isAdmin, snapshot} = useSchool();
+  const {isAdmin, snapshot, navigateAndScrollTo} = useSchool();
   const missing = getMissingProfileFields(teacher, 'Teacher');
   const subjectName = (id: string) =>
     snapshot.subjects.find((s) => s.id === id)?.name || id;
   const folderLabel = (id: string) =>
     snapshot.classFolders.find((f) => f.id === id)?.label || id;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [onClose]);
+
+  const handleShowId = () => {
+    onClose();
+    navigateAndScrollTo({
+      route: 'print',
+      tab: 'show-id',
+      disclosureIds: ['nav-id'],
+      targetId: 'print-show-id',
+      personId: teacher.id,
+      personKind: 'Teacher',
+      returnDrawer: {kind: 'Teacher', id: teacher.id},
+    });
+  };
 
   return (
     <div
@@ -381,9 +442,21 @@ export const TeacherProfileDrawer: React.FC<TeacherDrawerProps> = ({
           className="px-5 py-3.5 border-t flex flex-wrap gap-2 shrink-0 pb-safe"
           style={{borderColor: 'var(--border-subtle)', backgroundColor: 'var(--surface-elevated)'}}
         >
-          <button type="button" onClick={onShowQr} className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs">
-            <QrCode className="w-4 h-4" />
+          <button
+            type="button"
+            onClick={onShowQr}
+            className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs min-h-[44px] whitespace-nowrap"
+          >
+            <QrCode className="w-4 h-4 shrink-0" />
             <span>QR ID</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleShowId}
+            className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs min-h-[44px] whitespace-nowrap"
+          >
+            <IdCard className="w-4 h-4 shrink-0" />
+            <span>Show ID</span>
           </button>
           {isAdmin && onEdit && (
             <button type="button" onClick={onEdit} className="bb-btn-primary inline-flex items-center gap-1.5 text-xs">

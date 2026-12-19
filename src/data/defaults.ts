@@ -120,6 +120,7 @@ export function buildDefaultSettings(deviceId: string): SchoolSettings {
     schoolName: 'Biftu Bari Secondary School',
     locationLine: 'Kore Woreda • West Arsi Zone, Oromia',
     regionLine: 'Oromia Education Bureau, Ethiopia',
+    schoolPhone: '',
     academicYear: '2019',
     activeSemester: 'S1',
     calendarDisplayMode: 'dual',
@@ -132,6 +133,7 @@ export function buildDefaultSettings(deviceId: string): SchoolSettings {
     nextTeacherSeq: 1,
     lockedSemesters: {},
     directorName: 'Gadisa Tadesse',
+    directorTitle: 'School Director',
     deviceId,
     cloudSync: {
       provider: envProvider,
@@ -144,6 +146,7 @@ export function buildDefaultSettings(deviceId: string): SchoolSettings {
       schoolStamp: '',
       directorStamp: '',
       directorSignature: '',
+      includeDirectorStampOnCardBack: false,
     },
   };
 }
@@ -376,13 +379,13 @@ export function buildDemoSeedData(deviceId: string): Pick<
   }));
 
   const timetable: TimetableSlot[] = [
-    {id: 'G9-A_Mon_1', folderId: 'G9-A', day: 'Mon', period: 1, subjectId: 'MATH', teacherId: 'TCH-2019-0001', room: 'R-101', updatedAt: now, deviceId},
-    {id: 'G9-A_Mon_2', folderId: 'G9-A', day: 'Mon', period: 2, subjectId: 'ENG', teacherId: 'TCH-2019-0002', room: 'R-101', updatedAt: now, deviceId},
-    {id: 'G10-A_Tue_1', folderId: 'G10-A', day: 'Tue', period: 1, subjectId: 'AFO', teacherId: 'TCH-2019-0002', room: 'R-102', updatedAt: now, deviceId},
-    {id: 'G11-NAT-A_Mon_1', folderId: 'G11-NAT-A', day: 'Mon', period: 1, subjectId: 'PHY', teacherId: 'TCH-2019-0003', room: 'Lab-1', updatedAt: now, deviceId},
-    {id: 'G12-NAT-A_Wed_1', folderId: 'G12-NAT-A', day: 'Wed', period: 1, subjectId: 'CHEM', teacherId: 'TCH-2019-0003', room: 'Lab-2', updatedAt: now, deviceId},
-    {id: 'G11-SOC-A_Thu_1', folderId: 'G11-SOC-A', day: 'Thu', period: 1, subjectId: 'ECON', teacherId: 'TCH-2019-0004', room: 'R-202', updatedAt: now, deviceId},
-    {id: 'G12-SOC-A_Fri_2', folderId: 'G12-SOC-A', day: 'Fri', period: 2, subjectId: 'HIST', teacherId: 'TCH-2019-0004', room: 'R-203', updatedAt: now, deviceId},
+    {id: 'G9-A_Mon_1', folderId: 'G9-A', day: 'Mon', period: 1, subjectId: 'MATH', teacherId: 'TCH-2019-0001', updatedAt: now, deviceId},
+    {id: 'G9-A_Mon_2', folderId: 'G9-A', day: 'Mon', period: 2, subjectId: 'ENG', teacherId: 'TCH-2019-0002', updatedAt: now, deviceId},
+    {id: 'G10-A_Tue_1', folderId: 'G10-A', day: 'Tue', period: 1, subjectId: 'AFO', teacherId: 'TCH-2019-0002', updatedAt: now, deviceId},
+    {id: 'G11-NAT-A_Mon_1', folderId: 'G11-NAT-A', day: 'Mon', period: 1, subjectId: 'PHY', teacherId: 'TCH-2019-0003', updatedAt: now, deviceId},
+    {id: 'G12-NAT-A_Wed_1', folderId: 'G12-NAT-A', day: 'Wed', period: 1, subjectId: 'CHEM', teacherId: 'TCH-2019-0003', updatedAt: now, deviceId},
+    {id: 'G11-SOC-A_Thu_1', folderId: 'G11-SOC-A', day: 'Thu', period: 1, subjectId: 'ECON', teacherId: 'TCH-2019-0004', updatedAt: now, deviceId},
+    {id: 'G12-SOC-A_Fri_2', folderId: 'G12-SOC-A', day: 'Fri', period: 2, subjectId: 'HIST', teacherId: 'TCH-2019-0004', updatedAt: now, deviceId},
   ];
 
   const directorLogs: DirectorLog[] = [

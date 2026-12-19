@@ -134,19 +134,63 @@ export function findMatchingTeacher(
   return null;
 }
 
-/** Parse comma-separated pasted address: "Oromia, West Arsi Zone, Kore Woreda, Kore Town, 01 Kebele" */
+/** Parse comma-separated or keyword-tagged Ethiopian address accurately */
 export function parsePastedAddress(raw: string): AddressInfo {
   const parts = raw
     .split(',')
     .map((p) => p.trim())
     .filter(Boolean);
-  return {
-    region: parts[0] || '',
-    zone: parts[1] || '',
-    woreda: parts[2] || '',
-    town: parts[3] || '',
-    kebele: parts[4] || '',
+
+  const result: AddressInfo = {
+    region: '',
+    zone: '',
+    woreda: '',
+    town: '',
+    kebele: '',
   };
+  const unmatched: string[] = [];
+
+  for (const part of parts) {
+    const low = part.toLowerCase();
+    if (/\b(kebele|ganda|qebele)\b/.test(low)) {
+      result.kebele = part.replace(/^(kebele|ganda|qebele)\s*[:\-]?\s*/i, '').trim() || part;
+    } else if (/\b(woreda|aanaa|district)\b/.test(low)) {
+      result.woreda = part.replace(/^(woreda|aanaa|district)\s*[:\-]?\s*/i, '').trim() || part;
+    } else if (/\b(zone|godina)\b/.test(low)) {
+      result.zone = part.replace(/^(zone|godina)\s*[:\-]?\s*/i, '').trim() || part;
+    } else if (/\b(region|naannoo|oromia|amhara|sidama|somali|tigray|afar|harari|dire dawa|addis ababa|benishangul|gambela|central ethiopia|south ethiopia|south west)\b/.test(low)) {
+      result.region = part.replace(/^(region|naannoo)\s*[:\-]?\s*/i, '').trim() || part;
+    } else if (/\b(town|city|magaalaa|subcity|sub-city)\b/.test(low)) {
+      result.town = part.replace(/^(town|city|magaalaa)\s*[:\-]?\s*/i, '').trim() || part;
+    } else {
+      unmatched.push(part);
+    }
+  }
+
+  // Only fill remaining slots positionally when user pasted untagged segments
+  if (unmatched.length > 0 && parts.length >= 3) {
+    const order: Array<keyof AddressInfo> = ['region', 'zone', 'woreda', 'town', 'kebele'];
+    let ui = 0;
+    for (const key of order) {
+      if (!result[key] && ui < unmatched.length) {
+        result[key] = unmatched[ui++];
+      }
+    }
+  } else if (unmatched.length > 0) {
+    if (!result.town && !result.kebele && unmatched.length === 1) {
+      result.kebele = unmatched[0];
+    } else {
+      const order: Array<keyof AddressInfo> = ['region', 'zone', 'woreda', 'town', 'kebele'];
+      let ui = 0;
+      for (const key of order) {
+        if (!result[key] && ui < unmatched.length) {
+          result[key] = unmatched[ui++];
+        }
+      }
+    }
+  }
+
+  return result;
 }
 
 export function formatAddressParts(a?: AddressInfo): string {
@@ -528,3 +572,61 @@ export function getMissingProfileFields(
   }
   return missing;
 }
+
+/**
+ * Resolves the live official signatory name & job title from the active
+ * Director / Principal record in Teachers, falling back to School Profile settings.
+ */
+export function resolveDirectorSignatory(snapshot: SchoolDatabaseSnapshot): {
+  fullName: string;
+  roleTitle: string;
+  caption: string;
+  fromTeacherRecord: boolean;
+} {
+  const activeTeachers = snapshot.teachers.filter(
+    (t) => !t.deletedAt && t.registrationStatus === 'Active',
+  );
+  const primaryDirector = activeTeachers.find((t) => {
+    const role = (t.assignedRole || '').trim();
+    return (
+      /\b(director|principal|headmaster|headmistress|head of school)\b/i.test(role) &&
+      !/\b(vice|deputy|assistant)\b/i.test(role)
+    );
+  });
+
+  if (primaryDirector) {
+    const fullName = primaryDirector.fullName.trim();
+    const roleTitle =
+      primaryDirector.assignedRole.trim() ||
+      snapshot.settings.directorTitle?.trim() ||
+      'School Director';
+    return {
+      fullName,
+      roleTitle,
+      caption: `${fullName} — ${roleTitle}`,
+      fromTeacherRecord: true,
+    };
+  }
+
+  const configuredName = (snapshot.settings.directorName || '').trim();
+  const matchedByName = configuredName
+    ? activeTeachers.find(
+        (t) => t.fullName.trim().toLowerCase() === configuredName.toLowerCase(),
+      )
+    : undefined;
+
+  const fullName =
+    matchedByName?.fullName.trim() || configuredName || 'Gadisa Tadesse';
+  const roleTitle =
+    matchedByName?.assignedRole.trim() ||
+    snapshot.settings.directorTitle?.trim() ||
+    'School Director';
+
+  return {
+    fullName,
+    roleTitle,
+    caption: `${fullName} — ${roleTitle}`,
+    fromTeacherRecord: Boolean(matchedByName),
+  };
+}
+

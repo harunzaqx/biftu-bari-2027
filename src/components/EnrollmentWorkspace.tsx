@@ -14,8 +14,10 @@ import {
   IdCard,
   Loader2,
   MapPin,
+  Pencil,
   Plus,
   RotateCcw,
+  Save,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -139,31 +141,228 @@ const AutoGrowTextarea: React.FC<{
   );
 };
 
+const GC_MONTHS = [
+  'January',
+  'February',
+  'March',
+  'April',
+  'May',
+  'June',
+  'July',
+  'August',
+  'September',
+  'October',
+  'November',
+  'December',
+] as const;
+
+function isEthiopianLeapYear(ecYear: number): boolean {
+  return ((ecYear % 4) + 4) % 4 === 3;
+}
+
+function getEcMonthMaxDays(ecYear: number, ecMonth: number): number {
+  if (ecMonth === 13) return isEthiopianLeapYear(ecYear) ? 6 : 5;
+  return 30;
+}
+
+function getGcMonthMaxDays(gcYear: number, gcMonth: number): number {
+  return new Date(gcYear, gcMonth, 0).getDate();
+}
+
+function formatMaskedDateInput(raw: string): string {
+  const digits = raw.replace(/\D/g, '').slice(0, 8);
+  if (digits.length <= 2) return digits;
+  if (digits.length <= 4) return `${digits.slice(0, 2)}/${digits.slice(2)}`;
+  return `${digits.slice(0, 2)}/${digits.slice(2, 4)}/${digits.slice(4)}`;
+}
+
+function isoToDdMmYyyy(iso: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || '');
+  if (!m) return '';
+  return `${m[3]}/${m[2]}/${m[1]}`;
+}
+
+function ecToDdMmYyyy(ec: {year: number; month: number; day: number}): string {
+  return `${String(ec.day).padStart(2, '0')}/${String(ec.month).padStart(2, '0')}/${ec.year}`;
+}
+
 const DualDobField: React.FC<{
   dob: string;
   onChange: (nextIso: string) => void;
   label?: string;
 }> = ({dob, onChange, label = 'Date of Birth (E.C. / G.C.)'}) => {
-  const ec = useMemo(() => gcToEc(dob || '2010-01-01'), [dob]);
-  const age = useMemo(() => computeAgeFromDob(dob), [dob]);
+  const safeIso = /^\d{4}-\d{2}-\d{2}$/.test(dob) ? dob : '2010-01-01';
+  const ec = useMemo(() => gcToEc(safeIso), [safeIso]);
+  const age = useMemo(() => computeAgeFromDob(safeIso), [safeIso]);
+
+  const gcParts = useMemo(() => {
+    const [y, m, d] = safeIso.split('-').map(Number);
+    return {year: y || 2010, month: m || 1, day: d || 1};
+  }, [safeIso]);
+
+  const [ecText, setEcText] = useState(() => ecToDdMmYyyy(ec));
+  const [gcText, setGcText] = useState(() => isoToDdMmYyyy(safeIso));
+  const [ecError, setEcError] = useState('');
+  const [gcError, setGcError] = useState('');
+  const lastInternalIso = useRef(safeIso);
+
+  // Sync text inputs when dob changes externally (e.g., draft restore, dropdown, or opposite calendar)
+  useEffect(() => {
+    if (lastInternalIso.current !== safeIso) {
+      lastInternalIso.current = safeIso;
+      setGcText(isoToDdMmYyyy(safeIso));
+      setEcText(ecToDdMmYyyy(gcToEc(safeIso)));
+      setEcError('');
+      setGcError('');
+    }
+  }, [safeIso]);
+
   const ecYears = useMemo(() => {
     const currYear = gcToEc(new Date()).year;
     const list: number[] = [];
-    for (let y = currYear - 5; y >= currYear - 75; y--) list.push(y);
+    for (let y = currYear - 5; y >= currYear - 80; y--) list.push(y);
     return list;
   }, []);
 
+  const gcYears = useMemo(() => {
+    const currYear = new Date().getFullYear();
+    const list: number[] = [];
+    for (let y = currYear - 5; y >= currYear - 80; y--) list.push(y);
+    return list;
+  }, []);
+
+  const commitIso = (nextIso: string, syncBoth = true) => {
+    lastInternalIso.current = nextIso;
+    onChange(nextIso);
+    if (syncBoth) {
+      setGcText(isoToDdMmYyyy(nextIso));
+      setEcText(ecToDdMmYyyy(gcToEc(nextIso)));
+    }
+    setEcError('');
+    setGcError('');
+  };
+
+  const handleEcTextChange = (raw: string) => {
+    const formatted = formatMaskedDateInput(raw);
+    setEcText(formatted);
+    if (!formatted) {
+      setEcError('');
+      return;
+    }
+    if (formatted.length < 10) {
+      setEcError('Enter DD/MM/YYYY (Ethiopian Calendar).');
+      return;
+    }
+    const match = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(formatted);
+    if (!match) {
+      setEcError('Use DD/MM/YYYY format.');
+      return;
+    }
+    const day = Number(match[1]);
+    const month = Number(match[2]);
+    const year = Number(match[3]);
+    if (year < 1900 || year > gcToEc(new Date()).year) {
+      setEcError(`Enter a valid Ethiopian year (1900–${gcToEc(new Date()).year}).`);
+      return;
+    }
+    if (month < 1 || month > 13) {
+      setEcError('Ethiopian month must be between 01 and 13 (Pagume).');
+      return;
+    }
+    const maxDay = getEcMonthMaxDays(year, month);
+    if (day < 1 || day > maxDay) {
+      setEcError(
+        month === 13
+          ? `Pagume in ${year} E.C. only has ${maxDay} days.`
+          : `${ETHIOPIAN_MONTHS[month - 1]} only has 30 days.`,
+      );
+      return;
+    }
+    const gcDate = ecToGc(year, month, day);
+    if (Number.isNaN(gcDate.getTime())) {
+      setEcError('Invalid Ethiopian date.');
+      return;
+    }
+    const nextIso = toIsoDate(gcDate);
+    lastInternalIso.current = nextIso;
+    onChange(nextIso);
+    setGcText(isoToDdMmYyyy(nextIso));
+    setEcError('');
+    setGcError('');
+  };
+
+  const handleGcTextChange = (raw: string) => {
+    const formatted = formatMaskedDateInput(raw);
+    setGcText(formatted);
+    if (!formatted) {
+      setGcError('');
+      return;
+    }
+    if (formatted.length < 10) {
+      setGcError('Enter DD/MM/YYYY (Gregorian Calendar).');
+      return;
+    }
+    const match = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(formatted);
+    if (!match) {
+      setGcError('Use DD/MM/YYYY format.');
+      return;
+    }
+    const day = Number(match[1]);
+    const month = Number(match[2]);
+    const year = Number(match[3]);
+    const currGcYear = new Date().getFullYear();
+    if (year < 1900 || year > currGcYear) {
+      setGcError(`Enter a valid Gregorian year (1900–${currGcYear}).`);
+      return;
+    }
+    if (month < 1 || month > 12) {
+      setGcError('Gregorian month must be between 01 and 12.');
+      return;
+    }
+    const maxDay = getGcMonthMaxDays(year, month);
+    if (day < 1 || day > maxDay) {
+      setGcError(`${GC_MONTHS[month - 1]} ${year} only has ${maxDay} days.`);
+      return;
+    }
+    const check = new Date(year, month - 1, day);
+    if (
+      Number.isNaN(check.getTime()) ||
+      check.getFullYear() !== year ||
+      check.getMonth() !== month - 1 ||
+      check.getDate() !== day
+    ) {
+      setGcError('Invalid Gregorian date.');
+      return;
+    }
+    const nextIso = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    lastInternalIso.current = nextIso;
+    onChange(nextIso);
+    setEcText(ecToDdMmYyyy(gcToEc(nextIso)));
+    setGcError('');
+    setEcError('');
+  };
+
   const updateFromEc = (year: number, month: number, day: number) => {
-    const maxDay = month === 13 ? 6 : 30;
+    const maxDay = getEcMonthMaxDays(year, month);
     const clampedDay = Math.min(Math.max(day, 1), maxDay);
     const gcDate = ecToGc(year, month, clampedDay);
     if (!Number.isNaN(gcDate.getTime())) {
-      onChange(toIsoDate(gcDate));
+      commitIso(toIsoDate(gcDate));
     }
   };
 
+  const updateFromGc = (year: number, month: number, day: number) => {
+    const maxDay = getGcMonthMaxDays(year, month);
+    const clampedDay = Math.min(Math.max(day, 1), maxDay);
+    const nextIso = `${year}-${String(month).padStart(2, '0')}-${String(clampedDay).padStart(2, '0')}`;
+    commitIso(nextIso);
+  };
+
+  const ecMaxDays = getEcMonthMaxDays(ec.year, ec.month);
+  const gcMaxDays = getGcMonthMaxDays(gcParts.year, gcParts.month);
+
   return (
-    <div className="space-y-1.5 col-span-full min-w-0">
+    <div className="space-y-2 col-span-full min-w-0">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <label className="text-xs font-semibold" style={{color: 'var(--text-primary)'}}>
           {label}
@@ -172,54 +371,182 @@ const DualDobField: React.FC<{
           {ec.formatted} {age !== null ? `• Age ${age}` : ''}
         </span>
       </div>
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        <div className="min-w-0">
+
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
+        {/* Ethiopian Calendar (E.C.) */}
+        <div
+          className="rounded-xl border p-3 space-y-2 min-w-0"
+          style={{
+            backgroundColor: 'var(--surface-elevated)',
+            borderColor: ecError ? 'var(--status-danger-border)' : 'var(--border-subtle)',
+          }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-bold uppercase tracking-wide" style={{color: 'var(--brand-primary)'}}>
+              Ethiopian Calendar (E.C.)
+            </span>
+            <span className="text-[10px] font-medium tabular-data" style={{color: 'var(--text-muted)'}}>
+              {isEthiopianLeapYear(ec.year) ? 'Leap · Pagume 6' : 'Pagume 5'}
+            </span>
+          </div>
           <input
-            type="date"
-            aria-label="Date of birth (Gregorian)"
-            value={dob}
-            onChange={(e) => e.target.value && onChange(e.target.value)}
+            type="text"
+            inputMode="numeric"
+            autoComplete="off"
+            placeholder="DD/MM/YYYY"
+            aria-label="Date of birth Ethiopian Calendar DD/MM/YYYY"
+            value={ecText}
+            onChange={(e) => handleEcTextChange(e.target.value)}
+            maxLength={10}
             className="enroll-field tabular-data"
           />
+          {ecError && (
+            <p className="text-[11px] font-medium" role="alert" style={{color: 'var(--status-danger-text)'}}>
+              {ecError}
+            </p>
+          )}
+          <div className="grid grid-cols-3 gap-1.5 min-w-0">
+            <select
+              aria-label="Ethiopian birth month"
+              value={ec.month}
+              onChange={(e) => updateFromEc(ec.year, Number(e.target.value), ec.day)}
+              className="min-h-[42px] rounded-lg border px-2 text-xs min-w-0 w-full"
+              style={{
+                backgroundColor: 'var(--surface-card)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              {ETHIOPIAN_MONTHS.map((m, idx) => (
+                <option key={m} value={idx + 1}>
+                  {m}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="Ethiopian birth day"
+              value={Math.min(ec.day, ecMaxDays)}
+              onChange={(e) => updateFromEc(ec.year, ec.month, Number(e.target.value))}
+              className="min-h-[42px] rounded-lg border px-2 text-xs tabular-data min-w-0 w-full"
+              style={{
+                backgroundColor: 'var(--surface-card)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              {Array.from({length: ecMaxDays}, (_, i) => i + 1).map((d) => (
+                <option key={d} value={d}>
+                  {d}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="Ethiopian birth year"
+              value={ec.year}
+              onChange={(e) => updateFromEc(Number(e.target.value), ec.month, ec.day)}
+              className="min-h-[42px] rounded-lg border px-2 text-xs tabular-data min-w-0 w-full"
+              style={{
+                backgroundColor: 'var(--surface-card)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              {!ecYears.includes(ec.year) && <option value={ec.year}>{ec.year}</option>}
+              {ecYears.map((y) => (
+                <option key={y} value={y}>
+                  {y}
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 min-w-0">
-          <select
-            aria-label="Ethiopian birth month"
-            value={ec.month}
-            onChange={(e) => updateFromEc(ec.year, Number(e.target.value), ec.day)}
-            className="enroll-field px-3"
-          >
-            {ETHIOPIAN_MONTHS.map((m, idx) => (
-              <option key={m} value={idx + 1}>
-                {m}
-              </option>
-            ))}
-          </select>
-          <select
-            aria-label="Ethiopian birth day"
-            value={ec.day}
-            onChange={(e) => updateFromEc(ec.year, ec.month, Number(e.target.value))}
-            className="enroll-field px-3 tabular-data"
-          >
-            {Array.from({length: ec.month === 13 ? 6 : 30}, (_, i) => i + 1).map((d) => (
-              <option key={d} value={d}>
-                {d}
-              </option>
-            ))}
-          </select>
-          <select
-            aria-label="Ethiopian birth year"
-            value={ec.year}
-            onChange={(e) => updateFromEc(Number(e.target.value), ec.month, ec.day)}
-            className="enroll-field px-3 tabular-data"
-          >
-            {!ecYears.includes(ec.year) && <option value={ec.year}>{ec.year}</option>}
-            {ecYears.map((y) => (
-              <option key={y} value={y}>
-                {y}
-              </option>
-            ))}
-          </select>
+
+        {/* Gregorian Calendar (G.C.) */}
+        <div
+          className="rounded-xl border p-3 space-y-2 min-w-0"
+          style={{
+            backgroundColor: 'var(--surface-elevated)',
+            borderColor: gcError ? 'var(--status-danger-border)' : 'var(--border-subtle)',
+          }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-bold uppercase tracking-wide" style={{color: 'var(--text-secondary)'}}>
+              Gregorian Calendar (G.C.)
+            </span>
+            <span className="text-[10px] font-medium tabular-data" style={{color: 'var(--text-muted)'}}>
+              DD/MM/YYYY
+            </span>
+          </div>
+          <input
+            type="text"
+            inputMode="numeric"
+            autoComplete="off"
+            placeholder="DD/MM/YYYY"
+            aria-label="Date of birth Gregorian Calendar DD/MM/YYYY"
+            value={gcText}
+            onChange={(e) => handleGcTextChange(e.target.value)}
+            maxLength={10}
+            className="enroll-field tabular-data"
+          />
+          {gcError && (
+            <p className="text-[11px] font-medium" role="alert" style={{color: 'var(--status-danger-text)'}}>
+              {gcError}
+            </p>
+          )}
+          <div className="grid grid-cols-3 gap-1.5 min-w-0">
+            <select
+              aria-label="Gregorian birth month"
+              value={gcParts.month}
+              onChange={(e) => updateFromGc(gcParts.year, Number(e.target.value), gcParts.day)}
+              className="min-h-[42px] rounded-lg border px-2 text-xs min-w-0 w-full"
+              style={{
+                backgroundColor: 'var(--surface-card)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              {GC_MONTHS.map((m, idx) => (
+                <option key={m} value={idx + 1}>
+                  {m.slice(0, 3)}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="Gregorian birth day"
+              value={Math.min(gcParts.day, gcMaxDays)}
+              onChange={(e) => updateFromGc(gcParts.year, gcParts.month, Number(e.target.value))}
+              className="min-h-[42px] rounded-lg border px-2 text-xs tabular-data min-w-0 w-full"
+              style={{
+                backgroundColor: 'var(--surface-card)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              {Array.from({length: gcMaxDays}, (_, i) => i + 1).map((d) => (
+                <option key={d} value={d}>
+                  {d}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="Gregorian birth year"
+              value={gcParts.year}
+              onChange={(e) => updateFromGc(Number(e.target.value), gcParts.month, gcParts.day)}
+              className="min-h-[42px] rounded-lg border px-2 text-xs tabular-data min-w-0 w-full"
+              style={{
+                backgroundColor: 'var(--surface-card)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              {!gcYears.includes(gcParts.year) && <option value={gcParts.year}>{gcParts.year}</option>}
+              {gcYears.map((y) => (
+                <option key={y} value={y}>
+                  {y}
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
       </div>
     </div>
@@ -255,10 +582,58 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
   );
   const [step, setStep] = useState(0);
   const [stepError, setStepError] = useState('');
-  const [mobilePreviewOpen, setMobilePreviewOpen] = useState(false);
   const [mobileSummaryOpen, setMobileSummaryOpen] = useState(false);
   const [savingPdf, setSavingPdf] = useState(false);
   const [draftRestored, setDraftRestored] = useState(false);
+  const [savedPersonId, setSavedPersonId] = useState<string | null>(null);
+  const [stageSavedAt, setStageSavedAt] = useState<string | null>(null);
+  const [keyboardCompact, setKeyboardCompact] = useState(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  // Auto-collapse enrollment chrome when mobile soft keyboard reduces viewport height
+  useEffect(() => {
+    const vv = window.visualViewport;
+    let baselineHeight = window.innerHeight;
+    let inputFocused = false;
+
+    const evaluate = () => {
+      const isNarrow = window.innerWidth < 768;
+      if (!isNarrow) {
+        setKeyboardCompact(false);
+        return;
+      }
+      const currentHeight = vv ? vv.height : window.innerHeight;
+      if (currentHeight > baselineHeight) baselineHeight = currentHeight;
+      const shrunk = currentHeight < baselineHeight * 0.78;
+      setKeyboardCompact(shrunk || (inputFocused && currentHeight < window.innerHeight * 0.88));
+    };
+
+    const onFocusIn = (e: FocusEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) {
+        inputFocused = true;
+        evaluate();
+      }
+    };
+    const onFocusOut = () => {
+      inputFocused = false;
+      window.setTimeout(evaluate, 120);
+    };
+
+    const root = dialogRef.current;
+    vv?.addEventListener('resize', evaluate);
+    window.addEventListener('resize', evaluate);
+    root?.addEventListener('focusin', onFocusIn);
+    root?.addEventListener('focusout', onFocusOut);
+    evaluate();
+
+    return () => {
+      vv?.removeEventListener('resize', evaluate);
+      window.removeEventListener('resize', evaluate);
+      root?.removeEventListener('focusin', onFocusIn);
+      root?.removeEventListener('focusout', onFocusOut);
+    };
+  }, []);
 
   // Post-save official receipt state
   const [receipt, setReceipt] = useState<{
@@ -589,10 +964,13 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
     }
     setStep(0);
     setStepError('');
+    setSavedPersonId(null);
+    setStageSavedAt(null);
   };
 
-  // Canonical ID preview (read-only; NEVER consumes sequence number until save)
+  // Canonical ID preview (read-only; NEVER consumes sequence number until save or Save Stage)
   const previewId = useMemo(() => {
+    if (savedPersonId) return savedPersonId;
     if (mode === 'student') {
       if (initialStudent?.id) return initialStudent.id;
       const allIds = collectAllPersonIds(snapshot, 'Student');
@@ -601,7 +979,7 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
     if (initialTeacher?.id) return initialTeacher.id;
     const allIds = collectAllPersonIds(snapshot, 'Teacher');
     return resolvePersonId('Teacher', settings.academicYear, allIds);
-  }, [mode, initialStudent, initialTeacher, snapshot, settings.academicYear]);
+  }, [savedPersonId, mode, initialStudent, initialTeacher, snapshot, settings.academicYear]);
 
   const selectedFolder = useMemo(
     () => folders.find((f) => f.id === stFolderId) || folders[0],
@@ -859,15 +1237,12 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
     }));
   };
 
-  const finalizeStudentSave = (mergeTarget?: StudentRecord) => {
-    if (!validateCurrentStep(0) || !validateCurrentStep(1) || !validateCurrentStep(2)) {
-      return;
-    }
+  const buildStudentPayload = (mergeTarget?: StudentRecord) => {
     const folder = selectedFolder || folders[0];
     const mappedReg: RegistrationStatus =
       stEnrollStatus === 'Transferred In' ? 'Active' : stEnrollStatus;
-    const saved = upsertStudent({
-      id: mergeTarget?.id || initialStudent?.id,
+    return {
+      id: mergeTarget?.id || initialStudent?.id || savedPersonId || undefined,
       fullName: stFullName.trim(),
       gender: stGender,
       dateOfBirth: stDob,
@@ -877,8 +1252,8 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
       folderId: folder?.id || fallbackFolderId,
       academicYear: mergeTarget?.academicYear || initialStudent?.academicYear || settings.academicYear,
       registrationStatus: mappedReg,
-      enrollmentType: stEnrollStatus === 'Transferred In' ? 'Transferred In' : 'Active',
-      cardStatus: mappedReg !== 'Active' && stCardStatus === 'Active' ? 'Revoked' : stCardStatus,
+      enrollmentType: (stEnrollStatus === 'Transferred In' ? 'Transferred In' : 'Active') as 'Transferred In' | 'Active',
+      cardStatus: (mappedReg !== 'Active' && stCardStatus === 'Active' ? 'Revoked' : stCardStatus) as CardStatus,
       guardianName: stGuardianName.trim() || stEmContactName.trim() || 'Parent / Guardian',
       motherName: stMotherName.trim(),
       emergencyContactName: stEmContactName.trim() || undefined,
@@ -904,34 +1279,18 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
       repeating: mergeTarget?.repeating ?? initialStudent?.repeating,
       enrolledAt: mergeTarget?.enrolledAt || initialStudent?.enrolledAt || todayISO(),
       createdAt: mergeTarget?.createdAt || initialStudent?.createdAt,
-    });
-
-    if (stIsMonitor && folder) {
-      setFolderMonitor(folder.id, saved.id);
-    } else if (!stIsMonitor && folder?.monitorStudentId === saved.id) {
-      setFolderMonitor(folder.id, undefined);
-    }
-
-    sessionStorage.removeItem(draftKey);
-    onSavedStudent?.(saved);
-    setReceipt({
-      kind: 'student',
-      student: saved,
-      savedAtIso: new Date().toISOString(),
-      wasMerge: Boolean(mergeTarget),
-    });
+    };
   };
 
-  const finalizeTeacherSave = (mergeTarget?: TeacherRecord) => {
-    if (!validateCurrentStep(0)) return;
+  const buildTeacherPayload = (mergeTarget?: TeacherRecord) => {
     const mappedReg: RegistrationStatus =
       tcEmpStatus === 'On Leave'
         ? 'Withdrawn'
         : tcEmpStatus === 'Transferred Out'
           ? 'Transferred'
           : 'Active';
-    const saved = upsertTeacher({
-      id: mergeTarget?.id || initialTeacher?.id,
+    return {
+      id: mergeTarget?.id || initialTeacher?.id || savedPersonId || undefined,
       fullName: tcFullName.trim(),
       gender: tcGender,
       dateOfBirth: tcDob,
@@ -953,11 +1312,81 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
       academicYear: mergeTarget?.academicYear || initialTeacher?.academicYear || settings.academicYear,
       registrationStatus: mappedReg,
       employmentStatus: tcEmpStatus,
-      cardStatus: mappedReg !== 'Active' && tcCardStatus === 'Active' ? 'Revoked' : tcCardStatus,
+      cardStatus: (mappedReg !== 'Active' && tcCardStatus === 'Active' ? 'Revoked' : tcCardStatus) as CardStatus,
       identityPhotoRaw: tcPhotoRaw || mergeTarget?.identityPhotoRaw || undefined,
       identityPhotoStamped: tcPhotoStamped || mergeTarget?.identityPhotoStamped || undefined,
       createdAt: mergeTarget?.createdAt || initialTeacher?.createdAt,
+    };
+  };
+
+  const handleSaveStage = () => {
+    if (!validateCurrentStep(step)) return;
+    if (mode === 'student') {
+      if (stFullName.trim().length < 2) {
+        setStepError('Enter the student’s full name before saving this stage.');
+        return;
+      }
+      const folder = selectedFolder || folders[0];
+      const saved = upsertStudent(buildStudentPayload());
+      if (stIsMonitor && folder) {
+        setFolderMonitor(folder.id, saved.id);
+      } else if (!stIsMonitor && folder?.monitorStudentId === saved.id) {
+        setFolderMonitor(folder.id, undefined);
+      }
+      const nowIso = new Date().toISOString();
+      setSavedPersonId(saved.id);
+      setStageSavedAt(nowIso);
+      onSavedStudent?.(saved);
+      showToast(`Stage saved • Auto-Saved Offline (${formatShortTime(nowIso)})`);
+      return;
+    }
+
+    if (tcFullName.trim().length < 2) {
+      setStepError('Enter the teacher’s full name before saving this stage.');
+      return;
+    }
+    const saved = upsertTeacher(buildTeacherPayload());
+    if (tcHomeroomId) {
+      setFolderHomeroom(tcHomeroomId, saved.id);
+    } else if (initialTeacher?.homeroomFolderId) {
+      const prevFld = snapshot.classFolders.find((f) => f.id === initialTeacher.homeroomFolderId);
+      if (prevFld?.homeroomTeacherId === saved.id) {
+        setFolderHomeroom(prevFld.id, undefined);
+      }
+    }
+    const nowIso = new Date().toISOString();
+    setSavedPersonId(saved.id);
+    setStageSavedAt(nowIso);
+    onSavedTeacher?.(saved);
+    showToast(`Stage saved • Auto-Saved Offline (${formatShortTime(nowIso)})`);
+  };
+
+  const finalizeStudentSave = (mergeTarget?: StudentRecord) => {
+    if (!validateCurrentStep(0) || !validateCurrentStep(1) || !validateCurrentStep(2)) {
+      return;
+    }
+    const folder = selectedFolder || folders[0];
+    const saved = upsertStudent(buildStudentPayload(mergeTarget));
+
+    if (stIsMonitor && folder) {
+      setFolderMonitor(folder.id, saved.id);
+    } else if (!stIsMonitor && folder?.monitorStudentId === saved.id) {
+      setFolderMonitor(folder.id, undefined);
+    }
+
+    sessionStorage.removeItem(draftKey);
+    onSavedStudent?.(saved);
+    setReceipt({
+      kind: 'student',
+      student: saved,
+      savedAtIso: new Date().toISOString(),
+      wasMerge: Boolean(mergeTarget),
     });
+  };
+
+  const finalizeTeacherSave = (mergeTarget?: TeacherRecord) => {
+    if (!validateCurrentStep(0)) return;
+    const saved = upsertTeacher(buildTeacherPayload(mergeTarget));
 
     if (tcHomeroomId) {
       setFolderHomeroom(tcHomeroomId, saved.id);
@@ -1234,16 +1663,36 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
           <div className="h-[1px] w-full bg-[#D99B26]" aria-hidden="true" />
 
           <div className="p-6 sm:p-8 space-y-6">
-            <div className="flex flex-col items-center text-center space-y-2">
-              <div
-                className="w-12 h-12 rounded-full flex items-center justify-center border"
-                style={{
-                  backgroundColor: 'var(--status-success-bg)',
-                  borderColor: 'var(--status-success-border)',
-                  color: 'var(--status-success-text)',
-                }}
-              >
-                <CheckCircle2 className="w-6 h-6" />
+            <div className="flex flex-col items-center text-center space-y-2.5">
+              <div className="bb-seal-pop relative w-16 h-16 flex items-center justify-center" aria-hidden="true">
+                <svg viewBox="0 0 64 64" className="w-16 h-16" fill="none">
+                  <circle
+                    cx="32"
+                    cy="32"
+                    r="28"
+                    stroke="#0B3B8C"
+                    strokeWidth="2.5"
+                    strokeDasharray="176"
+                    className="bb-ring-draw"
+                  />
+                  <circle
+                    cx="32"
+                    cy="32"
+                    r="23"
+                    stroke="#D99B26"
+                    strokeWidth="1.5"
+                    fill="var(--status-success-bg)"
+                  />
+                  <path
+                    d="M21 33.5L28.5 41L44 24.5"
+                    stroke="var(--status-success-text)"
+                    strokeWidth="3.2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeDasharray="40"
+                    className="bb-check-draw"
+                  />
+                </svg>
               </div>
               <h3 className="text-xl font-bold tracking-tight">
                 {receipt.wasMerge
@@ -1354,180 +1803,250 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
   // ==================== MAIN INSTITUTIONAL ENROLLMENT SHELL ====================
   return (
     <div
+      ref={dialogRef}
       className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center overflow-y-auto overflow-x-clip"
       style={{
-        paddingTop: 'max(0.75rem, env(safe-area-inset-top))',
-        paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom))',
-        paddingLeft: 'max(0.75rem, env(safe-area-inset-left))',
-        paddingRight: 'max(0.75rem, env(safe-area-inset-right))',
+        paddingTop: keyboardCompact ? 'max(0.25rem, env(safe-area-inset-top))' : 'max(0.75rem, env(safe-area-inset-top))',
+        paddingBottom: keyboardCompact ? 'max(0.25rem, env(safe-area-inset-bottom))' : 'max(0.75rem, env(safe-area-inset-bottom))',
+        paddingLeft: 'max(0.5rem, env(safe-area-inset-left))',
+        paddingRight: 'max(0.5rem, env(safe-area-inset-right))',
       }}
       role="dialog"
       aria-modal="true"
       aria-label={mode === 'student' ? 'Student Enrollment' : 'Teacher Enrollment'}
     >
       <div
-        className="bb-card w-full max-w-[1160px] rounded-2xl overflow-hidden flex flex-col my-auto max-h-[94dvh]"
-        style={{boxShadow: 'var(--shadow-elevated)'}}
+        className="bb-card w-full max-w-[1160px] rounded-2xl overflow-hidden flex flex-col my-auto max-h-[95dvh]"
+        style={{boxShadow: 'var(--shadow-elevated)', backgroundColor: 'var(--surface-card)'}}
       >
         {/* Crisp #0B3B8C accent bar + #D99B26 gold hairline */}
         <div className="h-[3px] w-full bg-[#0B3B8C] shrink-0" aria-hidden="true" />
         <div className="h-[1px] w-full bg-[#D99B26] shrink-0" aria-hidden="true" />
 
-        {/* Header Band */}
-        <header
-          className="px-4 sm:px-6 py-3.5 border-b shrink-0 flex flex-wrap items-center justify-between gap-3"
-          style={{
-            backgroundColor: 'var(--surface-header)',
-            borderColor: 'var(--border-subtle)',
-          }}
-        >
-          <div className="min-w-0 flex flex-wrap items-center gap-2.5">
-            <h3 className="text-base sm:text-lg font-bold tracking-tight">
-              {isEditingExisting
-                ? `Edit ${previewId}`
-                : mode === 'student'
-                  ? 'Student Enrollment'
-                  : 'Teacher Enrollment'}
-            </h3>
-            <span
-              className="inline-flex items-center px-2.5 py-1 rounded-md text-xs font-bold tabular-data border"
-              style={{
-                backgroundColor: 'var(--brand-soft)',
-                borderColor: 'var(--border-subtle)',
-                color: 'var(--brand-primary)',
-              }}
-              title="Preview ID — sequence number is reserved only on final save"
-            >
-              {previewId}
-            </span>
-            <span
-              className="hidden md:inline-flex items-center gap-1.5 text-[11px] font-medium tabular-data"
-              style={{color: 'var(--text-muted)'}}
-            >
-              <Calendar className="w-3.5 h-3.5 text-[#D99B26]" />
-              {formatDualDate(new Date())}
-            </span>
-          </div>
-
-          <div className="flex items-center gap-2">
-            {/* Admin-only mode switcher for new enrollments */}
-            {isAdmin && !isEditingExisting && (
-              <div
-                className="inline-flex rounded-lg p-0.5 border"
+        {/* Solid Opaque Header Band — auto-collapses when mobile soft keyboard is active */}
+        {keyboardCompact ? (
+          <header
+            className="px-3 py-1.5 border-b shrink-0 flex items-center justify-between gap-2"
+            style={{
+              backgroundColor: 'var(--surface-card)',
+              borderColor: 'var(--border-subtle)',
+            }}
+          >
+            <div className="min-w-0 flex items-center gap-2">
+              <span
+                className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-bold tabular-data border shrink-0"
                 style={{
-                  backgroundColor: 'var(--surface-elevated)',
+                  backgroundColor: 'var(--brand-soft)',
                   borderColor: 'var(--border-subtle)',
+                  color: 'var(--brand-primary)',
                 }}
               >
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMode('student');
-                    setStep(0);
-                    setStepError('');
+                {previewId}
+              </span>
+              <span className="text-xs font-bold truncate" style={{color: 'var(--text-primary)'}}>
+                Step {step + 1}/{steps.length} · {steps[step]?.short}
+              </span>
+              {stageSavedAt && (
+                <span
+                  className="hidden min-[380px]:inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold border shrink-0"
+                  style={{
+                    backgroundColor: 'var(--status-success-bg)',
+                    borderColor: 'var(--status-success-border)',
+                    color: 'var(--status-success-text)',
                   }}
-                  className="min-h-[38px] px-2.5 rounded-md text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
-                  style={
-                    mode === 'student'
-                      ? {backgroundColor: '#0B3B8C', color: '#FFFFFF'}
-                      : {color: 'var(--text-secondary)'}
-                  }
                 >
-                  <GraduationCap className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Enroll Student</span>
-                  <span className="sm:hidden">Student</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMode('teacher');
-                    setStep(0);
-                    setStepError('');
-                  }}
-                  className="min-h-[38px] px-2.5 rounded-md text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
-                  style={
-                    mode === 'teacher'
-                      ? {backgroundColor: '#0B3B8C', color: '#FFFFFF'}
-                      : {color: 'var(--text-secondary)'}
-                  }
-                >
-                  <Users className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Enroll Teacher</span>
-                  <span className="sm:hidden">Teacher</span>
-                </button>
-              </div>
-            )}
-
+                  <Check className="w-2.5 h-2.5" /> Saved
+                </span>
+              )}
+            </div>
             <button
               type="button"
               onClick={onClose}
               aria-label="Close enrollment modal"
-              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-[var(--brand-soft)]"
+              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg hover:bg-[var(--brand-soft)] shrink-0"
             >
-              <X className="w-5 h-5" />
+              <X className="w-4 h-4" />
             </button>
-          </div>
-        </header>
+          </header>
+        ) : (
+          <header
+            className="px-4 sm:px-6 py-3.5 border-b shrink-0 flex flex-wrap items-center justify-between gap-3"
+            style={{
+              backgroundColor: 'var(--surface-card)',
+              borderColor: 'var(--border-subtle)',
+            }}
+          >
+            <div className="min-w-0 flex flex-wrap items-center gap-2">
+              <h3 className="text-base sm:text-lg font-bold tracking-tight">
+                {isEditingExisting || savedPersonId
+                  ? `Edit ${previewId}`
+                  : mode === 'student'
+                    ? 'Student Enrollment'
+                    : 'Teacher Enrollment'}
+              </h3>
+              <span
+                className="inline-flex items-center px-2.5 py-1 rounded-md text-xs font-bold tabular-data border"
+                style={{
+                  backgroundColor: 'var(--brand-soft)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--brand-primary)',
+                }}
+                title="Preview ID — sequence number is reserved only on final save or Save Stage"
+              >
+                {previewId}
+              </span>
+              {stageSavedAt && (
+                <span
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold tabular-data border"
+                  style={{
+                    backgroundColor: 'var(--status-success-bg)',
+                    borderColor: 'var(--status-success-border)',
+                    color: 'var(--status-success-text)',
+                  }}
+                >
+                  <CheckCircle2 className="w-3 h-3" />
+                  <span>Stage Saved • {formatShortTime(stageSavedAt)}</span>
+                </span>
+              )}
+              <span
+                className="hidden md:inline-flex items-center gap-1.5 text-[11px] font-medium tabular-data"
+                style={{color: 'var(--text-muted)'}}
+              >
+                <Calendar className="w-3.5 h-3.5 text-[#D99B26]" />
+                {formatDualDate(new Date())}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-2">
+              {/* Admin-only mode switcher for new enrollments */}
+              {isAdmin && !isEditingExisting && !savedPersonId && (
+                <div
+                  className="inline-flex rounded-lg p-0.5 border"
+                  style={{
+                    backgroundColor: 'var(--surface-elevated)',
+                    borderColor: 'var(--border-subtle)',
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode('student');
+                      setStep(0);
+                      setStepError('');
+                    }}
+                    className="min-h-[38px] px-2.5 rounded-md text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+                    style={
+                      mode === 'student'
+                        ? {backgroundColor: '#0B3B8C', color: '#FFFFFF'}
+                        : {color: 'var(--text-secondary)'}
+                    }
+                  >
+                    <GraduationCap className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Enroll Student</span>
+                    <span className="sm:hidden">Student</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode('teacher');
+                      setStep(0);
+                      setStepError('');
+                    }}
+                    className="min-h-[38px] px-2.5 rounded-md text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+                    style={
+                      mode === 'teacher'
+                        ? {backgroundColor: '#0B3B8C', color: '#FFFFFF'}
+                        : {color: 'var(--text-secondary)'}
+                    }
+                  >
+                    <Users className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Enroll Teacher</span>
+                    <span className="sm:hidden">Teacher</span>
+                  </button>
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Close enrollment modal"
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-[var(--brand-soft)]"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+          </header>
+        )}
+
+        {/* Solid Opaque Stepper Bar (hidden while mobile soft keyboard compacts chrome) */}
+        {!keyboardCompact && (
+          <nav
+            aria-label="Enrollment steps"
+            className="shrink-0 border-b px-4 sm:px-6 py-2"
+            style={{
+              backgroundColor: 'var(--surface-card)',
+              borderColor: 'var(--border-subtle)',
+            }}
+          >
+            <div className="flex gap-1.5 overflow-x-auto scrollbar-none">
+              {steps.map((s) => {
+                const active = step === s.id;
+                const completed = s.id < step;
+                return (
+                  <button
+                    key={s.id}
+                    type="button"
+                    onClick={() => handleJumpStep(s.id)}
+                    className="min-h-[42px] px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 transition-colors"
+                    style={
+                      active
+                        ? {
+                            backgroundColor: '#0B3B8C',
+                            borderColor: '#0B3B8C',
+                            color: '#FFFFFF',
+                          }
+                        : completed
+                          ? {
+                              backgroundColor: 'var(--brand-soft)',
+                              borderColor: 'var(--border-subtle)',
+                              color: 'var(--brand-primary)',
+                            }
+                          : {
+                              backgroundColor: 'var(--surface-elevated)',
+                              borderColor: 'var(--border-subtle)',
+                              color: 'var(--text-secondary)',
+                            }
+                    }
+                  >
+                    <span
+                      className="w-5 h-5 rounded-full text-[10px] font-bold inline-flex items-center justify-center tabular-data"
+                      style={{
+                        backgroundColor: active
+                          ? 'rgba(255,255,255,0.22)'
+                          : completed
+                            ? 'var(--brand-primary)'
+                            : 'var(--border-subtle)',
+                        color: active || completed ? '#FFFFFF' : 'var(--text-primary)',
+                      }}
+                    >
+                      {completed ? <Check className="w-3 h-3" /> : s.id + 1}
+                    </span>
+                    <span>{s.short}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </nav>
+        )}
 
         {/* Scrollable Two-Column Workspace with soft-keyboard scroll padding */}
-        <div className="flex-1 overflow-y-auto overflow-x-clip p-4 sm:p-6 pb-8 scroll-pb-36">
+        <div
+          className="flex-1 overflow-y-auto overflow-x-clip p-4 sm:p-6 pb-8 scroll-pb-36"
+          style={{backgroundColor: 'var(--surface-card)'}}
+        >
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
             {/* Left: Multi-step Registrar Form */}
             <div className="lg:col-span-8 space-y-4 min-w-0">
-              {/* Horizontal Step Indicator */}
-              <nav
-                aria-label="Enrollment steps"
-                className="sticky top-0 z-10 py-1.5 -mx-1 px-1 flex gap-1.5 overflow-x-auto"
-                style={{backgroundColor: 'var(--surface-card)'}}
-              >
-                {steps.map((s) => {
-                  const active = step === s.id;
-                  const completed = s.id < step;
-                  return (
-                    <button
-                      key={s.id}
-                      type="button"
-                      onClick={() => handleJumpStep(s.id)}
-                      className="min-h-[44px] px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 transition-colors"
-                      style={
-                        active
-                          ? {
-                              backgroundColor: '#0B3B8C',
-                              borderColor: '#0B3B8C',
-                              color: '#FFFFFF',
-                            }
-                          : completed
-                            ? {
-                                backgroundColor: 'var(--brand-soft)',
-                                borderColor: 'var(--border-subtle)',
-                                color: 'var(--brand-primary)',
-                              }
-                            : {
-                                backgroundColor: 'var(--surface-elevated)',
-                                borderColor: 'var(--border-subtle)',
-                                color: 'var(--text-secondary)',
-                              }
-                      }
-                    >
-                      <span
-                        className="w-5 h-5 rounded-full text-[10px] font-bold inline-flex items-center justify-center tabular-data"
-                        style={{
-                          backgroundColor: active
-                            ? 'rgba(255,255,255,0.22)'
-                            : completed
-                              ? 'var(--brand-primary)'
-                              : 'var(--border-subtle)',
-                          color: active || completed ? '#FFFFFF' : 'var(--text-primary)',
-                        }}
-                      >
-                        {completed ? <Check className="w-3 h-3" /> : s.id + 1}
-                      </span>
-                      <span>{s.short}</span>
-                    </button>
-                  );
-                })}
-              </nav>
-
               {/* Draft restored banner */}
               {draftRestored && !isEditingExisting && (
                 <div
@@ -1551,20 +2070,6 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                   </button>
                 </div>
               )}
-
-              {/* Mobile / Tablet Collapsible Live ID Preview */}
-              <div className="lg:hidden">
-                <TreeDisclosure
-                  id="mobile-enrollment-preview"
-                  title="Live ID & Dossier Preview"
-                  subtitle={`${previewId} · ${completeness.pct}% complete`}
-                  isOpen={mobilePreviewOpen}
-                  onToggle={() => setMobilePreviewOpen((v) => !v)}
-                  className="bb-elevated"
-                >
-                  <div className="p-3 pt-0">{livePreviewCard}</div>
-                </TreeDisclosure>
-              </div>
 
               {/* Inline per-step validation alert */}
               {stepError && (
@@ -2283,21 +2788,150 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                     )}
 
                     <div
-                      className="rounded-xl border p-4 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs leading-relaxed"
+                      className="rounded-2xl border overflow-hidden"
                       style={{backgroundColor: 'var(--surface-card)', borderColor: 'var(--border-subtle)'}}
                     >
-                      <div className="min-w-0 break-words"><span className="text-[var(--text-muted)]">Canonical ID:</span> <strong className="tabular-data break-all">{previewId}</strong></div>
-                      <div className="min-w-0 break-words"><span className="text-[var(--text-muted)]">Status:</span> <strong>{stEnrollStatus}</strong></div>
-                      <div className="col-span-full min-w-0 break-words"><span className="text-[var(--text-muted)]">Full Name:</span> <strong>{stFullName || '—'}</strong></div>
-                      <div className="col-span-full min-w-0 break-words"><span className="text-[var(--text-muted)]">Section:</span> <strong>{selectedFolder?.label || '—'}</strong></div>
-                      <div className="min-w-0 break-words"><span className="text-[var(--text-muted)]">Mother:</span> <strong>{stMotherName || '—'}</strong></div>
-                      <div className="min-w-0 break-words"><span className="text-[var(--text-muted)]">Phone:</span> <strong className="tabular-data break-words">{normalizePhone(stPhone) || '—'}</strong></div>
-                      <div className="min-w-0 break-words"><span className="text-[var(--text-muted)]">FIN:</span> <strong className="tabular-data break-all">{stFin ? formatFinGrouped(stFin) : '—'}</strong></div>
-                      <div className="min-w-0 break-words"><span className="text-[var(--text-muted)]">FAN:</span> <strong className="tabular-data break-all">{stFan ? formatFanGrouped(stFan) : '—'}</strong></div>
-                      {stOriginSchool.trim() && (
-                        <div className="col-span-full min-w-0 break-words"><span className="text-[var(--text-muted)]">Origin School:</span> <strong>{stOriginSchool.trim()}</strong></div>
-                      )}
-                      <div className="col-span-full min-w-0 break-words"><span className="text-[var(--text-muted)]">Address:</span> <strong>{formatAddressParts(stAddr) || '—'}</strong></div>
+                      <div className="h-[3px] w-full bg-[#0B3B8C]" aria-hidden="true" />
+                      <div className="h-[1px] w-full bg-[#D99B26]" aria-hidden="true" />
+                      <div className="p-4 sm:p-5 space-y-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b" style={{borderColor: 'var(--border-subtle)'}}>
+                          <div>
+                            <div className="text-[11px] font-bold uppercase tracking-wider" style={{color: 'var(--brand-primary)'}}>
+                              Official Student Enrollment Dossier
+                            </div>
+                            <div className="text-sm font-bold tabular-data mt-0.5">{previewId} · {stEnrollStatus}</div>
+                          </div>
+                          <span
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold border"
+                            style={{
+                              backgroundColor: studentDuplicate ? 'var(--status-warning-bg)' : 'var(--status-success-bg)',
+                              borderColor: studentDuplicate ? 'var(--status-warning-border)' : 'var(--status-success-border)',
+                              color: studentDuplicate ? 'var(--status-warning-text)' : 'var(--status-success-text)',
+                            }}
+                          >
+                            {studentDuplicate ? <AlertTriangle className="w-3.5 h-3.5" /> : <ShieldCheck className="w-3.5 h-3.5" />}
+                            <span>{studentDuplicate ? 'Duplicate Match' : 'Unique ID Verified'}</span>
+                          </span>
+                        </div>
+
+                        {/* Section 1: Identity & Portrait */}
+                        <section className="rounded-xl border p-3.5 space-y-2.5" style={{backgroundColor: 'var(--surface-elevated)', borderColor: 'var(--border-subtle)'}}>
+                          <div className="flex items-center justify-between gap-2">
+                            <h4 className="text-xs font-bold uppercase tracking-wide" style={{color: 'var(--text-secondary)'}}>
+                              Identity &amp; Portrait
+                            </h4>
+                            <button
+                              type="button"
+                              onClick={() => setStep(0)}
+                              className="min-h-[36px] px-2.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1 hover:bg-[var(--brand-soft)]"
+                              style={{color: 'var(--brand-primary)'}}
+                            >
+                              <Pencil className="w-3 h-3" /> Edit
+                            </button>
+                          </div>
+                          <div className="flex items-start gap-3.5">
+                            <div
+                              className="w-[54px] aspect-[19/23] rounded-lg overflow-hidden border bg-white shrink-0 flex items-center justify-center"
+                              style={{borderColor: 'var(--border-subtle)'}}
+                            >
+                              {stPhotoStamped || stPhotoRaw ? (
+                                <img src={stPhotoStamped || stPhotoRaw} alt={stFullName} className="w-full h-full object-cover" />
+                              ) : (
+                                <IdCard className="w-5 h-5 text-slate-400" />
+                              )}
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1.5 text-xs flex-1 min-w-0 leading-relaxed">
+                              <div className="sm:col-span-2 min-w-0 break-words"><span className="text-[var(--text-muted)]">Full Name:</span> <strong>{stFullName || '—'}</strong></div>
+                              <div className="min-w-0 break-words"><span className="text-[var(--text-muted)]">Mother:</span> <strong>{stMotherName || '—'}</strong></div>
+                              <div className="min-w-0 break-words"><span className="text-[var(--text-muted)]">Gender / DOB:</span> <strong>{stGender} · {gcToEc(stDob).formatted}</strong></div>
+                              <div className="min-w-0 break-words"><span className="text-[var(--text-muted)]">Phone:</span> <strong className="tabular-data break-words">{normalizePhone(stPhone) || '—'}</strong></div>
+                              <div className="min-w-0 break-words"><span className="text-[var(--text-muted)]">FIN / FAN:</span> <strong className="tabular-data break-all">{stFin ? formatFinGrouped(stFin) : '—'} / {stFan ? formatFanGrouped(stFan) : '—'}</strong></div>
+                            </div>
+                          </div>
+                        </section>
+
+                        {/* Section 2: Academic Placement */}
+                        <section className="rounded-xl border p-3.5 space-y-2" style={{backgroundColor: 'var(--surface-elevated)', borderColor: 'var(--border-subtle)'}}>
+                          <div className="flex items-center justify-between gap-2">
+                            <h4 className="text-xs font-bold uppercase tracking-wide" style={{color: 'var(--text-secondary)'}}>
+                              Academic Placement
+                            </h4>
+                            <button
+                              type="button"
+                              onClick={() => setStep(1)}
+                              className="min-h-[36px] px-2.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1 hover:bg-[var(--brand-soft)]"
+                              style={{color: 'var(--brand-primary)'}}
+                            >
+                              <Pencil className="w-3 h-3" /> Edit
+                            </button>
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1.5 text-xs leading-relaxed">
+                            <div className="min-w-0 break-words"><span className="text-[var(--text-muted)]">Assigned Section:</span> <strong>{selectedFolder?.label || '—'}</strong></div>
+                            <div className="min-w-0 break-words"><span className="text-[var(--text-muted)]">Card / Role:</span> <strong>{stCardStatus}{stIsMonitor ? ' · Class Monitor' : ''}</strong></div>
+                            {stOriginSchool.trim() && (
+                              <div className="sm:col-span-2 min-w-0 break-words"><span className="text-[var(--text-muted)]">Previous School:</span> <strong>{stOriginSchool.trim()}{stOriginGrade ? ` (Grade ${stOriginGrade})` : ''}</strong></div>
+                            )}
+                          </div>
+                        </section>
+
+                        {/* Section 3: Residential & Emergency Address */}
+                        <section className="rounded-xl border p-3.5 space-y-2" style={{backgroundColor: 'var(--surface-elevated)', borderColor: 'var(--border-subtle)'}}>
+                          <div className="flex items-center justify-between gap-2">
+                            <h4 className="text-xs font-bold uppercase tracking-wide" style={{color: 'var(--text-secondary)'}}>
+                              Residential &amp; Emergency Address
+                            </h4>
+                            <button
+                              type="button"
+                              onClick={() => setStep(2)}
+                              className="min-h-[36px] px-2.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1 hover:bg-[var(--brand-soft)]"
+                              style={{color: 'var(--brand-primary)'}}
+                            >
+                              <Pencil className="w-3 h-3" /> Edit
+                            </button>
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1.5 text-xs leading-relaxed">
+                            <div className="sm:col-span-2 min-w-0 break-words"><span className="text-[var(--text-muted)]">Residential:</span> <strong>{formatAddressParts(stAddr) || '—'}</strong></div>
+                            <div className="min-w-0 break-words"><span className="text-[var(--text-muted)]">Emergency Contact:</span> <strong>{stEmContactName.trim() || stGuardianName.trim() || '—'}</strong></div>
+                            <div className="min-w-0 break-words"><span className="text-[var(--text-muted)]">Emergency Phone:</span> <strong className="tabular-data break-words">{normalizePhone(stEmPhone) || '—'}</strong></div>
+                            {formatAddressParts(stEmAddr) && (
+                              <div className="sm:col-span-2 min-w-0 break-words"><span className="text-[var(--text-muted)]">Caller Address:</span> <strong>{formatAddressParts(stEmAddr)}</strong></div>
+                            )}
+                          </div>
+                        </section>
+
+                        {/* Section 4: Deduplication Status */}
+                        <section className="rounded-xl border p-3.5 flex flex-wrap items-center justify-between gap-3" style={{backgroundColor: 'var(--surface-elevated)', borderColor: 'var(--border-subtle)'}}>
+                          <div className="text-xs min-w-0 break-words">
+                            <div className="font-bold uppercase tracking-wide text-[11px]" style={{color: 'var(--text-secondary)'}}>
+                              Deduplication Status
+                            </div>
+                            <p className="mt-0.5" style={{color: 'var(--text-primary)'}}>
+                              {studentDuplicate
+                                ? `Matches ${studentDuplicate.record.fullName} (${studentDuplicate.record.id}) by ${studentDuplicate.reason}.`
+                                : 'No matching student record found by FIN, FAN, phone, or full name + mother name.'}
+                            </p>
+                          </div>
+                          {studentDuplicate ? (
+                            <button
+                              type="button"
+                              onClick={() => finalizeStudentSave(studentDuplicate.record)}
+                              className="bb-btn-primary min-h-[44px] px-4 text-xs inline-flex items-center gap-1.5"
+                            >
+                              <UserCheck className="w-4 h-4" />
+                              <span>Update Existing Record</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => finalizeStudentSave()}
+                              className="bb-btn-primary min-h-[44px] px-4 text-xs inline-flex items-center gap-1.5"
+                            >
+                              <Check className="w-4 h-4" />
+                              <span>{isEditingExisting || savedPersonId ? 'Update Existing Record' : 'Confirm & Save New Record'}</span>
+                            </button>
+                          )}
+                        </section>
+                      </div>
                     </div>
                   </div>
                 )}
@@ -2797,44 +3431,166 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                     )}
 
                     <div
-                      className="rounded-xl border p-4 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs leading-relaxed"
+                      className="rounded-2xl border overflow-hidden"
                       style={{backgroundColor: 'var(--surface-card)', borderColor: 'var(--border-subtle)'}}
                     >
-                      <div className="min-w-0 break-words"><span className="text-[var(--text-muted)]">Canonical ID:</span> <strong className="tabular-data break-all">{previewId}</strong></div>
-                      <div className="min-w-0 break-words"><span className="text-[var(--text-muted)]">Status:</span> <strong>{tcEmpStatus}</strong></div>
-                      <div className="col-span-full min-w-0 break-words"><span className="text-[var(--text-muted)]">Full Name:</span> <strong>{tcFullName || '—'}</strong></div>
-                      <div className="col-span-full min-w-0 break-words"><span className="text-[var(--text-muted)]">Role / Qual:</span> <strong>{tcRole} · {tcQual}</strong></div>
-                      <div className="min-w-0 break-words"><span className="text-[var(--text-muted)]">Phone:</span> <strong className="tabular-data break-words">{normalizePhone(tcPhone) || '—'}</strong></div>
-                      <div className="min-w-0 break-words"><span className="text-[var(--text-muted)]">Weekly Load:</span> <strong className="tabular-data">{teacherLoadSummary.totalPeriods} periods/wk</strong></div>
-                      <div className="min-w-0 break-words"><span className="text-[var(--text-muted)]">FIN:</span> <strong className="tabular-data break-all">{tcFin ? formatFinGrouped(tcFin) : '—'}</strong></div>
-                      <div className="min-w-0 break-words"><span className="text-[var(--text-muted)]">FAN:</span> <strong className="tabular-data break-all">{tcFan ? formatFanGrouped(tcFan) : '—'}</strong></div>
-                      <div className="col-span-full min-w-0 break-words">
-                        <span className="text-[var(--text-muted)]">Homeroom:</span>{' '}
-                        <strong>
-                          {tcHomeroomId
-                            ? snapshot.classFolders.find((f) => f.id === tcHomeroomId)?.label || tcHomeroomId
-                            : 'None'}
-                        </strong>
-                      </div>
-                      <div className="col-span-full min-w-0 break-words">
-                        <span className="text-[var(--text-muted)]">Address:</span>{' '}
-                        <strong>{formatAddressParts(tcAddr) || '—'}</strong>
-                      </div>
-                      {tcPairs.length > 0 && (
-                        <div className="col-span-full min-w-0 break-words">
-                          <span className="text-[var(--text-muted)]">Assigned Load:</span>{' '}
-                          <strong>
-                            {tcPairs
-                              .map((pair) => {
-                                const [subId, fldId] = pair.split('::');
-                                const sub = snapshot.subjects.find((s) => s.id === subId)?.name || subId;
-                                const sec = snapshot.classFolders.find((f) => f.id === fldId)?.label || fldId;
-                                return `${sub} (${sec})`;
-                              })
-                              .join(', ')}
-                          </strong>
+                      <div className="h-[3px] w-full bg-[#0B3B8C]" aria-hidden="true" />
+                      <div className="h-[1px] w-full bg-[#D99B26]" aria-hidden="true" />
+                      <div className="p-4 sm:p-5 space-y-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b" style={{borderColor: 'var(--border-subtle)'}}>
+                          <div>
+                            <div className="text-[11px] font-bold uppercase tracking-wider" style={{color: 'var(--brand-primary)'}}>
+                              Official Teacher Enrollment Dossier
+                            </div>
+                            <div className="text-sm font-bold tabular-data mt-0.5">{previewId} · {tcEmpStatus}</div>
+                          </div>
+                          <span
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold border"
+                            style={{
+                              backgroundColor: teacherDuplicate ? 'var(--status-warning-bg)' : 'var(--status-success-bg)',
+                              borderColor: teacherDuplicate ? 'var(--status-warning-border)' : 'var(--status-success-border)',
+                              color: teacherDuplicate ? 'var(--status-warning-text)' : 'var(--status-success-text)',
+                            }}
+                          >
+                            {teacherDuplicate ? <AlertTriangle className="w-3.5 h-3.5" /> : <ShieldCheck className="w-3.5 h-3.5" />}
+                            <span>{teacherDuplicate ? 'Duplicate Match' : 'Unique ID Verified'}</span>
+                          </span>
                         </div>
-                      )}
+
+                        {/* Section 1: Identity & Portrait */}
+                        <section className="rounded-xl border p-3.5 space-y-2.5" style={{backgroundColor: 'var(--surface-elevated)', borderColor: 'var(--border-subtle)'}}>
+                          <div className="flex items-center justify-between gap-2">
+                            <h4 className="text-xs font-bold uppercase tracking-wide" style={{color: 'var(--text-secondary)'}}>
+                              Identity &amp; Portrait
+                            </h4>
+                            <button
+                              type="button"
+                              onClick={() => setStep(0)}
+                              className="min-h-[36px] px-2.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1 hover:bg-[var(--brand-soft)]"
+                              style={{color: 'var(--brand-primary)'}}
+                            >
+                              <Pencil className="w-3 h-3" /> Edit
+                            </button>
+                          </div>
+                          <div className="flex items-start gap-3.5">
+                            <div
+                              className="w-[54px] aspect-[19/23] rounded-lg overflow-hidden border bg-white shrink-0 flex items-center justify-center"
+                              style={{borderColor: 'var(--border-subtle)'}}
+                            >
+                              {tcPhotoStamped || tcPhotoRaw ? (
+                                <img src={tcPhotoStamped || tcPhotoRaw} alt={tcFullName} className="w-full h-full object-cover" />
+                              ) : (
+                                <IdCard className="w-5 h-5 text-slate-400" />
+                              )}
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1.5 text-xs flex-1 min-w-0 leading-relaxed">
+                              <div className="sm:col-span-2 min-w-0 break-words"><span className="text-[var(--text-muted)]">Full Name:</span> <strong>{tcFullName || '—'}</strong></div>
+                              <div className="min-w-0 break-words"><span className="text-[var(--text-muted)]">Role / Qual:</span> <strong>{tcRole} · {tcQual}</strong></div>
+                              <div className="min-w-0 break-words"><span className="text-[var(--text-muted)]">Gender / DOB:</span> <strong>{tcGender} · {gcToEc(tcDob).formatted}</strong></div>
+                              <div className="min-w-0 break-words"><span className="text-[var(--text-muted)]">Phone:</span> <strong className="tabular-data break-words">{normalizePhone(tcPhone) || '—'}</strong></div>
+                              <div className="min-w-0 break-words"><span className="text-[var(--text-muted)]">FIN / FAN:</span> <strong className="tabular-data break-all">{tcFin ? formatFinGrouped(tcFin) : '—'} / {tcFan ? formatFanGrouped(tcFan) : '—'}</strong></div>
+                            </div>
+                          </div>
+                        </section>
+
+                        {/* Section 2: Teaching Load */}
+                        <section className="rounded-xl border p-3.5 space-y-2" style={{backgroundColor: 'var(--surface-elevated)', borderColor: 'var(--border-subtle)'}}>
+                          <div className="flex items-center justify-between gap-2">
+                            <h4 className="text-xs font-bold uppercase tracking-wide" style={{color: 'var(--text-secondary)'}}>
+                              Teaching Load &amp; Homeroom
+                            </h4>
+                            <button
+                              type="button"
+                              onClick={() => setStep(1)}
+                              className="min-h-[36px] px-2.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1 hover:bg-[var(--brand-soft)]"
+                              style={{color: 'var(--brand-primary)'}}
+                            >
+                              <Pencil className="w-3 h-3" /> Edit
+                            </button>
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1.5 text-xs leading-relaxed">
+                            <div className="min-w-0 break-words"><span className="text-[var(--text-muted)]">Weekly Load:</span> <strong className="tabular-data">{teacherLoadSummary.totalPeriods} periods/wk</strong></div>
+                            <div className="min-w-0 break-words">
+                              <span className="text-[var(--text-muted)]">Homeroom:</span>{' '}
+                              <strong>
+                                {tcHomeroomId
+                                  ? snapshot.classFolders.find((f) => f.id === tcHomeroomId)?.label || tcHomeroomId
+                                  : 'None'}
+                              </strong>
+                            </div>
+                            <div className="sm:col-span-2 min-w-0 break-words">
+                              <span className="text-[var(--text-muted)]">Assigned Load:</span>{' '}
+                              <strong>
+                                {tcPairs.length > 0
+                                  ? tcPairs
+                                      .map((pair) => {
+                                        const [subId, fldId] = pair.split('::');
+                                        const sub = snapshot.subjects.find((s) => s.id === subId)?.name || subId;
+                                        const sec = snapshot.classFolders.find((f) => f.id === fldId)?.label || fldId;
+                                        return `${sub} (${sec})`;
+                                      })
+                                      .join(', ')
+                                  : 'None assigned yet'}
+                              </strong>
+                            </div>
+                          </div>
+                        </section>
+
+                        {/* Section 3: Residential & Emergency Address */}
+                        <section className="rounded-xl border p-3.5 space-y-2" style={{backgroundColor: 'var(--surface-elevated)', borderColor: 'var(--border-subtle)'}}>
+                          <div className="flex items-center justify-between gap-2">
+                            <h4 className="text-xs font-bold uppercase tracking-wide" style={{color: 'var(--text-secondary)'}}>
+                              Residential &amp; Emergency Address
+                            </h4>
+                            <button
+                              type="button"
+                              onClick={() => setStep(0)}
+                              className="min-h-[36px] px-2.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1 hover:bg-[var(--brand-soft)]"
+                              style={{color: 'var(--brand-primary)'}}
+                            >
+                              <Pencil className="w-3 h-3" /> Edit
+                            </button>
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1.5 text-xs leading-relaxed">
+                            <div className="sm:col-span-2 min-w-0 break-words"><span className="text-[var(--text-muted)]">Residential:</span> <strong>{formatAddressParts(tcAddr) || '—'}</strong></div>
+                            <div className="min-w-0 break-words"><span className="text-[var(--text-muted)]">Emergency Contact:</span> <strong>{tcEmName.trim() || '—'}</strong></div>
+                            <div className="min-w-0 break-words"><span className="text-[var(--text-muted)]">Emergency Phone:</span> <strong className="tabular-data break-words">{normalizePhone(tcEmPhone) || '—'}</strong></div>
+                          </div>
+                        </section>
+
+                        {/* Section 4: Deduplication Status */}
+                        <section className="rounded-xl border p-3.5 flex flex-wrap items-center justify-between gap-3" style={{backgroundColor: 'var(--surface-elevated)', borderColor: 'var(--border-subtle)'}}>
+                          <div className="text-xs min-w-0 break-words">
+                            <div className="font-bold uppercase tracking-wide text-[11px]" style={{color: 'var(--text-secondary)'}}>
+                              Deduplication Status
+                            </div>
+                            <p className="mt-0.5" style={{color: 'var(--text-primary)'}}>
+                              {teacherDuplicate
+                                ? `Matches ${teacherDuplicate.record.fullName} (${teacherDuplicate.record.id}) by ${teacherDuplicate.reason}.`
+                                : 'No matching staff record found by phone or full name.'}
+                            </p>
+                          </div>
+                          {teacherDuplicate ? (
+                            <button
+                              type="button"
+                              onClick={() => finalizeTeacherSave(teacherDuplicate.record)}
+                              className="bb-btn-primary min-h-[44px] px-4 text-xs inline-flex items-center gap-1.5"
+                            >
+                              <UserCheck className="w-4 h-4" />
+                              <span>Update Existing Record</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => finalizeTeacherSave()}
+                              className="bb-btn-primary min-h-[44px] px-4 text-xs inline-flex items-center gap-1.5"
+                            >
+                              <Check className="w-4 h-4" />
+                              <span>{isEditingExisting || savedPersonId ? 'Update Existing Record' : 'Confirm & Save New Record'}</span>
+                            </button>
+                          )}
+                        </section>
+                      </div>
                     </div>
                   </div>
                 )}
@@ -2849,80 +3605,94 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
           </div>
         </div>
 
-        {/* Mobile / Tablet Expandable Live Entry Summary + Sticky Bottom Safe-Area Footer */}
+        {/* Single Combined Mobile Live Entry & ID Preview + Sticky Bottom Safe-Area Footer */}
         <footer
           className="shrink-0 border-t px-4 sm:px-6 pt-2.5 space-y-2"
           style={{
-            backgroundColor: 'var(--surface-header)',
+            backgroundColor: 'var(--surface-card)',
             borderColor: 'var(--border-subtle)',
             paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom))',
           }}
         >
-          <div className="lg:hidden">
-            <TreeDisclosure
-              id="mobile-live-entry-summary"
-              title="Live Entry Summary"
-              subtitle={`${(mode === 'student' ? stFullName : tcFullName).trim() || previewId}`}
-              isOpen={mobileSummaryOpen}
-              onToggle={() => setMobileSummaryOpen((v) => !v)}
-              className="bb-elevated"
-            >
-              <div className="p-3 text-xs space-y-1.5 break-words">
-                <div><strong>Name:</strong> {(mode === 'student' ? stFullName : tcFullName).trim() || '—'}</div>
-                <div><strong>ID:</strong> <span className="tabular-data">{previewId}</span></div>
-                <div>
-                  <strong>FIN / FAN:</strong>{' '}
-                  <span className="tabular-data break-all">
-                    {formatFinGrouped(mode === 'student' ? stFin : tcFin) || '—'} /{' '}
-                    {formatFanGrouped(mode === 'student' ? stFan : tcFan) || '—'}
-                  </span>
+          {!keyboardCompact && (
+            <div className="lg:hidden">
+              <TreeDisclosure
+                id="mobile-live-entry-summary"
+                title="Live ID Preview & Entry Summary"
+                subtitle={`${previewId} · ${completeness.pct}% complete`}
+                isOpen={mobileSummaryOpen}
+                onToggle={() => setMobileSummaryOpen((v) => !v)}
+                className="bb-elevated"
+              >
+                <div className="p-3 pt-1 max-h-[52dvh] overflow-y-auto space-y-3">
+                  <div className="text-xs space-y-1 break-words pb-2 border-b" style={{borderColor: 'var(--border-subtle)'}}>
+                    <div><strong>Name:</strong> {(mode === 'student' ? stFullName : tcFullName).trim() || '—'}</div>
+                    <div><strong>ID:</strong> <span className="tabular-data">{previewId}</span></div>
+                    {mode === 'student' ? (
+                      <div><strong>Placement:</strong> {selectedFolder?.label || '—'} · {stEnrollStatus}</div>
+                    ) : (
+                      <div><strong>Load:</strong> {teacherLoadSummary.totalPeriods} periods/wk · {tcPairs.length} slot(s)</div>
+                    )}
+                    <div><strong>Address:</strong> {formatAddressParts(mode === 'student' ? stAddr : tcAddr) || '—'}</div>
+                  </div>
+                  {livePreviewCard}
                 </div>
-                {mode === 'student' ? (
-                  <div><strong>Placement:</strong> {selectedFolder?.label || '—'} · {stEnrollStatus}</div>
-                ) : (
-                  <div><strong>Load:</strong> {teacherLoadSummary.totalPeriods} periods/wk · {tcPairs.length} slot(s)</div>
-                )}
-                <div>
-                  <strong>Address:</strong>{' '}
-                  {formatAddressParts(mode === 'student' ? stAddr : tcAddr) || '—'}
-                </div>
-              </div>
-            </TreeDisclosure>
-          </div>
+              </TreeDisclosure>
+            </div>
+          )}
 
           <div className="flex flex-wrap items-center justify-between gap-2">
             <button
               type="button"
               onClick={step === 0 ? onClose : goBack}
-              className="bb-btn-secondary min-h-[44px] px-4 inline-flex items-center gap-1.5 text-sm"
+              className="bb-btn-secondary min-h-[44px] px-3.5 inline-flex items-center gap-1.5 text-sm"
             >
               <ArrowLeft className="w-4 h-4" />
               <span>{step === 0 ? 'Cancel' : 'Back'}</span>
             </button>
 
-            {step < steps.length - 1 ? (
+            <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={goNext}
-                className="bb-btn-primary min-h-[44px] px-5 inline-flex items-center gap-1.5 text-sm"
+                onClick={handleSaveStage}
+                className="bb-btn-secondary min-h-[44px] px-3.5 inline-flex items-center gap-1.5 text-sm"
+                title="Save current valid progress offline without leaving this step"
               >
-                <span>Next</span>
-                <ArrowRight className="w-4 h-4" />
+                <Save className="w-4 h-4" />
+                <span className="hidden min-[380px]:inline">Save Stage</span>
+                <span className="min-[380px]:hidden">Save</span>
               </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() =>
-                  mode === 'student'
-                    ? finalizeStudentSave()
-                    : finalizeTeacherSave()
-                }
-                className="bb-btn-primary min-h-[44px] px-5 inline-flex items-center gap-1.5 text-sm"
-              >
-                <Check className="w-4 h-4" />
-                <span>{isEditingExisting ? 'Save Changes' : 'Save Enrollment'}</span>
-              </button>
-            )}
+
+              {step < steps.length - 1 ? (
+                <button
+                  type="button"
+                  onClick={goNext}
+                  className="bb-btn-primary min-h-[44px] px-4 sm:px-5 inline-flex items-center gap-1.5 text-sm"
+                >
+                  <span>Next</span>
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() =>
+                    mode === 'student'
+                      ? finalizeStudentSave(studentDuplicate?.record)
+                      : finalizeTeacherSave(teacherDuplicate?.record)
+                  }
+                  className="bb-btn-primary min-h-[44px] px-4 sm:px-5 inline-flex items-center gap-1.5 text-sm"
+                >
+                  <Check className="w-4 h-4" />
+                  <span>
+                    {(mode === 'student' ? studentDuplicate : teacherDuplicate)
+                      ? 'Update Existing'
+                      : isEditingExisting || savedPersonId
+                        ? 'Save Changes'
+                        : 'Confirm & Save'}
+                  </span>
+                </button>
+              )}
+            </div>
           </div>
         </footer>
       </div>

@@ -49,7 +49,6 @@ export const TimetableView: React.FC = () => {
   const [subjectId, setSubjectId] = useState('');
   const [teacherId, setTeacherId] = useState('');
   const [substituteTeacherId, setSubstituteTeacherId] = useState('');
-  const [room, setRoom] = useState('R-101');
 
   const activeFolder = useMemo(
     () => visibleFolders.find((f) => f.id === folderId) || visibleFolders[0],
@@ -99,7 +98,6 @@ export const TimetableView: React.FC = () => {
     setSubjectId(existing?.subjectId || folderSubjects[0]?.id || 'MATH');
     setTeacherId(existing?.teacherId || '');
     setSubstituteTeacherId(existing?.substituteTeacherId || '');
-    setRoom(existing?.room || `R-${activeFolder?.grade || 9}01`);
     setEditing({day, period});
   };
 
@@ -192,7 +190,6 @@ export const TimetableView: React.FC = () => {
       subjectId,
       teacherId,
       substituteTeacherId: substituteTeacherId || undefined,
-      room: room.trim() || `R-${activeFolder?.grade || 9}01`,
       updatedAt: new Date().toISOString(),
       deviceId: settings.deviceId,
     });
@@ -271,9 +268,6 @@ export const TimetableView: React.FC = () => {
                   {' '}(Sub: {getTeacherName(slot.substituteTeacherId)})
                 </span>
               )}
-            </div>
-            <div className="text-[10px] tabular-data mt-0.5" style={{color: 'var(--text-muted)'}}>
-              Room {slot.room}
             </div>
           </>
         ) : isAdmin ? (
@@ -595,10 +589,6 @@ export const TimetableView: React.FC = () => {
                     <option key={t.id} value={t.id}>{t.fullName}</option>
                   ))}
               </select>
-            </div>
-            <div>
-              <label className="block text-xs font-medium mb-1">Room</label>
-              <input value={room} onChange={(e) => setRoom(e.target.value)} className="bb-input w-full" />
             </div>
             <div className="flex items-center justify-between gap-2 pt-2">
               {slotMap.get(`${editing.day}_${editing.period}`) ? (

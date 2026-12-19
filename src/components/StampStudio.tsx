@@ -10,6 +10,7 @@ import {
   generateDefaultSchoolStamp,
   processStampImage,
 } from '../utils/imagePipeline';
+import {resolveDirectorSignatory} from '../utils/identity';
 
 const INK_COLORS: Array<{label: string; value: StampTransform['inkColor']}> = [
   {label: 'Original', value: 'original'},
@@ -544,38 +545,88 @@ export const StampStudio: React.FC = () => {
             </div>
           </div>
 
-          {/* Live Side-by-Side Preview with directorStamp */}
-          <div className="lg:col-span-5 p-4 rounded-xl border bg-white text-slate-900 flex flex-col justify-between gap-2">
-            <div className="text-[11px] font-bold text-slate-500 uppercase tracking-wide">
-              ID Card Back Preview (Stamp + Signature)
-            </div>
-            <div className="grid grid-cols-2 gap-3 items-center min-h-[96px]">
-              <div className="flex items-center justify-center">
-                {settings.media.directorStamp ? (
-                  <img
-                    src={settings.media.directorStamp}
-                    alt="Director stamp"
-                    className="max-h-20 max-w-full object-contain"
-                    style={{mixBlendMode: 'multiply'}}
-                  />
-                ) : (
-                  <span className="text-[10px] text-slate-400">No Stamp</span>
-                )}
+          {/* Live Card Back Engraved Seal Band Preview */}
+          <div className="lg:col-span-5 p-4 rounded-xl border bg-slate-50/70 text-slate-900 flex flex-col justify-between gap-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-[11px] font-bold text-slate-500 uppercase tracking-wide">
+                ID Card Back Seal Band
               </div>
-              <div className="flex items-center justify-center">
-                {settings.media.directorSignature ? (
-                  <img
-                    src={settings.media.directorSignature}
-                    alt="Director signature"
-                    className="max-h-16 max-w-full object-contain"
-                  />
-                ) : (
-                  <span className="text-[10px] text-slate-400">No Signature</span>
-                )}
-              </div>
+              <label className="inline-flex items-center gap-2 text-[11px] font-semibold text-slate-700 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={Boolean(settings.media.includeDirectorStampOnCardBack)}
+                  onChange={(e) =>
+                    updateSettings({
+                      media: {
+                        ...settings.media,
+                        includeDirectorStampOnCardBack: e.target.checked,
+                      },
+                    })
+                  }
+                  className="w-4 h-4 rounded accent-[#0B3B8C]"
+                />
+                <span>Include Director Stamp on Card Back</span>
+              </label>
             </div>
-            <div className="text-[10px] text-center text-slate-600 border-t border-slate-200 pt-1.5">
-              Authorized Signatory: {settings.directorName}
+            <div className="relative bg-white/60 border-y border-[#D99B26]/70 py-3 px-2 grid grid-cols-12 gap-2 items-center min-h-[108px]">
+              {/* Delicate gold L-corner ticks */}
+              <span className="pointer-events-none absolute top-0 left-0 w-3 h-2 border-t-2 border-l-2 border-[#D99B26]" aria-hidden="true" />
+              <span className="pointer-events-none absolute top-0 right-0 w-3 h-2 border-t-2 border-r-2 border-[#D99B26]" aria-hidden="true" />
+              <span className="pointer-events-none absolute bottom-0 left-0 w-3 h-2 border-b-2 border-l-2 border-[#D99B26]" aria-hidden="true" />
+              <span className="pointer-events-none absolute bottom-0 right-0 w-3 h-2 border-b-2 border-r-2 border-[#D99B26]" aria-hidden="true" />
+
+              <div className="col-span-5 flex flex-col items-center justify-center gap-1">
+                <div className="relative flex items-center justify-center gap-1.5 min-h-[70px]">
+                  <span
+                    className="pointer-events-none absolute w-16 h-16 rounded-full border border-[#D99B26]/20 ring-4 ring-[#0B2545]/10"
+                    aria-hidden="true"
+                  />
+                  {settings.media.schoolStamp ? (
+                    <img
+                      src={settings.media.schoolStamp}
+                      alt="Circular school stamp"
+                      className={
+                        settings.media.includeDirectorStampOnCardBack && settings.media.directorStamp
+                          ? 'relative max-h-14 max-w-[46%] object-contain'
+                          : 'relative max-h-16 max-w-full object-contain'
+                      }
+                      style={{mixBlendMode: 'multiply', opacity: 0.78, transform: 'rotate(-8deg)', filter: 'contrast(1.18)'}}
+                    />
+                  ) : (
+                    <span className="relative text-[10px] text-slate-400">School Seal</span>
+                  )}
+                  {settings.media.includeDirectorStampOnCardBack && settings.media.directorStamp && (
+                    <img
+                      src={settings.media.directorStamp}
+                      alt="Director stamp"
+                      className="relative max-h-14 max-w-[46%] object-contain"
+                      style={{mixBlendMode: 'multiply', opacity: 0.84}}
+                    />
+                  )}
+                </div>
+                <span className="text-[8px] font-bold tracking-[0.2em] text-[#0B2545]/70 uppercase">
+                  OFFICIAL SEAL
+                </span>
+              </div>
+
+              <div className="col-span-7 flex flex-col items-center justify-end min-h-[82px]">
+                <div className="w-full flex items-center justify-center -mb-1.5 min-h-[54px]">
+                  {settings.media.directorSignature ? (
+                    <img
+                      src={settings.media.directorSignature}
+                      alt="Director signature"
+                      className="max-h-14 max-w-full object-contain"
+                      style={{mixBlendMode: 'multiply', filter: 'contrast(1.32) brightness(0.86)'}}
+                    />
+                  ) : (
+                    <span className="text-[10px] text-slate-400">No Signature</span>
+                  )}
+                </div>
+                <div className="w-full h-[1px] bg-gradient-to-r from-[#D99B26]/15 via-slate-500/75 to-[#D99B26]/15" />
+                <div className="text-[10px] text-center text-[#0B2545] pt-1 font-bold tracking-wide">
+                  {resolveDirectorSignatory(snapshot).caption}
+                </div>
+              </div>
             </div>
           </div>
         </div>

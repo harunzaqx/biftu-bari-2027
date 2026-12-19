@@ -25,7 +25,7 @@ import {
   encryptCredentialBundle,
   type EncryptedCredentialBundle,
 } from '../utils/crypto';
-import {getMissingProfileFields} from '../utils/identity';
+import {getMissingProfileFields, resolveDirectorSignatory} from '../utils/identity';
 
 export const SettingsView: React.FC = () => {
   const {
@@ -189,8 +189,8 @@ export const SettingsView: React.FC = () => {
         disclosureId: 'settings-profile',
         targetId: 'settings-profile',
         label: 'School Profile & Photo (Stamp & Signature Studio)',
-        description: 'School name, location, director name, crest logo, circular school stamp, Afaan Oromo director stamp, signature studio, recolor, eraser, threshold',
-        keywords: 'school name logo crest stamp director stamp signature afaan oromo recolor eraser threshold opacity rotation photo portrait',
+        description: 'School name, location, office phone, director name & title, crest logo, circular school stamp, optional director stamp on card back, signature studio',
+        keywords: 'school name phone office tel logo crest stamp director stamp card back title signature afaan oromo recolor eraser threshold opacity rotation photo portrait',
       },
       {
         disclosureId: 'settings-doctor',
@@ -526,10 +526,29 @@ export const SettingsView: React.FC = () => {
                     />
                   </label>
                   <label className="space-y-1">
+                    <span className="font-semibold">School Office Phone (ID Back Notice)</span>
+                    <input
+                      type="tel"
+                      placeholder="e.g. 046-112-XXXX or 0911-XXXXXX"
+                      value={settings.schoolPhone || ''}
+                      onChange={(e) => updateSettings({schoolPhone: e.target.value})}
+                      className="bb-input w-full tabular-data"
+                    />
+                  </label>
+                  <label className="space-y-1">
                     <span className="font-semibold">Director Name</span>
                     <input
                       value={settings.directorName}
                       onChange={(e) => updateSettings({directorName: e.target.value})}
+                      className="bb-input w-full"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="font-semibold">Director Role / Job Title</span>
+                    <input
+                      placeholder="School Director"
+                      value={settings.directorTitle ?? 'School Director'}
+                      onChange={(e) => updateSettings({directorTitle: e.target.value})}
                       className="bb-input w-full"
                     />
                   </label>
@@ -541,6 +560,39 @@ export const SettingsView: React.FC = () => {
                       className="bb-input w-full"
                     />
                   </label>
+                  <div
+                    className="sm:col-span-2 rounded-xl border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3"
+                    style={{
+                      backgroundColor: 'var(--surface-elevated)',
+                      borderColor: 'var(--border-subtle)',
+                    }}
+                  >
+                    <div className="min-w-0">
+                      <div className="font-semibold">Include Director Stamp on Card Back</div>
+                      <div className="text-[11px]" style={{color: 'var(--text-muted)'}}>
+                        Off by default (circular school stamp + signature used). Caption:{' '}
+                        <span className="font-semibold" style={{color: 'var(--text-primary)'}}>
+                          {resolveDirectorSignatory(snapshot).caption}
+                        </span>
+                      </div>
+                    </div>
+                    <label className="inline-flex items-center gap-2 cursor-pointer min-h-[44px] px-1">
+                      <input
+                        type="checkbox"
+                        aria-label="Include Director Stamp on Card Back"
+                        checked={Boolean(settings.media.includeDirectorStampOnCardBack)}
+                        onChange={(e) =>
+                          updateSettings({
+                            media: {
+                              ...settings.media,
+                              includeDirectorStampOnCardBack: e.target.checked,
+                            },
+                          })
+                        }
+                        className="w-5 h-5 rounded accent-[#0B3B8C]"
+                      />
+                    </label>
+                  </div>
                 </div>
               </div>
 

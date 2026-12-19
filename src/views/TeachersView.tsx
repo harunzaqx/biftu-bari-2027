@@ -28,6 +28,8 @@ export const TeachersView: React.FC = () => {
     deleteTeacher,
     activeTab,
     navigate,
+    pendingDrawerRestore,
+    clearPendingDrawerRestore,
     showToast,
   } = useSchool();
 
@@ -42,6 +44,18 @@ export const TeachersView: React.FC = () => {
       setEditing('new');
     }
   }, [activeTab, isAdmin]);
+
+  useEffect(() => {
+    if (pendingDrawerRestore?.kind === 'Teacher') {
+      const target = snapshot.teachers.find(
+        (t) => t.id === pendingDrawerRestore.id && !t.deletedAt,
+      );
+      if (target) {
+        setProfileTeacher(target);
+      }
+      clearPendingDrawerRestore();
+    }
+  }, [pendingDrawerRestore, snapshot.teachers, clearPendingDrawerRestore]);
 
   const sortMode = settings.teacherSortMode || 'az';
 

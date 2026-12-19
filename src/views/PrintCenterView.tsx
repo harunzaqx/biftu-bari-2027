@@ -15,7 +15,7 @@ import {EnrollmentModal} from '../components/EnrollmentWorkspace';
 import {QrScannerModal} from '../components/QrScannerModal';
 import {HighlightText, SearchBox} from '../components/SearchBox';
 import {useSchool} from '../context/SchoolContext';
-import type {CardPrintStatus, StudentRecord, TeacherRecord} from '../types/school';
+import type {StudentRecord, TeacherRecord} from '../types/school';
 import {
   buildIsoIdCardPdfBlob,
   exportDossierPdf,
@@ -29,13 +29,6 @@ import {
   buildTeacherVerificationUrl,
 } from '../utils/qrVerify';
 
-const PRINT_STATUSES: CardPrintStatus[] = [
-  'Not Printed',
-  'PDF Saved',
-  'Printed',
-  'Issued to Holder',
-];
-
 export const PrintCenterView: React.FC = () => {
   const {
     visibleStudents,
@@ -44,6 +37,8 @@ export const PrintCenterView: React.FC = () => {
     settings,
     isAdmin,
     activeTab,
+    idCardTarget,
+    clearIdCardTarget,
     upsertStudent,
     upsertTeacher,
     showToast,
@@ -67,6 +62,33 @@ export const PrintCenterView: React.FC = () => {
     () => snapshot.teachers.filter((t) => !t.deletedAt),
     [snapshot.teachers],
   );
+
+  useEffect(() => {
+    if (!idCardTarget) return;
+    if (idCardTarget.kind === 'Student') {
+      const target = visibleStudents.find((s) => s.id === idCardTarget.id);
+      if (target) {
+        setMode('students');
+        setFolderId(target.folderId);
+        setPrintQuery('');
+        setSelectedId(target.id);
+      }
+    } else {
+      const target = teachers.find((t) => t.id === idCardTarget.id);
+      if (target) {
+        setMode('teachers');
+        setPrintQuery('');
+        setSelectedId(target.id);
+      }
+    }
+    clearIdCardTarget();
+    window.requestAnimationFrame(() => {
+      document.getElementById('print-show-id')?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'start',
+      });
+    });
+  }, [idCardTarget, visibleStudents, teachers, clearIdCardTarget]);
 
   const list = mode === 'students' ? students : teachers;
   const filteredList = useMemo(() => {
@@ -112,18 +134,6 @@ export const PrintCenterView: React.FC = () => {
     };
   }, [activePerson, snapshot]);
 
-  const setPrintStatus = (
-    item: StudentRecord | TeacherRecord,
-    kind: 'Student' | 'Teacher',
-    status: CardPrintStatus,
-  ) => {
-    if (kind === 'Student') {
-      upsertStudent({...(item as StudentRecord), cardPrintStatus: status});
-    } else {
-      upsertTeacher({...(item as TeacherRecord), cardPrintStatus: status});
-    }
-  };
-
   const toggleCardLifecycle = (
     item: StudentRecord | TeacherRecord,
     kind: 'Student' | 'Teacher',
@@ -136,7 +146,6 @@ export const PrintCenterView: React.FC = () => {
         : {
             cardStatus: 'Active' as const,
             cardIssuedAt: nowIso,
-            cardPrintStatus: 'Not Printed' as CardPrintStatus,
           };
     if (kind === 'Student') {
       upsertStudent({...(item as StudentRecord), ...nextPatch});
@@ -166,8 +175,6 @@ export const PrintCenterView: React.FC = () => {
     const {blob} = await buildIsoIdCardPdfBlob(activePerson, snapshot);
     const name = filenameDraft.trim() || resolveUniqueFilename(activeName, activePerson.student?.id || activePerson.teacher?.id || 'ID');
     const method = await savePdfCrossPlatform(blob, name, null, preferShare);
-    const target = activePerson.student || activePerson.teacher;
-    if (target) setPrintStatus(target, activePerson.kind, 'PDF Saved');
     showToast(method === 'share' ? `Shared ${name}` : `Saved ${name}`);
   };
 
@@ -199,7 +206,6 @@ export const PrintCenterView: React.FC = () => {
       const {blob} = await buildIsoIdCardPdfBlob(input, snapshot);
       const fname = resolveUniqueFilename(p.fullName, p.id);
       await savePdfCrossPlatform(blob, fname, dirHandle);
-      setPrintStatus(p, input.kind, 'PDF Saved');
       setBatchProgress({done: i + 1, total: list.length});
       if (i < list.length - 1) {
         await new Promise((r) => setTimeout(r, 400));
@@ -383,22 +389,48 @@ export const PrintCenterView: React.FC = () => {
                       {p.id} · Card {p.cardStatus}
                     </div>
                   </div>
-                  <select
-                    value={p.cardPrintStatus || 'Not Printed'}
-                    onClick={(e) => e.stopPropagation()}
-                    onChange={(e) =>
-                      setPrintStatus(
-                        p,
-                        mode === 'students' ? 'Student' : 'Teacher',
-                        e.target.value as CardPrintStatus,
-                      )
-                    }
-                    className="bb-input text-[11px] py-1 px-2"
-                  >
-                    {PRINT_STATUSES.map((st) => (
-                      <option key={st} value={st}>{st}</option>
-                    ))}
-                  </select>
+                  {(() => {
+                    const lifecycle =
+                      p.cardStatus === 'Revoked'
+                        ? 'REVOKED'
+                        : p.registrationStatus === 'Transferred'
+                          ? 'TRANSFERRED'
+                          : p.registrationStatus === 'Withdrawn'
+                            ? 'WITHDRAWN'
+                            : p.cardStatus === 'Expired'
+                              ? 'EXPIRED'
+                              : 'ACTIVE';
+                    const tone =
+                      lifecycle === 'ACTIVE'
+                        ? {
+                            bg: 'var(--status-success-bg)',
+                            fg: 'var(--status-success-text)',
+                            border: 'var(--status-success-border)',
+                          }
+                        : lifecycle === 'TRANSFERRED'
+                          ? {
+                              bg: 'var(--status-warning-bg)',
+                              fg: 'var(--status-warning-text)',
+                              border: 'var(--status-warning-border)',
+                            }
+                          : {
+                              bg: 'var(--status-danger-bg)',
+                              fg: 'var(--status-danger-text)',
+                              border: 'var(--status-danger-border)',
+                            };
+                    return (
+                      <span
+                        className="shrink-0 px-2 py-0.5 rounded-md border text-[10px] font-bold tracking-wide"
+                        style={{
+                          backgroundColor: tone.bg,
+                          color: tone.fg,
+                          borderColor: tone.border,
+                        }}
+                      >
+                        {lifecycle}
+                      </span>
+                    );
+                  })()}
                 </div>
               </div>
             );
@@ -526,35 +558,41 @@ export const PrintCenterView: React.FC = () => {
                 </div>
               )}
 
-              {previewFaces && (
-                <div
-                  id="print-show-id"
-                  className={`scroll-target space-y-4 print-sheet rounded-xl transition-shadow ${
-                    activeTab === 'show-id' ? 'ring-2 ring-[var(--brand-accent)] p-2 -mx-2' : ''
-                  }`}
-                >
-                  <div>
-                    <div className="text-[11px] font-bold mb-1.5" style={{color: 'var(--text-muted)'}}>
-                      FRONT SIDE — 85.60mm × 53.98mm
+              <div
+                id="print-show-id"
+                className={`scroll-target space-y-4 print-sheet rounded-xl transition-shadow ${
+                  activeTab === 'show-id' ? 'ring-2 ring-[var(--brand-accent)] p-2 -mx-2' : ''
+                }`}
+              >
+                {!previewFaces ? (
+                  <p className="text-xs py-8 text-center" style={{color: 'var(--text-muted)'}}>
+                    Rendering ISO/IEC 7810 ID-1 card preview...
+                  </p>
+                ) : (
+                  <>
+                    <div>
+                      <div className="text-[11px] font-bold tracking-wider mb-1.5" style={{color: 'var(--text-muted)'}}>
+                        FRONT SIDE — 85.60mm × 53.98mm
+                      </div>
+                      <img
+                        src={previewFaces.front}
+                        alt="ID Card Front"
+                        className="w-full max-w-[520px] rounded-[14px] ring-1 ring-slate-900/10 shadow-[0_14px_34px_-12px_rgba(11,37,69,0.28)]"
+                      />
                     </div>
-                    <img
-                      src={previewFaces.front}
-                      alt="ID Card Front"
-                      className="w-full max-w-[520px] rounded-xl border border-slate-300 shadow-sm"
-                    />
-                  </div>
-                  <div>
-                    <div className="text-[11px] font-bold mb-1.5" style={{color: 'var(--text-muted)'}}>
-                      BACK SIDE — 85.60mm × 53.98mm
+                    <div>
+                      <div className="text-[11px] font-bold tracking-wider mb-1.5" style={{color: 'var(--text-muted)'}}>
+                        BACK SIDE — 85.60mm × 53.98mm
+                      </div>
+                      <img
+                        src={previewFaces.back}
+                        alt="ID Card Back"
+                        className="w-full max-w-[520px] rounded-[14px] ring-1 ring-slate-900/10 shadow-[0_14px_34px_-12px_rgba(11,37,69,0.28)]"
+                      />
                     </div>
-                    <img
-                      src={previewFaces.back}
-                      alt="ID Card Back"
-                      className="w-full max-w-[520px] rounded-xl border border-slate-300 shadow-sm"
-                    />
-                  </div>
-                </div>
-              )}
+                  </>
+                )}
+              </div>
             </>
           )}
         </section>

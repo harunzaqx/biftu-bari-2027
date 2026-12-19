@@ -8,6 +8,7 @@ import type {
 } from '../types/school';
 import {computeAgeFromDob, formatDateByMode} from './ethiopianDate';
 import {DEFAULT_SCHOOL_STAMP_TRANSFORM} from './imagePipeline';
+import {resolveDirectorSignatory} from './identity';
 import {
   buildStudentVerificationUrl,
   buildTeacherVerificationUrl,
@@ -40,22 +41,102 @@ function groupDigits(raw: string | undefined, groupSize: number, targetLen: numb
   return parts.join(' ');
 }
 
-function drawGuilloche(ctx: CanvasRenderingContext2D, tint: string) {
+function drawGuilloche(ctx: CanvasRenderingContext2D, tint: string, isBack = false) {
   ctx.save();
+  // Engraved primary sinusoidal mesh
   ctx.strokeStyle = tint;
-  ctx.globalAlpha = 0.08;
-  ctx.lineWidth = 1.4;
-  for (let i = 0; i < 16; i++) {
-    const baseY = 120 + i * 32;
+  ctx.lineWidth = 0.85;
+  ctx.globalAlpha = isBack ? 0.042 : 0.052;
+  const startY = isBack ? 86 : 138;
+  const endY = isBack ? 542 : 532;
+  for (let i = 0; i < 20; i++) {
+    const baseY = startY + ((endY - startY) / 20) * i;
     ctx.beginPath();
-    for (let x = 0; x <= CANVAS_W; x += 12) {
-      const y = baseY + Math.sin(x * 0.012 + i * 0.45) * 14;
+    for (let x = 0; x <= CANVAS_W; x += 6) {
+      const y =
+        baseY +
+        Math.sin(x * 0.0115 + i * 0.42) * 11 +
+        Math.cos(x * 0.023 - i * 0.28) * 3.5;
       if (x === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     }
     ctx.stroke();
   }
+  // Secondary counter-phase wave for engraved crosshatch depth
+  ctx.globalAlpha = isBack ? 0.026 : 0.032;
+  ctx.lineWidth = 0.7;
+  for (let i = 0; i < 16; i++) {
+    const baseY = startY + 8 + ((endY - startY) / 16) * i;
+    ctx.beginPath();
+    for (let x = 0; x <= CANVAS_W; x += 6) {
+      const y =
+        baseY -
+        Math.sin(x * 0.0095 - i * 0.5) * 13 +
+        Math.sin(x * 0.027 + i * 0.35) * 2.5;
+      if (x === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  }
+  // Subtle concentric engraved rosette ring on right/center field
+  ctx.globalAlpha = 0.032;
+  ctx.lineWidth = 0.75;
+  const cx = isBack ? CANVAS_W * 0.65 : CANVAS_W * 0.66;
+  const cy = isBack ? 245 : 335;
+  for (let r = 68; r <= 176; r += 18) {
+    ctx.beginPath();
+    for (let a = 0; a <= Math.PI * 2 + 0.05; a += 0.06) {
+      const rr = r + Math.sin(a * 12) * 4.5;
+      const px = cx + Math.cos(a) * rr;
+      const py = cy + Math.sin(a) * rr;
+      if (a === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.stroke();
+  }
   ctx.restore();
+}
+
+function fillSpacedText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  x: number,
+  y: number,
+  tracking = 1.4,
+  align: CanvasTextAlign = 'left',
+) {
+  const chars = Array.from(text);
+  const widths = chars.map((ch) => ctx.measureText(ch).width);
+  const totalWidth =
+    widths.reduce((sum, w) => sum + w, 0) + Math.max(0, chars.length - 1) * tracking;
+  let cursor = x;
+  if (align === 'center') cursor = x - totalWidth / 2;
+  else if (align === 'right') cursor = x - totalWidth;
+  const prevAlign = ctx.textAlign;
+  ctx.textAlign = 'left';
+  for (let i = 0; i < chars.length; i++) {
+    ctx.fillText(chars[i], cursor, y);
+    cursor += widths[i] + tracking;
+  }
+  ctx.textAlign = prevAlign;
+}
+
+function fitFontSize(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number,
+  startSize: number,
+  minSize: number,
+  fontTemplate: (size: number) => string,
+): number {
+  let size = startSize;
+  while (size > minSize) {
+    ctx.font = fontTemplate(size);
+    if (ctx.measureText(text).width <= maxWidth) return size;
+    size -= 1;
+  }
+  ctx.font = fontTemplate(minSize);
+  return minSize;
 }
 
 function drawRoundedRect(
@@ -79,20 +160,6 @@ function drawRoundedRect(
   ctx.closePath();
 }
 
-function buildMrz(id: string, name: string, yearEc: string): [string, string] {
-  const cleanId = id.replace(/[^A-Z0-9]/gi, '').toUpperCase().padEnd(14, '<').slice(0, 14);
-  const cleanName = name
-    .toUpperCase()
-    .replace(/[^A-Z\s]/g, '')
-    .trim()
-    .replace(/\s+/g, '<')
-    .padEnd(28, '<')
-    .slice(0, 28);
-  const line1 = `IDETH${cleanId}<<<BIFTU<BARI<<<`.slice(0, 36);
-  const line2 = `${yearEc.padEnd(4, '0')}ETH${cleanName}`.slice(0, 36);
-  return [line1, line2];
-}
-
 export interface IdCardPersonInput {
   kind: 'Student' | 'Teacher';
   student?: StudentRecord;
@@ -112,6 +179,7 @@ export async function renderIdCardFaces(
   const regStatus = isStudent ? st!.registrationStatus : tc!.registrationStatus;
   const cardStatus = isStudent ? st!.cardStatus : tc!.cardStatus;
   const gender = isStudent ? st!.gender : tc!.gender;
+  const dob = isStudent ? st!.dateOfBirth : tc!.dateOfBirth;
   const photoRaw = isStudent ? st!.identityPhotoRaw : tc!.identityPhotoRaw;
   const issuedIso =
     (isStudent ? st!.cardIssuedAt || st!.enrolledAt : tc!.cardIssuedAt || tc!.createdAt) ||
@@ -122,6 +190,9 @@ export async function renderIdCardFaces(
     (isStudent ? st!.cardValidUntil : tc!.cardValidUntil) || validDateObj.toISOString().slice(0, 10);
 
   const primaryHex = isStudent ? '#0B2545' : '#0B3D2E';
+  const primaryLightHex = isStudent ? '#103561' : '#0F523E';
+  const primaryDarkHex = isStudent ? '#071B33' : '#07291E';
+  const stripAccentHex = isStudent ? '#0B3B8C' : '#0B3D2E';
   const goldHex = '#D99B26';
 
   const [logoImg, photoImg, schoolStampImg, dirStampImg, dirSigImg] = await Promise.all([
@@ -135,10 +206,12 @@ export async function renderIdCardFaces(
   const verifyUrl = isStudent
     ? buildStudentVerificationUrl(st!)
     : buildTeacherVerificationUrl(tc!);
+  // Low-density error correction ('L') minimizes module count for instant phone camera focus
   const qrDataUrl = await QRCode.toDataURL(verifyUrl, {
-    width: 300,
-    margin: 1,
-    color: {dark: primaryHex, light: '#FFFFFF'},
+    width: 400,
+    margin: 4,
+    errorCorrectionLevel: 'L',
+    color: {dark: '#0B172A', light: '#FFFFFF'},
   });
   const qrImg = await loadImg(qrDataUrl);
 
@@ -148,177 +221,328 @@ export async function renderIdCardFaces(
   fCanvas.height = CANVAS_H;
   const fctx = fCanvas.getContext('2d')!;
 
-  fctx.fillStyle = '#F8FAFF';
+  // Subtle ivory-blue card body gradient for high-contrast engraved depth
+  const bodyGrad = fctx.createLinearGradient(0, 128, CANVAS_W, 538);
+  bodyGrad.addColorStop(0, '#FAFCFF');
+  bodyGrad.addColorStop(0.55, '#F5F8FD');
+  bodyGrad.addColorStop(1, '#EEF3FA');
+  fctx.fillStyle = bodyGrad;
   fctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
-  drawGuilloche(fctx, primaryHex);
 
-  // Faint centered schoolLogo watermark (0.055)
+  drawGuilloche(fctx, primaryHex, false);
+
+  // Centered schoolLogo watermark strictly at 0.05 opacity
   if (logoImg) {
     fctx.save();
-    fctx.globalAlpha = 0.055;
-    fctx.drawImage(logoImg, CANVAS_W / 2 - 170, CANVAS_H / 2 - 150, 340, 340);
+    fctx.globalAlpha = 0.05;
+    fctx.drawImage(logoImg, CANVAS_W / 2 - 165, 333 - 165, 330, 330);
     fctx.restore();
   }
 
-  // Header band
-  fctx.fillStyle = primaryHex;
-  fctx.fillRect(0, 0, CANVAS_W, 128);
+  // Header band with subtle vertical depth & crisp double hairline rule
+  const hdrGrad = fctx.createLinearGradient(0, 0, 0, 128);
+  hdrGrad.addColorStop(0, primaryLightHex);
+  hdrGrad.addColorStop(1, primaryDarkHex);
+  fctx.fillStyle = hdrGrad;
+  fctx.fillRect(0, 0, CANVAS_W, 126);
+
+  // Double hairline rule: #D99B26 gold over translucent white
   fctx.fillStyle = goldHex;
-  fctx.fillRect(0, 128, CANVAS_W, 6);
+  fctx.fillRect(0, 126, CANVAS_W, 4);
+  fctx.fillStyle = 'rgba(255, 255, 255, 0.52)';
+  fctx.fillRect(0, 130, CANVAS_W, 2);
+  fctx.fillStyle = 'rgba(15, 23, 42, 0.08)';
+  fctx.fillRect(0, 132, CANVAS_W, 2);
 
-  if (logoImg) {
-    fctx.save();
-    fctx.beginPath();
-    fctx.arc(68, 64, 44, 0, Math.PI * 2);
-    fctx.closePath();
-    fctx.fillStyle = '#FFFFFF';
-    fctx.fill();
-    fctx.clip();
-    fctx.drawImage(logoImg, 24, 20, 88, 88);
-    fctx.restore();
-  }
-
+  // Balanced vertically centered schoolLogo medallion
+  const logoCx = 74;
+  const logoCy = 63;
+  const logoR = 40;
+  fctx.save();
+  fctx.beginPath();
+  fctx.arc(logoCx, logoCy, logoR + 3, 0, Math.PI * 2);
+  fctx.fillStyle = 'rgba(217, 155, 38, 0.45)';
+  fctx.fill();
+  fctx.beginPath();
+  fctx.arc(logoCx, logoCy, logoR, 0, Math.PI * 2);
   fctx.fillStyle = '#FFFFFF';
-  fctx.font = 'bold 31px system-ui, -apple-system, sans-serif';
-  fctx.fillText('BIFTU BARI SECONDARY SCHOOL', 128, 56);
-  fctx.fillStyle = '#E2E8F0';
-  fctx.font = '600 21px system-ui, -apple-system, sans-serif';
-  fctx.fillText('M.B. Sad. 2ffaa Biiftuu Barii', 128, 90);
+  fctx.fill();
+  if (logoImg) {
+    fctx.clip();
+    fctx.drawImage(logoImg, logoCx - logoR, logoCy - logoR, logoR * 2, logoR * 2);
+  }
+  fctx.restore();
 
-  // Top-right ID pill
-  drawRoundedRect(fctx, CANVAS_W - 252, 26, 224, 46, 12);
-  fctx.fillStyle = 'rgba(255,255,255,0.16)';
+  // School title stack
+  fctx.fillStyle = '#FFFFFF';
+  fctx.font = '800 29px system-ui, -apple-system, sans-serif';
+  fillSpacedText(fctx, 'BIFTU BARI SECONDARY SCHOOL', 132, 57, 0.9, 'left');
+  fctx.fillStyle = 'rgba(226, 232, 240, 0.94)';
+  fctx.font = 'italic 500 20px Georgia, "Times New Roman", serif';
+  fctx.fillText('M.B. Sad. 2ffaa Biiftuu Barii', 132, 89);
+
+  // Top-right ID badge pill (sharper border, centered vertically)
+  const pillW = 216;
+  const pillH = 44;
+  const pillX = CANVAS_W - pillW - 32;
+  const pillY = 41;
+  drawRoundedRect(fctx, pillX, pillY, pillW, pillH, 22);
+  fctx.fillStyle = 'rgba(255, 255, 255, 0.12)';
   fctx.fill();
   fctx.strokeStyle = goldHex;
-  fctx.lineWidth = 2;
+  fctx.lineWidth = 1.6;
+  fctx.stroke();
+  drawRoundedRect(fctx, pillX + 2, pillY + 2, pillW - 4, pillH - 4, 20);
+  fctx.strokeStyle = 'rgba(255, 255, 255, 0.25)';
+  fctx.lineWidth = 0.8;
   fctx.stroke();
   fctx.fillStyle = '#FFFFFF';
-  fctx.font = 'bold 20px ui-monospace, SFMono-Regular, Menlo, monospace';
+  fctx.font = 'bold 19px ui-monospace, SFMono-Regular, Menlo, monospace';
   fctx.textAlign = 'center';
-  fctx.fillText(id, CANVAS_W - 140, 56);
+  fctx.fillText(id, pillX + pillW / 2, pillY + 29);
   fctx.textAlign = 'left';
 
-  // Left column: 19mm x 23mm photo (~224x272px @ 300 DPI)
-  const px = 38;
-  const py = 166;
-  const pw = 224;
-  const ph = 272;
+  // Left column: 19mm x 23mm portrait inside crisp white inner mat + hairline slate frame
+  const px = 44;
+  const py = 168;
+  const pw = 216;
+  const ph = 262;
+  const mat = 7;
+
+  fctx.save();
+  fctx.shadowColor = 'rgba(11, 37, 69, 0.14)';
+  fctx.shadowBlur = 12;
+  fctx.shadowOffsetY = 4;
   fctx.fillStyle = '#FFFFFF';
-  fctx.fillRect(px - 3, py - 3, pw + 6, ph + 6);
-  fctx.strokeStyle = primaryHex;
-  fctx.lineWidth = 3;
-  fctx.strokeRect(px - 3, py - 3, pw + 6, ph + 6);
+  fctx.fillRect(px - mat, py - mat, pw + mat * 2, ph + mat * 2);
+  fctx.restore();
+
+  fctx.strokeStyle = '#CBD5E1';
+  fctx.lineWidth = 1.5;
+  fctx.strokeRect(px - mat, py - mat, pw + mat * 2, ph + mat * 2);
+
   if (photoImg) {
-    fctx.drawImage(photoImg, px, py, pw, ph);
+    // Aspect-preserving cover crop so portraits never distort
+    const iw = photoImg.naturalWidth || pw;
+    const ih = photoImg.naturalHeight || ph;
+    const scale = Math.max(pw / iw, ph / ih);
+    const sw = pw / scale;
+    const sh = ph / scale;
+    const sx = (iw - sw) / 2;
+    const sy = Math.max(0, (ih - sh) * 0.22);
+    fctx.drawImage(photoImg, sx, sy, sw, sh, px, py, pw, ph);
   } else {
     fctx.fillStyle = '#E2E8F0';
     fctx.fillRect(px, py, pw, ph);
     fctx.fillStyle = '#64748B';
-    fctx.font = 'bold 34px system-ui, sans-serif';
+    fctx.font = 'bold 38px system-ui, sans-serif';
     fctx.textAlign = 'center';
-    fctx.fillText(fullName.slice(0, 2).toUpperCase(), px + pw / 2, py + ph / 2 + 10);
+    fctx.fillText(fullName.slice(0, 2).toUpperCase(), px + pw / 2, py + ph / 2 + 12);
     fctx.textAlign = 'left';
   }
+  fctx.strokeStyle = 'rgba(15, 23, 42, 0.1)';
+  fctx.lineWidth = 1;
+  fctx.strokeRect(px, py, pw, ph);
 
-  // Overlapping rotated schoolStamp (multiply)
+  // Overlapping circular schoolStamp strictly over bottom-right corner of photo mat (never enters FIN/FAN)
   if (schoolStampImg) {
     const t = settings.media.schoolStampTransform || DEFAULT_SCHOOL_STAMP_TRANSFORM;
-    const sSize = 116 * t.scale;
+    const sSize = Math.min(104, Math.max(76, 98 * t.scale));
+    const maxStampCenterX = 294 - sSize / 2; // Strictly clear of right column starting at rx=312
+    const stampCx = Math.min(px + pw - 22 + t.offsetX * 0.4, maxStampCenterX);
+    const stampCy = Math.min(py + ph - 18 + t.offsetY * 0.4, py + ph + mat + 10);
     fctx.save();
-    fctx.globalAlpha = Math.max(0.4, Math.min(0.95, t.opacity));
+    fctx.globalAlpha = Math.max(0.36, Math.min(0.62, t.opacity * 0.72));
     fctx.globalCompositeOperation = 'multiply';
-    fctx.translate(px + pw - 20 + t.offsetX, py + ph - 24 + t.offsetY);
-    fctx.rotate((t.rotationDeg * Math.PI) / 180);
+    fctx.translate(stampCx, stampCy);
+    fctx.rotate(((-12 + (t.rotationDeg + 12) * 0.25) * Math.PI) / 180);
     fctx.drawImage(schoolStampImg, -sSize / 2, -sSize / 2, sSize, sSize);
     fctx.restore();
   }
 
-  // Subtle gold chip below portrait
-  drawRoundedRect(fctx, px + 56, py + ph + 18, 112, 42, 8);
-  fctx.fillStyle = goldHex;
+  // Sleek metallic-gold STUDENT / TEACHER badge below portrait
+  const badgeW = 164;
+  const badgeH = 38;
+  const badgeX = px + (pw - badgeW) / 2;
+  const badgeY = py + ph + mat + 22;
+  const goldGrad = fctx.createLinearGradient(badgeX, badgeY, badgeX, badgeY + badgeH);
+  goldGrad.addColorStop(0, '#F0C75E');
+  goldGrad.addColorStop(0.5, '#DDA12D');
+  goldGrad.addColorStop(1, '#BC7F16');
+  fctx.save();
+  fctx.shadowColor = 'rgba(11, 37, 69, 0.12)';
+  fctx.shadowBlur = 6;
+  fctx.shadowOffsetY = 2;
+  drawRoundedRect(fctx, badgeX, badgeY, badgeW, badgeH, 19);
+  fctx.fillStyle = goldGrad;
   fctx.fill();
-  fctx.fillStyle = '#0B2545';
-  fctx.font = 'bold 16px system-ui, sans-serif';
-  fctx.textAlign = 'center';
-  fctx.fillText(isStudent ? 'STUDENT ID' : 'STAFF ID', px + 112, py + ph + 45);
-  fctx.textAlign = 'left';
+  fctx.restore();
+  drawRoundedRect(fctx, badgeX, badgeY, badgeW, badgeH, 19);
+  fctx.strokeStyle = 'rgba(11, 37, 69, 0.22)';
+  fctx.lineWidth = 1;
+  fctx.stroke();
+  fctx.fillStyle = primaryDarkHex;
+  fctx.font = '800 15px system-ui, sans-serif';
+  fillSpacedText(fctx, isStudent ? 'STUDENT' : 'TEACHER', badgeX + badgeW / 2, badgeY + 24.5, 2.2, 'center');
 
-  // Right column: metadata
-  const rx = 304;
+  // Right column: high-contrast typography & sleek FIN / FAN strips
+  const rx = 312;
+  const rw = CANVAS_W - rx - 36;
+
+  // FULL NAME
   fctx.fillStyle = '#64748B';
-  fctx.font = 'bold 16px system-ui, sans-serif';
-  fctx.fillText('FULL NAME', rx, 190);
+  fctx.font = '700 13px system-ui, sans-serif';
+  fillSpacedText(fctx, 'FULL NAME', rx, 186, 1.8, 'left');
+
+  const nameDisplay = fullName.trim() || '—';
+  fitFontSize(
+    fctx,
+    nameDisplay,
+    rw,
+    33,
+    24,
+    (sz) => `800 ${sz}px system-ui, -apple-system, sans-serif`,
+  );
   fctx.fillStyle = '#0F172A';
-  fctx.font = 'bold 34px system-ui, sans-serif';
-  fctx.fillText(fullName.slice(0, 28), rx, 232);
+  fctx.fillText(nameDisplay, rx, 224);
 
-  // 2-column grid: Class/Section/Stream (or Role/Subject) + Gender/Age
+  // Fine horizontal divider under full name
+  fctx.fillStyle = 'rgba(15, 23, 42, 0.08)';
+  fctx.fillRect(rx, 240, rw, 1.5);
+
+  // 2-column grid: CLASS / STREAM (or ROLE) & GENDER / AGE
+  const col2X = rx + 420;
   fctx.fillStyle = '#64748B';
-  fctx.font = 'bold 15px system-ui, sans-serif';
-  fctx.fillText(isStudent ? 'CLASS / SECTION / STREAM' : 'ROLE / SUBJECT', rx, 282);
-  fctx.fillText('GENDER / AGE', rx + 430, 282);
+  fctx.font = '700 12.5px system-ui, sans-serif';
+  fillSpacedText(fctx, isStudent ? 'CLASS / STREAM' : 'ROLE', rx, 270, 1.6, 'left');
+  fillSpacedText(fctx, 'GENDER / AGE', col2X, 270, 1.6, 'left');
 
-  fctx.fillStyle = primaryHex;
-  fctx.font = 'bold 23px system-ui, sans-serif';
   const roleOrClass = isStudent
     ? `Grade ${st!.grade}${st!.section} • ${st!.stream}`
-    : `${tc!.assignedRole}`;
-  fctx.fillText(roleOrClass.slice(0, 26), rx, 316);
-
-  const age = isStudent ? computeAgeFromDob(st!.dateOfBirth) : null;
-  fctx.fillText(`${gender}${age !== null ? ` / ${age} yrs` : ''}`, rx + 430, 316);
-
-  // Centered monospace FIN (12 digits) & FAN (16 digits)
-  drawRoundedRect(fctx, rx, 356, CANVAS_W - rx - 36, 70, 10);
-  fctx.fillStyle = '#EEF2FF';
-  fctx.fill();
-  fctx.strokeStyle = '#CBD5E1';
-  fctx.lineWidth = 1.5;
-  fctx.stroke();
-
-  fctx.textAlign = 'center';
-  const midRight = rx + (CANVAS_W - rx - 36) / 2;
-  fctx.fillStyle = '#475569';
-  fctx.font = 'bold 14px system-ui, sans-serif';
-  fctx.fillText('FIN (12 DIGITS)', midRight, 380);
-  fctx.fillStyle = '#0F172A';
-  fctx.font = 'bold 24px ui-monospace, SFMono-Regular, Menlo, monospace';
-  fctx.fillText(groupDigits(isStudent ? st!.fin : undefined, 4, 12), midRight, 412);
-
-  drawRoundedRect(fctx, rx, 440, CANVAS_W - rx - 36, 70, 10);
-  fctx.fillStyle = '#EEF2FF';
-  fctx.fill();
-  fctx.strokeStyle = '#CBD5E1';
-  fctx.stroke();
-  fctx.fillStyle = '#475569';
-  fctx.font = 'bold 14px system-ui, sans-serif';
-  fctx.fillText('FAN (16 DIGITS)', midRight, 464);
-  fctx.fillStyle = '#0F172A';
-  fctx.font = 'bold 24px ui-monospace, SFMono-Regular, Menlo, monospace';
-  fctx.fillText(groupDigits(isStudent ? st!.fan : undefined, 4, 16), midRight, 496);
-  fctx.textAlign = 'left';
-
-  // Bottom strip: Dual E.C. / G.C. ISSUED, VALID UNTIL, STATUS
+    : tc!.assignedRole || 'Faculty';
+  fitFontSize(
+    fctx,
+    roleOrClass,
+    400,
+    22,
+    17,
+    (sz) => `700 ${sz}px system-ui, -apple-system, sans-serif`,
+  );
   fctx.fillStyle = primaryHex;
-  fctx.fillRect(0, 548, CANVAS_W, 90);
+  fctx.fillText(roleOrClass, rx, 302);
+
+  const age = dob ? computeAgeFromDob(dob) : null;
+  fctx.font = '700 22px system-ui, -apple-system, sans-serif';
+  fctx.fillStyle = '#0F172A';
+  fctx.fillText(`${gender}${age !== null ? ` / ${age} yrs` : ''}`, col2X, 302);
+
+  // Sleek borderless-feel tinted strips for FIN and FAN (no digit-count hints)
+  const drawIdentityStrip = (yTop: number, label: string, formattedValue: string) => {
+    const h = 72;
+    drawRoundedRect(fctx, rx, yTop, rw, h, 9);
+    fctx.fillStyle = '#F1F5F9';
+    fctx.fill();
+
+    // Subtle bottom hairline to lift gently off card body
+    fctx.fillStyle = 'rgba(15, 23, 42, 0.06)';
+    fctx.fillRect(rx + 6, yTop + h - 1, rw - 10, 1);
+
+    // Crisp left accent bar (clipped cleanly inside rounded left edge)
+    fctx.save();
+    drawRoundedRect(fctx, rx, yTop, rw, h, 9);
+    fctx.clip();
+    fctx.fillStyle = stripAccentHex;
+    fctx.fillRect(rx, yTop, 5, h);
+    fctx.restore();
+
+    // Micro-uppercase spaced label
+    fctx.fillStyle = '#475569';
+    fctx.font = '700 11.5px system-ui, sans-serif';
+    fillSpacedText(fctx, label, rx + 22, yTop + 22, 2.2, 'left');
+
+    // Bold tabular monospace digits
+    fctx.fillStyle = '#0F172A';
+    fctx.font = 'bold 26px ui-monospace, SFMono-Regular, Menlo, monospace';
+    fillSpacedText(fctx, formattedValue, rx + rw / 2 + 8, yTop + 53, 1.5, 'center');
+  };
+
+  drawIdentityStrip(338, 'FIN', groupDigits(isStudent ? st!.fin : tc!.fin, 4, 12));
+  drawIdentityStrip(426, 'FAN', groupDigits(isStudent ? st!.fan : tc!.fan, 4, 16));
+
+  // Bottom dark footer band: omit ACTIVE status badge so active cards stay uncluttered;
+  // render exception badge ONLY when Transferred / Revoked / Withdrawn / Expired.
+  const ftrTop = 536;
+  const ftrGrad = fctx.createLinearGradient(0, ftrTop, 0, CANVAS_H);
+  ftrGrad.addColorStop(0, primaryLightHex);
+  ftrGrad.addColorStop(1, primaryDarkHex);
+  fctx.fillStyle = ftrGrad;
+  fctx.fillRect(0, ftrTop, CANVAS_W, CANVAS_H - ftrTop);
+
+  // Matching top double hairline
   fctx.fillStyle = goldHex;
-  fctx.fillRect(0, 544, CANVAS_W, 4);
+  fctx.fillRect(0, ftrTop - 4, CANVAS_W, 4);
+  fctx.fillStyle = 'rgba(255, 255, 255, 0.35)';
+  fctx.fillRect(0, ftrTop, CANVAS_W, 1.5);
 
-  fctx.fillStyle = '#CBD5E1';
-  fctx.font = 'bold 14px system-ui, sans-serif';
-  fctx.fillText('ISSUED (E.C. / G.C.)', 36, 578);
-  fctx.fillText('VALID UNTIL', 380, 578);
-  fctx.fillText('STATUS', 720, 578);
+  const statusText =
+    cardStatus === 'Revoked'
+      ? 'REVOKED'
+      : regStatus === 'Transferred'
+        ? 'TRANSFERRED'
+        : regStatus === 'Withdrawn'
+          ? 'WITHDRAWN'
+          : cardStatus === 'Expired'
+            ? 'EXPIRED'
+            : 'ACTIVE';
+  const showExceptionBadge = statusText !== 'ACTIVE';
 
+  const issuedX = showExceptionBadge ? 38 : 60;
+  const validX = showExceptionBadge ? 376 : 552;
+
+  fctx.fillStyle = 'rgba(226, 232, 240, 0.8)';
+  fctx.font = '700 11.5px system-ui, sans-serif';
+  fillSpacedText(fctx, 'ISSUED', issuedX, 563, 1.8, 'left');
+  fillSpacedText(fctx, 'VALID UNTIL', validX, 563, 1.8, 'left');
+  if (showExceptionBadge) {
+    fillSpacedText(fctx, 'STATUS', 754, 563, 1.8, 'left');
+  }
+
+  // Baseline-aligned two-line E.C. / G.C. dates
   fctx.fillStyle = '#FFFFFF';
-  fctx.font = 'bold 19px ui-monospace, SFMono-Regular, Menlo, monospace';
-  fctx.fillText(formatDateByMode(issuedIso, 'dual').slice(0, 26), 36, 610);
-  fctx.fillText(formatDateByMode(validIso, 'dual').slice(0, 26), 380, 610);
+  fctx.font = 'bold 18px ui-monospace, SFMono-Regular, Menlo, monospace';
+  fctx.fillText(formatDateByMode(issuedIso, 'ec'), issuedX, 591);
+  fctx.fillText(formatDateByMode(validIso, 'ec'), validX, 591);
 
-  const statusText = cardStatus === 'Revoked' ? 'REVOKED' : regStatus.toUpperCase();
-  fctx.fillStyle = statusText === 'ACTIVE' ? '#4ADE80' : statusText === 'TRANSFERRED' ? '#FBBF24' : '#F87171';
-  fctx.font = 'bold 22px system-ui, sans-serif';
-  fctx.fillText(statusText, 720, 610);
+  fctx.fillStyle = 'rgba(226, 232, 240, 0.82)';
+  fctx.font = '600 15px ui-monospace, SFMono-Regular, Menlo, monospace';
+  fctx.fillText(formatDateByMode(issuedIso, 'gc'), issuedX, 616);
+  fctx.fillText(formatDateByMode(validIso, 'gc'), validX, 616);
+
+  if (showExceptionBadge) {
+    const statusTheme =
+      statusText === 'TRANSFERRED'
+        ? {bg: 'rgba(245, 158, 11, 0.22)', edge: '#FBBF24', fg: '#FDE68A', glow: 'rgba(251, 191, 36, 0.52)'}
+        : {bg: 'rgba(239, 68, 68, 0.24)', edge: '#F87171', fg: '#FECACA', glow: 'rgba(248, 113, 113, 0.55)'};
+
+    const stX = 750;
+    const stY = 576;
+    const stW = 224;
+    const stH = 42;
+    fctx.save();
+    fctx.shadowColor = statusTheme.glow;
+    fctx.shadowBlur = 12;
+    drawRoundedRect(fctx, stX, stY, stW, stH, 21);
+    fctx.fillStyle = statusTheme.bg;
+    fctx.fill();
+    fctx.strokeStyle = statusTheme.edge;
+    fctx.lineWidth = 1.8;
+    fctx.stroke();
+    fctx.restore();
+
+    fctx.fillStyle = statusTheme.fg;
+    fctx.font = '800 17px system-ui, sans-serif';
+    fillSpacedText(fctx, statusText, stX + stW / 2, stY + 27, 2.0, 'center');
+  }
 
   // ---------------- BACK FACE ----------------
   const bCanvas = document.createElement('canvas');
@@ -326,126 +550,382 @@ export async function renderIdCardFaces(
   bCanvas.height = CANVAS_H;
   const bctx = bCanvas.getContext('2d')!;
 
-  bctx.fillStyle = '#FFFFFF';
+  const backGrad = bctx.createLinearGradient(0, 74, CANVAS_W, 548);
+  backGrad.addColorStop(0, '#FFFFFF');
+  backGrad.addColorStop(1, '#F8FAFC');
+  bctx.fillStyle = backGrad;
   bctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
-  drawGuilloche(bctx, primaryHex);
+  drawGuilloche(bctx, primaryHex, true);
 
-  bctx.fillStyle = primaryHex;
-  bctx.fillRect(0, 0, CANVAS_W, 74);
+  // Back header band with matching #D99B26 gold bottom hairline
+  const bHdrGrad = bctx.createLinearGradient(0, 0, 0, 72);
+  bHdrGrad.addColorStop(0, primaryLightHex);
+  bHdrGrad.addColorStop(1, primaryDarkHex);
+  bctx.fillStyle = bHdrGrad;
+  bctx.fillRect(0, 0, CANVAS_W, 72);
   bctx.fillStyle = goldHex;
-  bctx.fillRect(0, 74, CANVAS_W, 4);
+  bctx.fillRect(0, 72, CANVAS_W, 4);
+  bctx.fillStyle = 'rgba(255, 255, 255, 0.45)';
+  bctx.fillRect(0, 76, CANVAS_W, 1.5);
+
   bctx.fillStyle = '#FFFFFF';
-  bctx.font = 'bold 22px system-ui, sans-serif';
-  bctx.textAlign = 'center';
-  bctx.fillText('OFFICIAL VERIFICATION • KORE WOREDA, WEST ARSI', CANVAS_W / 2, 46);
-  bctx.textAlign = 'left';
+  bctx.font = '700 19px system-ui, -apple-system, sans-serif';
+  fillSpacedText(bctx, 'OFFICIAL VERIFICATION • KORE WOREDA, WEST ARSI', CANVAS_W / 2, 44, 1.6, 'center');
 
-  // Left column: square QR + short code
-  if (qrImg) {
-    bctx.drawImage(qrImg, 36, 108, 250, 250);
-    bctx.strokeStyle = '#CBD5E1';
-    bctx.lineWidth = 2;
-    bctx.strokeRect(36, 108, 250, 250);
-  }
-  bctx.fillStyle = primaryHex;
-  bctx.font = 'bold 17px ui-monospace, monospace';
-  bctx.textAlign = 'center';
-  bctx.fillText(id, 161, 390);
-  bctx.fillStyle = '#64748B';
-  bctx.font = '600 13px system-ui, sans-serif';
-  bctx.fillText('Scan to verify authenticity', 161, 414);
-  bctx.textAlign = 'left';
-
-  // Right column: Mother's name / teacher subjects, stacked address, emergency contact
-  const brx = 324;
-  let by = 122;
-
-  bctx.fillStyle = '#64748B';
-  bctx.font = 'bold 15px system-ui, sans-serif';
-  bctx.fillText(isStudent ? "MOTHER'S FULL NAME" : 'ASSIGNED SUBJECTS & SECTIONS', brx, by);
-  by += 28;
-  bctx.fillStyle = '#0F172A';
-  bctx.font = 'bold 22px system-ui, sans-serif';
-  if (isStudent) {
-    bctx.fillText(st!.motherName || '—', brx, by);
-  } else {
-    const subs = tc!.subjects
-      .map((sid) => snapshot.subjects.find((s) => s.id === sid)?.code || sid)
-      .join(', ');
-    bctx.fillText((subs || 'Assigned Faculty').slice(0, 38), brx, by);
-  }
-  by += 44;
-
-  // Stacked hierarchical Residential Address (omitting empty rows)
-  bctx.fillStyle = '#64748B';
-  bctx.font = 'bold 15px system-ui, sans-serif';
-  bctx.fillText('RESIDENTIAL ADDRESS', brx, by);
-  by += 24;
-  const addrRows: string[] = [];
-  if (isStudent && st!.addressParts) {
-    if (st!.addressParts.region) addrRows.push(`REGION: ${st!.addressParts.region}`);
-    if (st!.addressParts.zone) addrRows.push(`ZONE: ${st!.addressParts.zone}`);
-    if (st!.addressParts.woreda) addrRows.push(`WOREDA: ${st!.addressParts.woreda}`);
-    if (st!.addressParts.town) addrRows.push(`TOWN: ${st!.addressParts.town}`);
-    if (st!.addressParts.kebele) addrRows.push(`KEBELE: ${st!.addressParts.kebele}`);
-  } else if (isStudent && st!.address) {
-    addrRows.push(st!.address.slice(0, 48));
-  } else {
-    addrRows.push('Kore Woreda, West Arsi Zone, Oromia');
-  }
-  bctx.fillStyle = '#1E293B';
-  bctx.font = '600 17px system-ui, sans-serif';
-  addrRows.slice(0, 4).forEach((line) => {
-    bctx.fillText(line, brx, by);
-    by += 24;
-  });
-  by += 16;
-
-  // Emergency Contact
-  bctx.fillStyle = '#64748B';
-  bctx.font = 'bold 15px system-ui, sans-serif';
-  bctx.fillText('EMERGENCY CONTACT', brx, by);
-  by += 26;
-  bctx.fillStyle = '#0F172A';
-  bctx.font = 'bold 19px system-ui, sans-serif';
-  const emergencyText = isStudent
-    ? `${st!.guardianName || 'Guardian'} • ${st!.emergencyPhone || st!.phone || '—'}`
-    : `${tc!.phone || tc!.emergencyPhone || '—'}`;
-  bctx.fillText(emergencyText.slice(0, 42), brx, by);
-
-  // Lower verification box pairing directorStamp + directorSignature with zero text collision
-  drawRoundedRect(bctx, 324, 376, 650, 146, 12);
-  bctx.fillStyle = '#F8FAFC';
+  // Left column: crisp rounded white QR frame with generous quiet zone (NO tiny URL caption)
+  const qrCardX = 34;
+  const qrCardY = 104;
+  const qrCardS = 260;
+  bctx.save();
+  bctx.shadowColor = 'rgba(11, 37, 69, 0.08)';
+  bctx.shadowBlur = 12;
+  bctx.shadowOffsetY = 3;
+  drawRoundedRect(bctx, qrCardX, qrCardY, qrCardS, qrCardS, 14);
+  bctx.fillStyle = '#FFFFFF';
   bctx.fill();
+  bctx.restore();
+  drawRoundedRect(bctx, qrCardX, qrCardY, qrCardS, qrCardS, 14);
   bctx.strokeStyle = '#CBD5E1';
-  bctx.lineWidth = 1.8;
+  bctx.lineWidth = 1.5;
   bctx.stroke();
 
-  if (dirStampImg) {
-    bctx.save();
-    bctx.globalAlpha = 0.9;
-    bctx.globalCompositeOperation = 'multiply';
-    bctx.drawImage(dirStampImg, 344, 392, 260, 96);
-    bctx.restore();
+  if (qrImg) {
+    // Low-density QR with built-in margin=4 quiet zone inside generous white frame
+    bctx.drawImage(qrImg, qrCardX + 10, qrCardY + 10, qrCardS - 20, qrCardS - 20);
   }
-  if (dirSigImg) {
-    bctx.drawImage(dirSigImg, 646, 390, 290, 92);
-  }
-  bctx.fillStyle = '#475569';
-  bctx.font = '600 14px system-ui, sans-serif';
+
+  // Crisp monospace ID and clean "Scan to verify" label directly underneath
+  const qrMidX = qrCardX + qrCardS / 2;
+  bctx.fillStyle = primaryHex;
+  bctx.font = 'bold 19px ui-monospace, SFMono-Regular, Menlo, monospace';
   bctx.textAlign = 'center';
-  bctx.fillText(`Office of the Director • ${settings.directorName}`, 649, 506);
+  bctx.fillText(id, qrMidX, 398);
+  bctx.fillStyle = '#64748B';
+  bctx.font = '600 13px system-ui, sans-serif';
+  fillSpacedText(bctx, 'SCAN TO VERIFY', qrMidX, 422, 1.4, 'center');
   bctx.textAlign = 'left';
 
-  // Bottom 2-line monospace MRZ strip
+  // Right column: crisp hairline-divided info stack
+  const brx = 328;
+  const brw = CANVAS_W - brx - 36;
+  let by = 112;
+
+  const drawHairline = (yLine: number) => {
+    bctx.fillStyle = '#E2E8F0';
+    bctx.fillRect(brx, yLine, brw, 1.2);
+  };
+
+  // Block 1: Mother's Name or Teacher Assigned Subjects & Sections
+  bctx.fillStyle = '#64748B';
+  bctx.font = '700 12px system-ui, sans-serif';
+  fillSpacedText(
+    bctx,
+    isStudent ? "MOTHER'S FULL NAME" : 'ASSIGNED SUBJECTS & SECTIONS',
+    brx,
+    by,
+    1.6,
+    'left',
+  );
+  by += 25;
   bctx.fillStyle = '#0F172A';
-  bctx.fillRect(0, 548, CANVAS_W, 90);
-  const [mrz1, mrz2] = buildMrz(id, fullName, settings.academicYear);
-  bctx.fillStyle = '#E2E8F0';
-  bctx.font = 'bold 26px ui-monospace, SFMono-Regular, Menlo, monospace';
+  if (isStudent) {
+    const motherVal = (st!.motherName || '—').trim();
+    fitFontSize(bctx, motherVal, brw, 20, 15, (sz) => `700 ${sz}px system-ui, sans-serif`);
+    bctx.fillText(motherVal, brx, by);
+  } else {
+    const subjectLabel =
+      tc!.subjectSectionPairs && tc!.subjectSectionPairs.length > 0
+        ? tc!.subjectSectionPairs
+            .map((pair) => {
+              const [subId, fldId] = pair.split('::');
+              const code = snapshot.subjects.find((s) => s.id === subId)?.code || subId;
+              return `${code} (${fldId})`;
+            })
+            .join(', ')
+        : tc!.subjects
+            .map((sid) => snapshot.subjects.find((s) => s.id === sid)?.code || sid)
+            .join(', ') || 'Assigned Faculty';
+    fitFontSize(bctx, subjectLabel, brw, 18, 13.5, (sz) => `700 ${sz}px system-ui, sans-serif`);
+    bctx.fillText(subjectLabel.slice(0, 56), brx, by);
+  }
+  by += 14;
+  drawHairline(by);
+  by += 22;
+
+  // Block 2: Structured Residential Address with aligned micro-keys
+  bctx.fillStyle = '#64748B';
+  bctx.font = '700 12px system-ui, sans-serif';
+  fillSpacedText(bctx, 'RESIDENTIAL ADDRESS', brx, by, 1.6, 'left');
+  by += 20;
+
+  const rawParts = isStudent ? st!.addressParts : tc!.addressParts;
+  const sanitized: Record<'region' | 'zone' | 'woreda' | 'town' | 'kebele', string> = {
+    region: (rawParts?.region || '').trim(),
+    zone: (rawParts?.zone || '').trim(),
+    woreda: (rawParts?.woreda || '').trim(),
+    town: (rawParts?.town || '').trim(),
+    kebele: (rawParts?.kebele || '').trim(),
+  };
+  if (sanitized.region && /\b(kebele|ganda|qebele)\b/i.test(sanitized.region)) {
+    if (!sanitized.kebele) sanitized.kebele = sanitized.region;
+    sanitized.region = '';
+  }
+  if (sanitized.region && /\b(woreda|aanaa)\b/i.test(sanitized.region)) {
+    if (!sanitized.woreda) sanitized.woreda = sanitized.region;
+    sanitized.region = '';
+  }
+  if (sanitized.region && /\b(zone|godina)\b/i.test(sanitized.region)) {
+    if (!sanitized.zone) sanitized.zone = sanitized.region;
+    sanitized.region = '';
+  }
+  const addrRows: Array<[string, string]> = [];
+  if (sanitized.region) addrRows.push(['REGION', sanitized.region]);
+  if (sanitized.zone) addrRows.push(['ZONE', sanitized.zone]);
+  if (sanitized.woreda) addrRows.push(['WOREDA', sanitized.woreda]);
+  if (sanitized.town) addrRows.push(['TOWN', sanitized.town]);
+  if (sanitized.kebele) addrRows.push(['KEBELE', sanitized.kebele]);
+
+  if (addrRows.length === 0) {
+    const fallbackAddr = (isStudent ? st!.address : tc!.address)?.trim();
+    bctx.fillStyle = '#0F172A';
+    bctx.font = '600 15px system-ui, sans-serif';
+    bctx.fillText(
+      (fallbackAddr || 'Oromia, West Arsi Zone, Kore Woreda').slice(0, 52),
+      brx,
+      by,
+    );
+    by += 22;
+  } else {
+    addrRows.slice(0, 5).forEach(([label, val]) => {
+      bctx.fillStyle = '#64748B';
+      bctx.font = '700 11px system-ui, sans-serif';
+      fillSpacedText(bctx, label, brx, by, 1.3, 'left');
+      bctx.fillStyle = '#0F172A';
+      bctx.font = '600 14.5px system-ui, sans-serif';
+      bctx.fillText(val.slice(0, 42), brx + 92, by);
+      by += 19;
+    });
+  }
+  by = Math.max(by + 4, 286);
+  drawHairline(by);
+  by += 22;
+
+  // Block 3: Emergency Contact
+  bctx.fillStyle = '#64748B';
+  bctx.font = '700 12px system-ui, sans-serif';
+  fillSpacedText(bctx, 'EMERGENCY CONTACT', brx, by, 1.6, 'left');
+  by += 23;
+  const emergencyText = isStudent
+    ? `${st!.emergencyContactName || st!.guardianName || 'Guardian'} • ${st!.emergencyPhone || st!.phone || '—'}`
+    : `${tc!.emergencyContactName ? `${tc!.emergencyContactName} • ` : ''}${tc!.emergencyPhone || tc!.phone || '—'}`;
+  fitFontSize(bctx, emergencyText, brw, 17, 13.5, (sz) => `700 ${sz}px system-ui, sans-serif`);
+  bctx.fillStyle = '#0F172A';
+  bctx.fillText(emergencyText, brx, by);
+
+  // Aspect-preserving image containment helper
+  const drawContained = (
+    img: HTMLImageElement,
+    bx: number,
+    bTop: number,
+    bw: number,
+    bh: number,
+    scaleBoost = 1,
+  ) => {
+    const iw = img.naturalWidth || bw;
+    const ih = img.naturalHeight || bh;
+    const ratio = Math.min(bw / iw, bh / ih) * scaleBoost;
+    const dw = Math.min(bw, iw * ratio);
+    const dh = Math.min(bh, ih * ratio);
+    bctx.drawImage(img, bx + (bw - dw) / 2, bTop + (bh - dh) / 2, dw, dh);
+  };
+
+  // Lower Official Seal & Signature Endorsement Band (frameless over guilloche)
+  const authX = brx;
+  const authY = 364;
+  const authW = brw;
+  const authH = 162;
+
+  // Whisper-light translucent tint blending onto the engraved guilloche security lines
+  bctx.fillStyle = 'rgba(255, 255, 255, 0.50)';
+  bctx.fillRect(authX, authY, authW, authH);
+
+  // Delicate #D99B26 gold top & bottom hairlines (zero gray outer box or center divider)
+  bctx.fillStyle = 'rgba(217, 155, 38, 0.72)';
+  bctx.fillRect(authX, authY, authW, 1.2);
+  bctx.fillRect(authX, authY + authH - 1.2, authW, 1.2);
+
+  // Tiny 2.5mm (~29.5px @ 300 DPI) #D99B26 gold L-shaped corner ticks
+  const tickLen = 29;
+  const tickDrop = 18;
+  bctx.save();
+  bctx.strokeStyle = goldHex;
+  bctx.lineWidth = 2.0;
+  bctx.beginPath();
+  // Top-left
+  bctx.moveTo(authX, authY + tickDrop);
+  bctx.lineTo(authX, authY);
+  bctx.lineTo(authX + tickLen, authY);
+  // Top-right
+  bctx.moveTo(authX + authW - tickLen, authY);
+  bctx.lineTo(authX + authW, authY);
+  bctx.lineTo(authX + authW, authY + tickDrop);
+  // Bottom-left
+  bctx.moveTo(authX, authY + authH - tickDrop);
+  bctx.lineTo(authX, authY + authH);
+  bctx.lineTo(authX + tickLen, authY + authH);
+  // Bottom-right
+  bctx.moveTo(authX + authW - tickLen, authY + authH);
+  bctx.lineTo(authX + authW, authY + authH);
+  bctx.lineTo(authX + authW, authY + authH - tickDrop);
+  bctx.stroke();
+  bctx.restore();
+
+  // Left: Engraved Concentric Double-Ring Security Rosette + Wet-Ink circular schoolStamp
+  const showDirStamp = Boolean(settings.media.includeDirectorStampOnCardBack && dirStampImg);
+  const sealCx = showDirStamp ? authX + 94 : authX + 132;
+  const sealCy = authY + 72;
+
+  bctx.save();
+  // Outer rosette security ring (#D99B26 @ 0.15 opacity)
+  bctx.strokeStyle = goldHex;
+  bctx.globalAlpha = 0.15;
+  bctx.lineWidth = 1.1;
+  bctx.beginPath();
+  for (let a = 0; a <= Math.PI * 2 + 0.04; a += 0.04) {
+    const rr = 58 + Math.sin(a * 24) * 2.2;
+    const rxPt = sealCx + Math.cos(a) * rr;
+    const ryPt = sealCy + Math.sin(a) * rr;
+    if (a === 0) bctx.moveTo(rxPt, ryPt);
+    else bctx.lineTo(rxPt, ryPt);
+  }
+  bctx.stroke();
+
+  // Inner concentric engraved ring (theme ink @ 0.14 opacity)
+  bctx.strokeStyle = primaryHex;
+  bctx.globalAlpha = 0.14;
+  bctx.lineWidth = 1.1;
+  bctx.beginPath();
+  bctx.arc(sealCx, sealCy, 48, 0, Math.PI * 2);
+  bctx.stroke();
+
+  bctx.strokeStyle = goldHex;
+  bctx.globalAlpha = 0.14;
+  bctx.lineWidth = 0.85;
+  bctx.beginPath();
+  bctx.arc(sealCx, sealCy, 42, 0, Math.PI * 2);
+  bctx.stroke();
+  bctx.restore();
+
+  // Subtle OFFICIAL SEAL micro-lettering seated neatly beneath the concentric ring
+  bctx.save();
+  bctx.fillStyle = primaryHex;
+  bctx.globalAlpha = 0.68;
+  bctx.font = '700 9.5px system-ui, -apple-system, sans-serif';
+  fillSpacedText(bctx, 'OFFICIAL SEAL', sealCx, authY + 146, 2.2, 'center');
+  bctx.restore();
+
+  if (schoolStampImg) {
+    const stT = settings.media.schoolStampTransform || DEFAULT_SCHOOL_STAMP_TRANSFORM;
+    const stampSpan = showDirStamp ? 96 : 112;
+    bctx.save();
+    bctx.globalAlpha = Math.max(0.64, Math.min(0.84, stT.opacity * 0.92));
+    bctx.globalCompositeOperation = 'multiply';
+    bctx.filter = 'contrast(1.18)';
+    bctx.translate(sealCx, sealCy);
+    bctx.rotate(((-8 + (stT.rotationDeg + 12) * 0.2) * Math.PI) / 180);
+    drawContained(schoolStampImg, -stampSpan / 2, -stampSpan / 2, stampSpan, stampSpan, 1.0);
+    bctx.restore();
+  }
+
+  // Optional Director Stamp layered neatly adjacent inside the seal zone (no box border)
+  if (showDirStamp && dirStampImg) {
+    const dt = settings.media.directorStampTransform;
+    bctx.save();
+    bctx.globalAlpha = dt ? Math.max(0.66, Math.min(0.88, dt.opacity)) : 0.84;
+    bctx.globalCompositeOperation = 'multiply';
+    bctx.filter = 'contrast(1.15)';
+    drawContained(dirStampImg, authX + 150, authY + 26, 126, 92, 0.96);
+    bctx.restore();
+  }
+
+  // Right: Open tapered gold-slate signature baseline + floating continuous dark-ink signature
+  const sigLeft = showDirStamp ? authX + 292 : authX + 268;
+  const sigRight = authX + authW - 18;
+  const sigW = sigRight - sigLeft;
+  const sigMidX = sigLeft + sigW / 2;
+  const baseLineY = authY + 114;
+
+  // Tapered 0.4pt (~1.6px) gold-slate hairline rule
+  const lineGrad = bctx.createLinearGradient(sigLeft, baseLineY, sigRight, baseLineY);
+  lineGrad.addColorStop(0, 'rgba(217, 155, 38, 0.12)');
+  lineGrad.addColorStop(0.18, 'rgba(100, 116, 139, 0.72)');
+  lineGrad.addColorStop(0.5, 'rgba(71, 85, 105, 0.85)');
+  lineGrad.addColorStop(0.82, 'rgba(100, 116, 139, 0.72)');
+  lineGrad.addColorStop(1, 'rgba(217, 155, 38, 0.12)');
+  bctx.fillStyle = lineGrad;
+  bctx.fillRect(sigLeft, baseLineY, sigW, 1.5);
+
+  if (dirSigImg) {
+    bctx.save();
+    bctx.globalCompositeOperation = 'multiply';
+    bctx.filter = 'contrast(1.32) brightness(0.86)';
+    // Positioned above and slightly crossing the baseline for an authentic hand-signed look
+    drawContained(dirSigImg, sigLeft + 12, authY + 14, sigW - 24, 108, 1.0);
+    bctx.restore();
+  }
+
+  // Auto-populated "[Director Full Name] — [Role / Job Title]" centered beneath baseline in theme ink
+  const signatory = resolveDirectorSignatory(snapshot);
+  bctx.fillStyle = primaryHex;
+  const capSize = fitFontSize(
+    bctx,
+    signatory.caption,
+    sigW - 8,
+    12.5,
+    9.5,
+    (sz) => `700 ${sz}px system-ui, -apple-system, sans-serif`,
+  );
+  bctx.font = `700 ${capSize}px system-ui, -apple-system, sans-serif`;
+  fillSpacedText(bctx, signatory.caption, sigMidX, authY + 139, 0.65, 'center');
+
+  // Bottom dark band: clean two-line Return Notice replacing MRZ bar
+  const footerTop = 548;
+  const backFtrGrad = bctx.createLinearGradient(0, footerTop, 0, CANVAS_H);
+  backFtrGrad.addColorStop(0, primaryLightHex);
+  backFtrGrad.addColorStop(1, primaryDarkHex);
+  bctx.fillStyle = backFtrGrad;
+  bctx.fillRect(0, footerTop, CANVAS_W, CANVAS_H - footerTop);
+  bctx.fillStyle = goldHex;
+  bctx.fillRect(0, footerTop - 3, CANVAS_W, 3);
+  bctx.fillStyle = 'rgba(255, 255, 255, 0.35)';
+  bctx.fillRect(0, footerTop, CANVAS_W, 1.2);
+
+  const returnLine1 = `If found, please return this card to ${settings.schoolName?.trim() || 'Biftu Bari Secondary School'}`;
+  const phoneSuffix = settings.schoolPhone?.trim() ? ` • Tel: ${settings.schoolPhone.trim()}` : '';
+  const returnLine2 = `Kore Woreda, West Arsi Zone, Oromia${phoneSuffix}`;
+
   bctx.textAlign = 'center';
-  bctx.fillText(mrz1, CANVAS_W / 2, 585);
-  bctx.fillText(mrz2, CANVAS_W / 2, 620);
+  bctx.fillStyle = '#FFFFFF';
+  fitFontSize(
+    bctx,
+    returnLine1,
+    CANVAS_W - 88,
+    19,
+    14,
+    (sz) => `700 ${sz}px system-ui, -apple-system, sans-serif`,
+  );
+  bctx.fillText(returnLine1, CANVAS_W / 2, 584);
+
+  bctx.fillStyle = 'rgba(226, 232, 240, 0.9)';
+  fitFontSize(
+    bctx,
+    returnLine2,
+    CANVAS_W - 88,
+    16,
+    12.5,
+    (sz) => `500 ${sz}px system-ui, -apple-system, sans-serif`,
+  );
+  bctx.fillText(returnLine2, CANVAS_W / 2, 615);
   bctx.textAlign = 'left';
 
   return {
@@ -598,7 +1078,7 @@ export function exportDossierPdf(student: StudentRecord, snapshot: SchoolDatabas
     ['Guardian / Phone', `${student.guardianName || '—'} / ${student.phone || '—'}`],
     ['Emergency Phone', student.emergencyPhone || '—'],
     ['Registration Status', student.registrationStatus],
-    ['Card Status', `${student.cardStatus} (${student.cardPrintStatus || 'Not Printed'})`],
+    ['Card Status', student.cardStatus],
   ];
   rows.forEach(([k, v]) => {
     doc.setFont('helvetica', 'bold');

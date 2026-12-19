@@ -58,6 +58,8 @@ export const StudentsView: React.FC = () => {
     deleteStudent,
     openDisclosures,
     toggleDisclosure,
+    pendingDrawerRestore,
+    clearPendingDrawerRestore,
     showToast,
   } = useSchool();
 
@@ -75,6 +77,18 @@ export const StudentsView: React.FC = () => {
       setEditing('new');
     }
   }, [activeTab]);
+
+  useEffect(() => {
+    if (pendingDrawerRestore?.kind === 'Student') {
+      const target = snapshot.students.find(
+        (s) => s.id === pendingDrawerRestore.id && !s.deletedAt,
+      );
+      if (target) {
+        setProfileStudent(target);
+      }
+      clearPendingDrawerRestore();
+    }
+  }, [pendingDrawerRestore, snapshot.students, clearPendingDrawerRestore]);
 
   // Compute current semester averages & official section ranks BEFORE display sorting
   const studentAcademicMeta = useMemo(() => {
@@ -235,24 +249,22 @@ export const StudentsView: React.FC = () => {
 
   return (
     <div id="students-list-section" className="scroll-target space-y-5 max-w-7xl mx-auto">
-      {/* Toolbar */}
-      <div className="bb-card rounded-2xl p-4 flex flex-col gap-3">
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2.5">
-          <div className="lg:col-span-4 min-w-0">
-            <SearchBox
-              stableKey="students-search-input"
-              value={query}
-              onChange={setQuery}
-              placeholder="Search name, ENR ID, FIN, or phone..."
-              ariaLabel="Search students"
-            />
-          </div>
+      {/* Executive Filter & Unified Action Panel */}
+      <div className="bb-card rounded-2xl p-3.5 sm:p-4 space-y-2.5">
+        <SearchBox
+          stableKey="students-search-input"
+          value={query}
+          onChange={setQuery}
+          placeholder="Search name, ENR ID, FIN, or phone..."
+          ariaLabel="Search students"
+        />
 
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
           <select
             value={activeFolderId || ''}
             onChange={(e) => navigate('students', {folderId: e.target.value || null})}
             aria-label="Filter by class folder"
-            className="bb-input lg:col-span-3"
+            className="bb-input min-w-0 w-full text-sm"
           >
             <option value="">All Class Sections</option>
             {visibleFolders.map((f) => (
@@ -264,7 +276,7 @@ export const StudentsView: React.FC = () => {
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value as 'All' | RegistrationStatus)}
             aria-label="Filter by status"
-            className="bb-input lg:col-span-2"
+            className="bb-input min-w-0 w-full text-sm"
           >
             <option value="All">All Statuses</option>
             <option value="Active">Active</option>
@@ -277,7 +289,7 @@ export const StudentsView: React.FC = () => {
             value={sortMode}
             onChange={(e) => setStudentSortMode(e.target.value as SortMode)}
             aria-label="Sort students"
-            className="bb-input lg:col-span-3"
+            className="bb-input min-w-0 w-full text-sm"
           >
             {(Object.keys(SORT_LABELS) as SortMode[]).map((m) => (
               <option key={m} value={m}>Sort: {SORT_LABELS[m]}</option>
@@ -285,14 +297,27 @@ export const StudentsView: React.FC = () => {
           </select>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="text-xs" style={{color: 'var(--text-muted)'}}>
-            {filteredAndSorted.length} student record(s) · Ranks computed before display sorting
+        <div
+          className="pt-2.5 border-t flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
+          style={{borderColor: 'var(--border-subtle)'}}
+        >
+          <div className="text-xs font-medium" style={{color: 'var(--text-muted)'}}>
+            {filteredAndSorted.length} student record(s) · Ranks computed before sorting
           </div>
-          <div className="flex flex-wrap gap-2">
+          <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2">
             {isAdmin && (
-              <label className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs cursor-pointer">
-                <Upload className="w-4 h-4" />
+              <button
+                type="button"
+                onClick={() => setEditing('new')}
+                className="bb-btn-primary col-span-2 sm:col-span-1 inline-flex items-center justify-center gap-1.5 text-xs whitespace-nowrap"
+              >
+                <Plus className="w-4 h-4 shrink-0" />
+                <span>Enroll Student</span>
+              </button>
+            )}
+            {isAdmin && (
+              <label className="bb-btn-secondary inline-flex items-center justify-center gap-1.5 text-xs cursor-pointer whitespace-nowrap">
+                <Upload className="w-4 h-4 shrink-0" />
                 <span>Import Excel/CSV</span>
                 <input
                   type="file"
@@ -307,21 +332,11 @@ export const StudentsView: React.FC = () => {
             <button
               type="button"
               onClick={() => setScannerOpen(true)}
-              className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs"
+              className="bb-btn-secondary inline-flex items-center justify-center gap-1.5 text-xs whitespace-nowrap"
             >
-              <Camera className="w-4 h-4" />
+              <Camera className="w-4 h-4 shrink-0" />
               <span>Scan QR</span>
             </button>
-            {isAdmin && (
-              <button
-                type="button"
-                onClick={() => setEditing('new')}
-                className="bb-btn-primary inline-flex items-center gap-1.5 text-xs"
-              >
-                <Plus className="w-4 h-4" />
-                <span>Enroll Student</span>
-              </button>
-            )}
           </div>
         </div>
       </div>
@@ -376,17 +391,22 @@ export const StudentsView: React.FC = () => {
               <TreeDisclosure
                 key={folderId}
                 id={discId}
-                title={folder?.label || folderId}
+                title={
+                  <span className="font-bold" style={{color: 'var(--brand-primary)'}}>
+                    {folder?.label || folderId}
+                  </span>
+                }
                 subtitle={`${students.length} student(s)`}
                 isOpen={isOpen}
                 onToggle={() => toggleDisclosure(discId)}
-                className="bb-card"
+                className="bb-card overflow-hidden"
+                headerClassName="border-b rounded-none rounded-t-xl"
                 actions={
                   <div className="flex items-center gap-1">
                     {isAdmin && (
                       <label
                         title="Import Excel into this section"
-                        className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg hover:bg-[var(--brand-soft)] cursor-pointer"
+                        className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-lg hover:bg-[var(--brand-soft)] cursor-pointer"
                       >
                         <Upload className="w-4 h-4" />
                         <input
@@ -410,7 +430,7 @@ export const StudentsView: React.FC = () => {
                         );
                         showToast(`Exported ${file}`);
                       }}
-                      className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg hover:bg-[var(--brand-soft)]"
+                      className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-lg hover:bg-[var(--brand-soft)]"
                     >
                       <Download className="w-4 h-4" />
                     </button>
@@ -421,17 +441,21 @@ export const StudentsView: React.FC = () => {
                   <table className="w-full text-left text-sm">
                     <thead>
                       <tr
-                        className="border-b text-xs"
-                        style={{borderColor: 'var(--border-subtle)', color: 'var(--text-muted)'}}
+                        className="border-b text-[11px] uppercase tracking-wider"
+                        style={{
+                          borderColor: 'var(--border-subtle)',
+                          backgroundColor: 'var(--surface-elevated)',
+                          color: 'var(--text-muted)',
+                        }}
                       >
-                        <th className="py-2.5 px-3 font-medium w-10">#</th>
-                        <th className="py-2.5 px-3 font-medium">Name</th>
-                        <th className="py-2.5 px-3 font-medium hidden sm:table-cell">ID</th>
-                        <th className="py-2.5 px-3 font-medium hidden md:table-cell">Gender / Age</th>
-                        <th className="py-2.5 px-3 font-medium hidden md:table-cell">Phone</th>
-                        <th className="py-2.5 px-3 font-medium hidden xl:table-cell text-right">Average</th>
-                        <th className="py-2.5 px-3 font-medium text-right">Status / Rank</th>
-                        <th className="py-2.5 px-2 font-medium w-12 text-right">QR</th>
+                        <th className="py-2.5 px-3 font-semibold w-10">#</th>
+                        <th className="py-2.5 px-3 font-semibold">Name</th>
+                        <th className="py-2.5 px-3 font-semibold hidden sm:table-cell">ID</th>
+                        <th className="py-2.5 px-3 font-semibold hidden md:table-cell">Gender / Age</th>
+                        <th className="py-2.5 px-3 font-semibold hidden md:table-cell">Phone</th>
+                        <th className="py-2.5 px-3 font-semibold hidden xl:table-cell text-right">Average</th>
+                        <th className="py-2.5 px-3 font-semibold text-right whitespace-nowrap">Status / Rank</th>
+                        <th className="py-2.5 px-2.5 font-semibold w-12 text-right">QR</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y" style={{borderColor: 'var(--border-subtle)'}}>
@@ -445,21 +469,21 @@ export const StudentsView: React.FC = () => {
                             key={s.id}
                             className="hover:bg-[var(--surface-elevated)] transition-colors"
                           >
-                            <td className="py-2.5 px-3 tabular-data text-xs" style={{color: 'var(--text-muted)'}}>
+                            <td className="py-2.5 px-3 tabular-data text-xs font-medium" style={{color: 'var(--text-muted)'}}>
                               {idx + 1}
                             </td>
-                            <td className="py-2.5 px-3">
+                            <td className="py-2.5 px-3 min-w-0">
                               <button
                                 type="button"
                                 onClick={() => setProfileStudent(s)}
-                                className="flex items-center gap-2.5 text-left w-full min-h-[40px] group"
+                                className="flex items-center gap-2.5 text-left w-full min-h-[44px] group min-w-0"
                               >
                                 <span
-                                  className="w-8 h-8 rounded-full flex items-center justify-center text-xs font-bold shrink-0 overflow-hidden border"
+                                  className="w-9 h-9 rounded-full flex items-center justify-center text-xs font-bold shrink-0 overflow-hidden border shadow-xs"
                                   style={{
                                     backgroundColor: 'var(--brand-soft)',
                                     color: 'var(--brand-primary)',
-                                    borderColor: 'var(--border-subtle)',
+                                    borderColor: 'var(--border-strong)',
                                   }}
                                 >
                                   {s.identityPhotoRaw ? (
