@@ -94,6 +94,145 @@ export async function saveSnapshotToStorage(
   return savedAt;
 }
 
+export interface ReadOnlyRegistryLookup {
+  hasLocalDb: boolean;
+  exists: boolean;
+  role?: 'Student' | 'Teacher';
+  record?: StudentRecord | TeacherRecord;
+  archivedDecision?: string;
+  demoDataPurgedAt?: string;
+  logo?: string;
+}
+
+async function readSnapshotStrictlyReadOnly(): Promise<{
+  hasLocalDb: boolean;
+  snapshot: SchoolDatabaseSnapshot | null;
+}> {
+  if (typeof indexedDB !== 'undefined') {
+    try {
+      let dbExists = true;
+      if (typeof indexedDB.databases === 'function') {
+        const list = await indexedDB.databases();
+        dbExists = list.some((d) => d.name === DB_NAME);
+      }
+      if (dbExists) {
+        const idbSnap = await new Promise<SchoolDatabaseSnapshot | null>((resolve) => {
+          const req = indexedDB.open(DB_NAME);
+          let aborted = false;
+          req.onupgradeneeded = () => {
+            aborted = true;
+            req.transaction?.abort();
+            resolve(null);
+          };
+          req.onsuccess = () => {
+            if (aborted) return;
+            const db = req.result;
+            if (!db.objectStoreNames.contains(STORE_NAME)) {
+              db.close();
+              resolve(null);
+              return;
+            }
+            const tx = db.transaction(STORE_NAME, 'readonly');
+            const g = tx.objectStore(STORE_NAME).get(SNAPSHOT_KEY);
+            g.onsuccess = () => {
+              db.close();
+              resolve((g.result as SchoolDatabaseSnapshot) || null);
+            };
+            g.onerror = () => {
+              db.close();
+              resolve(null);
+            };
+          };
+          req.onerror = () => resolve(null);
+        });
+        if (idbSnap && idbSnap.settings) {
+          return {hasLocalDb: true, snapshot: idbSnap};
+        }
+      }
+    } catch {
+      // Fall through to read-only LocalStorage mirror
+    }
+  }
+
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(MIRROR_LS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as SchoolDatabaseSnapshot;
+        if (parsed && parsed.settings) {
+          return {hasLocalDb: true, snapshot: parsed};
+        }
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+
+  return {hasLocalDb: false, snapshot: null};
+}
+
+/**
+ * Strictly READ-ONLY lookup used by PublicVerificationPage (?verify=1).
+ * Never creates the DB or writes anything if it doesn't already exist.
+ */
+export async function lookupRegistryReadOnlyById(
+  personId: string,
+): Promise<ReadOnlyRegistryLookup> {
+  const {hasLocalDb, snapshot} = await readSnapshotStrictlyReadOnly();
+  if (!hasLocalDb || !snapshot) {
+    return {hasLocalDb: false, exists: false};
+  }
+
+  const demoDataPurgedAt = snapshot.settings?.demoDataPurgedAt;
+  const logo = snapshot.settings?.media?.schoolLogo;
+
+  const student = snapshot.students?.find((s) => s.id === personId);
+  if (student) {
+    if (student.deletedAt) {
+      return {hasLocalDb: true, exists: false, demoDataPurgedAt, logo};
+    }
+    return {
+      hasLocalDb: true,
+      exists: true,
+      role: 'Student',
+      record: student,
+      demoDataPurgedAt,
+      logo,
+    };
+  }
+
+  const teacher = snapshot.teachers?.find((t) => t.id === personId);
+  if (teacher) {
+    if (teacher.deletedAt) {
+      return {hasLocalDb: true, exists: false, demoDataPurgedAt, logo};
+    }
+    return {
+      hasLocalDb: true,
+      exists: true,
+      role: 'Teacher',
+      record: teacher,
+      demoDataPurgedAt,
+      logo,
+    };
+  }
+
+  const archived = snapshot.previousTranscripts?.find(
+    (pt) => pt.studentId === personId,
+  );
+  if (archived) {
+    return {
+      hasLocalDb: true,
+      exists: true,
+      role: 'Student',
+      archivedDecision: archived.decision,
+      demoDataPurgedAt,
+      logo,
+    };
+  }
+
+  return {hasLocalDb: true, exists: false, demoDataPurgedAt, logo};
+}
+
 /**
  * Strictly READ-ONLY lookup used by PublicVerificationPage (?verify=1).
  * Never creates the DB or writes anything if it doesn't already exist.
@@ -101,69 +240,7 @@ export async function saveSnapshotToStorage(
 export async function lookupPersonReadOnlyById(
   personId: string,
 ): Promise<{record: StudentRecord | TeacherRecord; role: 'Student' | 'Teacher'; logo?: string} | null> {
-  if (typeof indexedDB === 'undefined') return null;
-
-  try {
-    // Check if database exists when supported to guarantee zero writes
-    if (typeof indexedDB.databases === 'function') {
-      const list = await indexedDB.databases();
-      if (!list.some((d) => d.name === DB_NAME)) {
-        return null;
-      }
-    }
-    const snapshot = await new Promise<SchoolDatabaseSnapshot | null>((resolve) => {
-      const req = indexedDB.open(DB_NAME);
-      let aborted = false;
-      req.onupgradeneeded = () => {
-        aborted = true;
-        req.transaction?.abort();
-        resolve(null);
-      };
-      req.onsuccess = () => {
-        if (aborted) return;
-        const db = req.result;
-        if (!db.objectStoreNames.contains(STORE_NAME)) {
-          db.close();
-          resolve(null);
-          return;
-        }
-        const tx = db.transaction(STORE_NAME, 'readonly');
-        const g = tx.objectStore(STORE_NAME).get(SNAPSHOT_KEY);
-        g.onsuccess = () => {
-          db.close();
-          resolve((g.result as SchoolDatabaseSnapshot) || null);
-        };
-        g.onerror = () => {
-          db.close();
-          resolve(null);
-        };
-      };
-      req.onerror = () => resolve(null);
-    });
-
-    if (!snapshot) return null;
-    const student = snapshot.students?.find(
-      (s) => s.id === personId && !s.deletedAt,
-    );
-    if (student) {
-      return {
-        record: student,
-        role: 'Student',
-        logo: snapshot.settings?.media?.schoolLogo,
-      };
-    }
-    const teacher = snapshot.teachers?.find(
-      (t) => t.id === personId && !t.deletedAt,
-    );
-    if (teacher) {
-      return {
-        record: teacher,
-        role: 'Teacher',
-        logo: snapshot.settings?.media?.schoolLogo,
-      };
-    }
-  } catch {
-    return null;
-  }
-  return null;
+  const res = await lookupRegistryReadOnlyById(personId);
+  if (!res.exists || !res.record || !res.role) return null;
+  return {record: res.record, role: res.role, logo: res.logo};
 }

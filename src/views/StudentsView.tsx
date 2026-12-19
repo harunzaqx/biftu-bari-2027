@@ -1,10 +1,8 @@
-import React, {useEffect, useMemo, useRef, useState} from 'react';
-import jsQR from 'jsqr';
+import React, {useEffect, useMemo, useState} from 'react';
 import QRCode from 'qrcode';
 import * as XLSX from 'xlsx';
 import {
   Camera,
-  CheckCircle2,
   Copy,
   Download,
   Plus,
@@ -14,6 +12,7 @@ import {
 } from 'lucide-react';
 import {EnrollmentModal} from '../components/EnrollmentWorkspace';
 import {StudentProfileDrawer} from '../components/PersonProfileDrawer';
+import {QrScannerModal} from '../components/QrScannerModal';
 import {SearchBox} from '../components/SearchBox';
 import {TreeDisclosure} from '../components/TreeDisclosure';
 import {useSchool} from '../context/SchoolContext';
@@ -29,12 +28,7 @@ import {
   getMissingProfileFields,
   parsePastedAddress,
 } from '../utils/identity';
-import {
-  buildStudentVerificationUrl,
-  computeVerificationBadge,
-  extractTokenFromScannedText,
-  parseVerificationToken,
-} from '../utils/qrVerify';
+import {buildStudentVerificationUrl} from '../utils/qrVerify';
 
 const SORT_LABELS: Record<SortMode, string> = {
   newest: 'Newest First',
@@ -669,136 +663,7 @@ export const StudentsView: React.FC = () => {
         </div>
       )}
 
-      {scannerOpen && <OfflineQrScannerModal onClose={() => setScannerOpen(false)} />}
-    </div>
-  );
-};
-
-
-const OfflineQrScannerModal: React.FC<{onClose: () => void}> = ({onClose}) => {
-  const {snapshot} = useSchool();
-  const [scanResult, setScanResult] = useState<string | null>(null);
-  const [scanError, setScanError] = useState<string>('');
-  const [cameraActive, setCameraActive] = useState(false);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
-
-  const stopCamera = () => {
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((t) => t.stop());
-      streamRef.current = null;
-    }
-    setCameraActive(false);
-  };
-
-  useEffect(() => () => stopCamera(), []);
-
-  const handleDecoded = (text: string) => {
-    stopCamera();
-    const token = extractTokenFromScannedText(text);
-    const parsed = parseVerificationToken(token);
-    if (!parsed) {
-      setScanError('QR code is not a valid Biftu Bari verification card.');
-      return;
-    }
-    const localStudent = snapshot.students.find((s) => s.id === parsed.id && !s.deletedAt);
-    const localTeacher = snapshot.teachers.find((t) => t.id === parsed.id && !t.deletedAt);
-    const reg = localStudent?.registrationStatus || localTeacher?.registrationStatus || parsed.reg;
-    const card = localStudent?.cardStatus || localTeacher?.cardStatus || parsed.card;
-    const badge = computeVerificationBadge(reg, card);
-    setScanError('');
-    setScanResult(`${parsed.name} (${parsed.id}) — ${badge.label}`);
-  };
-
-  const startCamera = async () => {
-    setScanError('');
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({video: {facingMode: 'environment'}});
-      streamRef.current = stream;
-      setCameraActive(true);
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        await videoRef.current.play();
-      }
-      const canvas = document.createElement('canvas');
-      const ctx = canvas.getContext('2d');
-      const tick = () => {
-        if (!streamRef.current || !videoRef.current || !ctx) return;
-        if (videoRef.current.readyState === videoRef.current.HAVE_ENOUGH_DATA) {
-          canvas.width = videoRef.current.videoWidth;
-          canvas.height = videoRef.current.videoHeight;
-          ctx.drawImage(videoRef.current, 0, 0);
-          const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-          const code = jsQR(imageData.data, imageData.width, imageData.height);
-          if (code?.data) {
-            handleDecoded(code.data);
-            return;
-          }
-        }
-        requestAnimationFrame(tick);
-      };
-      requestAnimationFrame(tick);
-    } catch {
-      setScanError('Camera access unavailable. Upload a QR screenshot instead.');
-    }
-  };
-
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const img = new Image();
-      img.onload = () => {
-        const canvas = document.createElement('canvas');
-        canvas.width = img.width;
-        canvas.height = img.height;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return;
-        ctx.drawImage(img, 0, 0);
-        const data = ctx.getImageData(0, 0, canvas.width, canvas.height);
-        const code = jsQR(data.data, data.width, data.height);
-        if (code?.data) handleDecoded(code.data);
-        else setScanError('Could not detect a QR code in this image.');
-      };
-      img.src = String(reader.result);
-    };
-    reader.readAsDataURL(file);
-  };
-
-  return (
-    <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4" role="dialog" aria-modal="true">
-      <div className="bb-card w-full max-w-md rounded-2xl p-6 space-y-4">
-        <div className="flex items-center justify-between">
-          <h3 className="text-base font-bold">Offline QR Card Scanner</h3>
-          <button type="button" onClick={() => { stopCamera(); onClose(); }} className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-[var(--brand-soft)]">
-            <X className="w-5 h-5" />
-          </button>
-        </div>
-        {cameraActive && <video ref={videoRef} muted playsInline className="w-full rounded-xl bg-black aspect-video object-cover" />}
-        {scanResult && (
-          <div className="p-3.5 rounded-xl border flex items-center gap-2 text-sm font-semibold" style={{backgroundColor: 'var(--status-success-bg)', color: 'var(--status-success-text)', borderColor: 'var(--status-success-border)'}}>
-            <CheckCircle2 className="w-5 h-5 shrink-0" />
-            <span>{scanResult}</span>
-          </div>
-        )}
-        {scanError && (
-          <div className="p-3 rounded-xl border text-xs font-medium" style={{backgroundColor: 'var(--status-danger-bg)', color: 'var(--status-danger-text)', borderColor: 'var(--status-danger-border)'}}>
-            {scanError}
-          </div>
-        )}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-          <button type="button" onClick={startCamera} className="bb-btn-primary inline-flex items-center justify-center gap-2 text-sm">
-            <Camera className="w-4 h-4" />
-            <span>Start Camera</span>
-          </button>
-          <label className="bb-btn-secondary inline-flex items-center justify-center gap-2 text-sm cursor-pointer">
-            <Upload className="w-4 h-4" />
-            <span>Upload Image</span>
-            <input type="file" accept="image/*" onChange={handleFileUpload} className="hidden" />
-          </label>
-        </div>
-      </div>
+      {scannerOpen && <QrScannerModal onClose={() => setScannerOpen(false)} />}
     </div>
   );
 };

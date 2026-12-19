@@ -1,12 +1,14 @@
 import React, {useEffect, useRef, useState} from 'react';
 import jsQR from 'jsqr';
 import {Camera, Flashlight, Upload, X} from 'lucide-react';
+import {useSchool} from '../context/SchoolContext';
+import type {PublicVerificationPayload} from '../types/school';
 import {
-  computeVerificationBadge,
   extractTokenFromScannedText,
   parseVerificationToken,
+  resolveLiveVerificationAgainstSnapshot,
+  type LiveVerificationResolution,
 } from '../utils/qrVerify';
-import type {PublicVerificationPayload} from '../types/school';
 
 interface Props {
   onClose: () => void;
@@ -14,11 +16,12 @@ interface Props {
 }
 
 export const QrScannerModal: React.FC<Props> = ({onClose, onVerified}) => {
+  const {snapshot} = useSchool();
   const [camActive, setCamActive] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
   const [torchSupported, setTorchSupported] = useState(false);
   const [manualText, setManualText] = useState('');
-  const [result, setResult] = useState<PublicVerificationPayload | null>(null);
+  const [resolution, setResolution] = useState<LiveVerificationResolution | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -40,21 +43,39 @@ export const QrScannerModal: React.FC<Props> = ({onClose, onVerified}) => {
   }, []);
 
   const handleDecoded = (text: string) => {
-    const token = extractTokenFromScannedText(text);
+    const trimmed = text.trim();
+    const token = extractTokenFromScannedText(trimmed);
     const parsed = parseVerificationToken(token);
     if (!parsed) {
+      setResolution(null);
       setErrorMsg('QR code does not contain a valid Biftu Bari verification token.');
       return;
     }
+
+    try {
+      const parsedUrl = new URL(trimmed);
+      const idParam = parsedUrl.searchParams.get('id')?.trim();
+      if (idParam && idParam !== parsed.id) {
+        setResolution(null);
+        setErrorMsg('QR card ID mismatch — invalid verification token.');
+        return;
+      }
+    } catch {
+      // raw token or non-URL format handled via parsed.id
+    }
+
+    const liveResult = resolveLiveVerificationAgainstSnapshot(parsed, snapshot);
     setErrorMsg('');
-    setResult(parsed);
+    setResolution(liveResult);
     stopCamera();
-    onVerified?.(parsed);
+    if (liveResult.exists && liveResult.badge.valid) {
+      onVerified?.(liveResult.payload);
+    }
   };
 
   const startRearCamera = async () => {
     setErrorMsg('');
-    setResult(null);
+    setResolution(null);
     if (!navigator.mediaDevices?.getUserMedia) {
       setErrorMsg('Camera unavailable on this device. Upload an image or paste the code.');
       return;
@@ -165,7 +186,8 @@ export const QrScannerModal: React.FC<Props> = ({onClose, onVerified}) => {
     e.target.value = '';
   };
 
-  const badge = result ? computeVerificationBadge(result.reg, result.card) : null;
+  const badge = resolution?.badge ?? null;
+  const result = resolution?.payload ?? null;
 
   return (
     <div
@@ -182,7 +204,10 @@ export const QrScannerModal: React.FC<Props> = ({onClose, onVerified}) => {
         className="bb-card w-full max-w-md rounded-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="px-5 py-3.5 border-b flex items-center justify-between" style={{borderColor: 'var(--border-subtle)'}}>
+        <div
+          className="px-5 py-3.5 border-b flex items-center justify-between"
+          style={{borderColor: 'var(--border-subtle)'}}
+        >
           <h3 className="font-bold text-base">Offline QR Verification Scanner</h3>
           <button
             type="button"
@@ -256,7 +281,7 @@ export const QrScannerModal: React.FC<Props> = ({onClose, onVerified}) => {
             </p>
           )}
 
-          {result && badge && (
+          {result && badge && resolution && (
             <div
               className="p-4 rounded-xl border space-y-1.5 text-xs"
               style={{
@@ -272,14 +297,25 @@ export const QrScannerModal: React.FC<Props> = ({onClose, onVerified}) => {
                     : badge.tone === 'warning'
                       ? 'var(--status-warning-border)'
                       : 'var(--status-danger-border)',
+                color:
+                  badge.tone === 'success'
+                    ? 'var(--status-success-text)'
+                    : badge.tone === 'warning'
+                      ? 'var(--status-warning-text)'
+                      : 'var(--status-danger-text)',
               }}
             >
               <div className="font-bold text-sm">{badge.label}</div>
-              <div className="font-semibold text-base">{result.name}</div>
-              <div className="tabular-data">
+              <div className="font-semibold text-base" style={{color: 'var(--text-primary)'}}>
+                {result.name}
+              </div>
+              <div className="tabular-data" style={{color: 'var(--text-primary)'}}>
                 {result.id} · {result.role} · {result.detail}
               </div>
-              <div>Academic Year {result.year} E.C. · {result.school}</div>
+              <div style={{color: 'var(--text-secondary)'}}>
+                Academic Year {result.year} E.C. · {result.school}
+              </div>
+              <div className="pt-1 text-[11px] font-medium">{resolution.detailNote}</div>
             </div>
           )}
         </div>

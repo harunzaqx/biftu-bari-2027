@@ -1,66 +1,271 @@
 import React, {useEffect, useState} from 'react';
-import {AlertTriangle, CheckCircle2, ShieldAlert, XCircle} from 'lucide-react';
+import {AlertTriangle, CheckCircle2, Loader2, ShieldAlert, XCircle} from 'lucide-react';
 import {SCHOOL_CREST_URL} from '../data/defaults';
-import {lookupPersonReadOnlyById} from '../services/indexedDb';
+import {lookupRegistryReadOnlyById} from '../services/indexedDb';
 import type {PublicVerificationPayload} from '../types/school';
-import {computeVerificationBadge, parseVerificationToken} from '../utils/qrVerify';
+import {
+  DEFAULT_CLOUDFLARE_SYNC_URL,
+  resolveCloudflareSyncUrl,
+  resolveEffectiveCloudSyncConfig,
+} from '../utils/cloudSyncConfig';
+import {
+  computeVerificationBadge,
+  isTokenBeforePurge,
+  isTokenSupersededByReissue,
+  parseVerificationToken,
+  type VerificationBadge,
+} from '../utils/qrVerify';
+
+interface PublicVerifyApiResponse {
+  ok?: boolean;
+  exists?: boolean;
+  status?: string;
+  cardStatus?: string;
+  cardIssuedEpoch?: number;
+  demoDataPurgedAt?: string;
+}
 
 /**
  * Standalone Public QR Verification Sandbox (?verify=1).
  * Zero sidebar, zero login links, zero scanner controls, zero keyboard shortcuts,
- * zero IndexedDB writes.
+ * zero IndexedDB writes, and zero secret sync keys.
  */
 export const PublicVerificationPage: React.FC = () => {
   const [payload, setPayload] = useState<PublicVerificationPayload | null>(null);
   const [schoolLogo, setSchoolLogo] = useState<string>(SCHOOL_CREST_URL);
-  const [localMatchChecked, setLocalMatchChecked] = useState(false);
-  const [localVerified, setLocalVerified] = useState(false);
+  const [registryChecked, setRegistryChecked] = useState(false);
+  const [badgeOverride, setBadgeOverride] = useState<VerificationBadge | null>(null);
+  const [statusCaption, setStatusCaption] = useState('');
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
+    const idParam = params.get('id')?.trim();
     const parsed = parseVerificationToken(params.get('t'));
-    if (!parsed) {
+
+    if (!parsed || (idParam && idParam !== parsed.id)) {
       setPayload(null);
-      setLocalMatchChecked(true);
+      setBadgeOverride({label: 'INVALID', tone: 'danger', valid: false});
+      setStatusCaption('');
+      setRegistryChecked(true);
       return;
     }
+
     setPayload(parsed);
 
-    // Strictly read-only cross-check on the same device if DB exists
     let cancelled = false;
-    lookupPersonReadOnlyById(parsed.id).then((found) => {
+
+    const runVerification = async () => {
+      // 1. Read-only check against this browser's IndexedDB (if present)
+      const localLookup = await lookupRegistryReadOnlyById(parsed.id);
       if (cancelled) return;
-      if (found) {
-        if (found.logo) setSchoolLogo(found.logo);
-        const rec = found.record;
-        const detail =
-          found.role === 'Student' && 'grade' in rec
-            ? `Grade ${rec.grade}${rec.section} • ${rec.stream}`
-            : 'assignedRole' in rec
-              ? rec.assignedRole
-              : parsed.detail;
+
+      if (localLookup.logo) {
+        setSchoolLogo(localLookup.logo);
+      }
+
+      // 2. When online, query lightweight zero-PII Worker endpoint GET /public/verify?id=[ID]
+      let cloudData: PublicVerifyApiResponse | null = null;
+      if (typeof navigator === 'undefined' || navigator.onLine) {
+        const cfg = resolveEffectiveCloudSyncConfig(null);
+        const endpoint = (
+          cfg.endpointUrl ||
+          resolveCloudflareSyncUrl() ||
+          DEFAULT_CLOUDFLARE_SYNC_URL
+        ).replace(/\/+$/, '');
+        if (endpoint && /^https?:\/\//i.test(endpoint)) {
+          const controller = new AbortController();
+          const timer = window.setTimeout(() => controller.abort(), 4500);
+          try {
+            const resp = await fetch(
+              `${endpoint}/public/verify?id=${encodeURIComponent(parsed.id)}`,
+              {
+                method: 'GET',
+                cache: 'no-store',
+                signal: controller.signal,
+              },
+            );
+            if (resp.ok) {
+              const json = (await resp.json()) as PublicVerifyApiResponse;
+              if (json && typeof json.exists === 'boolean') {
+                cloudData = json;
+              }
+            }
+          } catch {
+            // Network/CORS offline fallback handled cleanly below
+          } finally {
+            window.clearTimeout(timer);
+          }
+        }
+      }
+
+      if (cancelled) return;
+
+      // Reject immediately if demo purge predates token issue time
+      const purgedBeforeToken =
+        isTokenBeforePurge(parsed.iat, cloudData?.demoDataPurgedAt) ||
+        isTokenBeforePurge(parsed.iat, localLookup.demoDataPurgedAt);
+
+      if (purgedBeforeToken) {
         setPayload({
           ...parsed,
-          name: rec.fullName,
-          role: found.role,
-          detail,
-          year: rec.academicYear,
-          reg: rec.registrationStatus,
-          card: rec.cardStatus,
+          card: 'Revoked',
         });
-        setLocalVerified(true);
+        setBadgeOverride({
+          label: 'REVOKED / RECORD NOT FOUND',
+          tone: 'danger',
+          valid: false,
+        });
+        setStatusCaption('Record no longer exists in Biftu Bari Secondary School registry.');
+        setRegistryChecked(true);
+        return;
       }
-      setLocalMatchChecked(true);
-    });
+
+      // Authoritative cloud check takes precedence when reachable
+      if (cloudData) {
+        if (!cloudData.exists) {
+          setPayload({
+            ...parsed,
+            card: 'Revoked',
+          });
+          setBadgeOverride({
+            label: 'REVOKED / RECORD NOT FOUND',
+            tone: 'danger',
+            valid: false,
+          });
+          setStatusCaption('Record no longer exists in Biftu Bari Secondary School registry.');
+          setRegistryChecked(true);
+          return;
+        }
+
+        const superseded = isTokenSupersededByReissue(
+          parsed.iat,
+          cloudData.cardIssuedEpoch ?? localLookup.record?.cardIssuedEpoch,
+        );
+        const liveReg =
+          cloudData.status === 'Transferred' ||
+          cloudData.status === 'Withdrawn' ||
+          cloudData.status === 'Graduated'
+            ? cloudData.status
+            : 'Active';
+        const liveCard = superseded
+          ? 'Revoked'
+          : cloudData.cardStatus === 'Revoked' || cloudData.cardStatus === 'Expired'
+            ? cloudData.cardStatus
+            : 'Active';
+
+        const updatedDetail =
+          localLookup.exists && localLookup.record
+            ? localLookup.role === 'Student' && 'grade' in localLookup.record
+              ? `Grade ${localLookup.record.grade}${localLookup.record.section} • ${localLookup.record.stream}`
+              : 'assignedRole' in localLookup.record
+                ? localLookup.record.assignedRole
+                : parsed.detail
+            : parsed.detail;
+
+        setPayload({
+          ...parsed,
+          name: localLookup.record?.fullName || parsed.name,
+          detail: updatedDetail,
+          year: localLookup.record?.academicYear || parsed.year,
+          reg: liveReg,
+          card: liveCard,
+        });
+        setBadgeOverride(computeVerificationBadge(liveReg, liveCard));
+        setStatusCaption(
+          superseded
+            ? 'A newer card was reissued for this holder. This older card is revoked.'
+            : 'Status verified live against Biftu Bari Secondary School cloud registry.',
+        );
+        setRegistryChecked(true);
+        return;
+      }
+
+      // When local IndexedDB exists on this device (even offline), trust local registry truth
+      if (localLookup.hasLocalDb) {
+        if (!localLookup.exists) {
+          setPayload({
+            ...parsed,
+            card: 'Revoked',
+          });
+          setBadgeOverride({
+            label: 'REVOKED / RECORD NOT FOUND',
+            tone: 'danger',
+            valid: false,
+          });
+          setStatusCaption('Record no longer exists in Biftu Bari Secondary School registry.');
+          setRegistryChecked(true);
+          return;
+        }
+
+        if (localLookup.record && localLookup.role) {
+          const rec = localLookup.record;
+          const superseded = isTokenSupersededByReissue(parsed.iat, rec.cardIssuedEpoch);
+          const liveReg =
+            'employmentStatus' in rec && rec.employmentStatus === 'Transferred Out'
+              ? 'Transferred'
+              : rec.registrationStatus;
+          const liveCard = superseded ? 'Revoked' : rec.cardStatus;
+          const detail =
+            localLookup.role === 'Student' && 'grade' in rec
+              ? `Grade ${rec.grade}${rec.section} • ${rec.stream}`
+              : 'assignedRole' in rec
+                ? rec.assignedRole
+                : parsed.detail;
+
+          setPayload({
+            ...parsed,
+            name: rec.fullName,
+            role: localLookup.role,
+            detail,
+            year: rec.academicYear,
+            reg: liveReg,
+            card: liveCard,
+          });
+          setBadgeOverride(computeVerificationBadge(liveReg, liveCard));
+          setStatusCaption(
+            superseded
+              ? 'A newer card was reissued for this holder. This older card is revoked.'
+              : 'Status cross-checked against this device registry.',
+          );
+          setRegistryChecked(true);
+          return;
+        }
+
+        // Archived transcript match
+        const liveReg =
+          localLookup.archivedDecision === 'Graduated' ? 'Graduated' : parsed.reg;
+        const liveCard = parsed.card === 'Revoked' ? 'Revoked' : 'Expired';
+        setPayload({
+          ...parsed,
+          reg: liveReg,
+          card: liveCard,
+        });
+        setBadgeOverride(computeVerificationBadge(liveReg, liveCard));
+        setStatusCaption('Matched in archived school registry on this device.');
+        setRegistryChecked(true);
+        return;
+      }
+
+      // Offline fallback on external phone without local DB
+      setBadgeOverride(computeVerificationBadge(parsed.reg, parsed.card));
+      setStatusCaption(
+        'Verified offline from signed QR card summary (connect online to confirm live status).',
+      );
+      setRegistryChecked(true);
+    };
+
+    void runVerification();
 
     return () => {
       cancelled = true;
     };
   }, []);
 
-  const badge = payload
-    ? computeVerificationBadge(payload.reg, payload.card)
-    : {label: 'INVALID', tone: 'danger' as const, valid: false};
+  const badge: VerificationBadge =
+    badgeOverride ||
+    (payload
+      ? computeVerificationBadge(payload.reg, payload.card)
+      : {label: 'INVALID', tone: 'danger', valid: false});
 
   const badgeStyles =
     badge.tone === 'success'
@@ -120,23 +325,37 @@ export const PublicVerificationPage: React.FC = () => {
         </div>
 
         <div className="p-6 space-y-5">
-          {/* Verification badge */}
-          <div
-            className="flex items-center justify-center gap-2.5 px-4 py-3 rounded-xl border text-sm font-bold tracking-wide text-center"
-            style={{
-              backgroundColor: badgeStyles.bg,
-              color: badgeStyles.text,
-              borderColor: badgeStyles.border,
-            }}
-            role="status"
-          >
-            {badge.tone === 'success' && <CheckCircle2 className="w-5 h-5 shrink-0" />}
-            {badge.tone === 'warning' && <AlertTriangle className="w-5 h-5 shrink-0" />}
-            {badge.tone === 'danger' && <XCircle className="w-5 h-5 shrink-0" />}
-            <span>{badge.label}</span>
-          </div>
+          {!registryChecked ? (
+            <div
+              className="flex items-center justify-center gap-2.5 px-4 py-3 rounded-xl border text-sm font-semibold"
+              style={{
+                backgroundColor: 'var(--surface-elevated)',
+                color: 'var(--text-secondary)',
+                borderColor: 'var(--border-subtle)',
+              }}
+              role="status"
+            >
+              <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+              <span>Checking school registry...</span>
+            </div>
+          ) : (
+            <div
+              className="flex items-center justify-center gap-2.5 px-4 py-3 rounded-xl border text-sm font-bold tracking-wide text-center"
+              style={{
+                backgroundColor: badgeStyles.bg,
+                color: badgeStyles.text,
+                borderColor: badgeStyles.border,
+              }}
+              role="status"
+            >
+              {badge.tone === 'success' && <CheckCircle2 className="w-5 h-5 shrink-0" />}
+              {badge.tone === 'warning' && <AlertTriangle className="w-5 h-5 shrink-0" />}
+              {badge.tone === 'danger' && <XCircle className="w-5 h-5 shrink-0" />}
+              <span>{badge.label}</span>
+            </div>
+          )}
 
-          {!payload ? (
+          {!payload && registryChecked ? (
             <div className="text-center space-y-2 py-4">
               <ShieldAlert
                 className="w-10 h-10 mx-auto"
@@ -149,7 +368,7 @@ export const PublicVerificationPage: React.FC = () => {
                 Please scan an official Biftu Bari Secondary School QR ID card.
               </p>
             </div>
-          ) : (
+          ) : payload ? (
             <dl className="divide-y text-sm" style={{borderColor: 'var(--border-subtle)'}}>
               <VerifyRow label="Full Name" value={payload.name} bold />
               <VerifyRow label="Role" value={payload.role} />
@@ -165,23 +384,28 @@ export const PublicVerificationPage: React.FC = () => {
               <VerifyRow label="Academic Year" value={payload.year} mono />
               <VerifyRow
                 label="Registration Status"
-                value={payload.reg}
+                value={
+                  badge.label === 'REVOKED / RECORD NOT FOUND'
+                    ? 'Not Found / Purged'
+                    : payload.reg
+                }
               />
               <VerifyRow label="Card Status" value={payload.card} />
             </dl>
-          )}
+          ) : null}
 
-          {localMatchChecked && payload && (
+          {registryChecked && payload && statusCaption && (
             <p
               className="text-xs text-center pt-2 border-t"
               style={{
                 borderColor: 'var(--border-subtle)',
-                color: 'var(--text-muted)',
+                color:
+                  badge.label === 'REVOKED / RECORD NOT FOUND'
+                    ? 'var(--status-danger-text)'
+                    : 'var(--text-muted)',
               }}
             >
-              {localVerified
-                ? 'Status cross-checked against this device registry.'
-                : 'Verified from signed QR card summary (no private data stored in QR).'}
+              {statusCaption}
             </p>
           )}
         </div>

@@ -1,5 +1,8 @@
 import type {
+  CardStatus,
   PublicVerificationPayload,
+  RegistrationStatus,
+  SchoolDatabaseSnapshot,
   StudentRecord,
   TeacherRecord,
 } from '../types/school';
@@ -60,8 +63,21 @@ function getAcceptedVerifyHosts(): Set<string> {
   return hosts;
 }
 
+function normalizeRegStatus(raw: unknown): RegistrationStatus {
+  if (raw === 'Transferred' || raw === 'Transferred Out') return 'Transferred';
+  if (raw === 'Withdrawn') return 'Withdrawn';
+  if (raw === 'Graduated') return 'Graduated';
+  return 'Active';
+}
+
+function normalizeCardStatus(raw: unknown): CardStatus {
+  if (raw === 'Revoked') return 'Revoked';
+  if (raw === 'Expired') return 'Expired';
+  return 'Active';
+}
+
 /**
- * Builds a strictly zero-PII verification token.
+ * Builds a strictly zero-PII verification token stamped with issue time (`iat`).
  * NEVER includes phone numbers, FIN, FAN, addresses, mother's name, or grades.
  */
 export function buildStudentVerificationUrl(student: StudentRecord): string {
@@ -75,12 +91,17 @@ export function buildStudentVerificationUrl(student: StudentRecord): string {
     reg: student.registrationStatus,
     card: student.cardStatus,
     school: 'Biftu Bari Secondary School',
+    iat: Math.max(Date.now(), student.cardIssuedEpoch || 0),
   };
   const token = base64UrlEncode(JSON.stringify(payload));
   return `${CANONICAL_VERIFY_BASE}/?verify=1&id=${encodeURIComponent(student.id)}&t=${encodeURIComponent(token)}`;
 }
 
 export function buildTeacherVerificationUrl(teacher: TeacherRecord): string {
+  const effectiveReg: RegistrationStatus =
+    teacher.employmentStatus === 'Transferred Out'
+      ? 'Transferred'
+      : teacher.registrationStatus;
   const payload: PublicVerificationPayload = {
     v: 1,
     id: teacher.id,
@@ -88,9 +109,10 @@ export function buildTeacherVerificationUrl(teacher: TeacherRecord): string {
     role: 'Teacher',
     detail: teacher.assignedRole,
     year: teacher.academicYear,
-    reg: teacher.registrationStatus,
+    reg: effectiveReg,
     card: teacher.cardStatus,
     school: 'Biftu Bari Secondary School',
+    iat: Math.max(Date.now(), teacher.cardIssuedEpoch || 0),
   };
   const token = base64UrlEncode(JSON.stringify(payload));
   return `${CANONICAL_VERIFY_BASE}/?verify=1&id=${encodeURIComponent(teacher.id)}&t=${encodeURIComponent(token)}`;
@@ -105,6 +127,10 @@ export function parseVerificationToken(
     if (!raw || raw.v !== 1 || !raw.id || !raw.name || !raw.role) {
       return null;
     }
+    const iat =
+      typeof raw.iat === 'number' && Number.isFinite(raw.iat) && raw.iat > 0
+        ? Math.floor(raw.iat)
+        : undefined;
     return {
       v: 1,
       id: String(raw.id),
@@ -112,13 +138,10 @@ export function parseVerificationToken(
       role: raw.role === 'Teacher' ? 'Teacher' : 'Student',
       detail: String(raw.detail || ''),
       year: String(raw.year || ''),
-      reg:
-        raw.reg === 'Transferred' || raw.reg === 'Withdrawn'
-          ? raw.reg
-          : 'Active',
-      card:
-        raw.card === 'Revoked' || raw.card === 'Expired' ? raw.card : 'Active',
+      reg: normalizeRegStatus(raw.reg),
+      card: normalizeCardStatus(raw.card),
       school: 'Biftu Bari Secondary School',
+      ...(iat ? {iat} : {}),
     };
   } catch {
     return null;
@@ -144,15 +167,17 @@ export function extractTokenFromScannedText(text: string): string | null {
   }
 }
 
-export function computeVerificationBadge(
-  reg: string,
-  card: string,
-): {
+export interface VerificationBadge {
   label: string;
   tone: 'success' | 'warning' | 'danger';
   valid: boolean;
-} {
-  if (reg === 'Transferred') {
+}
+
+export function computeVerificationBadge(
+  reg: string,
+  card: string,
+): VerificationBadge {
+  if (reg === 'Transferred' || reg === 'Transferred Out') {
     return {label: 'TRANSFERRED', tone: 'warning', valid: false};
   }
   if (reg === 'Withdrawn') {
@@ -161,6 +186,9 @@ export function computeVerificationBadge(
   if (card === 'Revoked') {
     return {label: 'REVOKED', tone: 'danger', valid: false};
   }
+  if (reg === 'Graduated') {
+    return {label: 'GRADUATED', tone: 'warning', valid: false};
+  }
   if (card === 'Expired') {
     return {label: 'INVALID / EXPIRED', tone: 'danger', valid: false};
   }
@@ -168,4 +196,180 @@ export function computeVerificationBadge(
     return {label: 'REGISTERED • CARD ACTIVE', tone: 'success', valid: true};
   }
   return {label: 'INVALID', tone: 'danger', valid: false};
+}
+
+export function isTokenBeforePurge(
+  tokenIat: number | undefined,
+  demoDataPurgedAt: string | undefined,
+): boolean {
+  if (!demoDataPurgedAt || !tokenIat) return false;
+  const purgedMs = Date.parse(demoDataPurgedAt);
+  if (!Number.isFinite(purgedMs)) return false;
+  return tokenIat <= purgedMs;
+}
+
+export function isTokenSupersededByReissue(
+  tokenIat: number | undefined,
+  cardIssuedEpoch: number | undefined | null,
+): boolean {
+  if (typeof cardIssuedEpoch !== 'number' || !Number.isFinite(cardIssuedEpoch)) {
+    return false;
+  }
+  return !tokenIat || tokenIat < cardIssuedEpoch;
+}
+
+export interface LiveVerificationResolution {
+  exists: boolean;
+  payload: PublicVerificationPayload;
+  badge: VerificationBadge;
+  detailNote: string;
+}
+
+/**
+ * Strictly validates a scanned QR verification payload against the authenticated
+ * app's hydrated IndexedDB snapshot (students, teachers, archives, and demo purge epoch).
+ * Never trusts `t` alone when the person is missing, deleted, or purged.
+ */
+export function resolveLiveVerificationAgainstSnapshot(
+  parsed: PublicVerificationPayload,
+  snapshot: SchoolDatabaseSnapshot,
+): LiveVerificationResolution {
+  if (isTokenBeforePurge(parsed.iat, snapshot.settings?.demoDataPurgedAt)) {
+    return {
+      exists: false,
+      payload: {
+        ...parsed,
+        card: 'Revoked',
+      },
+      badge: {
+        label: 'NOT FOUND • DELETED OR PURGED',
+        tone: 'danger',
+        valid: false,
+      },
+      detailNote: 'Record no longer exists in Biftu Bari Secondary School registry.',
+    };
+  }
+
+  const student = snapshot.students.find((s) => s.id === parsed.id);
+  if (student) {
+    if (student.deletedAt) {
+      return {
+        exists: false,
+        payload: {
+          ...parsed,
+          card: 'Revoked',
+        },
+        badge: {
+          label: 'NOT FOUND • DELETED OR PURGED',
+          tone: 'danger',
+          valid: false,
+        },
+        detailNote: 'Record no longer exists in Biftu Bari Secondary School registry.',
+      };
+    }
+
+    const superseded = isTokenSupersededByReissue(
+      parsed.iat,
+      student.cardIssuedEpoch,
+    );
+    const liveReg = normalizeRegStatus(student.registrationStatus);
+    const liveCard: CardStatus = superseded ? 'Revoked' : normalizeCardStatus(student.cardStatus);
+    const badge = computeVerificationBadge(liveReg, liveCard);
+    return {
+      exists: true,
+      payload: {
+        ...parsed,
+        name: student.fullName,
+        role: 'Student',
+        detail: `Grade ${student.grade}${student.section} • ${student.stream}`,
+        year: student.academicYear,
+        reg: liveReg,
+        card: liveCard,
+      },
+      badge,
+      detailNote: superseded
+        ? 'A newer card was reissued for this student. This previous card is revoked.'
+        : 'Matched live against Biftu Bari Secondary School local registry.',
+    };
+  }
+
+  const teacher = snapshot.teachers.find((t) => t.id === parsed.id);
+  if (teacher) {
+    if (teacher.deletedAt) {
+      return {
+        exists: false,
+        payload: {
+          ...parsed,
+          card: 'Revoked',
+        },
+        badge: {
+          label: 'NOT FOUND • DELETED OR PURGED',
+          tone: 'danger',
+          valid: false,
+        },
+        detailNote: 'Record no longer exists in Biftu Bari Secondary School registry.',
+      };
+    }
+
+    const superseded = isTokenSupersededByReissue(
+      parsed.iat,
+      teacher.cardIssuedEpoch,
+    );
+    const liveReg: RegistrationStatus =
+      teacher.employmentStatus === 'Transferred Out'
+        ? 'Transferred'
+        : normalizeRegStatus(teacher.registrationStatus);
+    const liveCard: CardStatus = superseded ? 'Revoked' : normalizeCardStatus(teacher.cardStatus);
+    const badge = computeVerificationBadge(liveReg, liveCard);
+    return {
+      exists: true,
+      payload: {
+        ...parsed,
+        name: teacher.fullName,
+        role: 'Teacher',
+        detail: teacher.assignedRole,
+        year: teacher.academicYear,
+        reg: liveReg,
+        card: liveCard,
+      },
+      badge,
+      detailNote: superseded
+        ? 'A newer card was reissued for this staff member. This previous card is revoked.'
+        : 'Matched live against Biftu Bari Secondary School local registry.',
+    };
+  }
+
+  const archived = snapshot.previousTranscripts?.find(
+    (pt) => pt.studentId === parsed.id,
+  );
+  if (archived) {
+    const liveReg: RegistrationStatus =
+      archived.decision === 'Graduated' ? 'Graduated' : parsed.reg;
+    const liveCard: CardStatus =
+      parsed.card === 'Revoked' ? 'Revoked' : 'Expired';
+    return {
+      exists: true,
+      payload: {
+        ...parsed,
+        reg: liveReg,
+        card: liveCard,
+      },
+      badge: computeVerificationBadge(liveReg, liveCard),
+      detailNote: 'Matched in archived school transcript records.',
+    };
+  }
+
+  return {
+    exists: false,
+    payload: {
+      ...parsed,
+      card: 'Revoked',
+    },
+    badge: {
+      label: 'NOT FOUND • DELETED OR PURGED',
+      tone: 'danger',
+      valid: false,
+    },
+    detailNote: 'Record no longer exists in Biftu Bari Secondary School registry.',
+  };
 }

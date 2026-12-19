@@ -146,6 +146,7 @@ export const PrintCenterView: React.FC = () => {
         : {
             cardStatus: 'Active' as const,
             cardIssuedAt: nowIso,
+            cardIssuedEpoch: Date.now(),
           };
     if (kind === 'Student') {
       upsertStudent({...(item as StudentRecord), ...nextPatch});

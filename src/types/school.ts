@@ -201,6 +201,7 @@ export interface StudentRecord {
   identityPhotoStamped?: string;
   cardPrintStatus?: CardPrintStatus;
   cardIssuedAt?: string;
+  cardIssuedEpoch?: number;
   cardValidUntil?: string;
   previousTranscripts?: PreviousTranscriptGroups;
   schoolYearHistory?: Record<string, StudentYearSummary>;
@@ -239,6 +240,7 @@ export interface TeacherRecord {
   identityPhotoStamped?: string;
   cardPrintStatus?: CardPrintStatus;
   cardIssuedAt?: string;
+  cardIssuedEpoch?: number;
   cardValidUntil?: string;
   isLegacyArchive?: boolean;
   createdAt?: string;
@@ -507,6 +509,7 @@ export interface PublicVerificationPayload {
   reg: RegistrationStatus;
   card: CardStatus;
   school: string;
+  iat?: number;
 }
 
 export interface DrawerRestoreTarget {

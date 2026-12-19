@@ -1277,12 +1277,175 @@ async function handlePostAdminPurgeDemo(
   );
 }
 
+function buildPublicVerifyCorsHeaders(): Record<string, string> {
+  return {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Max-Age': '86400',
+  };
+}
+
+async function handleGetPublicVerify(
+  request: Request,
+  env: Env,
+): Promise<Response> {
+  const publicCors = buildPublicVerifyCorsHeaders();
+  const url = new URL(request.url);
+  const id = (url.searchParams.get('id') || '').trim();
+  if (!/^[A-Za-z0-9_-]{3,64}$/.test(id)) {
+    return jsonResponse(
+      {ok: false, exists: false, status: 'Invalid', cardStatus: 'Revoked'},
+      400,
+      publicCors,
+    );
+  }
+
+  const [personRes, settingsRes] = await Promise.all([
+    env.DB.prepare(
+      `SELECT collection, record_id, payload_json, updated_at, deleted_at
+       FROM sync_records
+       WHERE collection IN (?, ?) AND record_id = ?
+       LIMIT 1`,
+    )
+      .bind('students', 'teachers', id)
+      .all<SyncRecordRow>(),
+    env.DB.prepare(
+      `SELECT payload_json
+       FROM sync_records
+       WHERE collection = ? AND deleted_at IS NULL
+       ORDER BY updated_at DESC
+       LIMIT 1`,
+    )
+      .bind('settings')
+      .all<{payload_json: string}>(),
+  ]);
+
+  let demoDataPurgedAt: string | null = null;
+  const rawSettingsJson = settingsRes.results?.[0]?.payload_json;
+  if (rawSettingsJson) {
+    try {
+      const parsedSettings = JSON.parse(rawSettingsJson) as {
+        demoDataPurgedAt?: unknown;
+      };
+      if (
+        typeof parsedSettings?.demoDataPurgedAt === 'string' &&
+        parsedSettings.demoDataPurgedAt.trim() &&
+        !Number.isNaN(Date.parse(parsedSettings.demoDataPurgedAt))
+      ) {
+        demoDataPurgedAt = new Date(parsedSettings.demoDataPurgedAt).toISOString();
+      }
+    } catch {
+      demoDataPurgedAt = null;
+    }
+  }
+
+  const row = personRes.results?.[0];
+  if (!row) {
+    return jsonResponse(
+      {
+        ok: true,
+        exists: false,
+        status: 'NotFound',
+        cardStatus: 'Revoked',
+        ...(demoDataPurgedAt ? {demoDataPurgedAt} : {}),
+      },
+      200,
+      publicCors,
+    );
+  }
+
+  let parsedPayload: Record<string, unknown> = {};
+  try {
+    const candidate = JSON.parse(row.payload_json) as unknown;
+    if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+      parsedPayload = candidate as Record<string, unknown>;
+    }
+  } catch {
+    parsedPayload = {};
+  }
+
+  const isDeleted = Boolean(row.deleted_at || parsedPayload.deletedAt);
+  if (isDeleted) {
+    return jsonResponse(
+      {
+        ok: true,
+        exists: false,
+        status: 'Deleted',
+        cardStatus: 'Revoked',
+        ...(demoDataPurgedAt ? {demoDataPurgedAt} : {}),
+      },
+      200,
+      publicCors,
+    );
+  }
+
+  let status = 'Active';
+  if (
+    row.collection === 'teachers' &&
+    parsedPayload.employmentStatus === 'Transferred Out'
+  ) {
+    status = 'Transferred';
+  } else if (
+    parsedPayload.registrationStatus === 'Transferred' ||
+    parsedPayload.registrationStatus === 'Withdrawn' ||
+    parsedPayload.registrationStatus === 'Graduated' ||
+    parsedPayload.registrationStatus === 'Active'
+  ) {
+    status = parsedPayload.registrationStatus;
+  }
+
+  const cardStatus =
+    parsedPayload.cardStatus === 'Revoked' ||
+    parsedPayload.cardStatus === 'Expired' ||
+    parsedPayload.cardStatus === 'Active'
+      ? parsedPayload.cardStatus
+      : 'Active';
+
+  const cardIssuedEpoch =
+    typeof parsedPayload.cardIssuedEpoch === 'number' &&
+    Number.isFinite(parsedPayload.cardIssuedEpoch)
+      ? parsedPayload.cardIssuedEpoch
+      : null;
+
+  return jsonResponse(
+    {
+      ok: true,
+      exists: true,
+      status,
+      cardStatus,
+      ...(cardIssuedEpoch !== null ? {cardIssuedEpoch} : {}),
+      ...(demoDataPurgedAt ? {demoDataPurgedAt} : {}),
+    },
+    200,
+    publicCors,
+  );
+}
+
 export default {
   async fetch(
     request: Request,
     env: Env,
     _ctx: ExecutionContext,
   ): Promise<Response> {
+    const url = new URL(request.url);
+    const pathname = url.pathname.replace(/\/+$/, '') || '/';
+
+    if (pathname === '/public/verify') {
+      const publicCors = buildPublicVerifyCorsHeaders();
+      if (request.method === 'OPTIONS') {
+        return new Response(null, {status: 204, headers: publicCors});
+      }
+      if (request.method === 'GET') {
+        try {
+          return await handleGetPublicVerify(request, env);
+        } catch {
+          return jsonResponse({error: 'Internal server error'}, 500, publicCors);
+        }
+      }
+      return jsonResponse({error: 'Method not allowed'}, 405, publicCors);
+    }
+
     const corsHeaders = buildCorsHeaders(request, env);
 
     if (request.method === 'OPTIONS') {
@@ -1292,9 +1455,6 @@ export default {
     if (!(await isAuthorized(request, env))) {
       return jsonResponse({error: 'Unauthorized'}, 401, corsHeaders);
     }
-
-    const url = new URL(request.url);
-    const pathname = url.pathname.replace(/\/+$/, '') || '/';
 
     try {
       if (pathname === '/sync') {
