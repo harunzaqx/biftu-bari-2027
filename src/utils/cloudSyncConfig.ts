@@ -4,6 +4,14 @@ export const DEFAULT_CLOUDFLARE_SYNC_URL =
   'https://biftu-bari-2027.harunaman281.workers.dev';
 
 export const DEFAULT_SYNC_PROVIDER_ALIAS = 'cloudflare-d1';
+export const CLOUD_SYNC_MIRROR_LS_KEY = 'biftu_bari_cloud_sync_v1';
+
+interface CloudSyncMirrorPayload {
+  provider: SyncProvider;
+  endpointUrl: string;
+  publicKey: string;
+  configuredByUser?: boolean;
+}
 
 export function stripTrailingSlash(url: string): string {
   return url.trim().replace(/\/+$/, '');
@@ -20,7 +28,7 @@ export function resolveSyncProvider(
   if (normalized === 'supabase') return 'supabase';
   if (normalized === 'firebase') return 'firebase';
   if (normalized === 'none' || normalized === 'offline') return 'none';
-  return endpointUrl && endpointUrl.trim() ? 'cloudflare-worker' : 'none';
+  return endpointUrl && endpointUrl.trim() ? 'cloudflare-worker' : 'cloudflare-worker';
 }
 
 export function resolveCloudflareSyncUrl(): string {
@@ -30,14 +38,15 @@ export function resolveCloudflareSyncUrl(): string {
 
   if (rawEnvUrl !== undefined) {
     const cleaned = stripTrailingSlash(rawEnvUrl);
-    if (!cleaned) return '';
-    try {
-      const parsed = new URL(cleaned);
-      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-        return stripTrailingSlash(`${parsed.origin}${parsed.pathname}`);
+    if (cleaned) {
+      try {
+        const parsed = new URL(cleaned);
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+          return stripTrailingSlash(`${parsed.origin}${parsed.pathname}`);
+        }
+      } catch {
+        return DEFAULT_CLOUDFLARE_SYNC_URL;
       }
-    } catch {
-      return DEFAULT_CLOUDFLARE_SYNC_URL;
     }
   }
 
@@ -52,26 +61,83 @@ export function resolveEnvSchoolSyncKey(): string {
   return rawKey.trim();
 }
 
+export function hasBuildTimeSyncKey(): boolean {
+  return Boolean(resolveEnvSchoolSyncKey());
+}
+
+export function readCloudSyncMirror(): Partial<CloudSyncMirrorPayload> | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(CLOUD_SYNC_MIRROR_LS_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CloudSyncMirrorPayload>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    return {
+      provider: parsed.provider,
+      endpointUrl:
+        typeof parsed.endpointUrl === 'string'
+          ? stripTrailingSlash(parsed.endpointUrl)
+          : undefined,
+      publicKey: typeof parsed.publicKey === 'string' ? parsed.publicKey.trim() : '',
+      configuredByUser: Boolean(parsed.configuredByUser),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveCloudSyncMirror(config: CloudSyncConfig): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const payload: CloudSyncMirrorPayload = {
+      provider: config.provider,
+      endpointUrl: stripTrailingSlash(config.endpointUrl || DEFAULT_CLOUDFLARE_SYNC_URL),
+      publicKey: (config.publicKey || '').trim(),
+      configuredByUser: Boolean(config.configuredByUser),
+    };
+    localStorage.setItem(CLOUD_SYNC_MIRROR_LS_KEY, JSON.stringify(payload));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function getDefaultCloudSyncConfig(): CloudSyncConfig {
-  const endpointUrl = resolveCloudflareSyncUrl();
+  const endpointUrl = resolveCloudflareSyncUrl() || DEFAULT_CLOUDFLARE_SYNC_URL;
   const provider = resolveSyncProvider(
     (import.meta.env.VITE_SYNC_PROVIDER as string | undefined) ||
-      (endpointUrl ? DEFAULT_SYNC_PROVIDER_ALIAS : 'none'),
+      DEFAULT_SYNC_PROVIDER_ALIAS,
     endpointUrl,
   );
-  const publicKey = resolveEnvSchoolSyncKey();
+  const mirror = readCloudSyncMirror();
+  const mirrorKey =
+    mirror?.publicKey?.trim() &&
+    (!mirror.endpointUrl || mirror.endpointUrl === endpointUrl)
+      ? mirror.publicKey.trim()
+      : '';
+  const publicKey = mirrorKey || resolveEnvSchoolSyncKey();
+  const effectiveProvider =
+    mirror?.configuredByUser && mirror.provider ? mirror.provider : provider;
+  const effectiveEndpoint =
+    mirror?.configuredByUser && mirror.endpointUrl !== undefined
+      ? mirror.endpointUrl
+      : endpointUrl;
+  const finalKey =
+    mirror?.configuredByUser && mirror.publicKey !== undefined
+      ? mirror.publicKey.trim() || resolveEnvSchoolSyncKey()
+      : publicKey;
+
   const enabled = Boolean(
-    endpointUrl &&
-      provider !== 'none' &&
-      (provider !== 'cloudflare-worker' || publicKey),
+    effectiveEndpoint &&
+      effectiveProvider !== 'none' &&
+      (effectiveProvider !== 'cloudflare-worker' || finalKey),
   );
 
   return {
-    provider,
-    endpointUrl,
-    publicKey,
+    provider: effectiveProvider,
+    endpointUrl: effectiveEndpoint,
+    publicKey: finalKey,
     enabled,
-    configuredByUser: false,
+    configuredByUser: Boolean(mirror?.configuredByUser),
   };
 }
 
@@ -88,31 +154,76 @@ export function hasSavedCloudSyncConfig(
 }
 
 /**
- * Resolves saved device sync config vs build-time Vite/Vercel defaults.
- * Preserves manual Settings overrides unconditionally; only applies env defaults
- * when the device has no saved sync configuration yet (or injects VITE_SCHOOL_SYNC_KEY
- * when the same endpoint was saved without a key).
+ * Resolves cloud sync configuration in strict priority order:
+ *   1. User-saved config in IndexedDB
+ *   2. LocalStorage mirror (survives IndexedDB resets, sign-outs, updates & purges)
+ *   3. Build-time Vite/Vercel defaults (cloudflare-d1 -> https://biftu-bari-2027.harunaman281.workers.dev + VITE_SCHOOL_SYNC_KEY)
  */
 export function resolveEffectiveCloudSyncConfig(
   saved?: Partial<CloudSyncConfig> | null,
 ): CloudSyncConfig {
-  const envDefault = getDefaultCloudSyncConfig();
-  if (!hasSavedCloudSyncConfig(saved)) {
-    return envDefault;
+  const mirror = readCloudSyncMirror();
+  const envUrl = resolveCloudflareSyncUrl() || DEFAULT_CLOUDFLARE_SYNC_URL;
+  const envKey = resolveEnvSchoolSyncKey();
+  const envProvider = resolveSyncProvider(
+    (import.meta.env.VITE_SYNC_PROVIDER as string | undefined) ||
+      DEFAULT_SYNC_PROVIDER_ALIAS,
+    envUrl,
+  );
+
+  const hasSaved = hasSavedCloudSyncConfig(saved);
+
+  // If user explicitly chose 'none' in IndexedDB Settings, honor it
+  if (saved?.configuredByUser && saved.provider === 'none') {
+    return {
+      provider: 'none',
+      endpointUrl: stripTrailingSlash(saved.endpointUrl || mirror?.endpointUrl || envUrl),
+      publicKey: (saved.publicKey || mirror?.publicKey || '').trim(),
+      firebaseProjectId: saved.firebaseProjectId,
+      enabled: false,
+      configuredByUser: true,
+      lastSyncedAt: saved.lastSyncedAt,
+      lastCloudSyncAt: saved.lastCloudSyncAt,
+      lastSyncedEndpoint: saved.lastSyncedEndpoint,
+      lastCredentialPullAt: saved.lastCredentialPullAt,
+    };
   }
 
-  const endpointUrl = stripTrailingSlash(saved?.endpointUrl || '');
-  const provider = resolveSyncProvider(saved?.provider, endpointUrl);
-  let publicKey = (saved?.publicKey || '').trim();
-
-  if (
-    !publicKey &&
-    envDefault.publicKey &&
-    provider === 'cloudflare-worker' &&
-    (!endpointUrl || endpointUrl === envDefault.endpointUrl)
-  ) {
-    publicKey = envDefault.publicKey;
+  // If LocalStorage mirror has explicit 'none' and IndexedDB has no saved override
+  if (!hasSaved && mirror?.configuredByUser && mirror.provider === 'none') {
+    return {
+      provider: 'none',
+      endpointUrl: stripTrailingSlash(mirror.endpointUrl || envUrl),
+      publicKey: (mirror.publicKey || '').trim(),
+      enabled: false,
+      configuredByUser: true,
+    };
   }
+
+  const provider: SyncProvider = hasSaved
+    ? resolveSyncProvider(
+        saved?.provider || mirror?.provider || DEFAULT_SYNC_PROVIDER_ALIAS,
+        saved?.endpointUrl || mirror?.endpointUrl || envUrl,
+      )
+    : mirror?.provider
+      ? resolveSyncProvider(mirror.provider, mirror.endpointUrl || envUrl)
+      : envProvider;
+
+  const endpointUrl =
+    stripTrailingSlash(saved?.endpointUrl || '') ||
+    stripTrailingSlash(mirror?.endpointUrl || '') ||
+    envUrl;
+
+  const savedKey = (saved?.publicKey || '').trim();
+  const mirrorKey =
+    mirror?.publicKey?.trim() &&
+    (!mirror.endpointUrl || stripTrailingSlash(mirror.endpointUrl) === endpointUrl)
+      ? mirror.publicKey.trim()
+      : '';
+  const envKeyForEndpoint =
+    provider === 'cloudflare-worker' && endpointUrl === envUrl ? envKey : '';
+
+  const publicKey = savedKey || mirrorKey || envKeyForEndpoint;
 
   const enabled = Boolean(
     endpointUrl &&
@@ -126,7 +237,7 @@ export function resolveEffectiveCloudSyncConfig(
     publicKey,
     firebaseProjectId: saved?.firebaseProjectId,
     enabled,
-    configuredByUser: Boolean(saved?.configuredByUser),
+    configuredByUser: Boolean(saved?.configuredByUser || mirror?.configuredByUser),
     lastSyncedAt: saved?.lastSyncedAt,
     lastCloudSyncAt: saved?.lastCloudSyncAt,
     lastSyncedEndpoint: saved?.lastSyncedEndpoint,

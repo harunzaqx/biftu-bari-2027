@@ -680,7 +680,7 @@ export async function pullRemoteCredentials(
       credentials: [],
       message:
         config.provider === 'cloudflare-worker' && base && !config.publicKey.trim()
-          ? 'Enter X-School-Sync-Key in Settings -> Cloud & Device Sync once to connect.'
+          ? 'Cloud sync key not configured on this browser yet.'
           : 'Cloud sync is not configured yet.',
     };
   }
@@ -1556,6 +1556,17 @@ export async function pushAndPullCloudSync(
       patch = merged.patch;
       pulledCount = merged.pulledCount;
       newConflicts.push(...merged.newConflicts);
+
+      // Hydrate any missing R2 media assets (school seals + student/teacher portraits)
+      const mediaPull = await hydrateRemoteMediaFromR2(
+        base,
+        config,
+        snapshot,
+        patch,
+        deviceId,
+      );
+      patch = mediaPull.patch;
+      pulledCount += mediaPull.downloadedCount;
 
       // Upload changed media assets when outbox contains media or settings media changed
       const hasMediaOutbox = outbox.some((item) => item.collection === 'media');

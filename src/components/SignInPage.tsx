@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowLeft,
   Calendar,
+  Cloud,
   CloudDownload,
   Eye,
   EyeOff,
@@ -19,6 +20,15 @@ import {
   WifiOff,
 } from 'lucide-react';
 import {useSchool} from '../context/SchoolContext';
+import {normalizeEndpoint} from '../services/syncEngine';
+import type {CloudSyncConfig} from '../types/school';
+import {
+  DEFAULT_CLOUDFLARE_SYNC_URL,
+  hasBuildTimeSyncKey,
+  resolveCloudflareSyncUrl,
+  saveCloudSyncMirror,
+  stripTrailingSlash,
+} from '../utils/cloudSyncConfig';
 import {
   decryptCredentialBundle,
   type EncryptedCredentialBundle,
@@ -41,6 +51,7 @@ export const SignInPage: React.FC = () => {
     signIn,
     recoverPassword,
     pullCredentialsNow,
+    updateSettings,
     importCredentialsList,
     remoteAuthNotice,
     clearRemoteAuthNotice,
@@ -66,6 +77,26 @@ export const SignInPage: React.FC = () => {
   const [signOutOthersOnRecover, setSignOutOthersOnRecover] = useState(true);
   const [bundlePassphrase, setBundlePassphrase] = useState('');
   const [showBundlePassphrase, setShowBundlePassphrase] = useState(false);
+
+  // Calm inline cloud connect setup on unconfigured fresh browsers
+  const hasSyncKey =
+    Boolean(settings.cloudSync.publicKey?.trim()) || hasBuildTimeSyncKey();
+  const isCloudReady = Boolean(
+    settings.cloudSync.enabled &&
+      settings.cloudSync.provider === 'cloudflare-worker' &&
+      normalizeEndpoint(settings.cloudSync.endpointUrl) &&
+      hasSyncKey,
+  );
+  const [showCloudConnect, setShowCloudConnect] = useState(false);
+  const [cloudUrlInput, setCloudUrlInput] = useState(() =>
+    stripTrailingSlash(
+      settings.cloudSync.endpointUrl ||
+        resolveCloudflareSyncUrl() ||
+        DEFAULT_CLOUDFLARE_SYNC_URL,
+    ),
+  );
+  const [cloudKeyInput, setCloudKeyInput] = useState('');
+  const [showCloudKeyInput, setShowCloudKeyInput] = useState(false);
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -117,6 +148,7 @@ export const SignInPage: React.FC = () => {
     setShowNewPassword(false);
     setShowConfirmNewPassword(false);
     setShowBundlePassphrase(false);
+    setShowCloudKeyInput(false);
   }, []);
 
   // Strictly reset password visibility on blur, tab hide, and unmount
@@ -187,11 +219,22 @@ export const SignInPage: React.FC = () => {
     hideAllSensitive();
     setError('');
     setSuccess('');
+    if (!isCloudReady) {
+      setShowCloudConnect(true);
+      return;
+    }
     setBusy(true);
     try {
       const res = await pullCredentialsNow();
       if (!res.ok) {
-        setError(res.message);
+        if (
+          res.message.includes('X-School-Sync-Key') ||
+          res.message.toLowerCase().includes('not configured')
+        ) {
+          setShowCloudConnect(true);
+        } else {
+          setError(res.message);
+        }
       } else if (res.count === 0) {
         setError('No credential verifiers were found in the cloud database.');
       } else {
@@ -202,6 +245,59 @@ export const SignInPage: React.FC = () => {
       setBusy(false);
     }
   };
+
+  const handleInlineCloudConnect = async (e: React.FormEvent) => {
+    e.preventDefault();
+    hideAllSensitive();
+    setError('');
+    setSuccess('');
+    const cleanUrl = normalizeEndpoint(cloudUrlInput || DEFAULT_CLOUDFLARE_SYNC_URL);
+    const cleanKey = cloudKeyInput.trim();
+    if (!cleanUrl || !cleanKey) {
+      setError('Enter both the Cloudflare Worker URL and school sync key to connect.');
+      return;
+    }
+    const nextCfg: CloudSyncConfig = {
+      ...settings.cloudSync,
+      provider: 'cloudflare-worker',
+      endpointUrl: cleanUrl,
+      publicKey: cleanKey,
+      enabled: true,
+      configuredByUser: true,
+    };
+    setBusy(true);
+    try {
+      saveCloudSyncMirror(nextCfg);
+      updateSettings({cloudSync: nextCfg});
+      const res = await pullCredentialsNow(nextCfg);
+      if (!res.ok) {
+        setError(res.message);
+      } else {
+        setCloudKeyInput('');
+        setShowCloudConnect(false);
+        setSuccess(
+          res.count > 0
+            ? `Cloud connected & restored ${res.count} account verifier(s). Sign in now.`
+            : 'Cloud sync connected. Sign in to load school records.',
+        );
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const visibleSyncNotice = useMemo(() => {
+    if (!lastSyncMessage) return '';
+    const lower = lastSyncMessage.toLowerCase();
+    if (
+      lower.includes('x-school-sync-key') ||
+      lower.includes('not configured') ||
+      lower.includes('enter x-school-sync-key')
+    ) {
+      return '';
+    }
+    return lastSyncMessage;
+  }, [lastSyncMessage]);
 
   const handleBundleFileRestore = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -632,13 +728,13 @@ export const SignInPage: React.FC = () => {
                     </button>
                   </div>
 
-                  {lastSyncMessage && (
+                  {visibleSyncNotice && (
                     <p
                       role="status"
                       className="text-xs text-center pt-0.5"
                       style={{color: 'var(--text-muted)'}}
                     >
-                      {lastSyncMessage}
+                      {visibleSyncNotice}
                     </p>
                   )}
                 </form>
@@ -1061,35 +1157,134 @@ export const SignInPage: React.FC = () => {
                 </div>
               )}
 
+              {/* Optional inline Cloud Sync setup on fresh unconfigured browsers */}
+              {mode === 'signin' && !isCloudReady && showCloudConnect && (
+                <form
+                  onSubmit={handleInlineCloudConnect}
+                  className="mt-4 p-3.5 rounded-xl border space-y-2.5 text-left"
+                  style={{
+                    backgroundColor: 'var(--surface-elevated)',
+                    borderColor: 'var(--border-subtle)',
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className="text-xs font-semibold flex items-center gap-1.5"
+                      style={{color: 'var(--text-primary)'}}
+                    >
+                      <Cloud className="w-3.5 h-3.5 text-[#0B3B8C]" aria-hidden="true" />
+                      Connect School Cloud Sync
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowCloudConnect(false);
+                        setShowCloudKeyInput(false);
+                      }}
+                      className="text-xs font-medium hover:underline"
+                      style={{color: 'var(--text-muted)'}}
+                    >
+                      Close
+                    </button>
+                  </div>
+                  <input
+                    type="url"
+                    value={cloudUrlInput}
+                    onChange={(e) => setCloudUrlInput(e.target.value)}
+                    placeholder={DEFAULT_CLOUDFLARE_SYNC_URL}
+                    aria-label="Cloudflare Worker sync URL"
+                    className="w-full min-h-[40px] rounded-lg border px-2.5 text-xs bg-transparent text-[var(--text-primary)]"
+                    style={{borderColor: 'var(--border-strong)'}}
+                    required
+                  />
+                  <div
+                    className="flex items-center gap-1.5 min-h-[40px] w-full rounded-lg border pl-2.5 pr-1"
+                    style={{borderColor: 'var(--border-strong)'}}
+                  >
+                    <input
+                      type={showCloudKeyInput ? 'text' : 'password'}
+                      value={cloudKeyInput}
+                      onChange={(e) => setCloudKeyInput(e.target.value)}
+                      onBlur={hideAllSensitive}
+                      placeholder="Enter School Sync Key"
+                      aria-label="School Sync Key"
+                      className="flex-1 min-w-0 bg-transparent border-0 outline-none text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+                      required
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowCloudKeyInput((prev) => !prev)}
+                      aria-label={showCloudKeyInput ? 'Hide sync key' : 'Show sync key'}
+                      className="h-[34px] w-[34px] inline-flex items-center justify-center rounded-md"
+                      style={{color: 'var(--text-secondary)'}}
+                    >
+                      {showCloudKeyInput ? (
+                        <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
+                      ) : (
+                        <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+                      )}
+                    </button>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={busy || isSyncing || !isOnline}
+                    className="w-full min-h-[44px] px-3 rounded-lg text-xs font-semibold text-white bg-[#0B3B8C] hover:bg-[#0B2545] disabled:opacity-60 inline-flex items-center justify-center gap-1.5"
+                  >
+                    {busy || isSyncing ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <CloudDownload className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
+                    <span>Connect &amp; Pull Accounts</span>
+                  </button>
+                </form>
+              )}
+
               {/* Card footer strip */}
               <div
                 className="mt-6 pt-4 border-t flex flex-col items-center gap-2 text-center"
                 style={{borderColor: 'var(--border-subtle)'}}
               >
-                <div
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-medium"
-                  style={
-                    isOnline
-                      ? {
-                          backgroundColor: 'var(--status-success-bg)',
-                          color: 'var(--status-success-text)',
-                          borderColor: 'var(--status-success-border)',
-                        }
-                      : {
-                          backgroundColor: 'var(--surface-elevated)',
-                          color: 'var(--text-secondary)',
-                          borderColor: 'var(--border-subtle)',
-                        }
-                  }
-                >
-                  {isOnline ? (
-                    <Wifi className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                  ) : (
-                    <WifiOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <div
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-medium"
+                    style={
+                      isOnline
+                        ? {
+                            backgroundColor: 'var(--status-success-bg)',
+                            color: 'var(--status-success-text)',
+                            borderColor: 'var(--status-success-border)',
+                          }
+                        : {
+                            backgroundColor: 'var(--surface-elevated)',
+                            color: 'var(--text-secondary)',
+                            borderColor: 'var(--border-subtle)',
+                          }
+                    }
+                  >
+                    {isOnline ? (
+                      <Wifi className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    ) : (
+                      <WifiOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    )}
+                    <span>
+                      {isOnline ? 'Online • Sync Available' : 'Offline Ready • Local Vault'}
+                    </span>
+                  </div>
+                  {mode === 'signin' && !isCloudReady && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setError('');
+                        setShowCloudConnect((prev) => !prev);
+                      }}
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold hover:underline px-2 py-1"
+                      style={{color: 'var(--brand-accent)'}}
+                    >
+                      <Cloud className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>Connect Cloud Sync</span>
+                    </button>
                   )}
-                  <span>
-                    {isOnline ? 'Online • Sync Available' : 'Offline Ready • Local Vault'}
-                  </span>
                 </div>
                 <p className="text-[11px]" style={{color: 'var(--text-muted)'}}>
                   © Biftu Bari Secondary School • Kore Woreda
