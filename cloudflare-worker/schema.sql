@@ -1,0 +1,63 @@
+-- Biftu Bari Secondary School — Cloudflare D1 Sync Schema
+-- Stores synchronized school records and salted PBKDF2 credential verifiers only.
+
+CREATE TABLE IF NOT EXISTS sync_records (
+  collection TEXT NOT NULL CHECK (
+    collection IN (
+      'students',
+      'teachers',
+      'classFolders',
+      'subjects',
+      'marks',
+      'attendance',
+      'timetable',
+      'academicArchives',
+      'schoolYearHistory',
+      'previousTranscripts',
+      'directorLogs',
+      'directorOffice',
+      'settings',
+      'media'
+    )
+  ),
+  record_id TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  deleted_at TEXT,
+  device_id TEXT NOT NULL,
+  PRIMARY KEY (collection, record_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_sync_records_updated_at
+  ON sync_records (updated_at);
+
+CREATE INDEX IF NOT EXISTS idx_sync_records_collection_updated
+  ON sync_records (collection, updated_at);
+
+CREATE INDEX IF NOT EXISTS idx_sync_records_deleted_at
+  ON sync_records (deleted_at);
+
+CREATE INDEX IF NOT EXISTS idx_sync_records_device_id
+  ON sync_records (device_id);
+
+-- Salted PBKDF2-SHA256 credential verifiers only (never store plaintext passwords).
+CREATE TABLE IF NOT EXISTS school_credentials (
+  account_id TEXT PRIMARY KEY,
+  username TEXT NOT NULL UNIQUE,
+  display_name TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('Admin', 'Teacher')),
+  teacher_id TEXT,
+  password_salt TEXT NOT NULL,
+  password_hash TEXT NOT NULL,
+  recovery_pin_hash TEXT NOT NULL,
+  password_updated_at TEXT NOT NULL,
+  device_id TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  deleted_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_school_credentials_username
+  ON school_credentials (username);
+
+CREATE INDEX IF NOT EXISTS idx_school_credentials_updated_at
+  ON school_credentials (updated_at);

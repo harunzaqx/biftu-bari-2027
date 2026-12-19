@@ -1,0 +1,23 @@
+name = "biftu-bari-sync-worker"
+main = "src/index.ts"
+compatibility_date = "2025-11-01"
+
+[vars]
+ALLOWED_ORIGINS = "https://biftu-bar.vercel.app,http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173"
+
+# Provision with:
+#   npx wrangler d1 create biftu-bari-db
+#   npx wrangler d1 execute biftu-bari-db --remote --file=./schema.sql
+[[d1_databases]]
+binding = "DB"
+database_name = "biftu-bari-db"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+
+# Provision with:
+#   npx wrangler r2 bucket create biftu-bari-media
+[[r2_buckets]]
+binding = "MEDIA"
+bucket_name = "biftu-bari-media"
+
+# Set the shared sync secret before deploying:
+#   npx wrangler secret put SCHOOL_SYNC_KEY
