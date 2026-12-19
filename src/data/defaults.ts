@@ -354,7 +354,7 @@ export function buildDemoSeedData(deviceId: string): Pick<
         finalExam,
         total: continuous + midterm + finalExam,
         locked: false,
-        updatedBy: 'ZaqX',
+        updatedBy: 'Admin',
         updatedAt: now,
         deviceId,
       });
@@ -370,7 +370,7 @@ export function buildDemoSeedData(deviceId: string): Pick<
     status:
       idx === 4 ? 'Excused' : idx % 7 === 0 ? 'Late' : idx % 11 === 0 ? 'Absent' : 'Present',
     note: idx === 4 ? 'Transfer clearance in progress' : undefined,
-    recordedBy: 'ZaqX',
+    recordedBy: 'Admin',
     updatedAt: now,
     deviceId,
   }));
@@ -405,7 +405,7 @@ export function buildDemoSeedData(deviceId: string): Pick<
       details: 'ID card revoked automatically after transfer clearance to Arsi Negele Secondary School.',
       relatedPersonId: 'ENR-2019-0005',
       status: 'Closed',
-      createdBy: 'ZaqX',
+      createdBy: 'Admin',
       updatedAt: now,
       deviceId,
     },

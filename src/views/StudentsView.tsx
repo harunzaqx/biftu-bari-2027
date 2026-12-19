@@ -5,6 +5,7 @@ import * as XLSX from 'xlsx';
 import {
   Camera,
   CheckCircle2,
+  Copy,
   Download,
   Plus,
   QrCode,
@@ -612,7 +613,22 @@ export const StudentsView: React.FC = () => {
                 {qrStudent.id} · Grade {qrStudent.grade}{qrStudent.section} · {qrStudent.stream}
               </div>
             </div>
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(buildStudentVerificationUrl(qrStudent));
+                    showToast('Verification link copied');
+                  } catch {
+                    showToast('Could not copy link');
+                  }
+                }}
+                className="bb-btn-secondary flex-1 inline-flex items-center justify-center gap-1.5 text-xs"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                <span>Copy Link</span>
+              </button>
               <a
                 href={buildStudentVerificationUrl(qrStudent)}
                 target="_blank"
@@ -621,7 +637,7 @@ export const StudentsView: React.FC = () => {
               >
                 Sandbox Preview
               </a>
-              <button type="button" onClick={() => setQrStudent(null)} className="bb-btn-primary flex-1 text-xs">
+              <button type="button" onClick={() => setQrStudent(null)} className="bb-btn-primary w-full text-xs">
                 Done
               </button>
             </div>

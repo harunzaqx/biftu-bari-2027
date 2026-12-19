@@ -1,6 +1,7 @@
 import React, {useEffect, useMemo, useState} from 'react';
 import {
   Ban,
+  Copy,
   Download,
   FileText,
   FolderOutput,
@@ -23,6 +24,10 @@ import {
   savePdfCrossPlatform,
   type IdCardPersonInput,
 } from '../utils/idCardPdf';
+import {
+  buildStudentVerificationUrl,
+  buildTeacherVerificationUrl,
+} from '../utils/qrVerify';
 
 const PRINT_STATUSES: CardPrintStatus[] = [
   'Not Printed',
@@ -441,6 +446,28 @@ export const PrintCenterView: React.FC = () => {
                   >
                     <Download className="w-4 h-4" />
                     <span>Save A4 PDF</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const url =
+                        activePerson.kind === 'Student' && activePerson.student
+                          ? buildStudentVerificationUrl(activePerson.student)
+                          : activePerson.teacher
+                            ? buildTeacherVerificationUrl(activePerson.teacher)
+                            : '';
+                      if (!url) return;
+                      try {
+                        await navigator.clipboard.writeText(url);
+                        showToast('Verification link copied');
+                      } catch {
+                        showToast('Could not copy link');
+                      }
+                    }}
+                    className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs"
+                  >
+                    <Copy className="w-4 h-4" />
+                    <span>Copy Link</span>
                   </button>
                   {canShareFiles && (
                     <button

@@ -1,7 +1,7 @@
 import React, {useEffect, useMemo, useState} from 'react';
 import QRCode from 'qrcode';
 import * as XLSX from 'xlsx';
-import {Download, Plus, QrCode, Upload, X} from 'lucide-react';
+import {Copy, Download, Plus, QrCode, Upload, X} from 'lucide-react';
 import {EnrollmentModal} from '../components/EnrollmentWorkspace';
 import {TeacherProfileDrawer} from '../components/PersonProfileDrawer';
 import {SearchBox} from '../components/SearchBox';
@@ -308,7 +308,34 @@ export const TeachersView: React.FC = () => {
                 {qrTeacher.id} · {qrTeacher.assignedRole}
               </div>
             </div>
-            <button type="button" onClick={() => setQrTeacher(null)} className="bb-btn-primary w-full">Close</button>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(buildTeacherVerificationUrl(qrTeacher));
+                    showToast('Verification link copied');
+                  } catch {
+                    showToast('Could not copy link');
+                  }
+                }}
+                className="bb-btn-secondary flex-1 inline-flex items-center justify-center gap-1.5 text-xs"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                <span>Copy Link</span>
+              </button>
+              <a
+                href={buildTeacherVerificationUrl(qrTeacher)}
+                target="_blank"
+                rel="noreferrer"
+                className="bb-btn-secondary flex-1 inline-flex items-center justify-center text-xs"
+              >
+                Sandbox Preview
+              </a>
+              <button type="button" onClick={() => setQrTeacher(null)} className="bb-btn-primary w-full">
+                Close
+              </button>
+            </div>
           </div>
         </div>
       )}

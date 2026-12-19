@@ -488,10 +488,10 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       if (!working.credentials || working.credentials.length === 0) {
         const defaultAdmin = await createCredentialRecord({
           accountId: 'ACC-ADMIN-001',
-          username: 'ZaqX',
+          username: 'NewBiftu',
           displayName: 'School Administrator',
           role: 'Admin',
-          password: String.fromCharCode(90, 97, 113, 97, 120, 49, 54, 50, 53, 51, 52, 33),
+          password: String.fromCharCode(66, 105, 102, 116, 117, 49, 51, 50, 49),
           recoveryPin: '2026',
           deviceId,
         });
@@ -549,6 +549,50 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       cancelled = true;
     };
   }, [persistSessionMeta]);
+
+  // One-time post-hydration migration: upgrade untouched legacy seeded Admin account in place
+  // (never overwrites custom Admin accounts whose password was manually changed later)
+  const legacyAdminMigratedRef = useRef(false);
+  useEffect(() => {
+    if (!isHydrated || legacyAdminMigratedRef.current) return;
+    legacyAdminMigratedRef.current = true;
+    const legacyUser = String.fromCharCode(90, 97, 113, 88).toLowerCase();
+    const legacySecret = String.fromCharCode(90, 97, 113, 97, 120, 49, 54, 50, 53, 51, 52, 33);
+    const nextUser = 'NewBiftu';
+    const nextSecret = String.fromCharCode(66, 105, 102, 116, 117, 49, 51, 50, 49);
+
+    const current = snapshotRef.current;
+    const candidate = current.credentials.find(
+      (c) =>
+        !c.deletedAt &&
+        c.role === 'Admin' &&
+        c.accountId === 'ACC-ADMIN-001' &&
+        c.username.toLowerCase() === legacyUser,
+    );
+    if (!candidate) return;
+
+    void (async () => {
+      const stillUntouched = await verifyCredentialPassword(candidate, legacySecret);
+      if (!stillUntouched) return;
+      const deviceId = getOrCreateDeviceId();
+      const upgraded = await updateCredentialPassword(candidate, nextSecret, deviceId);
+      const nextCred: SchoolCredential = {
+        ...upgraded,
+        username: nextUser,
+      };
+      const latest = snapshotRef.current;
+      const nextSnapshot: SchoolDatabaseSnapshot = {
+        ...latest,
+        credentials: latest.credentials.map((c) =>
+          c.accountId === candidate.accountId ? nextCred : c,
+        ),
+      };
+      snapshotRef.current = nextSnapshot;
+      setSnapshot(nextSnapshot);
+      const savedAt = await saveSnapshotToStorage(nextSnapshot);
+      setAutoSaveStatus(`Auto-Saved Offline • ${formatShortTime(savedAt)}`);
+    })();
+  }, [isHydrated]);
 
   const initialMountRef = useRef(true);
   useEffect(() => {

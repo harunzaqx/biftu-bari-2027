@@ -24,7 +24,41 @@ function base64UrlDecode(input: string): string {
   return new TextDecoder().decode(bytes);
 }
 
-const CANONICAL_VERIFY_BASE = 'https://biftu-bari-school-2026.vercel.app';
+export const DEFAULT_VERIFY_BASE_URL = 'https://biftu-bar.vercel.app';
+
+export const LEGACY_VERIFY_HOSTS = ['biftu-bari-school-2026.vercel.app'] as const;
+
+function resolveCanonicalVerifyBase(): string {
+  const override = (
+    import.meta.env.VITE_VERIFY_BASE_URL as string | undefined
+  )?.trim();
+  if (!override) return DEFAULT_VERIFY_BASE_URL;
+  try {
+    const parsed = new URL(override);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+    }
+  } catch {
+    // Fall back strictly to the default verification origin
+  }
+  return DEFAULT_VERIFY_BASE_URL;
+}
+
+export const CANONICAL_VERIFY_BASE = resolveCanonicalVerifyBase();
+
+function getAcceptedVerifyHosts(): Set<string> {
+  const hosts = new Set<string>(LEGACY_VERIFY_HOSTS);
+  try {
+    hosts.add(new URL(CANONICAL_VERIFY_BASE).hostname.toLowerCase());
+  } catch {
+    hosts.add('biftu-bar.vercel.app');
+  }
+  hosts.add('biftu-bar.vercel.app');
+  if (typeof window !== 'undefined' && window.location?.hostname) {
+    hosts.add(window.location.hostname.toLowerCase());
+  }
+  return hosts;
+}
 
 /**
  * Builds a strictly zero-PII verification token.
@@ -96,6 +130,13 @@ export function extractTokenFromScannedText(text: string): string | null {
   if (!trimmed) return null;
   try {
     const url = new URL(trimmed);
+    const acceptedHosts = getAcceptedVerifyHosts();
+    if (!acceptedHosts.has(url.hostname.toLowerCase())) {
+      return null;
+    }
+    if (url.searchParams.get('verify') !== '1') {
+      return null;
+    }
     return url.searchParams.get('t');
   } catch {
     const match = trimmed.match(/[?&]t=([^&]+)/);
