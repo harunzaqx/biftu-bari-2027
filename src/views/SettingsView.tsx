@@ -21,6 +21,7 @@ import {useSchool} from '../context/SchoolContext';
 import {subjectAppliesToFolder} from '../data/subjectPresets';
 import type {CalendarDisplayMode, SyncProvider, ThemeMode} from '../types/school';
 import {normalizeEndpoint} from '../services/syncEngine';
+import {stripTrailingSlash} from '../utils/cloudSyncConfig';
 import {getMissingProfileFields, resolveDirectorSignatory} from '../utils/identity';
 
 export const SettingsView: React.FC = () => {
@@ -68,6 +69,19 @@ export const SettingsView: React.FC = () => {
   const [provider, setProvider] = useState<SyncProvider>(settings.cloudSync.provider);
   const [endpointUrl, setEndpointUrl] = useState(settings.cloudSync.endpointUrl);
   const [publicKey, setPublicKey] = useState(settings.cloudSync.publicKey);
+  const syncFormDirtyRef = useRef(false);
+
+  useEffect(() => {
+    if (!syncFormDirtyRef.current) {
+      setProvider(settings.cloudSync.provider);
+      setEndpointUrl(settings.cloudSync.endpointUrl);
+      setPublicKey(settings.cloudSync.publicKey);
+    }
+  }, [
+    settings.cloudSync.provider,
+    settings.cloudSync.endpointUrl,
+    settings.cloudSync.publicKey,
+  ]);
 
   // One-time demo purge
   const [purgePwd, setPurgePwd] = useState('');
@@ -76,7 +90,8 @@ export const SettingsView: React.FC = () => {
   const [rolloverOpen, setRolloverOpen] = useState(false);
 
   const buildCloudSyncFromForm = () => {
-    const trimmedUrl = endpointUrl.trim();
+    const trimmedUrl = stripTrailingSlash(endpointUrl);
+    const cleanKey = publicKey.trim();
     const endpointChanged =
       normalizeEndpoint(trimmedUrl) !== normalizeEndpoint(settings.cloudSync.endpointUrl) ||
       provider !== settings.cloudSync.provider;
@@ -84,8 +99,13 @@ export const SettingsView: React.FC = () => {
       ...settings.cloudSync,
       provider,
       endpointUrl: trimmedUrl,
-      publicKey: publicKey.trim(),
-      enabled: provider !== 'none' && Boolean(trimmedUrl),
+      publicKey: cleanKey,
+      configuredByUser: true,
+      enabled: Boolean(
+        trimmedUrl &&
+          provider !== 'none' &&
+          (provider !== 'cloudflare-worker' || cleanKey),
+      ),
       ...(endpointChanged
         ? {
             lastSyncedAt: undefined,
@@ -98,6 +118,7 @@ export const SettingsView: React.FC = () => {
 
   const handleSaveCloudSync = (e: React.FormEvent) => {
     e.preventDefault();
+    syncFormDirtyRef.current = false;
     updateSettings({
       cloudSync: buildCloudSyncFromForm(),
     });
@@ -775,7 +796,10 @@ export const SettingsView: React.FC = () => {
               <label className="block text-xs font-medium mb-1">Provider</label>
               <select
                 value={provider}
-                onChange={(e) => setProvider(e.target.value as SyncProvider)}
+                onChange={(e) => {
+                  syncFormDirtyRef.current = true;
+                  setProvider(e.target.value as SyncProvider);
+                }}
                 className="bb-input w-full"
               >
                 <option value="none">Offline Only</option>
@@ -789,7 +813,10 @@ export const SettingsView: React.FC = () => {
               <input
                 type="url"
                 value={endpointUrl}
-                onChange={(e) => setEndpointUrl(e.target.value)}
+                onChange={(e) => {
+                  syncFormDirtyRef.current = true;
+                  setEndpointUrl(e.target.value);
+                }}
                 placeholder="https://..."
                 className="bb-input w-full"
               />
@@ -801,11 +828,35 @@ export const SettingsView: React.FC = () => {
               <input
                 type="password"
                 value={publicKey}
-                onChange={(e) => setPublicKey(e.target.value)}
+                onChange={(e) => {
+                  syncFormDirtyRef.current = true;
+                  setPublicKey(e.target.value);
+                }}
                 placeholder="Client key"
                 className="bb-input w-full"
               />
             </div>
+            {provider === 'cloudflare-worker' &&
+              Boolean(stripTrailingSlash(endpointUrl)) &&
+              !publicKey.trim() && (
+                <div
+                  className="md:col-span-3 flex items-start gap-2.5 p-3 rounded-xl border text-xs"
+                  style={{
+                    backgroundColor: 'var(--status-warning-bg)',
+                    borderColor: 'var(--status-warning-border)',
+                    color: 'var(--status-warning-text)',
+                  }}
+                >
+                  <KeyRound className="w-4 h-4 shrink-0 mt-0.5" />
+                  <div>
+                    <span className="font-semibold">Sync key required to connect:</span>{' '}
+                    Cloudflare Worker (D1) is pre-selected with your school endpoint URL. Enter
+                    your <span className="font-semibold">X-School-Sync-Key</span> once above and
+                    click <span className="font-semibold">Save Sync Config</span> to enable
+                    automatic cloud sync on this device.
+                  </div>
+                </div>
+              )}
             <div className="md:col-span-3 space-y-2.5">
               <div className="flex flex-wrap gap-2">
                 <button type="submit" className="bb-btn-secondary text-xs min-h-[44px]">
@@ -833,7 +884,10 @@ export const SettingsView: React.FC = () => {
               <div>
                 <button
                   type="button"
-                  onClick={() => uploadAllLocalDataToCloud(buildCloudSyncFromForm())}
+                  onClick={() => {
+                    syncFormDirtyRef.current = false;
+                    uploadAllLocalDataToCloud(buildCloudSyncFromForm());
+                  }}
                   disabled={isSyncing}
                   className="bb-btn-secondary w-full sm:w-auto inline-flex items-center justify-center gap-2 text-xs min-h-[44px] font-semibold"
                 >
@@ -989,7 +1043,7 @@ export const SettingsView: React.FC = () => {
                   Clear Demo / Test Data & Start Fresh (One-Time)
                 </h4>
                 <p className="text-xs" style={{color: 'var(--text-secondary)'}}>
-                  Permanently clears test students, teachers, marks, homeroom and subject attendance, timetable, archives, history, transcripts, Director Office logs, ID snapshots, and Undo stack. Resets sequences to ENR-2026-0001 / TCH-2026-0001 while keeping class folders, subjects, crest logo, stamps, signature, theme, and credentials intact.
+                  Permanently clears local IndexedDB and Cloudflare D1/R2 test records (students, teachers, marks, homeroom and subject attendance, timetable, archives, history, transcripts, Director Office logs, person photos, ID snapshots, and Undo stack). Resets sequences to ENR-2026-0001 / TCH-2026-0001 while keeping class folders, subjects, crest logo, stamps, signature, theme, sync settings, and login credentials intact.
                 </p>
               </div>
             </div>

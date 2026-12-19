@@ -399,6 +399,7 @@ export interface CloudSyncConfig {
   publicKey: string;
   firebaseProjectId?: string;
   enabled: boolean;
+  configuredByUser?: boolean;
   lastSyncedAt?: string;
   lastCloudSyncAt?: string;
   lastSyncedEndpoint?: string;
@@ -443,6 +444,7 @@ export interface SchoolSettings {
   nextStudentSeq: number;
   nextTeacherSeq: number;
   demoDataPurgedAt?: string;
+  isPureDemoSeed?: boolean;
   lockedSemesters: Record<string, boolean>;
   directorName: string;
   directorTitle?: string;

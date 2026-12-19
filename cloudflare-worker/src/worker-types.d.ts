@@ -43,6 +43,28 @@ export interface R2PutOptions {
   customMetadata?: Record<string, string>;
 }
 
+export interface R2ListOptions {
+  limit?: number;
+  prefix?: string;
+  cursor?: string;
+  delimiter?: string;
+  startAfter?: string;
+}
+
+export interface R2Object {
+  key: string;
+  size: number;
+  etag: string;
+  httpEtag: string;
+}
+
+export interface R2Objects {
+  objects: R2Object[];
+  truncated: boolean;
+  cursor?: string;
+  delimitedPrefixes: string[];
+}
+
 export interface R2Bucket {
   get(key: string): Promise<R2ObjectBody | null>;
   put(
@@ -51,6 +73,7 @@ export interface R2Bucket {
     options?: R2PutOptions,
   ): Promise<unknown>;
   delete(keys: string | string[]): Promise<void>;
+  list(options?: R2ListOptions): Promise<R2Objects>;
 }
 
 export interface ExecutionContext {

@@ -22,9 +22,12 @@ import {
   manageConnectedDevice,
   mergeCredentials,
   normalizeEndpoint,
+  pullInitialCloudDataForNewDevice,
   pullRemoteCredentials,
+  purgeCloudDemoData,
   pushAndPullCloudSync,
   pushRemoteCredentials,
+  pushSanitizedSettingsRecord,
   runFullInitialCloudSync,
   sendDeviceHeartbeat,
   type SyncProgressInfo,
@@ -80,6 +83,7 @@ import {
   verifyCredentialPassword,
   verifyRecoveryPin,
 } from '../utils/crypto';
+import {resolveEffectiveCloudSyncConfig} from '../utils/cloudSyncConfig';
 import {formatShortTime} from '../utils/ethiopianDate';
 import {
   collectAllPersonIds,
@@ -583,7 +587,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
             teacherSortMode: loaded.settings?.teacherSortMode || 'az',
             theme: loaded.settings?.theme || 'blue-white',
             media: {...defaults.media, ...(loaded.settings?.media || {})},
-            cloudSync: {...defaults.cloudSync, ...(loaded.settings?.cloudSync || {})},
+            cloudSync: resolveEffectiveCloudSyncConfig(loaded.settings?.cloudSync),
           },
         };
         // Idempotently ensure canonical 6 sections exist if none exist at all
@@ -607,6 +611,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
             ...working.settings,
             nextStudentSeq: seed.nextStudentSeq,
             nextTeacherSeq: seed.nextTeacherSeq,
+            isPureDemoSeed: true,
           },
         };
         // Link seeded homeroom teachers & monitors onto classFolders
@@ -621,6 +626,18 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         });
       }
 
+      if (
+        navigator.onLine &&
+        working.settings.cloudSync.enabled &&
+        working.settings.cloudSync.endpointUrl
+      ) {
+        const pull = await pullRemoteCredentials(working.settings.cloudSync, deviceId);
+        if (pull.ok && pull.credentials.length > 0) {
+          working.credentials = mergeCredentials(working.credentials || [], pull.credentials);
+          working.settings.cloudSync.lastCredentialPullAt = new Date().toISOString();
+        }
+      }
+
       if (!working.credentials || working.credentials.length === 0) {
         const defaultAdmin = await createCredentialRecord({
           accountId: 'ACC-ADMIN-001',
@@ -631,19 +648,13 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           recoveryPin: '2026',
           deviceId,
         });
-        working.credentials = [defaultAdmin];
-      }
-
-      if (
-        navigator.onLine &&
-        working.settings.cloudSync.enabled &&
-        working.settings.cloudSync.endpointUrl
-      ) {
-        const pull = await pullRemoteCredentials(working.settings.cloudSync);
-        if (pull.ok && pull.credentials.length > 0) {
-          working.credentials = mergeCredentials(working.credentials, pull.credentials);
-          working.settings.cloudSync.lastCredentialPullAt = new Date().toISOString();
-        }
+        working.credentials = [
+          {
+            ...defaultAdmin,
+            passwordUpdatedAt: '2020-01-01T00:00:00.000Z',
+            updatedAt: '2020-01-01T00:00:00.000Z',
+          },
+        ];
       }
 
       if (cancelled) return;
@@ -713,7 +724,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         !c.deletedAt &&
         c.role === 'Admin' &&
         c.accountId === 'ACC-ADMIN-001' &&
-        c.username.toLowerCase() === legacyUser,
+        c.username.trim().toLowerCase() === legacyUser,
     );
     if (!candidate) return;
 
@@ -1162,7 +1173,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
 
       const cleanUser = username.trim().toLowerCase();
       const cred = snapshotRef.current.credentials.find(
-        (c) => c.username.toLowerCase() === cleanUser && !c.deletedAt,
+        (c) => c.username.trim().toLowerCase() === cleanUser && !c.deletedAt,
       );
       if (!cred) return {ok: false, message: 'Invalid username or password.'};
       const match = await verifyCredentialPassword(cred, password);
@@ -1228,7 +1239,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       }
       const cleanUser = username.trim().toLowerCase();
       const cred = snapshotRef.current.credentials.find(
-        (c) => c.username.toLowerCase() === cleanUser && !c.deletedAt,
+        (c) => c.username.trim().toLowerCase() === cleanUser && !c.deletedAt,
       );
       if (!cred) return {ok: false, message: 'No matching account found.'};
       const ok = await verifyRecoveryPin(codeOrPin, cred.recoveryPinHash);
@@ -1481,7 +1492,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           ...curr,
           students,
           syncOutbox: enqueueOutbox(curr.syncOutbox, 'students', saved.id, 'upsert', saved),
-          settings: {...curr.settings, nextStudentSeq: maxNum},
+          settings: {...curr.settings, nextStudentSeq: maxNum, isPureDemoSeed: false},
         };
       });
       return saved;
@@ -1534,7 +1545,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         }, curr.settings.nextStudentSeq - 1);
         return {
           ...merged,
-          settings: {...merged.settings, nextStudentSeq: maxNum + 1},
+          settings: {...merged.settings, nextStudentSeq: maxNum + 1, isPureDemoSeed: false},
         };
       });
       showToast(`Imported: ${added} added, ${updated} merged/updated`);
@@ -1602,7 +1613,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           ...curr,
           teachers,
           syncOutbox: enqueueOutbox(curr.syncOutbox, 'teachers', saved.id, 'upsert', saved),
-          settings: {...curr.settings, nextTeacherSeq: maxNum},
+          settings: {...curr.settings, nextTeacherSeq: maxNum, isPureDemoSeed: false},
         };
       });
       return saved;
@@ -1637,7 +1648,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         return {
           ...curr,
           teachers: workingList,
-          settings: {...curr.settings, nextTeacherSeq: maxNum + 1},
+          settings: {...curr.settings, nextTeacherSeq: maxNum + 1, isPureDemoSeed: false},
         };
       });
       showToast(`Teachers imported: ${added} added, ${updated} merged`);
@@ -1804,7 +1815,12 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           map.set(r.id, r);
           outbox = enqueueOutbox(outbox, 'marks', r.id, 'upsert', r);
         });
-        return {...curr, marks: Array.from(map.values()), syncOutbox: outbox};
+        return {
+          ...curr,
+          marks: Array.from(map.values()),
+          syncOutbox: outbox,
+          settings: {...curr.settings, isPureDemoSeed: false},
+        };
       });
     },
     [pushUndo],
@@ -1855,7 +1871,12 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           map.set(r.id, r);
           outbox = enqueueOutbox(outbox, 'attendance', r.id, 'upsert', r);
         });
-        return {...curr, attendance: Array.from(map.values()), syncOutbox: outbox};
+        return {
+          ...curr,
+          attendance: Array.from(map.values()),
+          syncOutbox: outbox,
+          settings: {...curr.settings, isPureDemoSeed: false},
+        };
       });
     },
     [pushUndo],
@@ -2434,6 +2455,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           academicYear: cleanNext,
           activeSemester: 'S1',
           lockedSemesters: {},
+          isPureDemoSeed: false,
         },
       };
 
@@ -2551,9 +2573,15 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       password: string;
       recoveryPin: string;
     }) => {
+      const cleanUsername = params.username.trim().toLowerCase();
+      const matchedExisting = !params.accountId
+        ? snapshotRef.current.credentials.find(
+            (c) => !c.deletedAt && c.username.trim().toLowerCase() === cleanUsername,
+          )
+        : undefined;
       const cred = await createCredentialRecord({
-        accountId: params.accountId || `ACC-${Date.now()}`,
-        username: params.username,
+        accountId: params.accountId || matchedExisting?.accountId || `ACC-${Date.now()}`,
+        username: params.username.trim(),
         displayName: params.displayName,
         role: params.role,
         teacherId: params.teacherId,
@@ -2720,7 +2748,15 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
 
   const replaceImportedData = useCallback(
     async (patch: Partial<SchoolDatabaseSnapshot>) => {
-      setSnapshot((curr) => ({...curr, ...patch}));
+      setSnapshot((curr) => ({
+        ...curr,
+        ...patch,
+        settings: {
+          ...curr.settings,
+          ...(patch.settings || {}),
+          isPureDemoSeed: false,
+        },
+      }));
       await new Promise((r) => setTimeout(r, 30));
       await flushSaveNow();
       showToast('Imported records saved offline');
@@ -2751,7 +2787,39 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       if (!adminCred || !(await verifyCredentialPassword(adminCred, adminPassword))) {
         return {ok: false, message: 'Incorrect Admin password.'};
       }
-      const purgedAt = new Date().toISOString();
+
+      const cloudCfg = snapshotRef.current.settings.cloudSync;
+      const endpoint = normalizeEndpoint(cloudCfg.endpointUrl);
+      const hasCloudflareSync =
+        cloudCfg.enabled && cloudCfg.provider === 'cloudflare-worker' && Boolean(endpoint);
+
+      if (hasCloudflareSync && !navigator.onLine) {
+        return {
+          ok: false,
+          message:
+            'Device is offline. Connect to the internet to clear local IndexedDB and Cloudflare D1/R2 together.',
+        };
+      }
+
+      let purgedAt = new Date().toISOString();
+      let cloudPurged = false;
+
+      if (hasCloudflareSync && navigator.onLine) {
+        const cloudRes = await purgeCloudDemoData(cloudCfg, deviceIdRef.current);
+        if (cloudRes.banned) {
+          await enforceDeviceBan(cloudRes.banReason);
+          return {
+            ok: false,
+            message: 'This device has been banned by the school Admin.',
+          };
+        }
+        if (!cloudRes.ok) {
+          return {ok: false, message: cloudRes.message};
+        }
+        purgedAt = cloudRes.purgedAt || purgedAt;
+        cloudPurged = true;
+      }
+
       const wiped: SchoolDatabaseSnapshot = {
         ...snapshotRef.current,
         students: [],
@@ -2772,21 +2840,39 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           nextStudentSeq: 1,
           nextTeacherSeq: 1,
           demoDataPurgedAt: purgedAt,
+          isPureDemoSeed: false,
+          cloudSync: cloudPurged
+            ? {
+                ...snapshotRef.current.settings.cloudSync,
+                lastSyncedAt: purgedAt,
+                lastCloudSyncAt: purgedAt,
+                lastSyncedEndpoint: endpoint,
+              }
+            : snapshotRef.current.settings.cloudSync,
         },
       };
+
       snapshotRef.current = wiped;
       setSnapshot(wiped);
       setUndoStack([]);
       setUndoToast(null);
       await saveSnapshotToStorage(wiped);
       setAutoSaveStatus(`Auto-Saved Offline • ${formatShortTime(purgedAt)}`);
-      showToast('Demo data cleared. Sequences reset to ENR-0001 / TCH-0001.');
-      return {
-        ok: true,
-        message: 'Fresh start complete. Operational records cleared and sequences reset.',
-      };
+
+      if (cloudPurged) {
+        await pushSanitizedSettingsRecord(wiped);
+        const msg = 'Cleared local & cloud test data • Ready for real enrollment';
+        setLastSyncMessage(msg);
+        setUpdateCheck({status: 'up-to-date', message: msg, checkedAt: purgedAt});
+        showToast(msg);
+        return {ok: true, message: msg};
+      }
+
+      const localMsg = 'Cleared local test data offline • Sequences reset to ENR-0001 / TCH-0001.';
+      showToast(localMsg);
+      return {ok: true, message: localMsg};
     },
-    [isAdmin, showToast],
+    [enforceDeviceBan, isAdmin, showToast],
   );
 
   const pullCredentialsNow = useCallback(async () => {
@@ -2872,21 +2958,28 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         }
         if (result.ok && result.status === 'synced') {
           const syncedAt = result.syncedAt || new Date().toISOString();
-          setSnapshot((curr) => ({
-            ...curr,
-            ...(result.mergedSnapshotPatch || {}),
-            syncOutbox: [],
-            conflicts: [...curr.conflicts, ...result.newConflicts],
-            settings: {
-              ...curr.settings,
-              cloudSync: {
-                ...effectiveConfig,
-                lastSyncedAt: syncedAt,
-                lastCloudSyncAt: syncedAt,
-                lastSyncedEndpoint: normalizedEndpoint,
+          setSnapshot((curr) => {
+            const patchedSettings = result.mergedSnapshotPatch?.settings;
+            const nextSettingsBase = patchedSettings
+              ? {...curr.settings, ...patchedSettings}
+              : curr.settings;
+            return {
+              ...curr,
+              ...(result.mergedSnapshotPatch || {}),
+              syncOutbox: [],
+              conflicts: [...curr.conflicts, ...result.newConflicts],
+              settings: {
+                ...nextSettingsBase,
+                isPureDemoSeed: false,
+                cloudSync: {
+                  ...effectiveConfig,
+                  lastSyncedAt: syncedAt,
+                  lastCloudSyncAt: syncedAt,
+                  lastSyncedEndpoint: normalizedEndpoint,
+                },
               },
-            },
-          }));
+            };
+          });
           await flushSaveNow();
           await verifyDeviceSessionWithCloud('sync');
           setUpdateCheck({
@@ -2972,27 +3065,34 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
 
       if (result.ok) {
         const syncedAt = result.syncedAt || cloudCfg.lastSyncedAt;
-        setSnapshot((curr) => ({
-          ...curr,
-          ...(result.mergedSnapshotPatch || {}),
-          syncOutbox: result.status === 'synced' ? [] : curr.syncOutbox,
-          conflicts: [...curr.conflicts, ...result.newConflicts],
-          settings: {
-            ...curr.settings,
-            cloudSync: {
-              ...curr.settings.cloudSync,
-              lastSyncedAt: syncedAt,
-              lastCloudSyncAt:
-                result.status === 'synced'
-                  ? syncedAt
-                  : curr.settings.cloudSync.lastCloudSyncAt,
-              lastSyncedEndpoint:
-                result.status === 'synced'
-                  ? currentEndpoint
-                  : curr.settings.cloudSync.lastSyncedEndpoint,
+        setSnapshot((curr) => {
+          const patchedSettings = result.mergedSnapshotPatch?.settings;
+          const nextSettingsBase = patchedSettings
+            ? {...curr.settings, ...patchedSettings}
+            : curr.settings;
+          return {
+            ...curr,
+            ...(result.mergedSnapshotPatch || {}),
+            syncOutbox: result.status === 'synced' ? [] : curr.syncOutbox,
+            conflicts: [...curr.conflicts, ...result.newConflicts],
+            settings: {
+              ...nextSettingsBase,
+              isPureDemoSeed: false,
+              cloudSync: {
+                ...curr.settings.cloudSync,
+                lastSyncedAt: syncedAt,
+                lastCloudSyncAt:
+                  result.status === 'synced'
+                    ? syncedAt
+                    : curr.settings.cloudSync.lastCloudSyncAt,
+                lastSyncedEndpoint:
+                  result.status === 'synced'
+                    ? currentEndpoint
+                    : curr.settings.cloudSync.lastSyncedEndpoint,
+              },
             },
-          },
-        }));
+          };
+        });
         await flushSaveNow();
         if (isAdmin) void refreshConnectedDevices();
       }
@@ -3033,6 +3133,121 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     refreshConnectedDevices,
     showToast,
     verifyDeviceSessionWithCloud,
+  ]);
+
+  // Post-unlock automatic cloud pull on first-time / new devices
+  const initialCloudPullEndpointRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!isHydrated || !session.isUnlocked || !isOnline) return;
+    const cloudCfg = snapshot.settings.cloudSync;
+    const currentEndpoint = normalizeEndpoint(cloudCfg.endpointUrl);
+    if (
+      !cloudCfg.enabled ||
+      cloudCfg.provider !== 'cloudflare-worker' ||
+      !currentEndpoint
+    ) {
+      return;
+    }
+    const alreadySyncedEndpoint =
+      Boolean(cloudCfg.lastCloudSyncAt) &&
+      cloudCfg.lastSyncedEndpoint === currentEndpoint;
+    if (alreadySyncedEndpoint) return;
+    if (initialCloudPullEndpointRef.current === currentEndpoint) return;
+    if (isSyncing) return;
+
+    initialCloudPullEndpointRef.current = currentEndpoint;
+    let cancelled = false;
+
+    void (async () => {
+      setIsSyncing(true);
+      try {
+        const result = await pullInitialCloudDataForNewDevice(
+          snapshotRef.current,
+          (p) => {
+            if (!cancelled) setSyncProgress(p);
+          },
+        );
+        if (cancelled) return;
+
+        if (result.banned) {
+          await enforceDeviceBan(result.banReason);
+          return;
+        }
+
+        if (result.ok) {
+          const syncedAt = result.syncedAt || new Date().toISOString();
+          const currSnap = snapshotRef.current;
+          const markCloudSynced =
+            result.pulledCount > 0 && Boolean(currSnap.settings.isPureDemoSeed);
+
+          const patchedSettings = result.mergedSnapshotPatch?.settings;
+          const baseSettings = patchedSettings
+            ? {...currSnap.settings, ...patchedSettings}
+            : currSnap.settings;
+
+          const nextSnap: SchoolDatabaseSnapshot = {
+            ...currSnap,
+            ...(result.mergedSnapshotPatch || {}),
+            conflicts: [...currSnap.conflicts, ...result.newConflicts],
+            settings: {
+              ...baseSettings,
+              isPureDemoSeed:
+                result.pulledCount > 0 ? false : baseSettings.isPureDemoSeed,
+              cloudSync: {
+                ...currSnap.settings.cloudSync,
+                ...(markCloudSynced
+                  ? {
+                      lastSyncedAt: syncedAt,
+                      lastCloudSyncAt: syncedAt,
+                      lastSyncedEndpoint: currentEndpoint,
+                    }
+                  : {}),
+              },
+            },
+          };
+
+          snapshotRef.current = nextSnap;
+          setSnapshot(nextSnap);
+          const savedAt = await saveSnapshotToStorage(nextSnap);
+          setAutoSaveStatus(`Auto-Saved Offline • ${formatShortTime(savedAt)}`);
+
+          if (result.pulledCount > 0) {
+            setLastSyncMessage(result.message);
+            setUpdateCheck({
+              status: 'up-to-date',
+              message: result.message,
+              checkedAt: syncedAt,
+            });
+            showToast(result.message);
+          }
+          if (isAdmin) void refreshConnectedDevices();
+        }
+      } finally {
+        if (!cancelled) {
+          setIsSyncing(false);
+          setSyncProgress(null);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    enforceDeviceBan,
+    isAdmin,
+    isHydrated,
+    isOnline,
+    isSyncing,
+    refreshConnectedDevices,
+    session.isUnlocked,
+    showToast,
+    snapshot.settings.cloudSync.enabled,
+    snapshot.settings.cloudSync.endpointUrl,
+    snapshot.settings.cloudSync.lastCloudSyncAt,
+    snapshot.settings.cloudSync.lastSyncedEndpoint,
+    snapshot.settings.cloudSync.provider,
+    snapshot.settings.cloudSync.publicKey,
   ]);
 
   const applyPendingUpdate = useCallback(async () => {

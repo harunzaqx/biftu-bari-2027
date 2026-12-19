@@ -37,6 +37,19 @@ const ALLOWED_COLLECTIONS = new Set([
   'media',
 ]);
 
+const OPERATIONAL_PURGE_COLLECTIONS = [
+  'students',
+  'teachers',
+  'marks',
+  'attendance',
+  'timetable',
+  'academicArchives',
+  'schoolYearHistory',
+  'previousTranscripts',
+  'directorLogs',
+  'directorOffice',
+] as const;
+
 const ALLOWED_IMAGE_TYPES = new Set([
   'image/png',
   'image/jpeg',
@@ -1191,6 +1204,79 @@ async function handlePostDevicesManage(
   return jsonResponse({...overview, action}, 200, corsHeaders);
 }
 
+async function handlePostAdminPurgeDemo(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  let bodyDeviceId: unknown;
+  try {
+    const text = await request.text();
+    if (text.trim()) {
+      const parsed = JSON.parse(text) as {deviceId?: unknown};
+      bodyDeviceId = parsed?.deviceId;
+    }
+  } catch {
+    return jsonResponse({error: 'Invalid JSON request body'}, 400, corsHeaders);
+  }
+
+  const bannedResp = await getBannedDeviceResponse(
+    env.DB,
+    resolveRequestDeviceId(request, bodyDeviceId),
+    corsHeaders,
+  );
+  if (bannedResp) return bannedResp;
+
+  const placeholders = OPERATIONAL_PURGE_COLLECTIONS.map(() => '?').join(', ');
+  const deleteRes = await env.DB.prepare(
+    `DELETE FROM sync_records WHERE collection IN (${placeholders})`,
+  )
+    .bind(...OPERATIONAL_PURGE_COLLECTIONS)
+    .run();
+
+  const purgedD1Rows = Number(deleteRes.meta?.changes ?? 0);
+
+  const portraitKeysToDelete: string[] = [];
+  let cursor: string | undefined;
+  let hasMore = true;
+
+  while (hasMore) {
+    const listing = await env.MEDIA.list({limit: 500, cursor});
+    for (const obj of listing.objects || []) {
+      const rawKey = obj.key || '';
+      const assetName = rawKey.startsWith('media/')
+        ? rawKey.slice('media/'.length)
+        : rawKey;
+      if (assetName.startsWith('identityPhoto')) {
+        portraitKeysToDelete.push(rawKey);
+      }
+    }
+    hasMore = Boolean(listing.truncated && listing.cursor);
+    cursor = listing.cursor;
+  }
+
+  let purgedMediaKeys = 0;
+  for (let i = 0; i < portraitKeysToDelete.length; i += 500) {
+    const batch = portraitKeysToDelete.slice(i, i + 500);
+    if (batch.length > 0) {
+      await env.MEDIA.delete(batch);
+      purgedMediaKeys += batch.length;
+    }
+  }
+
+  const purgedAt = new Date().toISOString();
+  return jsonResponse(
+    {
+      ok: true,
+      purgedD1Rows,
+      purgedMediaKeys,
+      purgedAt,
+    },
+    200,
+    corsHeaders,
+  );
+}
+
 export default {
   async fetch(
     request: Request,
@@ -1248,6 +1334,13 @@ export default {
       if (pathname === '/devices/manage') {
         if (request.method === 'POST') {
           return await handlePostDevicesManage(request, env, corsHeaders);
+        }
+        return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
+      }
+
+      if (pathname === '/admin/purge-demo') {
+        if (request.method === 'POST') {
+          return await handlePostAdminPurgeDemo(request, env, corsHeaders);
         }
         return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
       }

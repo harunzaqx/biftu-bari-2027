@@ -10,6 +10,7 @@ import type {
   TeacherRecord,
   TimetableSlot,
 } from '../types/school';
+import {getDefaultCloudSyncConfig} from '../utils/cloudSyncConfig';
 
 export const SCHOOL_CREST_URL = '/src/assets/images/biftu_bari_crest_1797686940238.jpg';
 export const SCHOOL_CAMPUS_URL = '/src/assets/images/biftu_bari_campus_1797686940303.jpg';
@@ -109,13 +110,6 @@ export function buildDefaultSubjects(): Subject[] {
 }
 
 export function buildDefaultSettings(deviceId: string): SchoolSettings {
-  const envUrl =
-    (import.meta.env.VITE_SYNC_ENDPOINT_URL as string | undefined) || '';
-  const envKey =
-    (import.meta.env.VITE_SYNC_PUBLIC_KEY as string | undefined) || '';
-  const envProvider =
-    (import.meta.env.VITE_SYNC_PROVIDER as SchoolSettings['cloudSync']['provider']) ||
-    'none';
   return {
     schoolName: 'Biftu Bari Secondary School',
     locationLine: 'Kore Woreda • West Arsi Zone, Oromia',
@@ -135,12 +129,7 @@ export function buildDefaultSettings(deviceId: string): SchoolSettings {
     directorName: 'Gadisa Tadesse',
     directorTitle: 'School Director',
     deviceId,
-    cloudSync: {
-      provider: envProvider,
-      endpointUrl: envUrl,
-      publicKey: envKey,
-      enabled: Boolean(envUrl && envProvider !== 'none'),
-    },
+    cloudSync: getDefaultCloudSyncConfig(),
     media: {
       schoolLogo: SCHOOL_CREST_URL,
       schoolStamp: '',

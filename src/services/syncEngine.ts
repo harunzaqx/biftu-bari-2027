@@ -6,6 +6,7 @@ import type {
   DevicesOverviewResponse,
   SchoolCredential,
   SchoolDatabaseSnapshot,
+  SchoolSettings,
   StudentRecord,
   SyncConflict,
   SyncOutboxItem,
@@ -667,6 +668,7 @@ export async function pushRemoteCredentials(
 
 export async function pullRemoteCredentials(
   config: CloudSyncConfig,
+  deviceId?: string,
 ): Promise<{ok: boolean; credentials: SchoolCredential[]; message: string}> {
   if (!navigator.onLine) {
     return {ok: false, credentials: [], message: 'Offline — using local credentials.'};
@@ -676,12 +678,15 @@ export async function pullRemoteCredentials(
     return {
       ok: false,
       credentials: [],
-      message: 'Cloud sync is not configured yet.',
+      message:
+        config.provider === 'cloudflare-worker' && base && !config.publicKey.trim()
+          ? 'Enter X-School-Sync-Key in Settings -> Cloud & Device Sync once to connect.'
+          : 'Cloud sync is not configured yet.',
     };
   }
 
   try {
-    const headers = buildAuthHeaders(config);
+    const headers = buildAuthHeaders(config, deviceId);
     let url = `${base}/credentials`;
     if (config.provider === 'supabase') {
       url = `${base}/rest/v1/school_credentials?select=*`;
@@ -705,9 +710,9 @@ export async function pullRemoteCredentials(
         : data && typeof data === 'object'
           ? (Object.values(data) as SchoolCredential[])
           : [];
-    const valid = list.filter(
-      (c) => c && c.accountId && c.username && c.passwordSalt && c.passwordHash,
-    );
+    const valid = list
+      .filter((c) => c && c.accountId && c.username && c.passwordSalt && c.passwordHash)
+      .map((c) => ({...c, username: c.username.trim()}));
     return {
       ok: true,
       credentials: valid,
@@ -722,11 +727,44 @@ export async function pullRemoteCredentials(
   }
 }
 
+function mergeGenericRecordsWithFallbackTime<T extends {id: string}>(
+  localList: T[],
+  remoteList: T[],
+  getTime: (item: T) => string | undefined,
+): {nextList: T[]; pulled: number} {
+  if (!Array.isArray(remoteList) || remoteList.length === 0) {
+    return {nextList: localList, pulled: 0};
+  }
+  const map = new Map<string, T>();
+  for (const item of localList) {
+    if (item?.id) map.set(item.id, item);
+  }
+  let pulled = 0;
+  for (const remote of remoteList) {
+    if (!remote?.id) continue;
+    const existing = map.get(remote.id);
+    if (!existing) {
+      map.set(remote.id, remote);
+      pulled++;
+      continue;
+    }
+    const localTime = Date.parse(getTime(existing) || '0');
+    const remoteTime = Date.parse(getTime(remote) || '0');
+    if (remoteTime >= localTime) {
+      map.set(remote.id, remote);
+      pulled++;
+    }
+  }
+  return {nextList: Array.from(map.values()), pulled};
+}
+
 function mergeRemoteCollections(
   snapshot: SchoolDatabaseSnapshot,
   remote: Partial<SchoolDatabaseSnapshot> & {
     directorOffice?: SchoolDatabaseSnapshot['directorLogs'];
+    settings?: SchoolSettings | Array<Partial<SchoolSettings>>;
   },
+  options?: {adoptRemoteIfPureDemo?: boolean},
 ): {
   patch: Partial<SchoolDatabaseSnapshot>;
   pulledCount: number;
@@ -736,9 +774,75 @@ function mergeRemoteCollections(
   const newConflicts: SyncConflict[] = [];
   const patch: Partial<SchoolDatabaseSnapshot> = {};
 
-  if (Array.isArray(remote.students)) {
-    let nextStudents = [...snapshot.students];
-    for (const r of remote.students) {
+  const remoteSettingsObj = Array.isArray(remote.settings)
+    ? remote.settings[0]
+    : remote.settings && typeof remote.settings === 'object'
+      ? (remote.settings as Partial<SchoolSettings>)
+      : null;
+
+  const effectivePurgedAt =
+    snapshot.settings.demoDataPurgedAt || remoteSettingsObj?.demoDataPurgedAt;
+  const purgedAtMs =
+    effectivePurgedAt && !Number.isNaN(Date.parse(effectivePurgedAt))
+      ? Date.parse(effectivePurgedAt)
+      : 0;
+
+  const filterSincePurge = <
+    T extends {
+      updatedAt?: string;
+      enrolledAt?: string;
+      createdAt?: string;
+      closedAt?: string;
+      date?: string;
+    },
+  >(
+    items: T[] | undefined,
+  ): T[] => {
+    if (!Array.isArray(items)) return [];
+    if (!purgedAtMs) return items;
+    return items.filter((item) => {
+      const ts = Date.parse(
+        item.updatedAt ||
+          item.enrolledAt ||
+          item.createdAt ||
+          item.closedAt ||
+          item.date ||
+          '',
+      );
+      return Number.isNaN(ts) || ts >= purgedAtMs;
+    });
+  };
+
+  const remoteStudents = filterSincePurge(remote.students);
+  const remoteTeachers = filterSincePurge(remote.teachers);
+  const remoteMarks = filterSincePurge(remote.marks);
+  const remoteAttendance = filterSincePurge(remote.attendance);
+  const remoteTimetable = filterSincePurge(remote.timetable);
+  const remoteArchives = filterSincePurge(remote.academicArchives);
+  const remoteHistory = filterSincePurge(remote.schoolYearHistory);
+  const remoteTranscripts = filterSincePurge(
+    remote.previousTranscripts as Array<
+      SchoolDatabaseSnapshot['previousTranscripts'][number] & {updatedAt?: string}
+    >,
+  );
+  const incomingDirector = filterSincePurge([
+    ...(Array.isArray(remote.directorLogs) ? remote.directorLogs : []),
+    ...(Array.isArray(remote.directorOffice) ? remote.directorOffice : []),
+  ]);
+
+  const remoteHasSchoolData =
+    remoteStudents.length > 0 ||
+    remoteTeachers.length > 0 ||
+    remoteArchives.length > 0 ||
+    Boolean(remoteSettingsObj);
+
+  const adoptRemoteCleanly = Boolean(
+    options?.adoptRemoteIfPureDemo && snapshot.settings.isPureDemoSeed && remoteHasSchoolData,
+  );
+
+  if (Array.isArray(remote.students) && (remoteStudents.length > 0 || adoptRemoteCleanly)) {
+    let nextStudents = adoptRemoteCleanly ? [] : [...snapshot.students];
+    for (const r of remoteStudents) {
       const merged = upsertPersonRecord(nextStudents, r, 'students');
       nextStudents = merged.nextList;
       if (merged.conflict) newConflicts.push(merged.conflict);
@@ -747,9 +851,9 @@ function mergeRemoteCollections(
     patch.students = nextStudents;
   }
 
-  if (Array.isArray(remote.teachers)) {
-    let nextTeachers = [...snapshot.teachers];
-    for (const r of remote.teachers) {
+  if (Array.isArray(remote.teachers) && (remoteTeachers.length > 0 || adoptRemoteCleanly)) {
+    let nextTeachers = adoptRemoteCleanly ? [] : [...snapshot.teachers];
+    for (const r of remoteTeachers) {
       const merged = upsertPersonRecord(nextTeachers, r, 'teachers');
       nextTeachers = merged.nextList;
       if (merged.conflict) newConflicts.push(merged.conflict);
@@ -759,41 +863,353 @@ function mergeRemoteCollections(
   }
 
   if (Array.isArray(remote.classFolders) && remote.classFolders.length > 0) {
-    const merged = mergeGenericRecordsById(snapshot.classFolders, remote.classFolders);
+    const merged = mergeGenericRecordsById(
+      adoptRemoteCleanly ? [] : snapshot.classFolders,
+      remote.classFolders,
+    );
     if (merged.pulled > 0) patch.classFolders = merged.nextList;
     pulledCount += merged.pulled;
   }
   if (Array.isArray(remote.subjects) && remote.subjects.length > 0) {
-    const merged = mergeGenericRecordsById(snapshot.subjects, remote.subjects);
+    const merged = mergeGenericRecordsById(
+      adoptRemoteCleanly ? [] : snapshot.subjects,
+      remote.subjects,
+    );
     if (merged.pulled > 0) patch.subjects = merged.nextList;
     pulledCount += merged.pulled;
   }
-  if (Array.isArray(remote.marks) && remote.marks.length > 0) {
-    const merged = mergeGenericRecordsById(snapshot.marks, remote.marks);
-    if (merged.pulled > 0) patch.marks = merged.nextList;
+  if (Array.isArray(remote.marks) && (remoteMarks.length > 0 || adoptRemoteCleanly)) {
+    const merged = mergeGenericRecordsById(
+      adoptRemoteCleanly ? [] : snapshot.marks,
+      remoteMarks,
+    );
+    if (merged.pulled > 0 || adoptRemoteCleanly) patch.marks = merged.nextList;
     pulledCount += merged.pulled;
   }
-  if (Array.isArray(remote.attendance) && remote.attendance.length > 0) {
-    const merged = mergeGenericRecordsById(snapshot.attendance, remote.attendance);
-    if (merged.pulled > 0) patch.attendance = merged.nextList;
+  if (Array.isArray(remote.attendance) && (remoteAttendance.length > 0 || adoptRemoteCleanly)) {
+    const merged = mergeGenericRecordsById(
+      adoptRemoteCleanly ? [] : snapshot.attendance,
+      remoteAttendance,
+    );
+    if (merged.pulled > 0 || adoptRemoteCleanly) patch.attendance = merged.nextList;
     pulledCount += merged.pulled;
   }
-  if (Array.isArray(remote.timetable) && remote.timetable.length > 0) {
-    const merged = mergeGenericRecordsById(snapshot.timetable, remote.timetable);
-    if (merged.pulled > 0) patch.timetable = merged.nextList;
+  if (Array.isArray(remote.timetable) && (remoteTimetable.length > 0 || adoptRemoteCleanly)) {
+    const merged = mergeGenericRecordsById(
+      adoptRemoteCleanly ? [] : snapshot.timetable,
+      remoteTimetable,
+    );
+    if (merged.pulled > 0 || adoptRemoteCleanly) patch.timetable = merged.nextList;
     pulledCount += merged.pulled;
   }
-  const incomingDirector = [
-    ...(Array.isArray(remote.directorLogs) ? remote.directorLogs : []),
-    ...(Array.isArray(remote.directorOffice) ? remote.directorOffice : []),
-  ];
-  if (incomingDirector.length > 0) {
-    const merged = mergeGenericRecordsById(snapshot.directorLogs, incomingDirector);
-    if (merged.pulled > 0) patch.directorLogs = merged.nextList;
+  if (remoteArchives.length > 0 || adoptRemoteCleanly) {
+    const merged = mergeGenericRecordsWithFallbackTime(
+      adoptRemoteCleanly ? [] : snapshot.academicArchives,
+      remoteArchives,
+      (a) => a.closedAt,
+    );
+    if (merged.pulled > 0 || adoptRemoteCleanly) patch.academicArchives = merged.nextList;
+    pulledCount += merged.pulled;
+  }
+  if (remoteHistory.length > 0 || adoptRemoteCleanly) {
+    const merged = mergeGenericRecordsWithFallbackTime(
+      adoptRemoteCleanly ? [] : snapshot.schoolYearHistory,
+      remoteHistory,
+      (h) => h.date,
+    );
+    if (merged.pulled > 0 || adoptRemoteCleanly) patch.schoolYearHistory = merged.nextList;
+    pulledCount += merged.pulled;
+  }
+  if (remoteTranscripts.length > 0 || adoptRemoteCleanly) {
+    const merged = mergeGenericRecordsWithFallbackTime(
+      adoptRemoteCleanly ? [] : snapshot.previousTranscripts,
+      remoteTranscripts,
+      () => undefined,
+    );
+    if (merged.pulled > 0 || adoptRemoteCleanly) patch.previousTranscripts = merged.nextList;
+    pulledCount += merged.pulled;
+  }
+  if (incomingDirector.length > 0 || adoptRemoteCleanly) {
+    const merged = mergeGenericRecordsById(
+      adoptRemoteCleanly ? [] : snapshot.directorLogs,
+      incomingDirector,
+    );
+    if (merged.pulled > 0 || adoptRemoteCleanly) patch.directorLogs = merged.nextList;
     pulledCount += merged.pulled;
   }
 
+  if (remoteSettingsObj) {
+    const {
+      deviceId: _ignoredDeviceId,
+      cloudSync: _ignoredCloudSync,
+      theme: _ignoredTheme,
+      ...safeRemoteSettings
+    } = remoteSettingsObj;
+    const mergedMedia = {
+      ...snapshot.settings.media,
+      ...(safeRemoteSettings.media || {}),
+    };
+    patch.settings = {
+      ...snapshot.settings,
+      ...safeRemoteSettings,
+      media: mergedMedia,
+      deviceId: snapshot.settings.deviceId,
+      cloudSync: snapshot.settings.cloudSync,
+      isPureDemoSeed: false,
+    };
+    pulledCount++;
+  } else if (adoptRemoteCleanly) {
+    patch.settings = {
+      ...snapshot.settings,
+      isPureDemoSeed: false,
+    };
+  }
+
   return {patch, pulledCount, newConflicts};
+}
+
+async function fetchMediaAssetAsDataUrl(
+  base: string,
+  config: CloudSyncConfig,
+  assetKey: string,
+  deviceId?: string,
+): Promise<string | null> {
+  try {
+    const res = await fetch(`${base}/media/${encodeURIComponent(assetKey)}`, {
+      method: 'GET',
+      headers: buildRawAuthHeaders(config, deviceId),
+    });
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    if (!blob || blob.size === 0) return null;
+    return await new Promise<string | null>((resolve) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : null);
+      reader.onerror = () => resolve(null);
+      reader.readAsDataURL(blob);
+    });
+  } catch {
+    return null;
+  }
+}
+
+async function hydrateRemoteMediaFromR2(
+  base: string,
+  config: CloudSyncConfig,
+  snapshot: SchoolDatabaseSnapshot,
+  patch: Partial<SchoolDatabaseSnapshot>,
+  deviceId: string,
+  onProgress?: (progress: SyncProgressInfo) => void,
+): Promise<{patch: Partial<SchoolDatabaseSnapshot>; downloadedCount: number}> {
+  let downloadedCount = 0;
+  const currentSettings = patch.settings || snapshot.settings;
+  const nextMedia = {...currentSettings.media};
+  const mediaKeys: Array<'schoolLogo' | 'schoolStamp' | 'directorStamp' | 'directorSignature'> = [
+    'schoolLogo',
+    'schoolStamp',
+    'directorStamp',
+    'directorSignature',
+  ];
+
+  const students = [...(patch.students || snapshot.students)];
+  const teachers = [...(patch.teachers || snapshot.teachers)];
+
+  const tasks: Array<() => Promise<void>> = [];
+
+  for (const key of mediaKeys) {
+    const existing = nextMedia[key];
+    const shouldFetch = !existing || !existing.startsWith('data:image/');
+    if (shouldFetch) {
+      tasks.push(async () => {
+        const dataUrl = await fetchMediaAssetAsDataUrl(base, config, key, deviceId);
+        if (dataUrl) {
+          nextMedia[key] = dataUrl;
+          downloadedCount++;
+        }
+      });
+    }
+  }
+
+  for (let i = 0; i < students.length; i++) {
+    const st = students[i];
+    if (!st.deletedAt && (!st.identityPhotoRaw || !st.identityPhotoRaw.startsWith('data:image/'))) {
+      const idx = i;
+      tasks.push(async () => {
+        const dataUrl = await fetchMediaAssetAsDataUrl(
+          base,
+          config,
+          `identityPhotoRaw_${st.id}`,
+          deviceId,
+        );
+        if (dataUrl) {
+          students[idx] = {...students[idx], identityPhotoRaw: dataUrl};
+          downloadedCount++;
+        }
+      });
+    }
+  }
+
+  for (let i = 0; i < teachers.length; i++) {
+    const tc = teachers[i];
+    if (!tc.deletedAt && (!tc.identityPhotoRaw || !tc.identityPhotoRaw.startsWith('data:image/'))) {
+      const idx = i;
+      tasks.push(async () => {
+        const dataUrl = await fetchMediaAssetAsDataUrl(
+          base,
+          config,
+          `identityPhotoRaw_${tc.id}`,
+          deviceId,
+        );
+        if (dataUrl) {
+          teachers[idx] = {...teachers[idx], identityPhotoRaw: dataUrl};
+          downloadedCount++;
+        }
+      });
+    }
+  }
+
+  for (let i = 0; i < tasks.length; i++) {
+    onProgress?.({
+      phase: 'media',
+      completed: i,
+      total: tasks.length,
+      detail: `Syncing media assets ${i + 1} / ${tasks.length}...`,
+    });
+    await tasks[i]();
+  }
+
+  const nextPatch: Partial<SchoolDatabaseSnapshot> = {
+    ...patch,
+    ...(downloadedCount > 0
+      ? {
+          students,
+          teachers,
+          settings: {
+            ...currentSettings,
+            media: nextMedia,
+          },
+        }
+      : {}),
+  };
+
+  return {patch: nextPatch, downloadedCount};
+}
+
+export async function pullInitialCloudDataForNewDevice(
+  snapshot: SchoolDatabaseSnapshot,
+  onProgress?: (progress: SyncProgressInfo) => void,
+): Promise<SyncResult> {
+  const config = snapshot.settings.cloudSync;
+  if (!navigator.onLine) {
+    return {
+      ok: false,
+      status: 'offline',
+      message: 'Offline — saved locally',
+      pushedCount: 0,
+      pulledCount: 0,
+      newConflicts: [],
+    };
+  }
+  const base = normalizeEndpoint(config.endpointUrl);
+  if (!config.enabled || config.provider !== 'cloudflare-worker' || !base) {
+    return {
+      ok: false,
+      status: 'unconfigured',
+      message: 'Cloud sync not configured',
+      pushedCount: 0,
+      pulledCount: 0,
+      newConflicts: [],
+    };
+  }
+
+  const deviceId = snapshot.settings.deviceId;
+  const headers = buildAuthHeaders(config, deviceId);
+
+  try {
+    onProgress?.({
+      phase: 'pull',
+      completed: 0,
+      total: 3,
+      detail: 'Pulling school records from Cloud D1...',
+    });
+
+    const syncRes = await fetch(`${base}/sync`, {method: 'GET', headers});
+    if (!syncRes.ok) {
+      const errInfo = await readHttpErrorInfo(syncRes);
+      return {
+        ok: false,
+        status: errInfo.banned ? 'banned' : 'error',
+        message: errInfo.banned
+          ? 'This device has been banned by the school Admin.'
+          : `Cloud pull failed (${errInfo.detail}).`,
+        pushedCount: 0,
+        pulledCount: 0,
+        newConflicts: [],
+        banned: errInfo.banned,
+        banReason: errInfo.banReason,
+      };
+    }
+
+    const remoteJson = (await syncRes.json()) as Partial<SchoolDatabaseSnapshot> & {
+      syncedAt?: string;
+    };
+    const merged = mergeRemoteCollections(snapshot, remoteJson, {
+      adoptRemoteIfPureDemo: Boolean(snapshot.settings.isPureDemoSeed),
+    });
+
+    onProgress?.({
+      phase: 'credentials',
+      completed: 1,
+      total: 3,
+      detail: 'Syncing salted login verifiers...',
+    });
+    const credPull = await pullRemoteCredentials(config, deviceId);
+    if (credPull.ok && credPull.credentials.length > 0) {
+      merged.patch.credentials = mergeCredentials(
+        snapshot.credentials,
+        credPull.credentials,
+      );
+    }
+
+    onProgress?.({
+      phase: 'media',
+      completed: 2,
+      total: 3,
+      detail: 'Checking R2 media assets...',
+    });
+    const mediaResult = await hydrateRemoteMediaFromR2(
+      base,
+      config,
+      snapshot,
+      merged.patch,
+      deviceId,
+      onProgress,
+    );
+
+    const syncedAt = remoteJson.syncedAt || new Date().toISOString();
+    return {
+      ok: true,
+      status: 'synced',
+      message:
+        merged.pulledCount > 0 || mediaResult.downloadedCount > 0
+          ? `Pulled ${merged.pulledCount} record(s) & ${mediaResult.downloadedCount} media file(s) from Cloud`
+          : 'Connected to Cloud • Up to date',
+      pushedCount: 0,
+      pulledCount: merged.pulledCount + mediaResult.downloadedCount,
+      newConflicts: merged.newConflicts,
+      mergedSnapshotPatch: mediaResult.patch,
+      syncedAt,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 'error',
+      message: err instanceof Error ? err.message : 'Network error pulling cloud data.',
+      pushedCount: 0,
+      pulledCount: 0,
+      newConflicts: [],
+    };
+  }
 }
 
 export async function runFullInitialCloudSync(
@@ -1295,11 +1711,30 @@ export function mergeCredentials(
   remote: SchoolCredential[],
 ): SchoolCredential[] {
   const map = new Map<string, SchoolCredential>();
-  for (const c of local) map.set(c.accountId, c);
+  const idByNormalizedUsername = new Map<string, string>();
+
+  const register = (cred: SchoolCredential) => {
+    map.set(cred.accountId, cred);
+    if (cred.username) {
+      idByNormalizedUsername.set(cred.username.trim().toLowerCase(), cred.accountId);
+    }
+  };
+
+  for (const c of local) {
+    if (c?.accountId) register(c);
+  }
   for (const r of remote) {
-    const existing = map.get(r.accountId);
+    if (!r?.accountId) continue;
+    const normUser = (r.username || '').trim().toLowerCase();
+    const matchedId = map.has(r.accountId)
+      ? r.accountId
+      : idByNormalizedUsername.get(normUser);
+    const existing = matchedId ? map.get(matchedId) : undefined;
     if (!existing || Date.parse(r.passwordUpdatedAt) >= Date.parse(existing.passwordUpdatedAt)) {
-      map.set(r.accountId, r);
+      if (matchedId && matchedId !== r.accountId) {
+        map.delete(matchedId);
+      }
+      register({...r, username: r.username.trim()});
     }
   }
   return Array.from(map.values());
@@ -1489,3 +1924,131 @@ export async function manageConnectedDevice(
     };
   }
 }
+
+export interface CloudPurgeResult {
+  ok: boolean;
+  purgedD1Rows: number;
+  purgedMediaKeys: number;
+  purgedAt: string;
+  banned?: boolean;
+  banReason?: string | null;
+  message: string;
+}
+
+export async function purgeCloudDemoData(
+  config: CloudSyncConfig,
+  deviceId?: string,
+): Promise<CloudPurgeResult> {
+  if (!navigator.onLine) {
+    return {
+      ok: false,
+      purgedD1Rows: 0,
+      purgedMediaKeys: 0,
+      purgedAt: '',
+      message: 'Device is offline. Connect to the internet to purge cloud & local test data together.',
+    };
+  }
+  const base = normalizeEndpoint(config.endpointUrl);
+  if (!config.enabled || config.provider !== 'cloudflare-worker' || !base) {
+    return {
+      ok: false,
+      purgedD1Rows: 0,
+      purgedMediaKeys: 0,
+      purgedAt: '',
+      message: 'Cloudflare Worker sync is not configured.',
+    };
+  }
+  try {
+    const res = await fetch(`${base}/admin/purge-demo`, {
+      method: 'POST',
+      headers: buildAuthHeaders(config, deviceId),
+      body: JSON.stringify({deviceId}),
+    });
+    if (!res.ok) {
+      const errInfo = await readHttpErrorInfo(res);
+      return {
+        ok: false,
+        purgedD1Rows: 0,
+        purgedMediaKeys: 0,
+        purgedAt: '',
+        banned: errInfo.banned,
+        banReason: errInfo.banReason,
+        message: errInfo.banned
+          ? 'This device has been banned by the school Admin.'
+          : `Cloud demo purge failed (${errInfo.detail}).`,
+      };
+    }
+    const data = (await res.json()) as {
+      ok?: boolean;
+      purgedD1Rows?: number;
+      purgedMediaKeys?: number;
+      purgedAt?: string;
+    };
+    const purgedAt = data.purgedAt || new Date().toISOString();
+    return {
+      ok: Boolean(data.ok ?? true),
+      purgedD1Rows: Number(data.purgedD1Rows ?? 0),
+      purgedMediaKeys: Number(data.purgedMediaKeys ?? 0),
+      purgedAt,
+      message: 'Cleared local & cloud test data • Ready for real enrollment',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      purgedD1Rows: 0,
+      purgedMediaKeys: 0,
+      purgedAt: '',
+      message:
+        err instanceof Error
+          ? `Cloud purge error: ${err.message}`
+          : 'Network error purging cloud test data.',
+    };
+  }
+}
+
+export async function pushSanitizedSettingsRecord(
+  snapshot: SchoolDatabaseSnapshot,
+): Promise<void> {
+  const config = snapshot.settings.cloudSync;
+  const base = normalizeEndpoint(config.endpointUrl);
+  if (
+    !navigator.onLine ||
+    !config.enabled ||
+    config.provider !== 'cloudflare-worker' ||
+    !base
+  ) {
+    return;
+  }
+  const now = snapshot.settings.demoDataPurgedAt || new Date().toISOString();
+  const sanitizedSettings = {
+    ...snapshot.settings,
+    cloudSync: {
+      ...snapshot.settings.cloudSync,
+      publicKey: '',
+    },
+  };
+  try {
+    await fetch(`${base}/sync`, {
+      method: 'POST',
+      headers: buildAuthHeaders(config, snapshot.settings.deviceId),
+      body: JSON.stringify({
+        deviceId: snapshot.settings.deviceId,
+        since: now,
+        outbox: [
+          {
+            id: 'settings:school-settings',
+            collection: 'settings',
+            recordId: 'school-settings',
+            op: 'upsert',
+            payload: sanitizedSettings,
+            updatedAt: now,
+            deviceId: snapshot.settings.deviceId,
+          },
+        ],
+      }),
+    });
+  } catch {
+    // non-fatal: local & D1 purge already succeeded
+  }
+}
+
