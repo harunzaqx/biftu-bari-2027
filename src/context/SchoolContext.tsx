@@ -99,6 +99,11 @@ import {
   relinkPersonReferences,
   resolvePersonId,
 } from '../utils/identity';
+import {
+  canonicalizeSubjectName,
+  computeSubjectCanonicalKey,
+  migrateAndDeduplicateSubjects,
+} from '../utils/subjectDeduplication';
 
 const SESSION_LS_KEY = 'biftu_bari_session_v1';
 const DEVICE_BAN_LS_KEY = 'biftu_bari_device_ban_v1';
@@ -658,6 +663,18 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         if (!working.classFolders || working.classFolders.length === 0) {
           working.classFolders = buildDefaultClassFolders(working.settings.academicYear || '2019');
         }
+        const dedupRes = migrateAndDeduplicateSubjects(working);
+        if (dedupRes.changed) {
+          working.subjects = dedupRes.subjects;
+          working.syncOutbox = enqueueOutbox(
+            working.syncOutbox || [],
+            'subjects',
+            'migrated_deduplicate',
+            'upsert',
+            {migrated: true},
+          );
+        }
+
       } else {
         working = buildInitialEmptySnapshot(deviceId);
         const resolvedCloudSync = resolveEffectiveCloudSyncConfig(null);
@@ -1827,22 +1844,45 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
 
   const applySubjectPreset = useCallback(
     (key: PresetKey) => {
-      const items = materializePresetSubjects(key);
-      let added = 0;
+      const presetSubjects = materializePresetSubjects(key);
+      let updatedCount = 0;
       setSnapshot((curr) => {
-        const map = new Map<string, Subject>();
-        curr.subjects.forEach((s) => map.set(s.id, s));
-        items.forEach((item) => {
-          if (!map.has(item.id)) {
-            map.set(item.id, item);
-            added++;
+        let subjects = [...curr.subjects];
+        presetSubjects.forEach((ps) => {
+          const canonName = canonicalizeSubjectName(ps.name);
+          const existing = subjects.find((s) => canonicalizeSubjectName(s.name) === canonName);
+          if (existing) {
+            const unionScopes = Array.from(new Set([...(existing.applicableScopes || []), ...(ps.applicableScopes || [])]));
+            const nextSub: Subject = {
+              ...existing,
+              applicableScopes: unionScopes,
+              weeklyPeriods: Math.max(existing.weeklyPeriods || 4, ps.weeklyPeriods),
+              updatedAt: new Date().toISOString(),
+            };
+            subjects = subjects.map((s) => (s.id === existing.id ? nextSub : s));
+            updatedCount++;
+          } else {
+            subjects.push({
+              ...ps,
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+            });
+            updatedCount++;
           }
         });
-        return {...curr, subjects: Array.from(map.values())};
+        const outbox = [...curr.syncOutbox];
+        subjects.forEach((sub) => {
+          outbox.push(...enqueueOutbox([], 'subjects', sub.id, 'upsert', sub));
+        });
+        return {
+          ...curr,
+          subjects,
+          syncOutbox: outbox,
+        };
       });
-      logAudit('Preset Applied', `${key} (${added} added)`);
-      showToast(`Applied ${key} preset (${added} new subject(s) added)`);
-      return {added};
+      logAudit('Preset Applied', `${key} (idempotent scope sync)`);
+      showToast(`Applied ${key} preset idempotently`);
+      return {added: updatedCount};
     },
     [logAudit, showToast],
   );
@@ -1979,8 +2019,26 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
 
   const saveTimetableSlot = useCallback(
     (slot: TimetableSlot) => {
+      const curr = snapshotRef.current;
+      if (slot.teacherId) {
+        const clash = curr.timetable.find(
+          (t) =>
+            !t.deletedAt &&
+            t.day === slot.day &&
+            t.period === slot.period &&
+            t.teacherId === slot.teacherId &&
+            t.folderId !== slot.folderId,
+        );
+        if (clash) {
+          const clashFolder = curr.classFolders.find((f) => f.id === clash.folderId);
+          const folderLabel = clashFolder ? clashFolder.label : clash.folderId;
+          showToast(`Teacher conflict: Already teaching ${folderLabel} on ${slot.day} Period ${slot.period}`);
+          return;
+        }
+      }
+
       pushUndo(`Update timetable ${slot.day} P${slot.period}`, {
-        timetable: snapshotRef.current.timetable,
+        timetable: curr.timetable,
       });
       setSnapshot((curr) => {
         const exists = curr.timetable.some((s) => s.id === slot.id);
@@ -1993,8 +2051,9 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           syncOutbox: enqueueOutbox(curr.syncOutbox, 'timetable', slot.id, 'upsert', slot),
         };
       });
+      showToast(`Saved ${slot.day} Period ${slot.period}`);
     },
-    [pushUndo],
+    [pushUndo, showToast],
   );
 
   const deleteTimetableSlot = useCallback(

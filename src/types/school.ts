@@ -73,6 +73,8 @@ export interface Subject {
   subjectId?: string;
   code: string;
   name: string;
+  applicableScopes: string[];
+  periodsPerWeekByScope?: Record<string, number>;
   grades: number[];
   stream: 'All' | 'Natural Science' | 'Social Science';
   targetScope?: 'general' | 'naturalScience' | 'socialScience' | 'custom';

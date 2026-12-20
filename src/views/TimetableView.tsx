@@ -88,6 +88,28 @@ export const TimetableView: React.FC = () => {
     });
   }, [folderSubjects, slotMap]);
 
+  const conflictFreeTeachers = useMemo(() => {
+    if (!editing) return snapshot.teachers.filter((t) => !t.deletedAt).map((t) => ({...t, isBusy: false, clashText: undefined as string | undefined}));
+    const busy = new Map<string, string>(); // teacherId -> folderId
+    snapshot.timetable.forEach((t) => {
+      if (!t.deletedAt && t.day === editing.day && t.period === editing.period && t.folderId !== folderId && t.teacherId) {
+        busy.set(t.teacherId, t.folderId);
+      }
+    });
+    return snapshot.teachers
+      .filter((t) => !t.deletedAt)
+      .map((t) => {
+        const clashFolderId = busy.get(t.id);
+        const clashFolder = clashFolderId ? snapshot.classFolders.find((f) => f.id === clashFolderId) : null;
+        const clashText = clashFolder ? clashFolder.label : clashFolderId;
+        return {
+          ...t,
+          isBusy: Boolean(clashFolderId),
+          clashText,
+        };
+      });
+  }, [snapshot.teachers, snapshot.timetable, editing, folderId, snapshot.classFolders]);
+
   const openEditor = (day: TimetableSlot['day'], period: number) => {
     if (!isAdmin) return;
     if (swapSource) {
@@ -570,8 +592,10 @@ export const TimetableView: React.FC = () => {
               <label className="block text-xs font-medium mb-1">Primary Teacher</label>
               <select value={teacherId} onChange={(e) => setTeacherId(e.target.value)} className="bb-input w-full">
                 <option value="">Select Teacher</option>
-                {snapshot.teachers.filter((t) => !t.deletedAt).map((t) => (
-                  <option key={t.id} value={t.id}>{t.fullName}</option>
+                {conflictFreeTeachers.map((t) => (
+                  <option key={t.id} value={t.id} disabled={t.isBusy}>
+                    {t.fullName} {t.isBusy ? `(Already teaching ${t.clashText})` : ''}
+                  </option>
                 ))}
               </select>
             </div>

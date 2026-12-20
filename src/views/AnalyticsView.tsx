@@ -26,6 +26,7 @@ export const AnalyticsView: React.FC = () => {
         const avg = subMarks.reduce((acc, m) => acc + m.total, 0) / subMarks.length;
         const pass = (subMarks.filter((m) => m.total >= 50).length / subMarks.length) * 100;
         return {
+          id: sub.id,
           name: sub.name,
           code: sub.code,
           avg: Number(avg.toFixed(1)),
@@ -130,7 +131,7 @@ export const AnalyticsView: React.FC = () => {
                 </thead>
                 <tbody className="divide-y" style={{borderColor: 'var(--border-subtle)'}}>
                   {data.subjectStats.map((s) => (
-                    <tr key={s.code}>
+                    <tr key={s.id}>
                       <td className="py-2.5 font-medium">{s.name}</td>
                       <td className="py-2.5 text-right tabular-data font-semibold">
                         {s.avg}
