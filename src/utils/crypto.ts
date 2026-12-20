@@ -1,7 +1,6 @@
 import type {SchoolCredential} from '../types/school';
 
 const PBKDF2_ITERATIONS = 100000;
-const MASTER_RECOVERY_CODE = 'BIFTU-ADMIN-2026';
 
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = '';
@@ -82,9 +81,6 @@ export async function verifyRecoveryPin(
 ): Promise<boolean> {
   const trimmed = pin.trim();
   if (!trimmed) return false;
-  if (constantTimeEqual(trimmed, MASTER_RECOVERY_CODE)) {
-    return true;
-  }
   if (!storedSaltedHash || storedSaltedHash === 'NONE') return false;
   const parts = storedSaltedHash.split(':');
   if (parts.length !== 2) return false;
@@ -161,10 +157,6 @@ export async function updateCredentialPassword(
     updatedAt: now,
     deviceId,
   };
-}
-
-export function isMasterRecoveryCode(code: string): boolean {
-  return constantTimeEqual(code.trim(), MASTER_RECOVERY_CODE);
 }
 
 // Passphrase-encrypted JSON Credential Sync Bundle (PBKDF2 + AES-GCM)

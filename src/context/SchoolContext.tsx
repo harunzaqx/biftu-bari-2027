@@ -21,6 +21,7 @@ import {
 import {fetchAdminEnrollmentSummary} from '../services/onlineEnrollmentService';
 import {
   buildLocalStudentTrackData,
+  checkPublicAdminBootstrapStatus,
   fetchConnectedDevices,
   fetchStudentTrackData,
   manageConnectedDevice,
@@ -92,7 +93,10 @@ import {
   verifyRecoveryPin,
 } from '../utils/crypto';
 import {
+  DEFAULT_CLOUDFLARE_SYNC_URL,
+  resolveCloudflareSyncUrl,
   resolveEffectiveCloudSyncConfig,
+  resolveEnvSchoolSyncKey,
   saveCloudSyncMirror,
   stripTrailingSlash,
 } from '../utils/cloudSyncConfig';
@@ -219,6 +223,7 @@ interface RolloverInput {
 
 interface SchoolContextValue {
   isHydrated: boolean;
+  hasLocalAdmin: boolean;
   isOnline: boolean;
   snapshot: SchoolDatabaseSnapshot;
   settings: SchoolSettings;
@@ -411,6 +416,12 @@ interface SchoolContextValue {
   pullCredentialsNow: (
     configOverride?: CloudSyncConfig,
   ) => Promise<{ok: boolean; count: number; message: string}>;
+  createOneTimeBootstrapAdmin: (params: {
+    username: string;
+    password: string;
+    cloudKeyOverride?: string;
+    cloudUrlOverride?: string;
+  }) => Promise<{ok: boolean; alreadyExists?: boolean; message: string}>;
   uploadAllLocalDataToCloud: (configOverride?: CloudSyncConfig) => Promise<void>;
   checkForUpdateAndSync: () => Promise<void>;
   applyPendingUpdate: () => Promise<void>;
@@ -998,23 +1009,8 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         });
       }
 
-      if (!working.credentials || working.credentials.length === 0) {
-        const defaultAdmin = await createCredentialRecord({
-          accountId: 'ACC-ADMIN-001',
-          username: 'NewBiftu',
-          displayName: 'School Administrator',
-          role: 'Admin',
-          password: String.fromCharCode(66, 105, 102, 116, 117, 49, 51, 50, 49),
-          recoveryPin: '2026',
-          deviceId,
-        });
-        working.credentials = [
-          {
-            ...defaultAdmin,
-            passwordUpdatedAt: '2020-01-01T00:00:00.000Z',
-            updatedAt: '2020-01-01T00:00:00.000Z',
-          },
-        ];
+      if (!working.credentials) {
+        working.credentials = [];
       }
 
       if (cancelled) return;
@@ -1109,50 +1105,6 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       },
     );
   }, [isOnline]);
-
-  // One-time post-hydration migration: upgrade untouched legacy seeded Admin account in place
-  // (never overwrites custom Admin accounts whose password was manually changed later)
-  const legacyAdminMigratedRef = useRef(false);
-  useEffect(() => {
-    if (!isHydrated || legacyAdminMigratedRef.current) return;
-    legacyAdminMigratedRef.current = true;
-    const legacyUser = String.fromCharCode(90, 97, 113, 88).toLowerCase();
-    const legacySecret = String.fromCharCode(90, 97, 113, 97, 120, 49, 54, 50, 53, 51, 52, 33);
-    const nextUser = 'NewBiftu';
-    const nextSecret = String.fromCharCode(66, 105, 102, 116, 117, 49, 51, 50, 49);
-
-    const current = snapshotRef.current;
-    const candidate = current.credentials.find(
-      (c) =>
-        !c.deletedAt &&
-        c.role === 'Admin' &&
-        c.accountId === 'ACC-ADMIN-001' &&
-        c.username.trim().toLowerCase() === legacyUser,
-    );
-    if (!candidate) return;
-
-    void (async () => {
-      const stillUntouched = await verifyCredentialPassword(candidate, legacySecret);
-      if (!stillUntouched) return;
-      const deviceId = getOrCreateDeviceId();
-      const upgraded = await updateCredentialPassword(candidate, nextSecret, deviceId);
-      const nextCred: SchoolCredential = {
-        ...upgraded,
-        username: nextUser,
-      };
-      const latest = snapshotRef.current;
-      const nextSnapshot: SchoolDatabaseSnapshot = {
-        ...latest,
-        credentials: latest.credentials.map((c) =>
-          c.accountId === candidate.accountId ? nextCred : c,
-        ),
-      };
-      snapshotRef.current = nextSnapshot;
-      setSnapshot(nextSnapshot);
-      const savedAt = await saveSnapshotToStorage(nextSnapshot);
-      setAutoSaveStatus(`Auto-Saved Offline • ${formatShortTime(savedAt)}`);
-    })();
-  }, [isHydrated]);
 
   const initialMountRef = useRef(true);
   useEffect(() => {
@@ -4205,6 +4157,155 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     [flushSaveNow, runSyncWithSingleFlight, showToast],
   );
 
+  const hasLocalAdmin = useMemo(
+    () =>
+      snapshot.credentials.some(
+        (c) => c.role === 'Admin' && !c.deletedAt && !c.disabled,
+      ),
+    [snapshot.credentials],
+  );
+
+  const createOneTimeBootstrapAdmin = useCallback(
+    async (params: {
+      username: string;
+      password: string;
+      cloudKeyOverride?: string;
+      cloudUrlOverride?: string;
+    }): Promise<{ok: boolean; alreadyExists?: boolean; message: string}> => {
+      const alreadyLocal = snapshotRef.current.credentials.some(
+        (c) => c.role === 'Admin' && !c.deletedAt && !c.disabled,
+      );
+      if (alreadyLocal) {
+        return {
+          ok: false,
+          alreadyExists: true,
+          message: 'An Admin account already exists. One-time setup is permanently disabled.',
+        };
+      }
+      if (!navigator.onLine) {
+        return {
+          ok: false,
+          message: 'Connect to the internet to verify zero Admin accounts before setup.',
+        };
+      }
+
+      const cleanUsername = params.username.trim().toLowerCase();
+      if (cleanUsername.length < 3 || !/^[a-z0-9._@+-]{3,120}$/.test(cleanUsername)) {
+        return {
+          ok: false,
+          message: 'Enter a valid Admin email or username (at least 3 characters).',
+        };
+      }
+      if (params.password.length < 8) {
+        return {
+          ok: false,
+          message: 'Password must be at least 8 characters long.',
+        };
+      }
+
+      const baseCfg = snapshotRef.current.settings.cloudSync;
+      const endpoint = normalizeEndpoint(
+        params.cloudUrlOverride ||
+          baseCfg.endpointUrl ||
+          resolveCloudflareSyncUrl() ||
+          DEFAULT_CLOUDFLARE_SYNC_URL,
+      );
+      if (!endpoint) {
+        return {
+          ok: false,
+          message: 'Cloud service URL is not configured.',
+        };
+      }
+
+      const remoteStatus = await checkPublicAdminBootstrapStatus(endpoint, 4000);
+      if (!remoteStatus.ok) {
+        return {
+          ok: false,
+          message: 'Unable to verify cloud Admin status right now. Try again online.',
+        };
+      }
+      if (!remoteStatus.needsAdminBootstrap) {
+        return {
+          ok: false,
+          alreadyExists: true,
+          message: 'An Admin account already exists in the cloud. One-time setup is permanently disabled.',
+        };
+      }
+
+      const syncKey = (
+        params.cloudKeyOverride?.trim() ||
+        baseCfg.publicKey ||
+        resolveEnvSchoolSyncKey() ||
+        ''
+      ).trim();
+      if (!syncKey) {
+        return {
+          ok: false,
+          message: 'Enter the School Sync Key to complete one-time Admin setup.',
+        };
+      }
+
+      const effectiveCfg: CloudSyncConfig = {
+        ...baseCfg,
+        provider: 'cloudflare-worker',
+        endpointUrl: endpoint,
+        publicKey: syncKey,
+        enabled: true,
+        configuredByUser: true,
+      };
+
+      const deviceId = deviceIdRef.current || getOrCreateDeviceId();
+      const record = await createCredentialRecord({
+        accountId: 'ACC-ADMIN-BOOTSTRAP',
+        username: cleanUsername,
+        displayName: 'School Administrator',
+        role: 'Admin',
+        password: params.password,
+        deviceId,
+      });
+
+      const pushRes = await pushRemoteCredentials(effectiveCfg, [record], deviceId, {
+        bootstrap: true,
+      });
+      if (!pushRes.ok) {
+        if (pushRes.status === 409) {
+          void pullCredentialsNow(effectiveCfg);
+          return {
+            ok: false,
+            alreadyExists: true,
+            message: 'An Admin account already exists. One-time setup is permanently disabled.',
+          };
+        }
+        return {
+          ok: false,
+          message:
+            pushRes.status === 401 || pushRes.status === 403
+              ? 'Sync key rejected by the server. Check your School Sync Key.'
+              : pushRes.message || 'Unable to save the Admin account to the cloud.',
+        };
+      }
+
+      saveCloudSyncMirror(effectiveCfg);
+      const nextSnapshot: SchoolDatabaseSnapshot = {
+        ...snapshotRef.current,
+        credentials: mergeCredentials(snapshotRef.current.credentials, [record]),
+        settings: {
+          ...snapshotRef.current.settings,
+          cloudSync: effectiveCfg,
+        },
+      };
+      snapshotRef.current = nextSnapshot;
+      setSnapshot(nextSnapshot);
+      const savedAt = await saveSnapshotToStorage(nextSnapshot);
+      setAutoSaveStatus(`Auto-Saved Offline • ${formatShortTime(savedAt)}`);
+      return {
+        ok: true,
+        message: 'Admin account created and synced. Sign in with your new credentials.',
+      };
+    },
+    [pullCredentialsNow],
+  );
+
   const uploadAllLocalDataToCloud = useCallback(
     async (configOverride?: CloudSyncConfig) => {
       await runSyncWithSingleFlight('upload', async () => {
@@ -4737,6 +4838,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
 
   const value: SchoolContextValue = {
     isHydrated,
+    hasLocalAdmin,
     isOnline,
     snapshot,
     settings: snapshot.settings,
@@ -4839,6 +4941,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     lastSyncMessage,
     updateCheck,
     pullCredentialsNow,
+    createOneTimeBootstrapAdmin,
     uploadAllLocalDataToCloud,
     checkForUpdateAndSync,
     applyPendingUpdate,

@@ -20,7 +20,10 @@ import {
   WifiOff,
 } from 'lucide-react';
 import {useSchool} from '../context/SchoolContext';
-import {normalizeEndpoint} from '../services/syncEngine';
+import {
+  checkPublicAdminBootstrapStatus,
+  normalizeEndpoint,
+} from '../services/syncEngine';
 import type {CloudSyncConfig} from '../types/school';
 import {
   DEFAULT_CLOUDFLARE_SYNC_URL,
@@ -47,11 +50,14 @@ import {getEffectiveSchoolLogo} from '../utils/schoolLogo';
  */
 export const SignInPage: React.FC = () => {
   const {
+    isHydrated,
+    hasLocalAdmin,
     settings,
     isOnline,
     signIn,
     recoverPassword,
     pullCredentialsNow,
+    createOneTimeBootstrapAdmin,
     updateSettings,
     importCredentialsList,
     remoteAuthNotice,
@@ -103,6 +109,45 @@ export const SignInPage: React.FC = () => {
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
 
+  // Strict one-time Admin bootstrap state (fail-closed: null/false until BOTH local & D1 confirm zero Admins)
+  const [remoteNeedsBootstrap, setRemoteNeedsBootstrap] = useState<boolean | null>(null);
+  const [bootstrapEmail, setBootstrapEmail] = useState('');
+  const [bootstrapPassword, setBootstrapPassword] = useState('');
+  const [showBootstrapPassword, setShowBootstrapPassword] = useState(false);
+  const [bootstrapConfirm, setBootstrapConfirm] = useState('');
+  const [showBootstrapConfirm, setShowBootstrapConfirm] = useState(false);
+  const [bootstrapSyncKey, setBootstrapSyncKey] = useState('');
+  const [showBootstrapSyncKey, setShowBootstrapSyncKey] = useState(false);
+
+  const showBootstrapAdminCard = Boolean(
+    isHydrated && !hasLocalAdmin && isOnline && remoteNeedsBootstrap === true,
+  );
+
+  useEffect(() => {
+    if (!isHydrated || hasLocalAdmin || !isOnline || !navigator.onLine) {
+      setRemoteNeedsBootstrap(false);
+      return;
+    }
+    const endpoint = normalizeEndpoint(
+      settings.cloudSync.endpointUrl ||
+        resolveCloudflareSyncUrl() ||
+        DEFAULT_CLOUDFLARE_SYNC_URL,
+    );
+    if (!endpoint) {
+      setRemoteNeedsBootstrap(false);
+      return;
+    }
+    let cancelled = false;
+    setRemoteNeedsBootstrap(null);
+    void checkPublicAdminBootstrapStatus(endpoint, 4000).then((res) => {
+      if (cancelled) return;
+      setRemoteNeedsBootstrap(res.ok && res.needsAdminBootstrap === true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isHydrated, hasLocalAdmin, isOnline, settings.cloudSync.endpointUrl]);
+
   // Auto-advancing live date synchronized at local midnight + wake/focus events
   const [now, setNow] = useState<Date>(() => new Date());
 
@@ -150,6 +195,9 @@ export const SignInPage: React.FC = () => {
     setShowConfirmNewPassword(false);
     setShowBundlePassphrase(false);
     setShowCloudKeyInput(false);
+    setShowBootstrapPassword(false);
+    setShowBootstrapConfirm(false);
+    setShowBootstrapSyncKey(false);
   }, []);
 
   // Strictly reset password visibility on blur, tab hide, and unmount
@@ -178,6 +226,51 @@ export const SignInPage: React.FC = () => {
         setError(result.message);
       } else {
         setPassword('');
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleBootstrapAdminSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    hideAllSensitive();
+    setError('');
+    setSuccess('');
+
+    const submittedEmail = bootstrapEmail.trim().toLowerCase();
+    const submittedPassword = bootstrapPassword;
+    const submittedConfirm = bootstrapConfirm;
+    const submittedSyncKey = bootstrapSyncKey.trim();
+
+    // Immediately clear secret fields from React state
+    setBootstrapPassword('');
+    setBootstrapConfirm('');
+    setBootstrapSyncKey('');
+
+    if (submittedPassword !== submittedConfirm) {
+      setError('New password and confirmation do not match.');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      const result = await createOneTimeBootstrapAdmin({
+        username: submittedEmail,
+        password: submittedPassword,
+        cloudKeyOverride: submittedSyncKey || undefined,
+      });
+      if (!result.ok) {
+        setError(result.message);
+        if (result.alreadyExists) {
+          setRemoteNeedsBootstrap(false);
+        }
+      } else {
+        setRemoteNeedsBootstrap(false);
+        setUsername(submittedEmail);
+        setBootstrapEmail('');
+        setMode('signin');
+        setSuccess(result.message);
       }
     } finally {
       setBusy(false);
@@ -526,6 +619,254 @@ export const SignInPage: React.FC = () => {
             <div className="h-[1px] w-full bg-[#D99B26]/85" aria-hidden="true" />
 
             <div className="p-6 sm:p-8">
+              {showBootstrapAdminCard ? (
+                <div>
+                  <div className="mb-5">
+                    <h2
+                      className="text-xl sm:text-[22px] font-bold tracking-tight"
+                      style={{color: 'var(--text-primary)'}}
+                    >
+                      Set Admin Email &amp; Password
+                    </h2>
+                    <p className="text-sm mt-1" style={{color: 'var(--text-secondary)'}}>
+                      One-time setup because no Admin account exists locally or in the cloud yet.
+                      This card disappears permanently once saved.
+                    </p>
+                  </div>
+
+                  {error && (
+                    <div
+                      role="alert"
+                      className="bb-view-enter mb-4 px-3.5 py-2.5 rounded-xl border text-sm font-medium"
+                      style={{
+                        backgroundColor: 'var(--status-danger-bg)',
+                        color: 'var(--status-danger-text)',
+                        borderColor: 'var(--status-danger-border)',
+                        animationDuration: '200ms',
+                      }}
+                    >
+                      {error}
+                    </div>
+                  )}
+
+                  <form
+                    onSubmit={handleBootstrapAdminSubmit}
+                    className="space-y-4"
+                    autoComplete="off"
+                  >
+                    <div>
+                      <label
+                        htmlFor="bootstrap-admin-email"
+                        className="block text-sm font-medium mb-1.5"
+                        style={{color: 'var(--text-primary)'}}
+                      >
+                        Admin Email or Username
+                      </label>
+                      <div
+                        className="flex items-center gap-2.5 min-h-[48px] w-full rounded-lg border px-3 transition-colors focus-within:ring-2 focus-within:ring-[var(--ring-focus)] focus-within:border-[var(--brand-accent)]"
+                        style={{
+                          backgroundColor: 'var(--surface-elevated)',
+                          borderColor: 'var(--border-strong)',
+                        }}
+                      >
+                        <User
+                          className="w-4 h-4 shrink-0 pointer-events-none"
+                          style={{color: 'var(--text-secondary)'}}
+                          aria-hidden="true"
+                        />
+                        <input
+                          id="bootstrap-admin-email"
+                          name="bootstrapAdminEmail"
+                          type="text"
+                          value={bootstrapEmail}
+                          onChange={(e) => setBootstrapEmail(e.target.value)}
+                          onBlur={hideAllSensitive}
+                          className="flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 text-[16px] font-medium not-italic leading-normal text-[var(--text-primary)] placeholder:italic placeholder:font-normal"
+                          placeholder="e.g., admin@biftubari.edu.et"
+                          autoComplete="username"
+                          autoCapitalize="none"
+                          autoCorrect="off"
+                          spellCheck={false}
+                          required
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="bootstrap-admin-password"
+                        className="block text-sm font-medium mb-1.5"
+                        style={{color: 'var(--text-primary)'}}
+                      >
+                        New Admin Password
+                      </label>
+                      <div
+                        className="relative flex items-center min-h-[48px] w-full rounded-lg border transition-colors focus-within:ring-2 focus-within:ring-[var(--ring-focus)] focus-within:border-[var(--brand-accent)]"
+                        style={{
+                          backgroundColor: 'var(--surface-elevated)',
+                          borderColor: 'var(--border-strong)',
+                        }}
+                      >
+                        <Lock
+                          className="w-4 h-4 shrink-0 pointer-events-none absolute left-3"
+                          style={{color: 'var(--text-secondary)'}}
+                          aria-hidden="true"
+                        />
+                        <input
+                          id="bootstrap-admin-password"
+                          name="bootstrapAdminPassword"
+                          type={showBootstrapPassword ? 'text' : 'password'}
+                          value={bootstrapPassword}
+                          onChange={(e) => setBootstrapPassword(e.target.value)}
+                          onBlur={hideAllSensitive}
+                          className="w-full min-h-[46px] bg-transparent border-0 outline-none pl-9 pr-12 text-[16px] font-medium not-italic leading-normal text-[var(--text-primary)]"
+                          placeholder="At least 8 characters"
+                          autoComplete="new-password"
+                          minLength={8}
+                          required
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowBootstrapPassword((prev) => !prev)}
+                          aria-label={
+                            showBootstrapPassword ? 'Hide password' : 'Show password'
+                          }
+                          aria-pressed={showBootstrapPassword}
+                          className="absolute right-0.5 top-1/2 -translate-y-1/2 h-[44px] w-[44px] inline-flex items-center justify-center rounded-md hover:bg-[var(--brand-soft)] transition-colors"
+                          style={{color: 'var(--text-secondary)'}}
+                        >
+                          {showBootstrapPassword ? (
+                            <EyeOff className="w-[18px] h-[18px]" aria-hidden="true" />
+                          ) : (
+                            <Eye className="w-[18px] h-[18px]" aria-hidden="true" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="bootstrap-admin-confirm"
+                        className="block text-sm font-medium mb-1.5"
+                        style={{color: 'var(--text-primary)'}}
+                      >
+                        Confirm Admin Password
+                      </label>
+                      <div
+                        className="relative flex items-center min-h-[48px] w-full rounded-lg border transition-colors focus-within:ring-2 focus-within:ring-[var(--ring-focus)] focus-within:border-[var(--brand-accent)]"
+                        style={{
+                          backgroundColor: 'var(--surface-elevated)',
+                          borderColor: 'var(--border-strong)',
+                        }}
+                      >
+                        <KeyRound
+                          className="w-4 h-4 shrink-0 pointer-events-none absolute left-3"
+                          style={{color: 'var(--text-secondary)'}}
+                          aria-hidden="true"
+                        />
+                        <input
+                          id="bootstrap-admin-confirm"
+                          name="bootstrapAdminConfirm"
+                          type={showBootstrapConfirm ? 'text' : 'password'}
+                          value={bootstrapConfirm}
+                          onChange={(e) => setBootstrapConfirm(e.target.value)}
+                          onBlur={hideAllSensitive}
+                          className="w-full min-h-[46px] bg-transparent border-0 outline-none pl-9 pr-12 text-[16px] font-medium not-italic leading-normal text-[var(--text-primary)]"
+                          placeholder="Re-enter password"
+                          autoComplete="new-password"
+                          minLength={8}
+                          required
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowBootstrapConfirm((prev) => !prev)}
+                          aria-label={
+                            showBootstrapConfirm
+                              ? 'Hide confirm password'
+                              : 'Show confirm password'
+                          }
+                          aria-pressed={showBootstrapConfirm}
+                          className="absolute right-0.5 top-1/2 -translate-y-1/2 h-[44px] w-[44px] inline-flex items-center justify-center rounded-md hover:bg-[var(--brand-soft)] transition-colors"
+                          style={{color: 'var(--text-secondary)'}}
+                        >
+                          {showBootstrapConfirm ? (
+                            <EyeOff className="w-[18px] h-[18px]" aria-hidden="true" />
+                          ) : (
+                            <Eye className="w-[18px] h-[18px]" aria-hidden="true" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    {!hasSyncKey && (
+                      <div>
+                        <label
+                          htmlFor="bootstrap-sync-key"
+                          className="block text-sm font-medium mb-1.5"
+                          style={{color: 'var(--text-primary)'}}
+                        >
+                          School Sync Key
+                        </label>
+                        <div
+                          className="relative flex items-center min-h-[48px] w-full rounded-lg border transition-colors focus-within:ring-2 focus-within:ring-[var(--ring-focus)] focus-within:border-[var(--brand-accent)]"
+                          style={{
+                            backgroundColor: 'var(--surface-elevated)',
+                            borderColor: 'var(--border-strong)',
+                          }}
+                        >
+                          <ShieldCheck
+                            className="w-4 h-4 shrink-0 pointer-events-none absolute left-3"
+                            style={{color: 'var(--text-secondary)'}}
+                            aria-hidden="true"
+                          />
+                          <input
+                            id="bootstrap-sync-key"
+                            name="bootstrapSyncKey"
+                            type={showBootstrapSyncKey ? 'text' : 'password'}
+                            value={bootstrapSyncKey}
+                            onChange={(e) => setBootstrapSyncKey(e.target.value)}
+                            onBlur={hideAllSensitive}
+                            className="w-full min-h-[46px] bg-transparent border-0 outline-none pl-9 pr-12 text-[16px] font-medium not-italic leading-normal text-[var(--text-primary)]"
+                            placeholder="Required to save to cloud"
+                            autoComplete="off"
+                            required
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowBootstrapSyncKey((prev) => !prev)}
+                            aria-label={
+                              showBootstrapSyncKey ? 'Hide sync key' : 'Show sync key'
+                            }
+                            aria-pressed={showBootstrapSyncKey}
+                            className="absolute right-0.5 top-1/2 -translate-y-1/2 h-[44px] w-[44px] inline-flex items-center justify-center rounded-md hover:bg-[var(--brand-soft)] transition-colors"
+                            style={{color: 'var(--text-secondary)'}}
+                          >
+                            {showBootstrapSyncKey ? (
+                              <EyeOff className="w-[18px] h-[18px]" aria-hidden="true" />
+                            ) : (
+                              <Eye className="w-[18px] h-[18px]" aria-hidden="true" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    <button
+                      type="submit"
+                      disabled={busy || !isOnline}
+                      className="w-full min-h-[48px] px-4 rounded-lg font-semibold text-white bg-[#0B3B8C] hover:bg-[#0B2545] active:scale-[0.99] disabled:opacity-60 disabled:cursor-not-allowed transition-[background-color,transform,opacity] duration-200 inline-flex items-center justify-center gap-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring-focus)]"
+                    >
+                      {busy ? (
+                        <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <ShieldCheck className="w-4 h-4" aria-hidden="true" />
+                      )}
+                      <span>Create Admin Account</span>
+                    </button>
+                  </form>
+                </div>
+              ) : (
+              <>
               <div className="mb-5">
                 <h2
                   className="text-xl sm:text-[22px] font-bold tracking-tight"
@@ -1236,6 +1577,8 @@ export const SignInPage: React.FC = () => {
                     <span>Connect &amp; Pull Accounts</span>
                   </button>
                 </form>
+              )}
+              </>
               )}
 
               {/* Card footer strip */}

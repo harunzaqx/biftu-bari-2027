@@ -780,6 +780,32 @@ function validateCredentialRecord(raw: unknown): CredentialPayload | null {
   };
 }
 
+async function hasActiveAdminInDb(db: D1Database): Promise<boolean> {
+  const row = await db
+    .prepare(
+      `SELECT COUNT(*) AS cnt
+       FROM school_credentials
+       WHERE role = 'Admin'
+         AND (deleted_at IS NULL OR deleted_at = '')
+         AND disabled = 0`,
+    )
+    .first<{cnt: number}>();
+  return Number(row?.cnt || 0) > 0;
+}
+
+async function handleGetPublicBootstrapStatus(env: Env): Promise<Response> {
+  const publicCors = buildPublicVerifyCorsHeaders();
+  const hasAdmin = await hasActiveAdminInDb(env.DB);
+  return jsonResponse(
+    {
+      ok: true,
+      needsAdminBootstrap: !hasAdmin,
+    },
+    200,
+    publicCors,
+  );
+}
+
 async function handlePostCredentials(
   request: Request,
   env: Env,
@@ -799,6 +825,13 @@ async function handlePostCredentials(
     return jsonResponse({error: 'Invalid JSON request body'}, 400, corsHeaders);
   }
 
+  const isBootstrapRequest = Boolean(
+    body &&
+      typeof body === 'object' &&
+      !Array.isArray(body) &&
+      (body as {bootstrap?: unknown}).bootstrap === true,
+  );
+
   const rawList: unknown[] = Array.isArray(body)
     ? body
     : body && typeof body === 'object' && Array.isArray((body as {credentials?: unknown}).credentials)
@@ -809,6 +842,87 @@ async function handlePostCredentials(
 
   if (rawList.length === 0) {
     return jsonResponse({error: 'No credential records supplied'}, 400, corsHeaders);
+  }
+
+  if (isBootstrapRequest) {
+    if (rawList.length !== 1) {
+      return jsonResponse(
+        {ok: false, error: 'Bootstrap setup accepts exactly one Admin account.'},
+        400,
+        corsHeaders,
+      );
+    }
+    const validated = validateCredentialRecord(rawList[0]);
+    if (!validated) {
+      return jsonResponse(
+        {
+          ok: false,
+          error:
+            'Invalid credential payload. Only salted PBKDF2 verifier fields are accepted; plaintext passwords are prohibited.',
+        },
+        400,
+        corsHeaders,
+      );
+    }
+    if (validated.role !== 'Admin' || validated.disabled || validated.deletedAt) {
+      return jsonResponse(
+        {ok: false, error: 'One-time bootstrap must create an active Admin account.'},
+        400,
+        corsHeaders,
+      );
+    }
+    if (
+      !isValidBase64Range(validated.passwordSalt, 20, 36) ||
+      !isValidBase64Range(validated.passwordHash, 40, 64)
+    ) {
+      return jsonResponse(
+        {ok: false, error: 'Invalid salted PBKDF2 verifier encoding.'},
+        400,
+        corsHeaders,
+      );
+    }
+
+    // Atomic conditional insert: strictly refuses if ANY active Admin row already exists
+    const result = await env.DB.prepare(
+      `INSERT INTO school_credentials (
+         account_id, username, display_name, role, teacher_id, student_id,
+         password_salt, password_hash, recovery_pin_hash,
+         disabled, session_epoch,
+         password_updated_at, device_id, updated_at, deleted_at
+       )
+       SELECT ?, ?, ?, 'Admin', NULL, NULL, ?, ?, 'NONE', 0, 1, ?, ?, ?, NULL
+       WHERE NOT EXISTS (
+         SELECT 1
+         FROM school_credentials
+         WHERE role = 'Admin'
+           AND (deleted_at IS NULL OR deleted_at = '')
+           AND disabled = 0
+       )`,
+    )
+      .bind(
+        validated.accountId,
+        validated.username,
+        validated.displayName,
+        validated.passwordSalt,
+        validated.passwordHash,
+        validated.passwordUpdatedAt,
+        validated.deviceId,
+        validated.updatedAt,
+      )
+      .run();
+
+    if (!result.meta?.changes || result.meta.changes < 1) {
+      return jsonResponse(
+        {
+          ok: false,
+          error: 'An Admin account already exists. One-time setup is permanently disabled.',
+        },
+        409,
+        corsHeaders,
+      );
+    }
+
+    return jsonResponse({ok: true, savedCount: 1, bootstrapped: true}, 201, corsHeaders);
   }
 
   const statements: D1PreparedStatement[] = [];
@@ -2767,6 +2881,21 @@ export default {
               'Cache-Control': 'public, max-age=300',
             },
           });
+        }
+      }
+      return jsonResponse({error: 'Method not allowed'}, 405, publicCors);
+    }
+
+    if (pathname === '/public/bootstrap-status') {
+      const publicCors = buildPublicVerifyCorsHeaders();
+      if (request.method === 'OPTIONS') {
+        return new Response(null, {status: 204, headers: publicCors});
+      }
+      if (request.method === 'GET') {
+        try {
+          return await handleGetPublicBootstrapStatus(env);
+        } catch {
+          return jsonResponse({ok: false, needsAdminBootstrap: false}, 500, publicCors);
         }
       }
       return jsonResponse({error: 'Method not allowed'}, 405, publicCors);

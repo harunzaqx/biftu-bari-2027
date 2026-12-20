@@ -603,11 +603,59 @@ export async function pushMediaAssetImmediately(
   }
 }
 
+export async function checkPublicAdminBootstrapStatus(
+  endpointUrl: string,
+  timeoutMs = 4000,
+): Promise<{ok: boolean; needsAdminBootstrap: boolean}> {
+  if (!navigator.onLine) {
+    return {ok: false, needsAdminBootstrap: false};
+  }
+  const base = normalizeEndpoint(endpointUrl);
+  if (!base) {
+    return {ok: false, needsAdminBootstrap: false};
+  }
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${base}/public/bootstrap-status`, {
+      method: 'GET',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      return {ok: false, needsAdminBootstrap: false};
+    }
+    const data = (await res.json().catch(() => null)) as {
+      ok?: unknown;
+      needsAdminBootstrap?: unknown;
+    } | null;
+    if (!data || data.ok !== true) {
+      return {ok: false, needsAdminBootstrap: false};
+    }
+    return {
+      ok: true,
+      needsAdminBootstrap: data.needsAdminBootstrap === true,
+    };
+  } catch {
+    return {ok: false, needsAdminBootstrap: false};
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 export async function pushRemoteCredentials(
   config: CloudSyncConfig,
   credentials: SchoolCredential[],
   deviceId?: string,
-): Promise<{ok: boolean; pushedCount: number; banned?: boolean; banReason?: string | null; message: string}> {
+  options?: {bootstrap?: boolean},
+): Promise<{
+  ok: boolean;
+  pushedCount: number;
+  status?: number;
+  banned?: boolean;
+  banReason?: string | null;
+  message: string;
+}> {
   if (!navigator.onLine) {
     return {ok: false, pushedCount: 0, message: 'Offline — cannot upload credentials.'};
   }
@@ -645,19 +693,32 @@ export async function pushRemoteCredentials(
     return {ok: true, pushedCount: 0, message: 'No credential verifiers to upload.'};
   }
 
+  if (options?.bootstrap && safeCredentials.length !== 1) {
+    return {
+      ok: false,
+      pushedCount: 0,
+      status: 400,
+      message: 'One-time bootstrap must upload exactly one Admin account.',
+    };
+  }
+
   try {
     const headers = buildAuthHeaders(config, deviceId);
     if (config.provider === 'cloudflare-worker') {
+      const payload = options?.bootstrap
+        ? {credentials: safeCredentials, bootstrap: true}
+        : {credentials: safeCredentials};
       const res = await fetchWithTimeout(`${base}/credentials`, {
         method: 'POST',
         headers,
-        body: JSON.stringify({credentials: safeCredentials}),
+        body: JSON.stringify(payload),
       });
       if (!res.ok) {
         const errInfo = await readHttpErrorInfo(res);
         return {
           ok: false,
           pushedCount: 0,
+          status: res.status,
           banned: errInfo.banned,
           banReason: errInfo.banReason,
           message: errInfo.banned
@@ -668,6 +729,7 @@ export async function pushRemoteCredentials(
       return {
         ok: true,
         pushedCount: safeCredentials.length,
+        status: res.status,
         message: `Uploaded ${safeCredentials.length} salted credential verifier(s).`,
       };
     }
