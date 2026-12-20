@@ -18,7 +18,9 @@ import {
   saveSnapshotToStorage,
 } from '../services/indexedDb';
 import {
+  buildLocalStudentTrackData,
   fetchConnectedDevices,
+  fetchStudentTrackData,
   manageConnectedDevice,
   mergeCredentials,
   normalizeEndpoint,
@@ -62,6 +64,7 @@ import type {
   SortMode,
   StreamType,
   StudentRecord,
+  StudentTrackData,
   StudentYearSummary,
   Subject,
   SyncCollectionName,
@@ -258,10 +261,15 @@ interface SchoolContextValue {
   isDeviceBanned: boolean;
   deviceBanReason: string;
   isAdmin: boolean;
+  isStudent: boolean;
+  studentTrackData: StudentTrackData | null;
   currentTeacher: TeacherRecord | null;
+  hasTeacherAssignments: boolean;
   visibleFolders: ClassFolder[];
   visibleStudents: StudentRecord[];
   visibleSubjects: Subject[];
+  getAllowedSubjectsForFolder: (folderId: string) => Subject[];
+  isHomeroomForFolder: (folderId: string) => boolean;
   // Settings & preferences
   setTheme: (theme: ThemeMode) => void;
   setCalendarDisplayMode: (mode: CalendarDisplayMode) => void;
@@ -343,11 +351,21 @@ interface SchoolContextValue {
     accountId?: string;
     username: string;
     displayName: string;
-    role: 'Admin' | 'Teacher';
+    role: 'Admin' | 'Teacher' | 'Student';
     teacherId?: string;
+    studentId?: string;
     password: string;
-    recoveryPin: string;
-  }) => Promise<void>;
+    recoveryPin?: string;
+  }) => Promise<{ok: boolean; message: string; synced?: boolean}>;
+  upsertStudentPortalCredential: (
+    studentId: string,
+    password: string,
+    displayNameOverride?: string,
+  ) => Promise<{ok: boolean; message: string; synced?: boolean}>;
+  toggleAccountDisabled: (
+    accountId: string,
+    disabled: boolean,
+  ) => Promise<{ok: boolean; message: string}>;
   importCredentialsList: (creds: SchoolCredential[]) => Promise<void>;
   changeCurrentPassword: (
     currentPassword: string,
@@ -531,6 +549,8 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   const lastHeartbeatAtRef = useRef<number>(0);
   const initialCloudPullEndpointRef = useRef<string | null>(null);
   const postUnlockSyncDoneRef = useRef<boolean>(false);
+  const activeAccountEpochRef = useRef<number>(0);
+  const [studentTrackData, setStudentTrackData] = useState<StudentTrackData | null>(null);
 
   const clearRemoteAuthNotice = useCallback(() => setRemoteAuthNotice(null), []);
 
@@ -984,6 +1004,8 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   const lockSession = useCallback(async () => {
     await flushSaveNow();
     setOpenDisclosures({});
+    setStudentTrackData(null);
+    activeAccountEpochRef.current = 0;
     setSession((prev) => {
       const next: SessionState = {
         ...prev,
@@ -1058,6 +1080,12 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         returnDrawer?: DrawerRestoreTarget | null;
       },
     ) => {
+      if (
+        sessionRef.current.role !== 'Admin' &&
+        (route === 'settings' || route === 'database' || route === 'director')
+      ) {
+        return;
+      }
       const nextFolderId =
         opts && 'folderId' in opts ? (opts.folderId ?? null) : activeFolderId;
       const nextTab = opts && 'tab' in opts ? (opts.tab ?? null) : activeTab;
@@ -1253,6 +1281,8 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     async (notice: string) => {
       await saveSnapshotToStorage(snapshotRef.current);
       setOpenDisclosures({});
+      setStudentTrackData(null);
+      activeAccountEpochRef.current = 0;
       const empty = createEmptySession();
       sessionRef.current = empty;
       setSession(empty);
@@ -1287,7 +1317,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       const target = accountOverride ?? (
         sessionRef.current.accountId &&
         sessionRef.current.username &&
-        sessionRef.current.role
+        (sessionRef.current.role === 'Admin' || sessionRef.current.role === 'Teacher')
           ? {
               accountId: sessionRef.current.accountId,
               username: sessionRef.current.username,
@@ -1411,48 +1441,135 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       }
 
       const cleanUser = username.trim().toLowerCase();
-      const cred = snapshotRef.current.credentials.find(
-        (c) => c.username.trim().toLowerCase() === cleanUser && !c.deletedAt,
-      );
-      if (!cred) return {ok: false, message: 'Invalid username or password.'};
-      const match = await verifyCredentialPassword(cred, password);
-      if (!match) return {ok: false, message: 'Invalid username or password.'};
-
-      const cloudCheck = await verifyDeviceSessionWithCloud('signin', {
-        accountId: cred.accountId,
-        username: cred.username,
-        role: cred.role,
-      });
-      if (!cloudCheck.allowed && cloudCheck.banned) {
-        return {
-          ok: false,
-          message: 'This device has been banned by the school Admin.',
-        };
+      if (!cleanUser || !password) {
+        return {ok: false, message: 'Invalid credentials.'};
       }
 
-      const prevRoute =
-        sessionRef.current.accountId === cred.accountId
-          ? sessionRef.current.lastRouteBeforeLock || 'dashboard'
-          : 'dashboard';
-      const nextEpoch = cloudCheck.sessionEpoch ?? (readLocalSessionEpoch() || 1);
-      writeLocalSessionEpoch(nextEpoch);
-      const nextSession: SessionState = {
-        isUnlocked: true,
-        accountId: cred.accountId,
-        username: cred.username,
-        displayName: cred.displayName,
-        role: cred.role,
-        teacherId: cred.teacherId,
-        sessionEpoch: nextEpoch,
-        lastActiveAt: Date.now(),
-        backgroundedAt: null,
-        lastRouteBeforeLock: prevRoute,
-      };
-      setRemoteAuthNotice(null);
-      setSession(nextSession);
-      persistSessionMeta(nextSession);
-      setActiveRoute(prevRoute);
-      return {ok: true, message: 'Unlocked'};
+      const cred = snapshotRef.current.credentials.find(
+        (c) =>
+          !c.deletedAt &&
+          (c.username.trim().toLowerCase() === cleanUser ||
+            (c.role === 'Student' && c.studentId?.trim().toLowerCase() === cleanUser)),
+      );
+
+      if (cred) {
+        if (cred.disabled) {
+          return {ok: false, message: 'Invalid credentials.'};
+        }
+        const match = await verifyCredentialPassword(cred, password);
+        if (!match) return {ok: false, message: 'Invalid credentials.'};
+
+        if (cred.role === 'Student') {
+          if (!cred.studentId) {
+            return {ok: false, message: 'Invalid credentials.'};
+          }
+          const cloudCfg = snapshotRef.current.settings.cloudSync;
+          const endpoint = normalizeEndpoint(cloudCfg.endpointUrl);
+          let trackPayload: StudentTrackData | null = null;
+          if (navigator.onLine && endpoint) {
+            const remoteRes = await fetchStudentTrackData(endpoint, cred.studentId, password);
+            if (remoteRes.ok && remoteRes.student) {
+              trackPayload = remoteRes.student;
+            }
+          }
+          if (!trackPayload) {
+            trackPayload = buildLocalStudentTrackData(snapshotRef.current, cred.studentId);
+          }
+          if (!trackPayload) {
+            return {ok: false, message: 'Invalid credentials.'};
+          }
+          activeAccountEpochRef.current = Math.max(1, Number(cred.sessionEpoch || 1));
+          const nextSession: SessionState = {
+            isUnlocked: true,
+            accountId: cred.accountId,
+            username: cred.username,
+            displayName: trackPayload.fullName,
+            role: 'Student',
+            studentId: cred.studentId,
+            sessionEpoch: activeAccountEpochRef.current,
+            lastActiveAt: Date.now(),
+            backgroundedAt: null,
+            lastRouteBeforeLock: 'dashboard',
+          };
+          setStudentTrackData(trackPayload);
+          setRemoteAuthNotice(null);
+          setSession(nextSession);
+          persistSessionMeta(nextSession);
+          setActiveRoute('dashboard');
+          return {ok: true, message: 'Unlocked'};
+        }
+
+        const cloudCheck = await verifyDeviceSessionWithCloud('signin', {
+          accountId: cred.accountId,
+          username: cred.username,
+          role: cred.role,
+        });
+        if (!cloudCheck.allowed && cloudCheck.banned) {
+          return {
+            ok: false,
+            message: 'This device has been banned by the school Admin.',
+          };
+        }
+
+        const prevRoute =
+          sessionRef.current.accountId === cred.accountId &&
+          (cred.role === 'Admin' ||
+            (sessionRef.current.lastRouteBeforeLock !== 'settings' &&
+              sessionRef.current.lastRouteBeforeLock !== 'database' &&
+              sessionRef.current.lastRouteBeforeLock !== 'director'))
+            ? sessionRef.current.lastRouteBeforeLock || 'dashboard'
+            : 'dashboard';
+        const nextEpoch = cloudCheck.sessionEpoch ?? (readLocalSessionEpoch() || 1);
+        writeLocalSessionEpoch(nextEpoch);
+        activeAccountEpochRef.current = Math.max(1, Number(cred.sessionEpoch || 1));
+        const nextSession: SessionState = {
+          isUnlocked: true,
+          accountId: cred.accountId,
+          username: cred.username,
+          displayName: cred.displayName,
+          role: cred.role,
+          teacherId: cred.teacherId,
+          sessionEpoch: nextEpoch,
+          lastActiveAt: Date.now(),
+          backgroundedAt: null,
+          lastRouteBeforeLock: prevRoute,
+        };
+        setStudentTrackData(null);
+        setRemoteAuthNotice(null);
+        setSession(nextSession);
+        persistSessionMeta(nextSession);
+        setActiveRoute(prevRoute);
+        return {ok: true, message: 'Unlocked'};
+      }
+
+      // Remote Student self-tracking login fallback for students not yet cached on this browser
+      const cloudCfg = snapshotRef.current.settings.cloudSync;
+      const endpoint = normalizeEndpoint(cloudCfg.endpointUrl);
+      if (navigator.onLine && endpoint && /^enr-/i.test(username.trim())) {
+        const remoteRes = await fetchStudentTrackData(endpoint, username.trim(), password);
+        if (remoteRes.ok && remoteRes.student) {
+          const nextSession: SessionState = {
+            isUnlocked: true,
+            accountId: `STU-TRACK-${remoteRes.student.id}`,
+            username: remoteRes.student.id.toLowerCase(),
+            displayName: remoteRes.student.fullName,
+            role: 'Student',
+            studentId: remoteRes.student.id,
+            sessionEpoch: 1,
+            lastActiveAt: Date.now(),
+            backgroundedAt: null,
+            lastRouteBeforeLock: 'dashboard',
+          };
+          setStudentTrackData(remoteRes.student);
+          setRemoteAuthNotice(null);
+          setSession(nextSession);
+          persistSessionMeta(nextSession);
+          setActiveRoute('dashboard');
+          return {ok: true, message: 'Unlocked'};
+        }
+      }
+
+      return {ok: false, message: 'Invalid credentials.'};
     },
     [persistSessionMeta, verifyDeviceSessionWithCloud],
   );
@@ -1460,6 +1577,8 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   const signOut = useCallback(async () => {
     await flushSaveNow();
     setOpenDisclosures({});
+    setStudentTrackData(null);
+    activeAccountEpochRef.current = 0;
     const empty = createEmptySession();
     setSession(empty);
     persistSessionMeta(empty);
@@ -1481,16 +1600,25 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       const cred = snapshotRef.current.credentials.find(
         (c) => c.username.trim().toLowerCase() === cleanUser && !c.deletedAt,
       );
-      if (!cred) return {ok: false, message: 'No matching account found.'};
+      if (!cred || cred.disabled) {
+        return {ok: false, message: 'Invalid credentials.'};
+      }
       const ok = await verifyRecoveryPin(codeOrPin, cred.recoveryPinHash);
       if (!ok) {
-        return {ok: false, message: 'Recovery PIN or Master Recovery Code is incorrect.'};
+        return {ok: false, message: 'Invalid credentials.'};
       }
       const updated = await updateCredentialPassword(cred, newPassword, deviceIdRef.current);
       const nextSnapshot: SchoolDatabaseSnapshot = {
         ...snapshotRef.current,
         credentials: snapshotRef.current.credentials.map((c) =>
           c.accountId === updated.accountId ? updated : c,
+        ),
+        syncOutbox: enqueueOutbox(
+          snapshotRef.current.syncOutbox,
+          'credentials',
+          updated.accountId,
+          'upsert',
+          updated,
         ),
       };
       snapshotRef.current = nextSnapshot;
@@ -1503,6 +1631,14 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         if (pushRes.banned) {
           await enforceDeviceBan(pushRes.banReason);
           return {ok: false, message: 'This device has been banned by the school Admin.'};
+        }
+        if (pushRes.ok) {
+          setSnapshot((curr) => ({
+            ...curr,
+            syncOutbox: curr.syncOutbox.filter(
+              (item) => !(item.collection === 'credentials' && item.recordId === updated.accountId),
+            ),
+          }));
         }
         if (signOutOtherDevices && cloudCfg.provider === 'cloudflare-worker') {
           await manageConnectedDevice(
@@ -1518,29 +1654,114 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     [enforceDeviceBan, flushSaveNow],
   );
 
+  // Check synced credentials for disabled state or bumped session_epoch
+  useEffect(() => {
+    if (!isHydrated || !session.isUnlocked || !session.accountId) return;
+    if (session.role === 'Student') return;
+    const match = snapshot.credentials.find(
+      (c) => c.accountId === session.accountId && !c.deletedAt,
+    );
+    if (!match) return;
+    const credEpoch = Math.max(1, Number(match.sessionEpoch || 1));
+    if (match.disabled) {
+      void forceRemoteLogout('Your session has ended. Please contact an administrator.');
+      return;
+    }
+    if (activeAccountEpochRef.current === 0) {
+      activeAccountEpochRef.current = credEpoch;
+    } else if (credEpoch > activeAccountEpochRef.current) {
+      void forceRemoteLogout('Your session has ended. Please sign in again.');
+    }
+  }, [isHydrated, session.isUnlocked, session.accountId, session.role, snapshot.credentials, forceRemoteLogout]);
+
   const isAdmin = session.role === 'Admin';
+  const isStudent = session.role === 'Student';
   const currentTeacher = useMemo(() => {
-    if (isAdmin || !session.teacherId) return null;
+    if (session.role !== 'Teacher' || !session.teacherId) return null;
     return snapshot.teachers.find((t) => t.id === session.teacherId && !t.deletedAt) || null;
-  }, [isAdmin, session.teacherId, snapshot.teachers]);
+  }, [session.role, session.teacherId, snapshot.teachers]);
+
+  const teacherScope = useMemo(() => {
+    if (session.role !== 'Teacher') return null;
+    const allowedFolderIds = new Set<string>();
+    const allowedSubjectIds = new Set<string>();
+    const subjectsByFolder = new Map<string, Set<string>>();
+    const homeroomFolderId = currentTeacher?.homeroomFolderId || '';
+
+    if (currentTeacher) {
+      if (homeroomFolderId) {
+        allowedFolderIds.add(homeroomFolderId);
+      }
+      const pairs = Array.isArray(currentTeacher.subjectSectionPairs)
+        ? currentTeacher.subjectSectionPairs.filter((p) => typeof p === 'string' && p.includes('::'))
+        : [];
+
+      if (pairs.length > 0) {
+        for (const pair of pairs) {
+          const [subId, fId] = pair.split('::');
+          if (!subId || !fId) continue;
+          allowedFolderIds.add(fId);
+          allowedSubjectIds.add(subId);
+          if (!subjectsByFolder.has(fId)) subjectsByFolder.set(fId, new Set<string>());
+          subjectsByFolder.get(fId)!.add(subId);
+        }
+      } else {
+        for (const fId of currentTeacher.assignedFolderIds || []) {
+          if (!fId) continue;
+          allowedFolderIds.add(fId);
+          if (!subjectsByFolder.has(fId)) subjectsByFolder.set(fId, new Set<string>());
+          for (const subId of currentTeacher.subjects || []) {
+            if (!subId) continue;
+            allowedSubjectIds.add(subId);
+            subjectsByFolder.get(fId)!.add(subId);
+          }
+        }
+      }
+    }
+
+    return {allowedFolderIds, allowedSubjectIds, subjectsByFolder, homeroomFolderId};
+  }, [session.role, currentTeacher]);
 
   const visibleFolders = useMemo(() => {
-    if (isAdmin || !currentTeacher) return snapshot.classFolders;
-    return snapshot.classFolders.filter((f) =>
-      currentTeacher.assignedFolderIds.includes(f.id),
-    );
-  }, [isAdmin, currentTeacher, snapshot.classFolders]);
+    if (isAdmin) return snapshot.classFolders;
+    if (isStudent || !teacherScope) return [];
+    return snapshot.classFolders.filter((f) => teacherScope.allowedFolderIds.has(f.id));
+  }, [isAdmin, isStudent, teacherScope, snapshot.classFolders]);
 
   const visibleStudents = useMemo(() => {
     const active = snapshot.students.filter((s) => !s.deletedAt);
-    if (isAdmin || !currentTeacher) return active;
-    return active.filter((s) => currentTeacher.assignedFolderIds.includes(s.folderId));
-  }, [isAdmin, currentTeacher, snapshot.students]);
+    if (isAdmin) return active;
+    if (isStudent || !teacherScope) return [];
+    return active.filter((s) => teacherScope.allowedFolderIds.has(s.folderId));
+  }, [isAdmin, isStudent, teacherScope, snapshot.students]);
 
   const visibleSubjects = useMemo(() => {
-    if (isAdmin || !currentTeacher) return snapshot.subjects;
-    return snapshot.subjects.filter((sub) => currentTeacher.subjects.includes(sub.id));
-  }, [isAdmin, currentTeacher, snapshot.subjects]);
+    if (isAdmin) return snapshot.subjects;
+    if (isStudent || !teacherScope) return [];
+    return snapshot.subjects.filter((sub) => teacherScope.allowedSubjectIds.has(sub.id));
+  }, [isAdmin, isStudent, teacherScope, snapshot.subjects]);
+
+  const getAllowedSubjectsForFolder = useCallback(
+    (folderId: string): Subject[] => {
+      if (isAdmin) return snapshot.subjects.filter((s) => s.status !== 'archived');
+      if (isStudent || !teacherScope || !folderId) return [];
+      const set = teacherScope.subjectsByFolder.get(folderId);
+      if (!set || set.size === 0) return [];
+      return snapshot.subjects.filter((s) => s.status !== 'archived' && set.has(s.id));
+    },
+    [isAdmin, isStudent, teacherScope, snapshot.subjects],
+  );
+
+  const isHomeroomForFolder = useCallback(
+    (folderId: string): boolean => {
+      if (isAdmin) return true;
+      if (isStudent || !teacherScope || !folderId) return false;
+      return teacherScope.homeroomFolderId === folderId;
+    },
+    [isAdmin, isStudent, teacherScope],
+  );
+
+  const hasTeacherAssignments = isAdmin || (Boolean(currentTeacher) && visibleFolders.length > 0);
 
   // Preferences
   const setTheme = useCallback((theme: ThemeMode) => {
@@ -1557,6 +1778,10 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   }, []);
 
   const updateSettings = useCallback((patch: Partial<SchoolSettings>) => {
+    if (sessionRef.current.isUnlocked && sessionRef.current.role !== 'Admin') {
+      showToast('Only Admin accounts can modify school settings.');
+      return;
+    }
     const prevSettings = snapshotRef.current.settings;
     let nextLogoUpdatedAt = patch.logoUpdatedAt ?? prevSettings.logoUpdatedAt;
     const nextMedia = patch.media
@@ -1633,7 +1858,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         deviceIdRef.current,
       );
     }
-  }, []);
+  }, [showToast]);
 
   // Shared classFolders live CRUD
   const addClassFolder = useCallback(
@@ -3074,25 +3299,48 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       accountId?: string;
       username: string;
       displayName: string;
-      role: 'Admin' | 'Teacher';
+      role: 'Admin' | 'Teacher' | 'Student';
       teacherId?: string;
+      studentId?: string;
       password: string;
-      recoveryPin: string;
-    }) => {
+      recoveryPin?: string;
+    }): Promise<{ok: boolean; message: string; synced?: boolean}> => {
+      if (!isAdmin) {
+        return {ok: false, message: 'Only Admin accounts can manage user accounts.'};
+      }
       const cleanUsername = params.username.trim().toLowerCase();
-      const matchedExisting = !params.accountId
-        ? snapshotRef.current.credentials.find(
-            (c) => !c.deletedAt && c.username.trim().toLowerCase() === cleanUsername,
-          )
+      if (!cleanUsername) {
+        return {ok: false, message: 'Enter a valid username.'};
+      }
+      if (!params.displayName.trim()) {
+        return {ok: false, message: 'Enter a display name.'};
+      }
+      if (params.password.length < 8) {
+        return {ok: false, message: 'Password must be at least 8 characters.'};
+      }
+      const duplicate = snapshotRef.current.credentials.find(
+        (c) =>
+          !c.deletedAt &&
+          c.username.trim().toLowerCase() === cleanUsername &&
+          (!params.accountId || c.accountId !== params.accountId),
+      );
+      if (duplicate) {
+        return {ok: false, message: 'That username is already in use. Choose another username.'};
+      }
+      const existingById = params.accountId
+        ? snapshotRef.current.credentials.find((c) => c.accountId === params.accountId)
         : undefined;
       const cred = await createCredentialRecord({
-        accountId: params.accountId || matchedExisting?.accountId || `ACC-${Date.now()}`,
-        username: params.username.trim(),
-        displayName: params.displayName,
+        accountId: params.accountId || `ACC-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
+        username: cleanUsername,
+        displayName: params.displayName.trim(),
         role: params.role,
         teacherId: params.teacherId,
+        studentId: params.studentId,
         password: params.password,
-        recoveryPin: params.recoveryPin,
+        recoveryPin: params.recoveryPin?.trim() || undefined,
+        disabled: existingById?.disabled ?? false,
+        sessionEpoch: existingById ? Math.max(1, Number(existingById.sessionEpoch || 1)) + 1 : 1,
         deviceId: deviceIdRef.current,
       });
       const exists = snapshotRef.current.credentials.some(
@@ -3103,7 +3351,18 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
             c.accountId === cred.accountId ? cred : c,
           )
         : [...snapshotRef.current.credentials, cred];
-      snapshotRef.current = {...snapshotRef.current, credentials: nextCredentials};
+      const nextOutbox = enqueueOutbox(
+        snapshotRef.current.syncOutbox,
+        'credentials',
+        cred.accountId,
+        'upsert',
+        cred,
+      );
+      snapshotRef.current = {
+        ...snapshotRef.current,
+        credentials: nextCredentials,
+        syncOutbox: nextOutbox,
+      };
       setSnapshot(snapshotRef.current);
       await flushSaveNow();
 
@@ -3112,12 +3371,132 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         const pushRes = await pushRemoteCredentials(cloudCfg, [cred], deviceIdRef.current);
         if (pushRes.banned) {
           await enforceDeviceBan(pushRes.banReason);
-          return;
+          return {ok: false, message: 'This device has been banned by the school Admin.'};
+        }
+        if (pushRes.ok) {
+          setSnapshot((curr) => ({
+            ...curr,
+            syncOutbox: curr.syncOutbox.filter(
+              (item) => !(item.collection === 'credentials' && item.recordId === cred.accountId),
+            ),
+          }));
+          showToast('Saved & synced to cloud');
+          return {ok: true, synced: true, message: 'Saved & synced to cloud'};
         }
       }
-      showToast(`Saved account ${cred.username}`);
+      showToast('Saved offline • queued for sync');
+      return {ok: true, synced: false, message: 'Saved offline • queued for sync'};
     },
-    [enforceDeviceBan, flushSaveNow, showToast],
+    [enforceDeviceBan, flushSaveNow, isAdmin, showToast],
+  );
+
+  const upsertStudentPortalCredential = useCallback(
+    async (
+      studentId: string,
+      password: string,
+      displayNameOverride?: string,
+    ): Promise<{ok: boolean; message: string; synced?: boolean}> => {
+      if (!isAdmin) {
+        return {ok: false, message: 'Only Admin accounts can set student portal passwords.'};
+      }
+      const cleanId = studentId.trim();
+      if (!cleanId) {
+        return {ok: false, message: 'Select a valid student ID.'};
+      }
+      if (password.length < 8) {
+        return {ok: false, message: 'Student portal password must be at least 8 characters.'};
+      }
+      const student = snapshotRef.current.students.find(
+        (s) => !s.deletedAt && s.id.trim().toUpperCase() === cleanId.toUpperCase(),
+      );
+      const displayName = displayNameOverride?.trim() || student?.fullName || cleanId;
+      const existing = snapshotRef.current.credentials.find(
+        (c) =>
+          !c.deletedAt &&
+          c.role === 'Student' &&
+          c.studentId?.trim().toUpperCase() === cleanId.toUpperCase(),
+      );
+      return upsertCredential({
+        accountId: existing?.accountId,
+        username: cleanId.toLowerCase(),
+        displayName,
+        role: 'Student',
+        studentId: cleanId,
+        password,
+      });
+    },
+    [isAdmin, upsertCredential],
+  );
+
+  const toggleAccountDisabled = useCallback(
+    async (
+      accountId: string,
+      disabled: boolean,
+    ): Promise<{ok: boolean; message: string}> => {
+      if (!isAdmin) {
+        return {ok: false, message: 'Only Admin accounts can manage account status.'};
+      }
+      const target = snapshotRef.current.credentials.find(
+        (c) => c.accountId === accountId && !c.deletedAt,
+      );
+      if (!target) {
+        return {ok: false, message: 'Account not found.'};
+      }
+      if (target.accountId === sessionRef.current.accountId && disabled) {
+        return {ok: false, message: 'You cannot disable the active Admin account.'};
+      }
+      const now = new Date().toISOString();
+      const updated: SchoolCredential = {
+        ...target,
+        disabled,
+        sessionEpoch: Math.max(1, Number(target.sessionEpoch || 1)) + 1,
+        updatedAt: now,
+        deviceId: deviceIdRef.current,
+      };
+      snapshotRef.current = {
+        ...snapshotRef.current,
+        credentials: snapshotRef.current.credentials.map((c) =>
+          c.accountId === updated.accountId ? updated : c,
+        ),
+        syncOutbox: enqueueOutbox(
+          snapshotRef.current.syncOutbox,
+          'credentials',
+          updated.accountId,
+          'upsert',
+          updated,
+        ),
+      };
+      setSnapshot(snapshotRef.current);
+      await flushSaveNow();
+
+      const cloudCfg = snapshotRef.current.settings.cloudSync;
+      if (navigator.onLine && cloudCfg.enabled && normalizeEndpoint(cloudCfg.endpointUrl)) {
+        const pushRes = await pushRemoteCredentials(cloudCfg, [updated], deviceIdRef.current);
+        if (pushRes.banned) {
+          await enforceDeviceBan(pushRes.banReason);
+          return {ok: false, message: 'This device has been banned by the school Admin.'};
+        }
+        if (pushRes.ok) {
+          setSnapshot((curr) => ({
+            ...curr,
+            syncOutbox: curr.syncOutbox.filter(
+              (item) => !(item.collection === 'credentials' && item.recordId === updated.accountId),
+            ),
+          }));
+          const msg = disabled
+            ? 'Account disabled • Saved & synced to cloud'
+            : 'Account enabled • Saved & synced to cloud';
+          showToast(msg);
+          return {ok: true, message: msg};
+        }
+      }
+      const msg = disabled
+        ? 'Account disabled • Saved offline'
+        : 'Account enabled • Saved offline';
+      showToast(msg);
+      return {ok: true, message: msg};
+    },
+    [enforceDeviceBan, flushSaveNow, isAdmin, showToast],
   );
 
   const importCredentialsList = useCallback(
@@ -3141,9 +3520,9 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       const cred = snapshotRef.current.credentials.find(
         (c) => c.accountId === sessionRef.current.accountId,
       );
-      if (!cred) return {ok: false, message: 'Active account not found.'};
+      if (!cred) return {ok: false, message: 'Invalid credentials.'};
       if (!(await verifyCredentialPassword(cred, currentPassword))) {
-        return {ok: false, message: 'Current password is incorrect.'};
+        return {ok: false, message: 'Invalid credentials.'};
       }
       if (newPassword.trim().length < 8) {
         return {ok: false, message: 'New password must be at least 8 characters.'};
@@ -3154,10 +3533,18 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         deviceIdRef.current,
         newRecoveryPin?.trim() ? newRecoveryPin.trim() : undefined,
       );
+      activeAccountEpochRef.current = Math.max(1, Number(updated.sessionEpoch || 1));
       snapshotRef.current = {
         ...snapshotRef.current,
         credentials: snapshotRef.current.credentials.map((c) =>
           c.accountId === updated.accountId ? updated : c,
+        ),
+        syncOutbox: enqueueOutbox(
+          snapshotRef.current.syncOutbox,
+          'credentials',
+          updated.accountId,
+          'upsert',
+          updated,
         ),
       };
       setSnapshot(snapshotRef.current);
@@ -3171,7 +3558,15 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           await enforceDeviceBan(pushRes.banReason);
           return {ok: false, message: 'This device has been banned by the school Admin.'};
         }
-        cloudSuffix = pushRes.ok ? ' • Synced to Cloud' : ' • Saved offline (cloud push pending)';
+        if (pushRes.ok) {
+          setSnapshot((curr) => ({
+            ...curr,
+            syncOutbox: curr.syncOutbox.filter(
+              (item) => !(item.collection === 'credentials' && item.recordId === updated.accountId),
+            ),
+          }));
+        }
+        cloudSuffix = pushRes.ok ? ' • Synced to cloud' : ' • Saved offline (queued for sync)';
         if (pushRes.ok && signOutOtherDevices && cloudCfg.provider === 'cloudflare-worker') {
           await manageConnectedDevice(
             cloudCfg,
@@ -3181,6 +3576,8 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           if (isAdmin) void refreshConnectedDevices();
           cloudSuffix += ' • Other devices signed out';
         }
+      } else {
+        cloudSuffix = ' • Saved offline (queued for sync)';
       }
       return {ok: true, message: `Password updated securely${cloudSuffix}.`};
     },
@@ -3211,42 +3608,59 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         deviceIdRef.current,
         params.newRecoveryPin?.trim() ? params.newRecoveryPin.trim() : undefined,
       );
+      if (target.accountId === sessionRef.current.accountId) {
+        activeAccountEpochRef.current = Math.max(1, Number(updated.sessionEpoch || 1));
+      }
       snapshotRef.current = {
         ...snapshotRef.current,
         credentials: snapshotRef.current.credentials.map((c) =>
           c.accountId === updated.accountId ? updated : c,
+        ),
+        syncOutbox: enqueueOutbox(
+          snapshotRef.current.syncOutbox,
+          'credentials',
+          updated.accountId,
+          'upsert',
+          updated,
         ),
       };
       setSnapshot(snapshotRef.current);
       await flushSaveNow();
 
       const cloudCfg = snapshotRef.current.settings.cloudSync;
-      let cloudSuffix = '';
+      let cloudSuffix = ' • Saved offline (queued for sync)';
       if (navigator.onLine && cloudCfg.enabled && normalizeEndpoint(cloudCfg.endpointUrl)) {
         const pushRes = await pushRemoteCredentials(cloudCfg, [updated], deviceIdRef.current);
         if (pushRes.banned) {
           await enforceDeviceBan(pushRes.banReason);
           return {ok: false, message: 'This device has been banned by the school Admin.'};
         }
-        cloudSuffix = pushRes.ok ? ' • Synced to Cloud' : ' • Saved offline';
-        if (
-          pushRes.ok &&
-          params.signOutOtherDevices &&
-          cloudCfg.provider === 'cloudflare-worker'
-        ) {
-          await manageConnectedDevice(
-            cloudCfg,
-            {action: 'logout_others', excludeDeviceId: deviceIdRef.current},
-            deviceIdRef.current,
-          );
-          void refreshConnectedDevices();
-          cloudSuffix += ' • Other active devices signed out';
+        if (pushRes.ok) {
+          setSnapshot((curr) => ({
+            ...curr,
+            syncOutbox: curr.syncOutbox.filter(
+              (item) => !(item.collection === 'credentials' && item.recordId === updated.accountId),
+            ),
+          }));
+          cloudSuffix = ' • Saved & synced to cloud';
+          if (
+            params.signOutOtherDevices &&
+            cloudCfg.provider === 'cloudflare-worker'
+          ) {
+            await manageConnectedDevice(
+              cloudCfg,
+              {action: 'logout_others', excludeDeviceId: deviceIdRef.current},
+              deviceIdRef.current,
+            );
+            void refreshConnectedDevices();
+            cloudSuffix += ' • Other active devices signed out';
+          }
         }
       }
-      showToast(`Reset password for ${target.username}`);
+      showToast(`Password reset${cloudSuffix}`);
       return {
         ok: true,
-        message: `Password reset for ${target.username}${cloudSuffix}.`,
+        message: `Password reset${cloudSuffix}.`,
       };
     },
     [enforceDeviceBan, flushSaveNow, isAdmin, refreshConnectedDevices, showToast],
@@ -3254,6 +3668,10 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
 
   const replaceImportedData = useCallback(
     async (patch: Partial<SchoolDatabaseSnapshot>) => {
+      if (!isAdmin) {
+        showToast('Only Admin accounts can restore backups.');
+        return;
+      }
       setSnapshot((curr) => ({
         ...curr,
         ...patch,
@@ -3267,7 +3685,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       await flushSaveNow();
       showToast('Imported records saved offline');
     },
-    [flushSaveNow, showToast],
+    [flushSaveNow, isAdmin, showToast],
   );
 
   const performYearRollover = useCallback(
@@ -4040,10 +4458,15 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     isDeviceBanned,
     deviceBanReason,
     isAdmin,
+    isStudent,
+    studentTrackData,
     currentTeacher,
+    hasTeacherAssignments,
     visibleFolders,
     visibleStudents,
     visibleSubjects,
+    getAllowedSubjectsForFolder,
+    isHomeroomForFolder,
     setTheme,
     setCalendarDisplayMode,
     setStudentSortMode,
@@ -4083,6 +4506,8 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     importHistoricalRecords,
     executeAcademicRollover,
     upsertCredential,
+    upsertStudentPortalCredential,
+    toggleAccountDisabled,
     importCredentialsList,
     changeCurrentPassword,
     adminResetAccountPassword,

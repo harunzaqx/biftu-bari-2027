@@ -68,7 +68,7 @@ const PasswordInputRow: React.FC<PasswordInputRowProps> = ({
       </label>
     )}
     <div
-      className="flex items-center gap-1 min-h-[44px] w-full rounded-xl border pl-3 pr-1 transition-colors focus-within:ring-2 focus-within:ring-[var(--ring-focus)] focus-within:border-[var(--brand-accent)]"
+      className="relative flex items-center min-h-[44px] w-full rounded-xl border transition-colors focus-within:ring-2 focus-within:ring-[var(--ring-focus)] focus-within:border-[var(--brand-accent)]"
       style={{
         backgroundColor: 'var(--surface-elevated)',
         borderColor: 'var(--border-strong)',
@@ -84,14 +84,14 @@ const PasswordInputRow: React.FC<PasswordInputRowProps> = ({
         minLength={minLength}
         required={required}
         autoComplete={autoComplete}
-        className="flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 text-[16px] font-medium not-italic leading-normal text-[var(--text-primary)]"
+        className="w-full min-h-[44px] bg-transparent border-0 outline-none pl-3 pr-12 py-2 text-[16px] font-medium not-italic leading-normal text-[var(--text-primary)]"
       />
       <button
         type="button"
         onClick={onToggleShow}
         aria-label={show ? 'Hide secret' : 'Show secret'}
         aria-pressed={show}
-        className="shrink-0 h-[44px] w-[44px] inline-flex items-center justify-center rounded-lg hover:bg-[var(--brand-soft)] transition-colors"
+        className="absolute right-0 top-0 h-[44px] w-[44px] inline-flex items-center justify-center rounded-lg hover:bg-[var(--brand-soft)] transition-colors"
         style={{color: 'var(--text-secondary)'}}
       >
         {show ? (
@@ -132,6 +132,8 @@ export const AccountsSecurityPanel: React.FC = () => {
     changeCurrentPassword,
     adminResetAccountPassword,
     upsertCredential,
+    upsertStudentPortalCredential,
+    toggleAccountDisabled,
     importCredentialsList,
     pullCredentialsNow,
     showToast,
@@ -166,6 +168,8 @@ export const AccountsSecurityPanel: React.FC = () => {
 
   // Restore / Reset password section
   const activeAccounts = snapshot.credentials.filter((c) => !c.deletedAt);
+  const teacherAccounts = activeAccounts.filter((c) => c.role === 'Teacher');
+  const studentAccounts = activeAccounts.filter((c) => c.role === 'Student');
   const [restoreTab, setRestoreTab] = useState<'reset' | 'cloud' | 'bundle'>('reset');
   const [targetAccountId, setTargetAccountId] = useState<string>(
     () => activeAccounts[0]?.accountId || '',
@@ -194,6 +198,22 @@ export const AccountsSecurityPanel: React.FC = () => {
   const [showTPwd, setShowTPwd] = useState(false);
   const [tPin, setTPin] = useState('');
   const [showTPin, setShowTPin] = useState(false);
+  const [tBusy, setTBusy] = useState(false);
+  const [tFeedback, setTFeedback] = useState<{ok: boolean; message: string} | null>(null);
+
+  // Inline Teacher/Student account lifecycle controls
+  const [inlineResetId, setInlineResetId] = useState<string | null>(null);
+  const [inlineResetPwd, setInlineResetPwd] = useState('');
+  const [showInlineResetPwd, setShowInlineResetPwd] = useState(false);
+  const [accountBusyId, setAccountBusyId] = useState<string | null>(null);
+  const [lifecycleFeedback, setLifecycleFeedback] = useState<{ok: boolean; message: string} | null>(null);
+
+  // Student Portal Password (Read-only self-tracking)
+  const [sTargetId, setSTargetId] = useState('');
+  const [sPwd, setSPwd] = useState('');
+  const [showSPwd, setShowSPwd] = useState(false);
+  const [sBusy, setSBusy] = useState(false);
+  const [sFeedback, setSFeedback] = useState<{ok: boolean; message: string} | null>(null);
 
   const hideAllSensitive = useCallback(() => {
     setShowCurrPwd(false);
@@ -206,6 +226,8 @@ export const AccountsSecurityPanel: React.FC = () => {
     setShowBundlePass(false);
     setShowTPwd(false);
     setShowTPin(false);
+    setShowInlineResetPwd(false);
+    setShowSPwd(false);
   }, []);
 
   useEffect(() => {
@@ -362,6 +384,24 @@ export const AccountsSecurityPanel: React.FC = () => {
     reader.readAsText(file);
     e.target.value = '';
   };
+
+  const suggestUsernameFromName = (fullName: string): string => {
+    const cleaned = fullName
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .split(/\s+/)
+      .filter(Boolean);
+    return cleaned.slice(0, 2).join('.') || '';
+  };
+
+  if (!isAdmin) {
+    return (
+      <div className="p-4 text-sm" style={{color: 'var(--text-secondary)'}}>
+        Account and security management is restricted to school Administrators.
+      </div>
+    );
+  }
 
   return (
     <div className="p-4 pt-2 space-y-6">
@@ -1267,20 +1307,49 @@ export const AccountsSecurityPanel: React.FC = () => {
         onSubmit={async (e) => {
           e.preventDefault();
           hideAllSensitive();
-          if (!tUser || !tName || tPwd.length < 8) return;
-          await upsertCredential({
-            username: tUser,
-            displayName: tName,
-            role: 'Teacher',
-            teacherId: tTeacherId || undefined,
-            password: tPwd,
-            recoveryPin: tPin || '1234',
-          });
-          setTUser('');
-          setTName('');
-          setTTeacherId('');
-          setTPwd('');
-          setTPin('');
+          setTFeedback(null);
+          const cleanUser = tUser.trim().toLowerCase();
+          const cleanName = tName.trim();
+          if (!cleanUser || !cleanName) {
+            setTFeedback({ok: false, message: 'Enter both a username and display name.'});
+            return;
+          }
+          if (tPwd.length < 8) {
+            setTFeedback({ok: false, message: 'Password must be at least 8 characters.'});
+            return;
+          }
+          if (
+            activeAccounts.some(
+              (acc) => acc.username.trim().toLowerCase() === cleanUser,
+            )
+          ) {
+            setTFeedback({
+              ok: false,
+              message: 'That username is already in use. Choose another username.',
+            });
+            return;
+          }
+          setTBusy(true);
+          try {
+            const res = await upsertCredential({
+              username: cleanUser,
+              displayName: cleanName,
+              role: 'Teacher',
+              teacherId: tTeacherId || undefined,
+              password: tPwd,
+              recoveryPin: tPin.trim() || undefined,
+            });
+            setTFeedback({ok: res.ok, message: res.message});
+            if (res.ok) {
+              setTUser('');
+              setTName('');
+              setTTeacherId('');
+              setTPwd('');
+              setTPin('');
+            }
+          } finally {
+            setTBusy(false);
+          }
         }}
         className="rounded-2xl border p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3"
         style={{
@@ -1293,23 +1362,23 @@ export const AccountsSecurityPanel: React.FC = () => {
           <UserPlus className="w-4 h-4 shrink-0" style={{color: 'var(--brand-accent)'}} />
           <span>Create Teacher Account (RBAC)</span>
         </h4>
-        <input
-          required
-          placeholder="e.g., teacher.bekele"
-          value={tUser}
-          onChange={(e) => setTUser(e.target.value)}
-          className="bb-input text-[16px]"
-        />
-        <input
-          required
-          placeholder="e.g., Bekele Tadesse"
-          value={tName}
-          onChange={(e) => setTName(e.target.value)}
-          className="bb-input text-[16px]"
-        />
         <select
           value={tTeacherId}
-          onChange={(e) => setTTeacherId(e.target.value)}
+          aria-label="Link Teacher Profile"
+          onChange={(e) => {
+            const nextId = e.target.value;
+            setTTeacherId(nextId);
+            if (!nextId) return;
+            const picked = snapshot.teachers.find((t) => t.id === nextId && !t.deletedAt);
+            if (!picked) return;
+            if (!tName.trim()) {
+              setTName(picked.fullName.trim());
+            }
+            if (!tUser.trim()) {
+              const suggested = suggestUsernameFromName(picked.fullName);
+              if (suggested) setTUser(suggested);
+            }
+          }}
           className="bb-input text-[16px]"
         >
           <option value="">Link Teacher Profile</option>
@@ -1321,6 +1390,24 @@ export const AccountsSecurityPanel: React.FC = () => {
               </option>
             ))}
         </select>
+        <input
+          required
+          aria-label="Teacher Display Name"
+          placeholder="e.g., Bekele Tadesse"
+          value={tName}
+          onChange={(e) => setTName(e.target.value)}
+          className="bb-input text-[16px]"
+        />
+        <input
+          required
+          aria-label="Teacher Username"
+          placeholder="e.g., teacher.bekele"
+          value={tUser}
+          onChange={(e) => setTUser(e.target.value)}
+          autoCapitalize="none"
+          spellCheck={false}
+          className="bb-input text-[16px]"
+        />
         <PasswordInputRow
           id="teacher-new-pwd"
           value={tPwd}
@@ -1339,11 +1426,345 @@ export const AccountsSecurityPanel: React.FC = () => {
           show={showTPin}
           onToggleShow={() => setShowTPin((p) => !p)}
           onBlurReset={hideAllSensitive}
-          placeholder="e.g., 1234 (optional recovery PIN)"
+          placeholder="e.g., 1234 (optional PIN)"
         />
-        <button type="submit" className="bb-btn-secondary min-h-[44px] text-xs">
-          Add Teacher Account
+        <button
+          type="submit"
+          disabled={tBusy}
+          className="bb-btn-primary min-h-[44px] text-xs disabled:opacity-60"
+        >
+          {tBusy ? 'Saving...' : 'Add Teacher Account'}
         </button>
+        {tFeedback && (
+          <div
+            role="status"
+            className="sm:col-span-2 lg:col-span-3 px-3 py-2 rounded-xl border text-xs font-medium"
+            style={
+              tFeedback.ok
+                ? {
+                    backgroundColor: 'var(--status-success-bg)',
+                    color: 'var(--status-success-text)',
+                    borderColor: 'var(--status-success-border)',
+                  }
+                : {
+                    backgroundColor: 'var(--status-danger-bg)',
+                    color: 'var(--status-danger-text)',
+                    borderColor: 'var(--status-danger-border)',
+                  }
+            }
+          >
+            {tFeedback.message}
+          </div>
+        )}
+
+        {/* Teacher Accounts List with Disable/Enable & Reset Password */}
+        <div
+          className="sm:col-span-2 lg:col-span-3 pt-3 mt-1 border-t space-y-2.5"
+          style={{borderColor: 'var(--border-subtle)'}}
+        >
+          <div className="text-xs font-bold" style={{color: 'var(--text-secondary)'}}>
+            Existing Teacher Accounts ({teacherAccounts.length})
+          </div>
+          {lifecycleFeedback && (
+            <div
+              role="status"
+              className="px-3 py-2 rounded-xl border text-xs font-medium"
+              style={
+                lifecycleFeedback.ok
+                  ? {
+                      backgroundColor: 'var(--status-success-bg)',
+                      color: 'var(--status-success-text)',
+                      borderColor: 'var(--status-success-border)',
+                    }
+                  : {
+                      backgroundColor: 'var(--status-danger-bg)',
+                      color: 'var(--status-danger-text)',
+                      borderColor: 'var(--status-danger-border)',
+                    }
+              }
+            >
+              {lifecycleFeedback.message}
+            </div>
+          )}
+          {teacherAccounts.length === 0 ? (
+            <p className="text-xs" style={{color: 'var(--text-muted)'}}>
+              No teacher login accounts created yet.
+            </p>
+          ) : (
+            <div className="space-y-2">
+              {teacherAccounts.map((acc) => {
+                const isBusy = accountBusyId === acc.accountId;
+                const isResetting = inlineResetId === acc.accountId;
+                const linkedTeacher = acc.teacherId
+                  ? snapshot.teachers.find((t) => t.id === acc.teacherId && !t.deletedAt)
+                  : undefined;
+                return (
+                  <div
+                    key={acc.accountId}
+                    className="rounded-xl border p-3 space-y-2.5"
+                    style={{
+                      backgroundColor: 'var(--surface-elevated)',
+                      borderColor: 'var(--border-subtle)',
+                    }}
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-bold truncate" style={{color: 'var(--text-primary)'}}>
+                            {acc.displayName}
+                          </span>
+                          <span
+                            className="px-2 py-0.5 rounded-md text-[11px] font-bold border"
+                            style={
+                              acc.disabled
+                                ? {
+                                    backgroundColor: 'var(--status-danger-bg)',
+                                    color: 'var(--status-danger-text)',
+                                    borderColor: 'var(--status-danger-border)',
+                                  }
+                                : {
+                                    backgroundColor: 'var(--status-success-bg)',
+                                    color: 'var(--status-success-text)',
+                                    borderColor: 'var(--status-success-border)',
+                                  }
+                            }
+                          >
+                            {acc.disabled ? 'Disabled' : 'Active'}
+                          </span>
+                        </div>
+                        <div className="text-xs truncate" style={{color: 'var(--text-secondary)'}}>
+                          {acc.username}
+                          {linkedTeacher ? ` • ${linkedTeacher.id}` : ' • No linked profile'}
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={async () => {
+                            hideAllSensitive();
+                            setLifecycleFeedback(null);
+                            setAccountBusyId(acc.accountId);
+                            try {
+                              const res = await toggleAccountDisabled(acc.accountId, !acc.disabled);
+                              setLifecycleFeedback(res);
+                            } finally {
+                              setAccountBusyId(null);
+                            }
+                          }}
+                          className="bb-btn-secondary min-h-[44px] px-3 text-xs"
+                        >
+                          {acc.disabled ? 'Enable' : 'Disable'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => {
+                            hideAllSensitive();
+                            setLifecycleFeedback(null);
+                            setInlineResetId(isResetting ? null : acc.accountId);
+                            setInlineResetPwd('');
+                          }}
+                          className="bb-btn-secondary min-h-[44px] px-3 text-xs"
+                        >
+                          Reset Password
+                        </button>
+                      </div>
+                    </div>
+
+                    {isResetting && (
+                      <div className="flex flex-col sm:flex-row gap-2 pt-2 border-t" style={{borderColor: 'var(--border-subtle)'}}>
+                        <div className="flex-1 min-w-0">
+                          <PasswordInputRow
+                            id={`inline-reset-${acc.accountId}`}
+                            value={inlineResetPwd}
+                            onChange={setInlineResetPwd}
+                            show={showInlineResetPwd}
+                            onToggleShow={() => setShowInlineResetPwd((p) => !p)}
+                            onBlurReset={hideAllSensitive}
+                            placeholder="e.g., New password (min 8)"
+                            minLength={8}
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          disabled={isBusy || inlineResetPwd.trim().length < 8}
+                          onClick={async () => {
+                            hideAllSensitive();
+                            setLifecycleFeedback(null);
+                            setAccountBusyId(acc.accountId);
+                            try {
+                              const res = await adminResetAccountPassword({
+                                accountId: acc.accountId,
+                                newPassword: inlineResetPwd,
+                              });
+                              setLifecycleFeedback(res);
+                              if (res.ok) {
+                                setInlineResetId(null);
+                                setInlineResetPwd('');
+                              }
+                            } finally {
+                              setAccountBusyId(null);
+                            }
+                          }}
+                          className="bb-btn-primary min-h-[44px] px-4 text-xs disabled:opacity-60"
+                        >
+                          Save New Password
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </form>
+
+      {/* 5. Student Portal Passwords (Read-Only Self-Tracking) */}
+      <form
+        onSubmit={async (e) => {
+          e.preventDefault();
+          hideAllSensitive();
+          setSFeedback(null);
+          if (!sTargetId) {
+            setSFeedback({ok: false, message: 'Select a student first.'});
+            return;
+          }
+          if (sPwd.length < 8) {
+            setSFeedback({ok: false, message: 'Student portal password must be at least 8 characters.'});
+            return;
+          }
+          setSBusy(true);
+          try {
+            const res = await upsertStudentPortalCredential(sTargetId, sPwd);
+            setSFeedback({ok: res.ok, message: res.message});
+            if (res.ok) {
+              setSPwd('');
+              setSTargetId('');
+            }
+          } finally {
+            setSBusy(false);
+          }
+        }}
+        className="rounded-2xl border p-4 space-y-3"
+        style={{
+          borderColor: 'var(--border-subtle)',
+          backgroundColor: 'var(--surface-card)',
+        }}
+        autoComplete="off"
+      >
+        <div className="space-y-0.5">
+          <h4 className="text-sm font-bold flex items-center gap-2">
+            <KeyRound className="w-4 h-4 shrink-0" style={{color: 'var(--brand-accent)'}} />
+            <span>Student Portal Passwords (Read-Only Tracking)</span>
+          </h4>
+          <p className="text-xs" style={{color: 'var(--text-secondary)'}}>
+            Issue or reset a salted password for a single student ID so they can check only their own marks, status, and ID card.
+          </p>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+          <select
+            value={sTargetId}
+            aria-label="Select Student"
+            onChange={(e) => setSTargetId(e.target.value)}
+            className="bb-input text-[16px]"
+          >
+            <option value="">Select Student (ENR-...)</option>
+            {snapshot.students
+              .filter((s) => !s.deletedAt)
+              .sort((a, b) => a.fullName.localeCompare(b.fullName))
+              .map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.fullName} ({s.id})
+                </option>
+              ))}
+          </select>
+          <PasswordInputRow
+            id="student-portal-new-pwd"
+            value={sPwd}
+            onChange={setSPwd}
+            show={showSPwd}
+            onToggleShow={() => setShowSPwd((p) => !p)}
+            onBlurReset={hideAllSensitive}
+            placeholder="e.g., Set portal password"
+            minLength={8}
+            required
+          />
+          <button
+            type="submit"
+            disabled={sBusy}
+            className="bb-btn-primary min-h-[44px] text-xs disabled:opacity-60"
+          >
+            {sBusy ? 'Saving...' : 'Save Student Password'}
+          </button>
+        </div>
+        {sFeedback && (
+          <div
+            role="status"
+            className="px-3 py-2 rounded-xl border text-xs font-medium"
+            style={
+              sFeedback.ok
+                ? {
+                    backgroundColor: 'var(--status-success-bg)',
+                    color: 'var(--status-success-text)',
+                    borderColor: 'var(--status-success-border)',
+                  }
+                : {
+                    backgroundColor: 'var(--status-danger-bg)',
+                    color: 'var(--status-danger-text)',
+                    borderColor: 'var(--status-danger-border)',
+                  }
+            }
+          >
+            {sFeedback.message}
+          </div>
+        )}
+        {studentAccounts.length > 0 && (
+          <div className="pt-2 border-t space-y-2" style={{borderColor: 'var(--border-subtle)'}}>
+            <div className="text-xs font-bold" style={{color: 'var(--text-secondary)'}}>
+              Active Student Portal Logins ({studentAccounts.length})
+            </div>
+            <div className="space-y-2">
+              {studentAccounts.map((acc) => {
+                const isBusy = accountBusyId === acc.accountId;
+                return (
+                  <div
+                    key={acc.accountId}
+                    className="rounded-xl border px-3 py-2.5 flex flex-wrap items-center justify-between gap-2"
+                    style={{
+                      backgroundColor: 'var(--surface-elevated)',
+                      borderColor: 'var(--border-subtle)',
+                    }}
+                  >
+                    <div className="min-w-0">
+                      <div className="text-sm font-semibold truncate">{acc.displayName}</div>
+                      <div className="text-xs tabular-data" style={{color: 'var(--text-secondary)'}}>
+                        {acc.studentId || acc.username} • {acc.disabled ? 'Disabled' : 'Active'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={async () => {
+                        setAccountBusyId(acc.accountId);
+                        try {
+                          const res = await toggleAccountDisabled(acc.accountId, !acc.disabled);
+                          setSFeedback(res);
+                        } finally {
+                          setAccountBusyId(null);
+                        }
+                      }}
+                      className="bb-btn-secondary min-h-[44px] px-3 text-xs"
+                    >
+                      {acc.disabled ? 'Enable' : 'Disable'}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </form>
     </div>
   );

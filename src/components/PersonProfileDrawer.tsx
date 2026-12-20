@@ -138,8 +138,8 @@ export const StudentProfileDrawer: React.FC<StudentDrawerProps> = ({
         </div>
 
         <div className="p-5 overflow-y-auto space-y-5 flex-1 text-sm">
-          {/* 1-tap call / SMS */}
-          {student.phone && (
+          {/* 1-tap call / SMS (Admin only) */}
+          {isAdmin && student.phone && (
             <div className="grid grid-cols-2 gap-2.5">
               <a
                 href={`tel:${student.phone}`}
@@ -162,12 +162,16 @@ export const StudentProfileDrawer: React.FC<StudentDrawerProps> = ({
           <dl className="divide-y text-xs" style={{borderColor: 'var(--border-subtle)'}}>
             <DrawerRow label="Gender / Age" value={`${student.gender}${age !== null ? ` · ${age} yrs` : ''}`} />
             <DrawerRow label="DOB" value={formatDateByMode(student.dateOfBirth, settings.calendarDisplayMode)} />
-            <DrawerRow label="Mother's Name" value={student.motherName || '—'} />
-            <DrawerRow label="Guardian" value={student.guardianName || '—'} />
-            <DrawerRow label="Emergency Phone" value={student.emergencyPhone || '—'} mono />
-            <DrawerRow label="FIN" value={student.fin || '—'} mono />
-            <DrawerRow label="FAN" value={student.fan || '—'} mono />
-            <DrawerRow label="Address" value={fullAddr || '—'} />
+            {isAdmin && (
+              <>
+                <DrawerRow label="Mother's Name" value={student.motherName || '—'} />
+                <DrawerRow label="Guardian" value={student.guardianName || '—'} />
+                <DrawerRow label="Emergency Phone" value={student.emergencyPhone || '—'} mono />
+                <DrawerRow label="FIN" value={student.fin || '—'} mono />
+                <DrawerRow label="FAN" value={student.fan || '—'} mono />
+                <DrawerRow label="Address" value={fullAddr || '—'} />
+              </>
+            )}
           </dl>
 
           {/* Origin / Transfer History */}

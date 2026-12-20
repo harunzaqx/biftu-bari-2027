@@ -9,6 +9,8 @@ import {
   CheckCircle2,
   Copy,
   Download,
+  Eye,
+  EyeOff,
   FileText,
   GraduationCap,
   IdCard,
@@ -605,6 +607,7 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
     isAdmin,
     upsertStudent,
     upsertTeacher,
+    upsertStudentPortalCredential,
     setFolderMonitor,
     setFolderHomeroom,
     showToast,
@@ -742,6 +745,27 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
   );
   const [stEmPhone, setStEmPhone] = useState(initialStudent?.emergencyPhone || '');
   const [stEmAddr, setStEmAddr] = useState<AddressInfo>(initialStudent?.emergencyAddress || EMPTY_ADDR);
+
+  // Admin-only optional Student Self-Tracking portal password (never saved to drafts or local state after hashing)
+  const [stPortalPwd, setStPortalPwd] = useState('');
+  const [showStPortalPwd, setShowStPortalPwd] = useState(false);
+  const [stPortalPwdError, setStPortalPwdError] = useState('');
+  const [stPortalPwdStatus, setStPortalPwdStatus] = useState('');
+
+  useEffect(() => {
+    const hidePwd = () => setShowStPortalPwd(false);
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') hidePwd();
+    };
+    window.addEventListener('blur', hidePwd);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('blur', hidePwd);
+      document.removeEventListener('visibilitychange', onVisibility);
+      setShowStPortalPwd(false);
+      setStPortalPwd('');
+    };
+  }, []);
 
   // ==================== TEACHER STATE ====================
   const [tcFullName, setTcFullName] = useState(initialTeacher?.fullName || '');
@@ -1372,12 +1396,28 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
         setStepError('Enter the student’s full name before saving this stage.');
         return;
       }
+      if (isAdmin && stPortalPwd.trim() && stPortalPwd.length < 8) {
+        setStPortalPwdError('Portal password must be at least 8 characters.');
+        setStepError('Portal password must be at least 8 characters.');
+        return;
+      }
+      setStPortalPwdError('');
       const folder = selectedFolder || folders[0];
       const saved = upsertStudent(buildStudentPayload());
       if (stIsMonitor && folder) {
         setFolderMonitor(folder.id, saved.id);
       } else if (!stIsMonitor && folder?.monitorStudentId === saved.id) {
         setFolderMonitor(folder.id, undefined);
+      }
+      const pendingPortalPwd = isAdmin ? stPortalPwd : '';
+      if (pendingPortalPwd.trim()) {
+        setStPortalPwd('');
+        setShowStPortalPwd(false);
+        setStPortalPwdStatus('Saving portal password...');
+        void upsertStudentPortalCredential(saved.id, pendingPortalPwd, saved.fullName).then((res) => {
+          setStPortalPwdStatus(res.message);
+          if (res.ok) showToast(res.message);
+        });
       }
       const nowIso = new Date().toISOString();
       setSavedPersonId(saved.id);
@@ -1411,6 +1451,12 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
     if (!validateCurrentStep(0) || !validateCurrentStep(1) || !validateCurrentStep(2)) {
       return;
     }
+    if (isAdmin && stPortalPwd.trim() && stPortalPwd.length < 8) {
+      setStPortalPwdError('Portal password must be at least 8 characters.');
+      setStepError('Portal password must be at least 8 characters.');
+      return;
+    }
+    setStPortalPwdError('');
     const folder = selectedFolder || folders[0];
     const saved = upsertStudent(buildStudentPayload(mergeTarget));
 
@@ -1418,6 +1464,17 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
       setFolderMonitor(folder.id, saved.id);
     } else if (!stIsMonitor && folder?.monitorStudentId === saved.id) {
       setFolderMonitor(folder.id, undefined);
+    }
+
+    const pendingPortalPwd = isAdmin ? stPortalPwd : '';
+    if (pendingPortalPwd.trim()) {
+      setStPortalPwd('');
+      setShowStPortalPwd(false);
+      setStPortalPwdStatus('Saving portal password...');
+      void upsertStudentPortalCredential(saved.id, pendingPortalPwd, saved.fullName).then((res) => {
+        setStPortalPwdStatus(res.message);
+        if (res.ok) showToast(res.message);
+      });
     }
 
     sessionStorage.removeItem(draftKey);
@@ -2498,6 +2555,52 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                         </div>
                       </div>
                     </div>
+
+                    {/* Admin-only optional Student Portal Password */}
+                    {isAdmin && (
+                      <div className="pt-3 border-t space-y-2" style={{borderColor: 'var(--border-subtle)'}}>
+                        <h5 className="text-xs font-bold uppercase tracking-wide" style={{color: 'var(--brand-primary)'}}>
+                          Student Self-Tracking Password (Optional)
+                        </h5>
+                        <p className="text-xs" style={{color: 'var(--text-secondary)'}}>
+                          Leave blank to keep the existing password (or leave portal access off). Saved securely using salted PBKDF2 hashing for read-only self-tracking.
+                        </p>
+                        <div className="relative max-w-md">
+                          <input
+                            type={showStPortalPwd ? 'text' : 'password'}
+                            value={stPortalPwd}
+                            onChange={(e) => {
+                              setStPortalPwd(e.target.value);
+                              if (stPortalPwdError) setStPortalPwdError('');
+                            }}
+                            onBlur={() => setShowStPortalPwd(false)}
+                            autoComplete="new-password"
+                            placeholder="e.g., Set portal password"
+                            aria-label="Student portal password"
+                            className="enroll-field w-full text-[16px] pl-3 pr-12"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowStPortalPwd((v) => !v)}
+                            aria-label={showStPortalPwd ? 'Hide password' : 'Show password'}
+                            className="absolute right-0 top-0 h-[44px] w-[44px] flex items-center justify-center rounded-xl transition-colors"
+                            style={{color: 'var(--text-secondary)'}}
+                          >
+                            {showStPortalPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                          </button>
+                        </div>
+                        {stPortalPwdError && (
+                          <p className="text-xs font-medium" style={{color: 'var(--status-danger-text)'}}>
+                            {stPortalPwdError}
+                          </p>
+                        )}
+                        {!stPortalPwdError && stPortalPwdStatus && (
+                          <p className="text-xs font-medium" style={{color: 'var(--status-success-text)'}}>
+                            {stPortalPwdStatus}
+                          </p>
+                        )}
+                      </div>
+                    )}
 
                     {/* Optional Prior Outside-School Transcripts */}
                     <TreeDisclosure

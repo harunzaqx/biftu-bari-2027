@@ -228,13 +228,10 @@ export const SignInPage: React.FC = () => {
     try {
       const res = await pullCredentialsNow();
       if (!res.ok) {
-        if (
-          res.message.includes('X-School-Sync-Key') ||
-          res.message.toLowerCase().includes('not configured')
-        ) {
+        if (res.message.toLowerCase().includes('not configured')) {
           setShowCloudConnect(true);
         } else {
-          setError(res.message);
+          setError('Unable to refresh credentials right now.');
         }
       } else if (res.count === 0) {
         setError('No credential verifiers were found in the cloud database.');
@@ -534,12 +531,12 @@ export const SignInPage: React.FC = () => {
                   className="text-xl sm:text-[22px] font-bold tracking-tight"
                   style={{color: 'var(--text-primary)'}}
                 >
-                  {mode === 'signin' ? 'Staff & Admin Sign In' : 'Restore or Reset Password'}
+                  {mode === 'signin' ? 'Portal Sign In' : 'Restore or Reset Password'}
                 </h2>
                 <p className="text-sm mt-1" style={{color: 'var(--text-secondary)'}}>
                   {mode === 'signin'
-                    ? 'Enter your existing school portal credentials to continue.'
-                    : 'Reset with Recovery PIN/Code, restore from Cloud, or import an Encrypted Bundle.'}
+                    ? 'Enter your school username or student ID and password to continue.'
+                    : 'Reset with your recovery PIN, restore from cloud, or import an encrypted bundle.'}
                 </p>
               </div>
 
@@ -604,7 +601,7 @@ export const SignInPage: React.FC = () => {
                       className="block text-sm font-medium mb-1.5"
                       style={{color: 'var(--text-primary)'}}
                     >
-                      Username
+                      Username or Student ID
                     </label>
                     <div
                       className="flex items-center gap-2.5 min-h-[48px] w-full rounded-lg border px-3 transition-colors focus-within:ring-2 focus-within:ring-[var(--ring-focus)] focus-within:border-[var(--brand-accent)]"
@@ -626,7 +623,7 @@ export const SignInPage: React.FC = () => {
                         onChange={(e) => setUsername(e.target.value)}
                         onBlur={hideAllSensitive}
                         className="flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 text-[16px] font-medium not-italic leading-normal text-[var(--text-primary)]"
-                        placeholder="Enter username"
+                        placeholder="e.g., username or ENR-2019-0001"
                         autoComplete="username"
                         autoCapitalize="none"
                         autoCorrect="off"
@@ -852,7 +849,7 @@ export const SignInPage: React.FC = () => {
                           className="block text-sm font-medium mb-1"
                           style={{color: 'var(--text-primary)'}}
                         >
-                          Recovery PIN or Master Recovery Code
+                          Recovery PIN
                         </label>
                         <div
                           className="flex items-center gap-2 min-h-[48px] w-full rounded-lg border pl-3 pr-1 transition-colors focus-within:ring-2 focus-within:ring-[var(--ring-focus)] focus-within:border-[var(--brand-accent)]"

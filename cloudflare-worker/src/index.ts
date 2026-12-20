@@ -82,15 +82,20 @@ interface SyncRecordRow {
   device_id: string;
 }
 
+type AccountRole = 'Admin' | 'Teacher' | 'Student';
+
 interface CredentialRow {
   account_id: string;
   username: string;
   display_name: string;
-  role: 'Admin' | 'Teacher';
+  role: AccountRole;
   teacher_id: string | null;
+  student_id: string | null;
   password_salt: string;
   password_hash: string;
   recovery_pin_hash: string;
+  disabled: number | null;
+  session_epoch: number | null;
   password_updated_at: string;
   device_id: string;
   updated_at: string;
@@ -101,11 +106,14 @@ interface CredentialPayload {
   accountId: string;
   username: string;
   displayName: string;
-  role: 'Admin' | 'Teacher';
+  role: AccountRole;
   teacherId?: string;
+  studentId?: string;
   passwordSalt: string;
   passwordHash: string;
   recoveryPinHash: string;
+  disabled?: boolean;
+  sessionEpoch?: number;
   passwordUpdatedAt: string;
   deviceId: string;
   updatedAt: string;
@@ -617,8 +625,9 @@ async function handleGetCredentials(
   corsHeaders: Record<string, string>,
 ): Promise<Response> {
   const res = await env.DB.prepare(
-    `SELECT account_id, username, display_name, role, teacher_id,
+    `SELECT account_id, username, display_name, role, teacher_id, student_id,
             password_salt, password_hash, recovery_pin_hash,
+            disabled, session_epoch,
             password_updated_at, device_id, updated_at, deleted_at
      FROM school_credentials
      ORDER BY username ASC`,
@@ -630,9 +639,12 @@ async function handleGetCredentials(
     displayName: row.display_name,
     role: row.role,
     ...(row.teacher_id ? {teacherId: row.teacher_id} : {}),
+    ...(row.student_id ? {studentId: row.student_id} : {}),
     passwordSalt: row.password_salt,
     passwordHash: row.password_hash,
     recoveryPinHash: row.recovery_pin_hash,
+    disabled: Boolean(row.disabled),
+    sessionEpoch: Number(row.session_epoch || 1),
     passwordUpdatedAt: row.password_updated_at,
     deviceId: row.device_id,
     updatedAt: row.updated_at,
@@ -658,15 +670,27 @@ function validateCredentialRecord(raw: unknown): CredentialPayload | null {
   const accountId = typeof record.accountId === 'string' ? record.accountId.trim() : '';
   const username = typeof record.username === 'string' ? record.username.trim().toLowerCase() : '';
   const displayName = typeof record.displayName === 'string' ? record.displayName.trim() : '';
-  const role = record.role === 'Admin' || record.role === 'Teacher' ? record.role : null;
+  const role: AccountRole | null =
+    record.role === 'Admin' || record.role === 'Teacher' || record.role === 'Student'
+      ? record.role
+      : null;
   const teacherId =
     typeof record.teacherId === 'string' && record.teacherId.trim()
       ? record.teacherId.trim()
       : undefined;
+  const studentId =
+    typeof record.studentId === 'string' && record.studentId.trim()
+      ? record.studentId.trim()
+      : undefined;
   const passwordSalt = typeof record.passwordSalt === 'string' ? record.passwordSalt.trim() : '';
   const passwordHash = typeof record.passwordHash === 'string' ? record.passwordHash.trim() : '';
-  const recoveryPinHash =
+  const recoveryPinHashRaw =
     typeof record.recoveryPinHash === 'string' ? record.recoveryPinHash.trim() : '';
+  const recoveryPinHash = recoveryPinHashRaw || 'NONE';
+  const disabled = Boolean(record.disabled);
+  const rawEpoch = Number(record.sessionEpoch);
+  const sessionEpoch =
+    Number.isFinite(rawEpoch) && rawEpoch >= 1 ? Math.floor(rawEpoch) : 1;
   const deviceId =
     typeof record.deviceId === 'string' && record.deviceId.trim()
       ? record.deviceId.trim()
@@ -678,9 +702,11 @@ function validateCredentialRecord(raw: unknown): CredentialPayload | null {
     !displayName ||
     !role ||
     !passwordSalt ||
-    !passwordHash ||
-    !recoveryPinHash
+    !passwordHash
   ) {
+    return null;
+  }
+  if (role === 'Student' && !studentId) {
     return null;
   }
 
@@ -698,9 +724,12 @@ function validateCredentialRecord(raw: unknown): CredentialPayload | null {
     displayName,
     role,
     teacherId,
+    studentId,
     passwordSalt,
     passwordHash,
     recoveryPinHash,
+    disabled,
+    sessionEpoch,
     passwordUpdatedAt,
     deviceId,
     updatedAt,
@@ -756,18 +785,22 @@ async function handlePostCredentials(
     statements.push(
       env.DB.prepare(
         `INSERT INTO school_credentials (
-           account_id, username, display_name, role, teacher_id,
+           account_id, username, display_name, role, teacher_id, student_id,
            password_salt, password_hash, recovery_pin_hash,
+           disabled, session_epoch,
            password_updated_at, device_id, updated_at, deleted_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (account_id) DO UPDATE SET
            username = excluded.username,
            display_name = excluded.display_name,
            role = excluded.role,
            teacher_id = excluded.teacher_id,
+           student_id = excluded.student_id,
            password_salt = excluded.password_salt,
            password_hash = excluded.password_hash,
            recovery_pin_hash = excluded.recovery_pin_hash,
+           disabled = excluded.disabled,
+           session_epoch = excluded.session_epoch,
            password_updated_at = excluded.password_updated_at,
            device_id = excluded.device_id,
            updated_at = excluded.updated_at,
@@ -780,9 +813,12 @@ async function handlePostCredentials(
         validated.displayName,
         validated.role,
         validated.teacherId ?? null,
+        validated.studentId ?? null,
         validated.passwordSalt,
         validated.passwordHash,
         validated.recoveryPinHash,
+        validated.disabled ? 1 : 0,
+        validated.sessionEpoch ?? 1,
         validated.passwordUpdatedAt,
         validated.deviceId,
         validated.updatedAt,
@@ -1280,10 +1316,350 @@ async function handlePostAdminPurgeDemo(
 function buildPublicVerifyCorsHeaders(): Record<string, string> {
   return {
     'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type',
     'Access-Control-Max-Age': '86400',
   };
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+async function verifyPbkdf2Password(
+  password: string,
+  saltBase64: string,
+  expectedHashBase64: string,
+): Promise<boolean> {
+  try {
+    const saltBytes = decodeBase64ToBytes(saltBase64);
+    const keyMaterial = await crypto.subtle.importKey(
+      'raw',
+      textEncoder.encode(password),
+      'PBKDF2',
+      false,
+      ['deriveBits'],
+    );
+    const saltBuffer = new Uint8Array(saltBytes.byteLength);
+    saltBuffer.set(saltBytes);
+    const derivedBits = await crypto.subtle.deriveBits(
+      {
+        name: 'PBKDF2',
+        salt: saltBuffer.buffer,
+        iterations: 100000,
+        hash: 'SHA-256',
+      },
+      keyMaterial,
+      256,
+    );
+    const computed = bytesToBase64(new Uint8Array(derivedBits));
+    return constantTimeEqual(computed, expectedHashBase64);
+  } catch {
+    return false;
+  }
+}
+
+async function handlePostStudentTrack(
+  request: Request,
+  env: Env,
+): Promise<Response> {
+  const publicCors = buildPublicVerifyCorsHeaders();
+  const genericUnauthorized = () =>
+    jsonResponse({ok: false, error: 'Invalid credentials.'}, 401, publicCors);
+
+  let body: {enrollmentCode?: unknown; studentId?: unknown; password?: unknown};
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return genericUnauthorized();
+  }
+
+  const rawCode =
+    typeof body?.enrollmentCode === 'string' && body.enrollmentCode.trim()
+      ? body.enrollmentCode.trim()
+      : typeof body?.studentId === 'string' && body.studentId.trim()
+        ? body.studentId.trim()
+        : '';
+  const password = typeof body?.password === 'string' ? body.password : '';
+
+  if (!rawCode || rawCode.length > 80 || !password || password.length > 200) {
+    return genericUnauthorized();
+  }
+
+  const credRes = await env.DB.prepare(
+    `SELECT account_id, username, display_name, role, teacher_id, student_id,
+            password_salt, password_hash, recovery_pin_hash,
+            disabled, session_epoch,
+            password_updated_at, device_id, updated_at, deleted_at
+     FROM school_credentials
+     WHERE role = 'Student'
+       AND deleted_at IS NULL
+       AND (UPPER(student_id) = UPPER(?) OR UPPER(username) = UPPER(?))
+     LIMIT 1`,
+  )
+    .bind(rawCode, rawCode)
+    .all<CredentialRow>();
+
+  const cred = credRes.results?.[0];
+  if (!cred || Boolean(cred.disabled) || !cred.student_id) {
+    return genericUnauthorized();
+  }
+
+  const valid = await verifyPbkdf2Password(
+    password,
+    cred.password_salt,
+    cred.password_hash,
+  );
+  if (!valid) {
+    return genericUnauthorized();
+  }
+
+  const studentId = cred.student_id.trim();
+
+  const [studentRes, marksRes, subjectsRes, foldersRes, settingsRes] = await Promise.all([
+    env.DB.prepare(
+      `SELECT payload_json, deleted_at
+       FROM sync_records
+       WHERE collection = 'students' AND record_id = ?
+       LIMIT 1`,
+    )
+      .bind(studentId)
+      .all<{payload_json: string; deleted_at: string | null}>(),
+    env.DB.prepare(
+      `SELECT payload_json, deleted_at
+       FROM sync_records
+       WHERE collection = 'marks'
+         AND deleted_at IS NULL
+         AND json_extract(payload_json, '$.studentId') = ?`,
+    )
+      .bind(studentId)
+      .all<{payload_json: string; deleted_at: string | null}>(),
+    env.DB.prepare(
+      `SELECT payload_json
+       FROM sync_records
+       WHERE collection = 'subjects' AND deleted_at IS NULL`,
+    ).all<{payload_json: string}>(),
+    env.DB.prepare(
+      `SELECT payload_json
+       FROM sync_records
+       WHERE collection = 'classFolders' AND deleted_at IS NULL`,
+    ).all<{payload_json: string}>(),
+    env.DB.prepare(
+      `SELECT payload_json
+       FROM sync_records
+       WHERE collection = 'settings' AND deleted_at IS NULL
+       ORDER BY updated_at DESC
+       LIMIT 1`,
+    ).all<{payload_json: string}>(),
+  ]);
+
+  const studentRow = studentRes.results?.[0];
+  if (!studentRow || studentRow.deleted_at) {
+    return genericUnauthorized();
+  }
+
+  let student: Record<string, unknown> = {};
+  try {
+    student = JSON.parse(studentRow.payload_json) as Record<string, unknown>;
+  } catch {
+    return genericUnauthorized();
+  }
+  if (student.deletedAt) {
+    return genericUnauthorized();
+  }
+
+  let settings: Record<string, unknown> = {};
+  const rawSettings = settingsRes.results?.[0]?.payload_json;
+  if (rawSettings) {
+    try {
+      settings = JSON.parse(rawSettings) as Record<string, unknown>;
+    } catch {
+      settings = {};
+    }
+  }
+
+  const academicYear =
+    typeof settings.academicYear === 'string' && settings.academicYear.trim()
+      ? settings.academicYear.trim()
+      : typeof student.academicYear === 'string'
+        ? student.academicYear
+        : '';
+  const activeSemester: 'S1' | 'S2' =
+    settings.activeSemester === 'S2' ? 'S2' : 'S1';
+  const defaultPassMark =
+    typeof settings.passMark === 'number' && Number.isFinite(settings.passMark)
+      ? settings.passMark
+      : 50;
+
+  const subjectMap = new Map<
+    string,
+    {id: string; name: string; code: string; passThreshold: number}
+  >();
+  for (const row of subjectsRes.results || []) {
+    try {
+      const sub = JSON.parse(row.payload_json) as Record<string, unknown>;
+      if (sub && typeof sub.id === 'string' && !sub.deletedAt && sub.status !== 'archived') {
+        subjectMap.set(sub.id, {
+          id: sub.id,
+          name: typeof sub.name === 'string' ? sub.name : sub.id,
+          code: typeof sub.code === 'string' ? sub.code : '',
+          passThreshold:
+            typeof sub.passThreshold === 'number' && Number.isFinite(sub.passThreshold)
+              ? sub.passThreshold
+              : defaultPassMark,
+        });
+      }
+    } catch {
+      // skip malformed subject
+    }
+  }
+
+  let folderLabel = `Grade ${student.grade ?? ''}${student.section ?? ''}`.trim();
+  const studentFolderId = typeof student.folderId === 'string' ? student.folderId : '';
+  for (const row of foldersRes.results || []) {
+    try {
+      const folder = JSON.parse(row.payload_json) as Record<string, unknown>;
+      if (folder && folder.id === studentFolderId && typeof folder.label === 'string') {
+        folderLabel = folder.label;
+        break;
+      }
+    } catch {
+      // skip malformed folder
+    }
+  }
+
+  const rawMarks: Array<Record<string, unknown>> = [];
+  for (const row of marksRes.results || []) {
+    try {
+      const m = JSON.parse(row.payload_json) as Record<string, unknown>;
+      if (!m || m.deletedAt || m.studentId !== studentId) continue;
+      if (academicYear && m.academicYear && m.academicYear !== academicYear) continue;
+      rawMarks.push(m);
+    } catch {
+      // skip malformed mark
+    }
+  }
+
+  const buildSemesterList = (sem: 'S1' | 'S2') => {
+    const semMarks = rawMarks
+      .filter((m) => m.semester === sem)
+      .map((m) => {
+        const subjectId = typeof m.subjectId === 'string' ? m.subjectId : '';
+        const meta = subjectMap.get(subjectId);
+        const continuous = Number(m.continuous ?? 0);
+        const midterm = Number(m.midterm ?? 0);
+        const finalExam = Number(m.finalExam ?? 0);
+        const total = Number(m.total ?? continuous + midterm + finalExam);
+        const absentSkip = Boolean(m.absentSkip);
+        const passThreshold = meta?.passThreshold ?? defaultPassMark;
+        return {
+          subjectId,
+          subjectName: meta?.name || subjectId,
+          subjectCode: meta?.code || '',
+          continuous,
+          midterm,
+          finalExam,
+          total,
+          absentSkip,
+          passThreshold,
+          passed: !absentSkip && total >= passThreshold,
+        };
+      })
+      .sort((a, b) => a.subjectName.localeCompare(b.subjectName));
+
+    const graded = semMarks.filter((m) => !m.absentSkip);
+    const average =
+      graded.length > 0
+        ? Math.round(
+            (graded.reduce((sum, m) => sum + m.total, 0) / graded.length) * 10,
+          ) / 10
+        : 0;
+    return {subjects: semMarks, average};
+  };
+
+  const s1 = buildSemesterList('S1');
+  const s2 = buildSemesterList('S2');
+  const activeData = activeSemester === 'S2' ? s2 : s1;
+  const yearlyAverage =
+    s1.subjects.length > 0 && s2.subjects.length > 0
+      ? Math.round(((s1.average + s2.average) / 2) * 10) / 10
+      : activeData.average;
+
+  const regStatus =
+    typeof student.registrationStatus === 'string'
+      ? student.registrationStatus
+      : 'Active';
+  const cardStatus =
+    student.cardStatus === 'Revoked' || student.cardStatus === 'Expired'
+      ? student.cardStatus
+      : 'Active';
+  const hasActiveMarks = activeData.subjects.some((m) => !m.absentSkip);
+  const promotionStatus =
+    !hasActiveMarks
+      ? 'Pending'
+      : activeData.average >= defaultPassMark &&
+          activeData.subjects.filter((m) => !m.absentSkip).every((m) => m.passed)
+        ? 'Passing'
+        : 'Needs Improvement';
+
+  // Strictly sanitized single-student payload: zero private fields, zero classmates, zero rankings, zero secrets
+  return jsonResponse(
+    {
+      ok: true,
+      student: {
+        id: studentId,
+        fullName:
+          typeof student.fullName === 'string' && student.fullName.trim()
+            ? student.fullName.trim()
+            : studentId,
+        grade: Number(student.grade ?? 9),
+        section: typeof student.section === 'string' ? student.section : '',
+        stream: typeof student.stream === 'string' ? student.stream : 'General',
+        folderLabel,
+        academicYear,
+        activeSemester,
+        registrationStatus: regStatus,
+        cardStatus,
+        cardVersion:
+          typeof student.cardVersion === 'number' && Number.isFinite(student.cardVersion)
+            ? Math.floor(student.cardVersion)
+            : 1,
+        cardValidUntil:
+          typeof student.cardValidUntil === 'string' ? student.cardValidUntil : undefined,
+        identityPhotoStamped:
+          typeof student.identityPhotoStamped === 'string'
+            ? student.identityPhotoStamped
+            : undefined,
+        identityPhotoRaw:
+          typeof student.identityPhotoRaw === 'string'
+            ? student.identityPhotoRaw
+            : undefined,
+        schoolName:
+          typeof settings.schoolName === 'string' && settings.schoolName.trim()
+            ? settings.schoolName.trim()
+            : 'Biftu Bari Secondary School',
+        locationLine:
+          typeof settings.locationLine === 'string' ? settings.locationLine : '',
+        regionLine:
+          typeof settings.regionLine === 'string' ? settings.regionLine : '',
+        passMark: defaultPassMark,
+        subjects: activeData.subjects,
+        s1Average: s1.average,
+        s2Average: s2.average,
+        s1Subjects: s1.subjects,
+        s2Subjects: s2.subjects,
+        semesterAverage: activeData.average,
+        yearlyAverage,
+        promotionStatus,
+      },
+    },
+    200,
+    publicCors,
+  );
 }
 
 async function handleGetPublicVerify(
@@ -1584,6 +1960,21 @@ export default {
           return await handleGetPublicLogo(env);
         } catch {
           return jsonResponse({error: 'Internal server error'}, 500, publicCors);
+        }
+      }
+      return jsonResponse({error: 'Method not allowed'}, 405, publicCors);
+    }
+
+    if (pathname === '/student/track') {
+      const publicCors = buildPublicVerifyCorsHeaders();
+      if (request.method === 'OPTIONS') {
+        return new Response(null, {status: 204, headers: publicCors});
+      }
+      if (request.method === 'POST') {
+        try {
+          return await handlePostStudentTrack(request, env);
+        } catch {
+          return jsonResponse({ok: false, error: 'Invalid credentials.'}, 401, publicCors);
         }
       }
       return jsonResponse({error: 'Method not allowed'}, 405, publicCors);

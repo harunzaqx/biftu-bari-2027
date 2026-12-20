@@ -4,7 +4,7 @@ export type CalendarDisplayMode = 'dual' | 'ec' | 'gc';
 
 export type SortMode = 'newest' | 'oldest' | 'az' | 'za';
 
-export type UserRole = 'Admin' | 'Teacher';
+export type UserRole = 'Admin' | 'Teacher' | 'Student';
 
 export type RouteId =
   | 'dashboard'
@@ -39,13 +39,58 @@ export interface SchoolCredential {
   displayName: string;
   role: UserRole;
   teacherId?: string;
+  studentId?: string;
   passwordSalt: string; // base64 16 bytes
   passwordHash: string; // base64 PBKDF2-SHA256
-  recoveryPinHash: string; // base64 salted hash (salt:hash)
+  recoveryPinHash: string; // base64 salted hash (salt:hash) or 'NONE'
+  disabled?: boolean;
+  sessionEpoch?: number;
   passwordUpdatedAt: string;
   deviceId: string;
   updatedAt: string;
   deletedAt?: string;
+}
+
+export interface StudentTrackSubjectMark {
+  subjectId: string;
+  subjectName: string;
+  subjectCode: string;
+  continuous: number;
+  midterm: number;
+  finalExam: number;
+  total: number;
+  absentSkip: boolean;
+  passThreshold: number;
+  passed: boolean;
+}
+
+export interface StudentTrackData {
+  id: string;
+  fullName: string;
+  grade: number;
+  section: string;
+  stream: string;
+  folderLabel: string;
+  academicYear: string;
+  activeSemester: SemesterId;
+  registrationStatus: string;
+  cardStatus: CardStatus;
+  cardVersion: number;
+  cardValidUntil?: string;
+  identityPhotoStamped?: string;
+  identityPhotoRaw?: string;
+  schoolName: string;
+  locationLine: string;
+  regionLine: string;
+  passMark: number;
+  subjects: StudentTrackSubjectMark[];
+  s1Subjects: StudentTrackSubjectMark[];
+  s2Subjects: StudentTrackSubjectMark[];
+  s1Average: number;
+  s2Average: number;
+  semesterAverage: number;
+  yearlyAverage: number;
+  promotionStatus: 'Passing' | 'Needs Improvement' | 'Pending' | string;
 }
 
 export interface ClassFolder {
@@ -394,7 +439,8 @@ export type SyncCollectionName =
   | 'directorLogs'
   | 'directorOffice'
   | 'settings'
-  | 'media';
+  | 'media'
+  | 'credentials';
 
 export interface SyncConflict {
   id: string;
@@ -595,6 +641,7 @@ export interface SessionState {
   displayName: string | null;
   role: UserRole | null;
   teacherId?: string;
+  studentId?: string;
   sessionEpoch?: number;
   lastActiveAt: number;
   backgroundedAt: number | null;

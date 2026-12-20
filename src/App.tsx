@@ -2,6 +2,7 @@ import React, {Suspense, lazy, useEffect, useState} from 'react';
 import {AppShell} from './components/AppShell';
 import {GlobalSearchModal} from './components/GlobalSearchModal';
 import {SignInPage} from './components/SignInPage';
+import {StudentTrackView} from './components/StudentTrackView';
 import {SchoolProvider, useSchool} from './context/SchoolContext';
 import {getEffectiveSchoolLogo} from './utils/schoolLogo';
 import {AttendanceView} from './views/AttendanceView';
@@ -26,21 +27,21 @@ const ViewFallback: React.FC = () => (
 );
 
 const WorkspaceRouter: React.FC = () => {
-  const {isHydrated, session, activeRoute, settings} = useSchool();
+  const {isHydrated, session, isAdmin, isStudent, studentTrackData, signOut, activeRoute, settings} = useSchool();
   const [searchOpen, setSearchOpen] = useState(false);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        if (session.isUnlocked) {
+        if (session.isUnlocked && !isStudent) {
           setSearchOpen((open) => !open);
         }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [session.isUnlocked]);
+  }, [session.isUnlocked, isStudent]);
 
   if (!isHydrated) {
     const effectiveLogo = getEffectiveSchoolLogo(settings);
@@ -118,6 +119,20 @@ const WorkspaceRouter: React.FC = () => {
     return <SignInPage />;
   }
 
+  if (isStudent && studentTrackData) {
+    return (
+      <StudentTrackView
+        data={studentTrackData}
+        onExit={() => void signOut()}
+        exitLabel="Sign Out"
+      />
+    );
+  }
+
+  if (isStudent) {
+    return <SignInPage />;
+  }
+
   const renderView = () => {
     switch (activeRoute) {
       case 'dashboard':
@@ -133,7 +148,7 @@ const WorkspaceRouter: React.FC = () => {
       case 'marks':
         return <MarksView />;
       case 'settings':
-        return <SettingsView />;
+        return isAdmin ? <SettingsView /> : <DashboardView />;
       case 'timetable':
         return (
           <Suspense fallback={<ViewFallback />}>
@@ -147,10 +162,12 @@ const WorkspaceRouter: React.FC = () => {
           </Suspense>
         );
       case 'director':
-        return (
+        return isAdmin ? (
           <Suspense fallback={<ViewFallback />}>
             <DirectorOfficeView />
           </Suspense>
+        ) : (
+          <DashboardView />
         );
       case 'print':
         return (
@@ -159,10 +176,12 @@ const WorkspaceRouter: React.FC = () => {
           </Suspense>
         );
       case 'database':
-        return (
+        return isAdmin ? (
           <Suspense fallback={<ViewFallback />}>
             <DatabaseView />
           </Suspense>
+        ) : (
+          <DashboardView />
         );
       default:
         return <DashboardView />;

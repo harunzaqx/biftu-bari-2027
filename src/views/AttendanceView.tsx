@@ -7,9 +7,12 @@ import {todayISO} from '../utils/ethiopianDate';
 
 export const AttendanceView: React.FC = () => {
   const {
+    isAdmin,
+    hasTeacherAssignments,
     visibleFolders,
     visibleStudents,
-    visibleSubjects,
+    getAllowedSubjectsForFolder,
+    isHomeroomForFolder,
     snapshot,
     session,
     settings,
@@ -17,7 +20,7 @@ export const AttendanceView: React.FC = () => {
     showToast,
   } = useSchool();
 
-  const [folderId, setFolderId] = useState(visibleFolders[0]?.id || 'G9A');
+  const [folderId, setFolderId] = useState(visibleFolders[0]?.id || '');
   const [date, setDate] = useState(todayISO());
   const [subjectId, setSubjectId] = useState<string>('homeroom');
   const [draft, setDraft] = useState<Record<string, AttendanceStatus>>({});
@@ -28,17 +31,25 @@ export const AttendanceView: React.FC = () => {
   );
 
   const folderSubjects = useMemo(() => {
-    const active = visibleSubjects.filter((s) => s.status !== 'archived');
-    if (!activeFolder) return active;
-    return active.filter((s) =>
+    if (!activeFolder) return [];
+    const allowed = getAllowedSubjectsForFolder(activeFolder.id).filter(
+      (s) => s.status !== 'archived',
+    );
+    return allowed.filter((s) =>
       subjectAppliesToFolder(s, activeFolder.grade, activeFolder.stream, activeFolder.id),
     );
-  }, [visibleSubjects, activeFolder]);
+  }, [getAllowedSubjectsForFolder, activeFolder]);
+
+  const canTakeHomeroom = isAdmin || (activeFolder ? isHomeroomForFolder(activeFolder.id) : false);
 
   const effectiveSubjectId =
-    subjectId === 'homeroom' || folderSubjects.some((s) => s.id === subjectId)
-      ? subjectId
-      : 'homeroom';
+    subjectId === 'homeroom' && canTakeHomeroom
+      ? 'homeroom'
+      : folderSubjects.some((s) => s.id === subjectId)
+        ? subjectId
+        : canTakeHomeroom
+          ? 'homeroom'
+          : folderSubjects[0]?.id || '';
 
   const students = useMemo(
     () =>
@@ -93,6 +104,24 @@ export const AttendanceView: React.FC = () => {
 
   const statuses: AttendanceStatus[] = ['Present', 'Absent', 'Late', 'Excused'];
 
+  if (!isAdmin && (!hasTeacherAssignments || visibleFolders.length === 0)) {
+    return (
+      <div className="max-w-3xl mx-auto">
+        <div
+          className="bb-card rounded-2xl p-8 text-center space-y-2"
+          style={{color: 'var(--text-secondary)'}}
+        >
+          <h2 className="text-base font-bold" style={{color: 'var(--text-primary)'}}>
+            No Classes Assigned
+          </h2>
+          <p className="text-sm">
+            No classes or subjects are assigned to your account yet. Contact the school administrator.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-5 max-w-6xl mx-auto">
       <div className="bb-card rounded-2xl p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
@@ -136,7 +165,7 @@ export const AttendanceView: React.FC = () => {
             }}
             className="bb-input w-full"
           >
-            <option value="homeroom">Homeroom Daily</option>
+            {canTakeHomeroom && <option value="homeroom">Homeroom Daily</option>}
             {folderSubjects.map((sub) => (
               <option key={sub.id} value={sub.id}>
                 Subject: {sub.name}
@@ -155,7 +184,7 @@ export const AttendanceView: React.FC = () => {
           <button
             type="button"
             onClick={handleSave}
-            disabled={students.length === 0}
+            disabled={students.length === 0 || !effectiveSubjectId}
             className="bb-btn-primary flex-1 inline-flex items-center justify-center gap-1.5 text-xs"
           >
             <Save className="w-4 h-4" />

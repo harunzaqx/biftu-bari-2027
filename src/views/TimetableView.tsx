@@ -27,6 +27,10 @@ export const TimetableView: React.FC = () => {
     snapshot,
     settings,
     isAdmin,
+    hasTeacherAssignments,
+    currentTeacher,
+    getAllowedSubjectsForFolder,
+    isHomeroomForFolder,
     saveTimetableConfig,
     saveTimetableSlot,
     deleteTimetableSlot,
@@ -53,7 +57,7 @@ export const TimetableView: React.FC = () => {
     breakDurationMinutes: String(c.breakDurationMinutes),
   });
 
-  const [folderId, setFolderId] = useState(visibleFolders[0]?.id || 'G9A');
+  const [folderId, setFolderId] = useState(visibleFolders[0]?.id || '');
   const [mobileDay, setMobileDay] = useState<TimetableSlot['day']>('Mon');
   const [configOpen, setConfigOpen] = useState(false);
   const [draftCfg, setDraftCfg] = useState(() => cfgToDraft(cfg));
@@ -74,21 +78,34 @@ export const TimetableView: React.FC = () => {
     [cfg.periodsPerDay],
   );
 
-  const slotMap = useMemo(() => {
-    const map = new Map<string, TimetableSlot>();
-    snapshot.timetable
-      .filter((t) => t.folderId === folderId)
-      .forEach((t) => map.set(`${t.day}_${t.period}`, t));
-    return map;
-  }, [snapshot.timetable, folderId]);
+  const effectiveFolderId = activeFolder?.id || folderId;
 
   const folderSubjects = useMemo(() => {
-    const active = snapshot.subjects.filter((s) => s.status !== 'archived');
-    if (!activeFolder) return active;
-    return active.filter((s) =>
+    if (!activeFolder) return [];
+    const baseSubjects = isAdmin
+      ? snapshot.subjects.filter((s) => s.status !== 'archived')
+      : getAllowedSubjectsForFolder(activeFolder.id).filter((s) => s.status !== 'archived');
+    return baseSubjects.filter((s) =>
       subjectAppliesToFolder(s, activeFolder.grade, activeFolder.stream, activeFolder.id),
     );
-  }, [snapshot.subjects, activeFolder]);
+  }, [isAdmin, snapshot.subjects, getAllowedSubjectsForFolder, activeFolder]);
+
+  const slotMap = useMemo(() => {
+    const map = new Map<string, TimetableSlot>();
+    const allowedSubIds = new Set(folderSubjects.map((s) => s.id));
+    const isHomeroom = Boolean(activeFolder && isHomeroomForFolder(activeFolder.id));
+    snapshot.timetable
+      .filter((t) => {
+        if (t.folderId !== effectiveFolderId) return false;
+        if (isAdmin || isHomeroom) return true;
+        return (
+          allowedSubIds.has(t.subjectId) ||
+          Boolean(currentTeacher && t.teacherId === currentTeacher.id)
+        );
+      })
+      .forEach((t) => map.set(`${t.day}_${t.period}`, t));
+    return map;
+  }, [snapshot.timetable, effectiveFolderId, folderSubjects, activeFolder, isHomeroomForFolder, isAdmin, currentTeacher]);
 
   // Remaining-quota subject palette
   const subjectQuotas = useMemo(() => {
@@ -317,6 +334,24 @@ export const TimetableView: React.FC = () => {
     );
   };
 
+  if (!isAdmin && (!hasTeacherAssignments || visibleFolders.length === 0)) {
+    return (
+      <div className="max-w-3xl mx-auto">
+        <div
+          className="bb-card rounded-2xl p-8 text-center space-y-2"
+          style={{color: 'var(--text-secondary)'}}
+        >
+          <h2 className="text-base font-bold" style={{color: 'var(--text-primary)'}}>
+            No Classes Assigned
+          </h2>
+          <p className="text-sm">
+            No classes or subjects are assigned to your account yet. Contact the school administrator.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-5 max-w-7xl mx-auto">
       {/* Toolbar */}
@@ -333,7 +368,7 @@ export const TimetableView: React.FC = () => {
 
           <div className="flex flex-wrap gap-2">
             <select
-              value={folderId}
+              value={effectiveFolderId}
               onChange={(e) => {
                 setFolderId(e.target.value);
                 setSwapSource(null);
@@ -356,7 +391,7 @@ export const TimetableView: React.FC = () => {
               <span>Print</span>
             </button>
 
-            {undoStack.length > 0 && (
+            {isAdmin && undoStack.length > 0 && (
               <button
                 type="button"
                 onClick={performUndo}

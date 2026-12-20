@@ -18,7 +18,8 @@ export const MarksView: React.FC = () => {
   const {
     visibleFolders,
     visibleStudents,
-    visibleSubjects,
+    hasTeacherAssignments,
+    getAllowedSubjectsForFolder,
     snapshot,
     settings,
     session,
@@ -30,7 +31,7 @@ export const MarksView: React.FC = () => {
     showToast,
   } = useSchool();
 
-  const [folderId, setFolderId] = useState(visibleFolders[0]?.id || 'G9-A');
+  const [folderId, setFolderId] = useState(visibleFolders[0]?.id || '');
   const [semester, setSemester] = useState<SemesterId>(settings.activeSemester);
   const [attDate, setAttDate] = useState(todayISO());
   const [showQuickAtt, setShowQuickAtt] = useState(false);
@@ -47,19 +48,22 @@ export const MarksView: React.FC = () => {
   );
 
   const folderSubjects = useMemo(() => {
-    const active = visibleSubjects.filter((s) => s.status !== 'archived');
-    if (!activeFolder) return active;
-    return active.filter((s) =>
+    if (!activeFolder) return [];
+    const allowed = getAllowedSubjectsForFolder(activeFolder.id).filter(
+      (s) => s.status !== 'archived',
+    );
+    return allowed.filter((s) =>
       subjectAppliesToFolder(s, activeFolder.grade, activeFolder.stream, activeFolder.id),
     );
-  }, [visibleSubjects, activeFolder]);
+  }, [getAllowedSubjectsForFolder, activeFolder]);
 
-  const [subjectId, setSubjectId] = useState(folderSubjects[0]?.id || 'MATH');
+  const [subjectId, setSubjectId] = useState(folderSubjects[0]?.id || '');
   const selectedSubject = useMemo(
     () => folderSubjects.find((s) => s.id === subjectId) || folderSubjects[0],
     [folderSubjects, subjectId],
   );
   const effectiveSubjectId = selectedSubject?.id || folderSubjects[0]?.id || '';
+  const effectiveFolderId = activeFolder?.id || folderId;
 
   const weights = selectedSubject?.assessmentWeights || {
     continuous: 40,
@@ -68,7 +72,7 @@ export const MarksView: React.FC = () => {
   };
   const passThreshold = selectedSubject?.passThreshold ?? settings.passMark ?? 50;
 
-  const semesterKey = `${settings.academicYear}_${semester}_${folderId}_${effectiveSubjectId}`;
+  const semesterKey = `${settings.academicYear}_${semester}_${effectiveFolderId}_${effectiveSubjectId}`;
   const isLocked = Boolean(
     settings.lockedSemesters[semesterKey] ||
       settings.lockedSemesters[`${settings.academicYear}_${semester}`],
@@ -78,16 +82,16 @@ export const MarksView: React.FC = () => {
   const activeStudents = useMemo(
     () =>
       visibleStudents.filter(
-        (s) => s.folderId === folderId && s.registrationStatus === 'Active',
+        (s) => s.folderId === effectiveFolderId && s.registrationStatus === 'Active',
       ),
-    [visibleStudents, folderId],
+    [visibleStudents, effectiveFolderId],
   );
 
   // Subject-specific attendance % per student
   const subjectAttendancePct = useMemo(() => {
     const stats = new Map<string, {present: number; total: number}>();
     snapshot.attendance.forEach((a) => {
-      if (a.folderId !== folderId || a.subjectId !== effectiveSubjectId) return;
+      if (a.folderId !== effectiveFolderId || a.subjectId !== effectiveSubjectId) return;
       const cur = stats.get(a.studentId) || {present: 0, total: 0};
       cur.total += 1;
       if (a.status === 'Present' || a.status === 'Late') cur.present += 1;
@@ -99,18 +103,18 @@ export const MarksView: React.FC = () => {
       out.set(s.id, st && st.total > 0 ? Math.round((st.present / st.total) * 100) : null);
     });
     return out;
-  }, [snapshot.attendance, folderId, effectiveSubjectId, activeStudents]);
+  }, [snapshot.attendance, effectiveFolderId, effectiveSubjectId, activeStudents]);
 
   // Today's subject attendance map
   const todaySubjAtt = useMemo(() => {
     const map = new Map<string, AttendanceRecord['status']>();
     snapshot.attendance.forEach((a) => {
-      if (a.folderId === folderId && a.subjectId === effectiveSubjectId && a.date === attDate) {
+      if (a.folderId === effectiveFolderId && a.subjectId === effectiveSubjectId && a.date === attDate) {
         map.set(a.studentId, a.status);
       }
     });
     return map;
-  }, [snapshot.attendance, folderId, effectiveSubjectId, attDate]);
+  }, [snapshot.attendance, effectiveFolderId, effectiveSubjectId, attDate]);
 
   // Grand total, S1/S2/Annual averages per student across all subjects
   const studentSummaryMap = useMemo(() => {
@@ -123,7 +127,7 @@ export const MarksView: React.FC = () => {
         m.deletedAt ||
         m.absentSkip ||
         m.academicYear !== settings.academicYear ||
-        m.folderId !== folderId
+        m.folderId !== effectiveFolderId
       ) {
         return;
       }
@@ -170,7 +174,7 @@ export const MarksView: React.FC = () => {
       out.set(s.id, {grandTotal: Number(grandTotal.toFixed(1)), s1Avg, s2Avg, annualAvg});
     });
     return out;
-  }, [snapshot.marks, settings.academicYear, folderId, semester, activeStudents]);
+  }, [snapshot.marks, settings.academicYear, effectiveFolderId, semester, activeStudents]);
 
   // Rows with tie-aware ordinal ranks (Ungraded / Absent-Skip excluded from rank)
   const rowsWithRank = useMemo(() => {
@@ -181,7 +185,7 @@ export const MarksView: React.FC = () => {
           !m.deletedAt &&
           m.academicYear === settings.academicYear &&
           m.semester === semester &&
-          m.folderId === folderId &&
+          m.folderId === effectiveFolderId &&
           m.subjectId === effectiveSubjectId,
       )
       .forEach((m) => existingMap.set(m.studentId, m));
@@ -240,7 +244,7 @@ export const MarksView: React.FC = () => {
     snapshot.marks,
     settings.academicYear,
     semester,
-    folderId,
+    effectiveFolderId,
     effectiveSubjectId,
     draft,
     passThreshold,
@@ -316,7 +320,7 @@ export const MarksView: React.FC = () => {
         return {
           id: `${settings.academicYear}_${semester}_${r.student.id}_${effectiveSubjectId}`,
           studentId: r.student.id,
-          folderId,
+          folderId: effectiveFolderId,
           subjectId: effectiveSubjectId,
           academicYear: settings.academicYear,
           semester,
@@ -343,9 +347,9 @@ export const MarksView: React.FC = () => {
     const now = new Date().toISOString();
     saveAttendanceBatch([
       {
-        id: `${attDate}_${folderId}_${effectiveSubjectId}_${studentId}`,
+        id: `${attDate}_${effectiveFolderId}_${effectiveSubjectId}_${studentId}`,
         studentId,
-        folderId,
+        folderId: effectiveFolderId,
         subjectId: effectiveSubjectId,
         date: attDate,
         status,
@@ -368,6 +372,24 @@ export const MarksView: React.FC = () => {
     setLockModalOpen(false);
   };
 
+  if (!isAdmin && (!hasTeacherAssignments || visibleFolders.length === 0)) {
+    return (
+      <div className="max-w-3xl mx-auto">
+        <div
+          className="bb-card rounded-2xl p-8 text-center space-y-2"
+          style={{color: 'var(--text-secondary)'}}
+        >
+          <h2 className="text-base font-bold" style={{color: 'var(--text-primary)'}}>
+            No Classes Assigned
+          </h2>
+          <p className="text-sm">
+            No classes or subjects are assigned to your account yet. Contact the school administrator.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-5 max-w-[1440px] mx-auto">
       {/* Controls bar */}
@@ -375,14 +397,14 @@ export const MarksView: React.FC = () => {
         <div>
           <label className="block text-xs font-medium mb-1">Class Section</label>
           <select
-            value={folderId}
+            value={effectiveFolderId}
             onChange={(e) => {
               const nextFolderId = e.target.value;
               setFolderId(nextFolderId);
               setDraft({});
               const nextFolder = visibleFolders.find((f) => f.id === nextFolderId);
               if (nextFolder) {
-                const validSubjects = visibleSubjects.filter(
+                const validSubjects = getAllowedSubjectsForFolder(nextFolder.id).filter(
                   (s) =>
                     s.status !== 'archived' &&
                     subjectAppliesToFolder(s, nextFolder.grade, nextFolder.stream, nextFolder.id),

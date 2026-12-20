@@ -1,8 +1,10 @@
 import React, {useEffect, useRef, useState} from 'react';
 import jsQR from 'jsqr';
 import {Camera, Flashlight, Upload, X} from 'lucide-react';
+import {StudentTrackModal} from './StudentTrackModal';
 import {useSchool} from '../context/SchoolContext';
 import type {PublicVerificationPayload} from '../types/school';
+import {DEFAULT_CLOUDFLARE_SYNC_URL} from '../utils/cloudSyncConfig';
 import {
   computeVerificationBadge,
   extractTokenFromScannedText,
@@ -27,6 +29,7 @@ export const QrScannerModal: React.FC<Props> = ({onClose, onVerified}) => {
   const [manualText, setManualText] = useState('');
   const [resolution, setResolution] = useState<LiveVerificationResolution | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
+  const [trackOpen, setTrackOpen] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -386,10 +389,28 @@ export const QrScannerModal: React.FC<Props> = ({onClose, onVerified}) => {
                 Academic Year {result.year} E.C. · {result.school}
               </div>
               <div className="pt-1 text-[11px] font-medium">{resolution.detailNote}</div>
+              {result.role === 'Student' && (
+                <button
+                  type="button"
+                  onClick={() => setTrackOpen(true)}
+                  className="bb-btn-primary w-full min-h-[44px] mt-2 text-xs font-semibold"
+                >
+                  Track
+                </button>
+              )}
             </div>
           )}
         </div>
       </div>
+
+      {trackOpen && result && result.role === 'Student' && (
+        <StudentTrackModal
+          initialEnrollmentCode={result.id}
+          endpointUrl={settings.cloudSync?.endpointUrl || DEFAULT_CLOUDFLARE_SYNC_URL}
+          offlineSnapshot={snapshot}
+          onClose={() => setTrackOpen(false)}
+        />
+      )}
     </div>
   );
 };

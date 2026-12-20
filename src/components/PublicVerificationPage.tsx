@@ -1,5 +1,6 @@
 import React, {useEffect, useState} from 'react';
 import {AlertTriangle, CheckCircle2, Loader2, ShieldAlert, XCircle} from 'lucide-react';
+import {StudentTrackModal} from './StudentTrackModal';
 import {SCHOOL_CREST_URL} from '../data/defaults';
 import {lookupRegistryReadOnlyById} from '../services/indexedDb';
 import type {PublicVerificationPayload} from '../types/school';
@@ -33,6 +34,8 @@ export const PublicVerificationPage: React.FC = () => {
   const [registryChecked, setRegistryChecked] = useState(false);
   const [badgeOverride, setBadgeOverride] = useState<VerificationBadge | null>(null);
   const [statusCaption, setStatusCaption] = useState('');
+  const [verifiedEndpoint, setVerifiedEndpoint] = useState(DEFAULT_CLOUDFLARE_SYNC_URL);
+  const [trackOpen, setTrackOpen] = useState(false);
 
   useEffect(() => {
     let robotsMeta = document.querySelector('meta[name="robots"]');
@@ -72,6 +75,7 @@ export const PublicVerificationPage: React.FC = () => {
         resolveCloudflareSyncUrl() ||
         DEFAULT_CLOUDFLARE_SYNC_URL
       ).replace(/\/+$/, '');
+      if (!cancelled) setVerifiedEndpoint(endpoint);
 
       // Refresh public school logo quietly in parallel when online
       void refreshPublicLogoFromWorker(endpoint, cachedLogo?.updatedAt).then((res) => {
@@ -396,6 +400,16 @@ export const PublicVerificationPage: React.FC = () => {
             </dl>
           ) : null}
 
+          {registryChecked && payload && payload.role === 'Student' && (
+            <button
+              type="button"
+              onClick={() => setTrackOpen(true)}
+              className="bb-btn-primary w-full min-h-[44px] text-sm font-semibold"
+            >
+              Track
+            </button>
+          )}
+
           {registryChecked && payload && statusCaption && (
             <p
               className="text-xs text-center pt-2 border-t"
@@ -412,6 +426,14 @@ export const PublicVerificationPage: React.FC = () => {
           )}
         </div>
       </section>
+
+      {trackOpen && payload && payload.role === 'Student' && (
+        <StudentTrackModal
+          initialEnrollmentCode={payload.id}
+          endpointUrl={verifiedEndpoint}
+          onClose={() => setTrackOpen(false)}
+        />
+      )}
     </main>
   );
 };

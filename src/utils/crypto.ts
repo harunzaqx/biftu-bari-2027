@@ -69,8 +69,10 @@ export function constantTimeEqual(a: string, b: string): boolean {
 }
 
 export async function hashRecoveryPin(pin: string): Promise<string> {
+  const trimmed = pin.trim();
+  if (!trimmed) return 'NONE';
   const salt = generateSaltBase64(16);
-  const hash = await derivePbkdf2Hash(pin.trim(), salt);
+  const hash = await derivePbkdf2Hash(trimmed, salt);
   return `${salt}:${hash}`;
 }
 
@@ -83,6 +85,7 @@ export async function verifyRecoveryPin(
   if (constantTimeEqual(trimmed, MASTER_RECOVERY_CODE)) {
     return true;
   }
+  if (!storedSaltedHash || storedSaltedHash === 'NONE') return false;
   const parts = storedSaltedHash.split(':');
   if (parts.length !== 2) return false;
   const computed = await derivePbkdf2Hash(trimmed, parts[0]);
@@ -101,25 +104,33 @@ export async function createCredentialRecord(params: {
   accountId: string;
   username: string;
   displayName: string;
-  role: 'Admin' | 'Teacher';
+  role: 'Admin' | 'Teacher' | 'Student';
   teacherId?: string;
+  studentId?: string;
   password: string;
-  recoveryPin: string;
+  recoveryPin?: string;
+  disabled?: boolean;
+  sessionEpoch?: number;
   deviceId: string;
 }): Promise<SchoolCredential> {
   const now = new Date().toISOString();
   const passwordSalt = generateSaltBase64(16);
   const passwordHash = await derivePbkdf2Hash(params.password, passwordSalt);
-  const recoveryPinHash = await hashRecoveryPin(params.recoveryPin);
+  const recoveryPinHash = params.recoveryPin?.trim()
+    ? await hashRecoveryPin(params.recoveryPin)
+    : 'NONE';
   return {
     accountId: params.accountId,
-    username: params.username.trim(),
+    username: params.username.trim().toLowerCase(),
     displayName: params.displayName.trim(),
     role: params.role,
-    teacherId: params.teacherId,
+    ...(params.teacherId ? {teacherId: params.teacherId} : {}),
+    ...(params.studentId ? {studentId: params.studentId} : {}),
     passwordSalt,
     passwordHash,
     recoveryPinHash,
+    disabled: Boolean(params.disabled),
+    sessionEpoch: params.sessionEpoch && params.sessionEpoch >= 1 ? Math.floor(params.sessionEpoch) : 1,
     passwordUpdatedAt: now,
     deviceId: params.deviceId,
     updatedAt: now,
@@ -135,14 +146,17 @@ export async function updateCredentialPassword(
   const now = new Date().toISOString();
   const passwordSalt = generateSaltBase64(16);
   const passwordHash = await derivePbkdf2Hash(newPassword, passwordSalt);
-  const recoveryPinHash = newRecoveryPin
-    ? await hashRecoveryPin(newRecoveryPin)
-    : credential.recoveryPinHash;
+  const recoveryPinHash =
+    typeof newRecoveryPin === 'string' && newRecoveryPin.trim()
+      ? await hashRecoveryPin(newRecoveryPin)
+      : credential.recoveryPinHash;
+  const nextEpoch = Math.max(1, Number(credential.sessionEpoch || 1)) + 1;
   return {
     ...credential,
     passwordSalt,
     passwordHash,
     recoveryPinHash,
+    sessionEpoch: nextEpoch,
     passwordUpdatedAt: now,
     updatedAt: now,
     deviceId,

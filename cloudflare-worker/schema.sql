@@ -45,11 +45,14 @@ CREATE TABLE IF NOT EXISTS school_credentials (
   account_id TEXT PRIMARY KEY,
   username TEXT NOT NULL UNIQUE,
   display_name TEXT NOT NULL,
-  role TEXT NOT NULL CHECK (role IN ('Admin', 'Teacher')),
+  role TEXT NOT NULL CHECK (role IN ('Admin', 'Teacher', 'Student')),
   teacher_id TEXT,
+  student_id TEXT,
   password_salt TEXT NOT NULL,
   password_hash TEXT NOT NULL,
   recovery_pin_hash TEXT NOT NULL,
+  disabled INTEGER NOT NULL DEFAULT 0,
+  session_epoch INTEGER NOT NULL DEFAULT 1,
   password_updated_at TEXT NOT NULL,
   device_id TEXT NOT NULL,
   updated_at TEXT NOT NULL,
@@ -58,6 +61,9 @@ CREATE TABLE IF NOT EXISTS school_credentials (
 
 CREATE INDEX IF NOT EXISTS idx_school_credentials_username
   ON school_credentials (username);
+
+CREATE INDEX IF NOT EXISTS idx_school_credentials_student_id
+  ON school_credentials (student_id);
 
 CREATE INDEX IF NOT EXISTS idx_school_credentials_updated_at
   ON school_credentials (updated_at);

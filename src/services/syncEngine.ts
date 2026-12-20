@@ -8,6 +8,8 @@ import type {
   SchoolDatabaseSnapshot,
   SchoolSettings,
   StudentRecord,
+  StudentTrackData,
+  StudentTrackSubjectMark,
   SyncConflict,
   SyncOutboxItem,
   TeacherRecord,
@@ -623,13 +625,16 @@ export async function pushRemoteCredentials(
     .filter((c) => c && c.accountId && c.username && c.passwordSalt && c.passwordHash)
     .map((c) => ({
       accountId: c.accountId,
-      username: c.username,
+      username: c.username.trim().toLowerCase(),
       displayName: c.displayName,
       role: c.role,
       ...(c.teacherId ? {teacherId: c.teacherId} : {}),
+      ...(c.studentId ? {studentId: c.studentId} : {}),
       passwordSalt: c.passwordSalt,
       passwordHash: c.passwordHash,
-      recoveryPinHash: c.recoveryPinHash,
+      recoveryPinHash: c.recoveryPinHash || 'NONE',
+      disabled: Boolean(c.disabled),
+      sessionEpoch: Math.max(1, Number(c.sessionEpoch || 1)),
       passwordUpdatedAt: c.passwordUpdatedAt,
       deviceId: c.deviceId,
       updatedAt: c.updatedAt,
@@ -678,9 +683,12 @@ export async function pushRemoteCredentials(
             display_name: c.displayName,
             role: c.role,
             teacher_id: c.teacherId ?? null,
+            student_id: c.studentId ?? null,
             password_salt: c.passwordSalt,
             password_hash: c.passwordHash,
-            recovery_pin_hash: c.recoveryPinHash,
+            recovery_pin_hash: c.recoveryPinHash || 'NONE',
+            disabled: Boolean(c.disabled),
+            session_epoch: Math.max(1, Number(c.sessionEpoch || 1)),
             password_updated_at: c.passwordUpdatedAt,
             device_id: c.deviceId,
             updated_at: c.updatedAt,
@@ -1330,7 +1338,9 @@ export async function runFullInitialCloudSync(
     };
   }
 
-  const allItems = buildFullSyncOutbox(snapshot);
+  const allItems = buildFullSyncOutbox(snapshot).filter(
+    (item) => item.collection !== 'credentials',
+  );
   const mediaAssets = collectMediaAssets(snapshot);
   const now = new Date().toISOString();
   const deviceId = snapshot.settings.deviceId;
@@ -1593,9 +1603,12 @@ export async function pushAndPullCloudSync(
 
   try {
     if (config.provider === 'cloudflare-worker') {
+      const queuedCredItems = outbox.filter((item) => item.collection === 'credentials');
+      const syncRecordOutbox = outbox.filter((item) => item.collection !== 'credentials');
+
       const chunks: SyncOutboxItem[][] = [];
-      for (let i = 0; i < outbox.length; i += SYNC_BATCH_SIZE) {
-        chunks.push(outbox.slice(i, i + SYNC_BATCH_SIZE));
+      for (let i = 0; i < syncRecordOutbox.length; i += SYNC_BATCH_SIZE) {
+        chunks.push(syncRecordOutbox.slice(i, i + SYNC_BATCH_SIZE));
       }
       if (chunks.length === 0) chunks.push([]);
 
@@ -1678,8 +1691,37 @@ export async function pushAndPullCloudSync(
         }
       }
 
+      if (queuedCredItems.length > 0) {
+        const credsToPush: SchoolCredential[] = [];
+        for (const qItem of queuedCredItems) {
+          if (qItem.payload && typeof qItem.payload === 'object') {
+            credsToPush.push(qItem.payload as SchoolCredential);
+          } else {
+            const match = snapshot.credentials.find((c) => c.accountId === qItem.recordId);
+            if (match) credsToPush.push(match);
+          }
+        }
+        if (credsToPush.length > 0) {
+          const credPush = await pushRemoteCredentials(config, credsToPush, deviceId);
+          if (!credPush.ok) {
+            return {
+              ok: false,
+              status: credPush.banned ? 'banned' : 'error',
+              message: credPush.message,
+              pushedCount,
+              uploadedMediaCount,
+              pulledCount,
+              newConflicts,
+              banned: credPush.banned,
+              banReason: credPush.banReason,
+            };
+          }
+          pushedCount += credPush.pushedCount;
+        }
+      }
+
       if (includeCredentials) {
-        const credPull = await pullRemoteCredentials(config);
+        const credPull = await pullRemoteCredentials(config, deviceId);
         if (!credPull.ok) {
           return {
             ok: false,
@@ -1822,11 +1864,21 @@ export function mergeCredentials(
       ? r.accountId
       : idByNormalizedUsername.get(normUser);
     const existing = matchedId ? map.get(matchedId) : undefined;
-    if (!existing || Date.parse(r.passwordUpdatedAt) >= Date.parse(existing.passwordUpdatedAt)) {
+    const remoteTs = Math.max(
+      Date.parse(r.updatedAt || '0') || 0,
+      Date.parse(r.passwordUpdatedAt || '0') || 0,
+    );
+    const localTs = existing
+      ? Math.max(
+          Date.parse(existing.updatedAt || '0') || 0,
+          Date.parse(existing.passwordUpdatedAt || '0') || 0,
+        )
+      : 0;
+    if (!existing || remoteTs >= localTs) {
       if (matchedId && matchedId !== r.accountId) {
         map.delete(matchedId);
       }
-      register({...r, username: r.username.trim()});
+      register({...r, username: r.username.trim().toLowerCase()});
     }
   }
   return Array.from(map.values());
@@ -2140,4 +2192,170 @@ export async function pushSanitizedSettingsRecord(
     // non-fatal: local & D1 purge already succeeded
   }
 }
+
+export async function fetchStudentTrackData(
+  endpointUrl: string,
+  enrollmentCode: string,
+  password: string,
+): Promise<{
+  ok: boolean;
+  student?: StudentTrackData;
+  message: string;
+  networkError?: boolean;
+}> {
+  const base = normalizeEndpoint(endpointUrl);
+  const code = enrollmentCode.trim();
+  if (!code || !password) {
+    return {ok: false, message: 'Invalid credentials.'};
+  }
+  if (!base || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+    return {ok: false, networkError: true, message: 'Unable to verify right now. Please try again online.'};
+  }
+  try {
+    const res = await fetchWithTimeout(
+      `${base}/student/track`,
+      {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({enrollmentCode: code, password}),
+      },
+      10_000,
+    );
+    if (!res.ok) {
+      return {ok: false, message: 'Invalid credentials.'};
+    }
+    const json = (await res.json()) as {ok?: boolean; student?: StudentTrackData};
+    if (!json?.ok || !json.student?.id) {
+      return {ok: false, message: 'Invalid credentials.'};
+    }
+    return {ok: true, student: json.student, message: 'Verified.'};
+  } catch {
+    return {
+      ok: false,
+      networkError: true,
+      message: 'Unable to verify right now. Check your connection and try again.',
+    };
+  }
+}
+
+/**
+ * Builds a strictly sanitized single-student tracking view strictly after credential verification.
+ * Excludes classmates, rankings, teachers, FIN, FAN, phone, address, mother/guardian names, and secrets.
+ */
+export function buildLocalStudentTrackData(
+  snapshot: SchoolDatabaseSnapshot,
+  studentId: string,
+): StudentTrackData | null {
+  const targetId = studentId.trim().toUpperCase();
+  const student = snapshot.students.find(
+    (s) => !s.deletedAt && s.id.trim().toUpperCase() === targetId,
+  );
+  if (!student) return null;
+
+  const academicYear = snapshot.settings.academicYear || student.academicYear;
+  const activeSemester = snapshot.settings.activeSemester === 'S2' ? 'S2' : 'S1';
+  const defaultPassMark =
+    typeof snapshot.settings.passMark === 'number' && Number.isFinite(snapshot.settings.passMark)
+      ? snapshot.settings.passMark
+      : 50;
+
+  const subjectMap = new Map<string, {name: string; code: string; passThreshold: number}>();
+  for (const sub of snapshot.subjects) {
+    if (sub.status === 'archived') continue;
+    subjectMap.set(sub.id, {
+      name: sub.name,
+      code: sub.code,
+      passThreshold:
+        typeof sub.passThreshold === 'number' && Number.isFinite(sub.passThreshold)
+          ? sub.passThreshold
+          : defaultPassMark,
+    });
+  }
+
+  const folder = snapshot.classFolders.find((f) => f.id === student.folderId);
+  const folderLabel = folder?.label || `Grade ${student.grade}${student.section}`;
+
+  const buildSemester = (sem: 'S1' | 'S2') => {
+    const subjects: StudentTrackSubjectMark[] = snapshot.marks
+      .filter(
+        (m) =>
+          !m.deletedAt &&
+          m.studentId === student.id &&
+          m.academicYear === academicYear &&
+          m.semester === sem,
+      )
+      .map((m) => {
+        const meta = subjectMap.get(m.subjectId);
+        const passThreshold = meta?.passThreshold ?? defaultPassMark;
+        const total = Number(m.total ?? m.continuous + m.midterm + m.finalExam);
+        const absentSkip = Boolean(m.absentSkip);
+        return {
+          subjectId: m.subjectId,
+          subjectName: meta?.name || m.subjectId,
+          subjectCode: meta?.code || '',
+          continuous: Number(m.continuous ?? 0),
+          midterm: Number(m.midterm ?? 0),
+          finalExam: Number(m.finalExam ?? 0),
+          total,
+          absentSkip,
+          passThreshold,
+          passed: !absentSkip && total >= passThreshold,
+        };
+      })
+      .sort((a, b) => a.subjectName.localeCompare(b.subjectName));
+
+    const graded = subjects.filter((s) => !s.absentSkip);
+    const average =
+      graded.length > 0
+        ? Math.round((graded.reduce((sum, s) => sum + s.total, 0) / graded.length) * 10) / 10
+        : 0;
+    return {subjects, average};
+  };
+
+  const s1 = buildSemester('S1');
+  const s2 = buildSemester('S2');
+  const active = activeSemester === 'S2' ? s2 : s1;
+  const yearlyAverage =
+    s1.subjects.length > 0 && s2.subjects.length > 0
+      ? Math.round(((s1.average + s2.average) / 2) * 10) / 10
+      : active.average;
+
+  const hasActive = active.subjects.some((s) => !s.absentSkip);
+  const promotionStatus = !hasActive
+    ? 'Pending'
+    : active.average >= defaultPassMark &&
+        active.subjects.filter((s) => !s.absentSkip).every((s) => s.passed)
+      ? 'Passing'
+      : 'Needs Improvement';
+
+  return {
+    id: student.id,
+    fullName: student.fullName,
+    grade: student.grade,
+    section: student.section,
+    stream: student.stream,
+    folderLabel,
+    academicYear,
+    activeSemester,
+    registrationStatus: student.registrationStatus,
+    cardStatus: student.cardStatus,
+    cardVersion: student.cardVersion ?? 1,
+    cardValidUntil: student.cardValidUntil,
+    identityPhotoStamped: student.identityPhotoStamped,
+    identityPhotoRaw: student.identityPhotoRaw,
+    schoolName: snapshot.settings.schoolName,
+    locationLine: snapshot.settings.locationLine,
+    regionLine: snapshot.settings.regionLine,
+    passMark: defaultPassMark,
+    subjects: active.subjects,
+    s1Subjects: s1.subjects,
+    s2Subjects: s2.subjects,
+    s1Average: s1.average,
+    s2Average: s2.average,
+    semesterAverage: active.average,
+    yearlyAverage,
+    promotionStatus,
+  };
+}
+
 
