@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import {useSchool} from '../context/SchoolContext';
+import {HierarchicalSubjectPicker} from '../components/HierarchicalSubjectPicker';
 import {NumericInput, resolveBoundedNumber} from '../components/NumericInput';
 import {
   getSubjectPeriodsForFolder,
@@ -630,11 +631,14 @@ export const TimetableView: React.FC = () => {
             </div>
             <div>
               <label className="block text-xs font-medium mb-1">Subject</label>
-              <select value={subjectId} onChange={(e) => setSubjectId(e.target.value)} className="bb-input w-full">
-                {folderSubjects.map((s) => (
-                  <option key={s.id} value={s.id}>{s.name} ({s.code})</option>
-                ))}
-              </select>
+              <HierarchicalSubjectPicker
+                value={subjectId}
+                onChange={setSubjectId}
+                activeFolder={activeFolder}
+                availableSubjects={folderSubjects}
+                resetKey={`${effectiveFolderId}_${editing.day}_${editing.period}`}
+                ariaLabel="Subject"
+              />
             </div>
             <div>
               <label className="block text-xs font-medium mb-1">Primary Teacher</label>

@@ -1,5 +1,6 @@
 import React, {useMemo, useState} from 'react';
 import {Save} from 'lucide-react';
+import {HierarchicalSubjectPicker} from '../components/HierarchicalSubjectPicker';
 import {useSchool} from '../context/SchoolContext';
 import {subjectAppliesToFolder} from '../data/subjectPresets';
 import type {AttendanceRecord, AttendanceStatus} from '../types/school';
@@ -157,21 +158,19 @@ export const AttendanceView: React.FC = () => {
         </div>
         <div>
           <label className="block text-xs font-medium mb-1">Roll-Call Mode</label>
-          <select
+          <HierarchicalSubjectPicker
             value={effectiveSubjectId}
-            onChange={(e) => {
-              setSubjectId(e.target.value);
+            onChange={(nextId) => {
+              setSubjectId(nextId);
               setDraft({});
             }}
-            className="bb-input w-full"
-          >
-            {canTakeHomeroom && <option value="homeroom">Homeroom Daily</option>}
-            {folderSubjects.map((sub) => (
-              <option key={sub.id} value={sub.id}>
-                Subject: {sub.name}
-              </option>
-            ))}
-          </select>
+            activeFolder={activeFolder}
+            availableSubjects={folderSubjects}
+            resetKey={activeFolder?.id || folderId}
+            includeHomeroomOption={canTakeHomeroom}
+            homeroomLabel="Homeroom Daily"
+            ariaLabel="Roll-Call Mode"
+          />
         </div>
         <div className="flex items-end gap-2">
           <button

@@ -5,6 +5,8 @@ interface PrecacheManifestItem {
   revision?: string | null;
 }
 
+declare const __BB_BUILD_VERSION__: string | undefined;
+
 declare global {
   interface Window {
     __WB_MANIFEST?: Array<PrecacheManifestItem | string>;
@@ -40,6 +42,7 @@ interface ServiceWorkerScopeMinimal {
 
 const sw = self as unknown as ServiceWorkerScopeMinimal;
 const RAW_MANIFEST = self.__WB_MANIFEST || [];
+const NETWORK_RACE_TIMEOUT_MS = 1000;
 
 const MANIFEST_URLS: string[] = Array.from(
   new Set(
@@ -62,26 +65,38 @@ function computeManifestVersion(entries: Array<PrecacheManifestItem | string>): 
       hash = Math.imul(hash, 16777619);
     }
   }
-  return `biftu-bari-sw-${(hash >>> 0).toString(36)}`;
+  return (hash >>> 0).toString(36);
 }
 
-const CACHE_NAME = computeManifestVersion(RAW_MANIFEST);
+const BUILD_TAG =
+  typeof __BB_BUILD_VERSION__ === 'string' && __BB_BUILD_VERSION__.trim()
+    ? __BB_BUILD_VERSION__.trim()
+    : 'runtime';
+const CACHE_NAME = `biftu-bari-sw-${BUILD_TAG}-${computeManifestVersion(RAW_MANIFEST)}`;
 
-function isNetworkFirstAsset(request: Request, url: URL): boolean {
-  if (request.mode === 'navigate') return true;
-  if (
+function isCacheableResponse(res: Response | null | undefined): res is Response {
+  return Boolean(
+    res &&
+      res.ok &&
+      res.status >= 200 &&
+      res.status < 300 &&
+      (res.type === 'basic' || res.type === 'default'),
+  );
+}
+
+function isHtmlOrManifestRequest(request: Request, url: URL): boolean {
+  return (
+    request.mode === 'navigate' ||
     url.pathname === '/' ||
     url.pathname === '/index.html' ||
-    url.pathname.endsWith('.html')
-  ) {
-    return true;
-  }
-  if (
+    url.pathname.endsWith('.html') ||
     url.pathname === '/manifest.webmanifest' ||
     url.pathname === '/manifest.json'
-  ) {
-    return true;
-  }
+  );
+}
+
+function isNetworkFirstAsset(request: Request, url: URL): boolean {
+  if (isHtmlOrManifestRequest(request, url)) return true;
   if (request.destination === 'script' || request.destination === 'style') {
     return true;
   }
@@ -91,50 +106,100 @@ function isNetworkFirstAsset(request: Request, url: URL): boolean {
   return false;
 }
 
-async function networkFirst(request: Request, url: URL): Promise<Response> {
-  const cache = await caches.open(CACHE_NAME);
-  try {
-    const isHtmlOrManifest =
-      request.mode === 'navigate' ||
-      url.pathname === '/' ||
-      url.pathname.endsWith('.html') ||
-      url.pathname === '/manifest.webmanifest' ||
-      url.pathname === '/manifest.json';
-
-    const networkResponse = await fetch(
-      isHtmlOrManifest
-        ? new Request(request.url, {cache: 'no-store', credentials: 'same-origin'})
-        : request,
-    );
-
-    if (networkResponse && networkResponse.ok && networkResponse.type === 'basic') {
-      const cacheTarget =
-        request.mode === 'navigate' ? new Request('/index.html') : request;
-      void cache.put(cacheTarget, networkResponse.clone());
-    }
-    return networkResponse;
-  } catch {
-    const cached =
-      (await cache.match(request, {ignoreSearch: request.mode === 'navigate'})) ||
-      (request.mode === 'navigate' ? await cache.match('/index.html') : undefined) ||
-      (request.mode === 'navigate' ? await cache.match('/') : undefined);
-    if (cached) return cached;
-    throw new Error('Offline and resource not cached.');
-  }
+async function matchCached(
+  cache: Cache,
+  request: Request,
+  isNavigate: boolean,
+): Promise<Response | undefined> {
+  return (
+    (await cache.match(request, {ignoreSearch: isNavigate})) ||
+    (isNavigate ? await cache.match('/index.html') : undefined) ||
+    (isNavigate ? await cache.match('/') : undefined)
+  );
 }
 
-async function staleWhileRevalidate(request: Request): Promise<Response> {
+/**
+ * Race network fetch with a 1s timeout for HTML, manifest, JS, and CSS.
+ * - Online & fast (<1s): return fresh network response and update cache.
+ * - Offline, failed, or slower than 1s: return cached copy immediately and
+ *   refresh the cache silently in the background via event.waitUntil.
+ * - Never caches failed or non-2xx responses.
+ */
+async function networkFirstWithTimeout(
+  event: SWFetchEvent,
+  request: Request,
+  url: URL,
+): Promise<Response> {
   const cache = await caches.open(CACHE_NAME);
-  const cached = await cache.match(request);
+  const isNavigate = request.mode === 'navigate';
+  const htmlOrManifest = isHtmlOrManifestRequest(request, url);
+  const cacheTarget = isNavigate ? new Request('/index.html') : request;
 
-  const networkPromise = fetch(request)
-    .then((res) => {
-      if (res && res.ok && res.type === 'basic') {
-        void cache.put(request, res.clone());
+  const networkPromise: Promise<Response | null> = fetch(
+    htmlOrManifest
+      ? new Request(request.url, {cache: 'no-store', credentials: 'same-origin'})
+      : request,
+  )
+    .then(async (res) => {
+      if (isCacheableResponse(res)) {
+        try {
+          await cache.put(cacheTarget, res.clone());
+        } catch {
+          // ignore cache quota errors
+        }
       }
       return res;
     })
     .catch(() => null);
+
+  // Keep the background refresh alive even if we respond early from cache
+  event.waitUntil(networkPromise.then(() => undefined));
+
+  const cached = await matchCached(cache, request, isNavigate);
+
+  if (cached) {
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    const timeoutMarker = Symbol('timeout');
+    try {
+      const winner = await Promise.race<Response | null | typeof timeoutMarker>([
+        networkPromise,
+        new Promise<typeof timeoutMarker>((resolve) => {
+          timerId = setTimeout(() => resolve(timeoutMarker), NETWORK_RACE_TIMEOUT_MS);
+        }),
+      ]);
+      if (winner === timeoutMarker || !winner || !winner.ok) {
+        return cached;
+      }
+      return winner;
+    } finally {
+      if (timerId !== null) clearTimeout(timerId);
+    }
+  }
+
+  // No cached copy yet (first-ever visit): wait for network response
+  const fresh = await networkPromise;
+  if (fresh) return fresh;
+  throw new Error('Offline and resource not cached.');
+}
+
+async function staleWhileRevalidate(event: SWFetchEvent, request: Request): Promise<Response> {
+  const cache = await caches.open(CACHE_NAME);
+  const cached = await cache.match(request);
+
+  const networkPromise = fetch(request)
+    .then(async (res) => {
+      if (isCacheableResponse(res)) {
+        try {
+          await cache.put(request, res.clone());
+        } catch {
+          // ignore cache quota errors
+        }
+      }
+      return res;
+    })
+    .catch(() => null);
+
+  event.waitUntil(networkPromise.then(() => undefined));
 
   if (cached) {
     return cached;
@@ -157,7 +222,7 @@ sw.addEventListener('install', (event) => {
         urlsToWarm.map(async (assetUrl) => {
           try {
             const res = await fetch(assetUrl, {cache: 'reload'});
-            if (res.ok) {
+            if (isCacheableResponse(res)) {
               await cache.put(assetUrl, res);
             }
           } catch {
@@ -172,6 +237,7 @@ sw.addEventListener('install', (event) => {
 sw.addEventListener('activate', (event) => {
   event.waitUntil(
     (async () => {
+      // Only remove stale Cache Storage entries; never touch indexedDB or localStorage
       const existingCaches = await caches.keys();
       await Promise.all(
         existingCaches
@@ -199,9 +265,9 @@ sw.addEventListener('fetch', (event) => {
   if (url.pathname.startsWith('/api/')) return;
 
   if (isNetworkFirstAsset(request, url)) {
-    event.respondWith(networkFirst(request, url));
+    event.respondWith(networkFirstWithTimeout(event, request, url));
     return;
   }
 
-  event.respondWith(staleWhileRevalidate(request));
+  event.respondWith(staleWhileRevalidate(event, request));
 });

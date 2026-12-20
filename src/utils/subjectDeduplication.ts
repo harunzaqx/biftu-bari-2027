@@ -22,6 +22,10 @@ export interface SubjectDedupResult {
   teachers: TeacherRecord[];
   updatedSubjectIds: string[];
   deletedSubjectIds: string[];
+  updatedMarkIds: string[];
+  updatedAttendanceIds: string[];
+  updatedTimetableIds: string[];
+  updatedTeacherIds: string[];
   idMap: Record<string, string>;
 }
 
@@ -100,6 +104,8 @@ const CANONICAL_BY_NORMALIZED: Record<
 
   citizenship: {id: 'CIV', name: 'Citizenship Education', code: 'CIV'},
   'citizenship education': {id: 'CIV', name: 'Citizenship Education', code: 'CIV'},
+  civ: {id: 'CIV', name: 'Citizenship Education', code: 'CIV'},
+  cit: {id: 'CIV', name: 'Citizenship Education', code: 'CIV'},
   civics: {id: 'CIV', name: 'Citizenship Education', code: 'CIV'},
   'civic and ethical education': {id: 'CIV', name: 'Citizenship Education', code: 'CIV'},
   'civics and ethical education': {id: 'CIV', name: 'Citizenship Education', code: 'CIV'},
@@ -128,12 +134,22 @@ const CANONICAL_BY_NORMALIZED: Record<
   },
 };
 
+export function stripSubjectCodeSuffix(rawCode: string): string {
+  return (rawCode || '')
+    .trim()
+    .replace(/[-_]\d+\b/g, '')
+    .replace(/[-_](?:nat|soc|ns|ss|g\d+)\b/gi, '')
+    .trim()
+    .toUpperCase();
+}
+
 export function normalizeSubjectBaseKey(rawNameOrCode: string): string {
   return (rawNameOrCode || '')
     .replace(/&/g, ' and ')
-    .replace(/\((grade|g)\s*(9|10|11|12|9-10|11-12)[^)]*\)/gi, ' ')
-    .replace(/[-_](9|10|11|12|nat|soc|ns|ss|g9|g10|g11|g12)\b/gi, ' ')
-    .replace(/\b(grade|g)\s*(9|10|11|12)\b/gi, ' ')
+    .replace(/\((grade|g)\s*\d+(?:\s*[-–]\s*\d+)?[^)]*\)/gi, ' ')
+    .replace(/[-_]\d+\b/gi, ' ')
+    .replace(/[-_](nat|soc|ns|ss|g\d+)\b/gi, ' ')
+    .replace(/\b(grade|g)\s*\d+\b/gi, ' ')
     .replace(/\s+/g, ' ')
     .trim()
     .toLowerCase();
@@ -170,7 +186,7 @@ export function inferCanonicalSubjectMeta(sub: Pick<Subject, 'id' | 'code' | 'na
   return {
     canonicalId: undefined,
     canonicalName: canonicalizeSubjectName(sub.name),
-    canonicalCode: sub.code,
+    canonicalCode: stripSubjectCodeSuffix(sub.code) || sub.code,
     forcedExcludeGroups: [],
   };
 }
@@ -231,6 +247,10 @@ export function deduplicateAndMigrateSubjects(input: {
       teachers: input.teachers || [],
       updatedSubjectIds: [],
       deletedSubjectIds: [],
+      updatedMarkIds: [],
+      updatedAttendanceIds: [],
+      updatedTimetableIds: [],
+      updatedTeacherIds: [],
       idMap: {},
     };
   }
@@ -260,7 +280,8 @@ export function deduplicateAndMigrateSubjects(input: {
   for (const sub of sorted) {
     const meta = inferCanonicalSubjectMeta(sub);
     const canonKey = meta.canonicalId || `custom:${normalizeSubjectBaseKey(sub.name)}`;
-    const targetId = meta.canonicalId || sub.id;
+    const strippedId = stripSubjectCodeSuffix(sub.id) || sub.id;
+    const targetId = meta.canonicalId || strippedId;
     const rawGroups = inferCurriculumGroups(sub, meta.forcedExcludeGroups);
 
     // Special canonical repair: seed G9_10 on ECON if missing (curriculum mandates ECON in G9_10 too)
@@ -361,22 +382,39 @@ export function deduplicateAndMigrateSubjects(input: {
 
   let dedupedSubjects = Array.from(survivingByKey.values());
 
-  // Ensure HPE exists in G9_10 if core G9_10 catalog exists but HPE was missing
+  // Ensure all 13 canonical G9_10 General Secondary subjects exist when G9_10 catalog exists
   const hasG910Subjects = dedupedSubjects.some((s) => s.curriculumGroups?.includes('G9_10'));
-  if (hasG910Subjects && !dedupedSubjects.some((s) => s.id === 'HPE')) {
-    const hpePreset = CANONICAL_SHARED_PRESETS.find((p) => p.id === 'HPE');
-    if (hpePreset) {
-      const hpeSub: Subject = {
-        ...hpePreset,
-        subjectId: 'HPE',
-        includedSectionIds: [],
-        excludedSectionIds: [],
-        status: 'active',
-        updatedAt: now,
-      };
-      dedupedSubjects.push(hpeSub);
-      updatedSubjectIds.add('HPE');
-      changed = true;
+  if (hasG910Subjects) {
+    const requiredG910 = CANONICAL_SHARED_PRESETS.filter((p) =>
+      p.curriculumGroups.includes('G9_10'),
+    );
+    for (const preset of requiredG910) {
+      const existing = dedupedSubjects.find((s) => s.id === preset.id);
+      if (!existing) {
+        const seeded: Subject = {
+          ...preset,
+          subjectId: preset.id,
+          includedSectionIds: [],
+          excludedSectionIds: [],
+          status: 'active',
+          updatedAt: now,
+        };
+        dedupedSubjects.push(seeded);
+        updatedSubjectIds.add(preset.id);
+        changed = true;
+      } else if (!existing.curriculumGroups?.includes('G9_10')) {
+        const nextGroups = Array.from(
+          new Set<CurriculumGroup>([...(existing.curriculumGroups || []), 'G9_10']),
+        );
+        const {grades, stream} = deriveGradesAndStreamFromGroups(nextGroups);
+        existing.curriculumGroups = nextGroups;
+        existing.applicableScopes = curriculumGroupsToScopes(nextGroups);
+        existing.grades = grades;
+        existing.stream = stream;
+        existing.updatedAt = now;
+        updatedSubjectIds.add(existing.id);
+        changed = true;
+      }
     }
   }
 
@@ -394,24 +432,35 @@ export function deduplicateAndMigrateSubjects(input: {
   let timetable = input.timetable || [];
   let teachers = input.teachers || [];
 
+  const updatedMarkIds: string[] = [];
+  const updatedAttendanceIds: string[] = [];
+  const updatedTimetableIds: string[] = [];
+  const updatedTeacherIds: string[] = [];
+
   const hasIdRemaps = Object.entries(idMap).some(([k, v]) => k !== v);
   if (hasIdRemaps) {
     const remapId = (sid: string) => idMap[sid] || sid;
-    marks = marks.map((m) =>
-      idMap[m.subjectId] && idMap[m.subjectId] !== m.subjectId
-        ? {...m, subjectId: remapId(m.subjectId), updatedAt: now}
-        : m,
-    );
-    attendance = attendance.map((a) =>
-      a.subjectId && idMap[a.subjectId] && idMap[a.subjectId] !== a.subjectId
-        ? {...a, subjectId: remapId(a.subjectId), updatedAt: now}
-        : a,
-    );
-    timetable = timetable.map((t) =>
-      idMap[t.subjectId] && idMap[t.subjectId] !== t.subjectId
-        ? {...t, subjectId: remapId(t.subjectId), updatedAt: now}
-        : t,
-    );
+    marks = marks.map((m) => {
+      if (idMap[m.subjectId] && idMap[m.subjectId] !== m.subjectId) {
+        updatedMarkIds.push(m.id);
+        return {...m, subjectId: remapId(m.subjectId), updatedAt: now};
+      }
+      return m;
+    });
+    attendance = attendance.map((a) => {
+      if (a.subjectId && idMap[a.subjectId] && idMap[a.subjectId] !== a.subjectId) {
+        updatedAttendanceIds.push(a.id);
+        return {...a, subjectId: remapId(a.subjectId), updatedAt: now};
+      }
+      return a;
+    });
+    timetable = timetable.map((t) => {
+      if (idMap[t.subjectId] && idMap[t.subjectId] !== t.subjectId) {
+        updatedTimetableIds.push(t.id);
+        return {...t, subjectId: remapId(t.subjectId), updatedAt: now};
+      }
+      return t;
+    });
     teachers = teachers.map((tc) => {
       const nextSubjects = Array.from(new Set(tc.subjects.map(remapId)));
       const nextPairs = tc.subjectSectionPairs
@@ -427,9 +476,11 @@ export function deduplicateAndMigrateSubjects(input: {
       const teacherChanged =
         JSON.stringify(nextSubjects) !== JSON.stringify(tc.subjects) ||
         JSON.stringify(nextPairs || []) !== JSON.stringify(tc.subjectSectionPairs || []);
-      return teacherChanged
-        ? {...tc, subjects: nextSubjects, subjectSectionPairs: nextPairs, updatedAt: now}
-        : tc;
+      if (teacherChanged) {
+        updatedTeacherIds.push(tc.id);
+        return {...tc, subjects: nextSubjects, subjectSectionPairs: nextPairs, updatedAt: now};
+      }
+      return tc;
     });
   }
 
@@ -442,6 +493,10 @@ export function deduplicateAndMigrateSubjects(input: {
     teachers,
     updatedSubjectIds: Array.from(updatedSubjectIds),
     deletedSubjectIds: Array.from(deletedSubjectIds),
+    updatedMarkIds,
+    updatedAttendanceIds,
+    updatedTimetableIds,
+    updatedTeacherIds,
     idMap,
   };
 }

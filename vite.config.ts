@@ -1,12 +1,18 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
+const BUILD_VERSION = `${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+
 export default defineConfig(() => {
   return {
+    define: {
+      __BB_BUILD_VERSION__: JSON.stringify(BUILD_VERSION),
+    },
     plugins: [
       react(),
       tailwindcss(),

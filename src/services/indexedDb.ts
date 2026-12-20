@@ -8,10 +8,44 @@ const DB_NAME = 'biftu_bari_school_db';
 const DB_VERSION = 1;
 const STORE_NAME = 'app_state';
 const SNAPSHOT_KEY = 'snapshot_v1';
-const MIRROR_LS_KEY = 'biftu_bari_mirror_v1';
+export const MIRROR_LS_KEY = 'biftu_bari_mirror_v1';
 
-function openDB(): Promise<IDBDatabase> {
+export type SnapshotLoadStatus = 'loaded' | 'empty' | 'timeout' | 'error';
+
+export interface SnapshotLoadResult {
+  status: SnapshotLoadStatus;
+  snapshot: SchoolDatabaseSnapshot | null;
+}
+
+function attachVersionChangeGuard(db: IDBDatabase): void {
+  db.onversionchange = () => {
+    try {
+      db.close();
+    } catch {
+      // ignore close errors
+    }
+  };
+}
+
+function openDB(timeoutMs = 1500): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer =
+      typeof window !== 'undefined'
+        ? window.setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              reject(new Error('IDB_OPEN_TIMEOUT'));
+            }
+          }, timeoutMs)
+        : null;
+
+    const clearTimer = () => {
+      if (timer !== null && typeof window !== 'undefined') {
+        window.clearTimeout(timer);
+      }
+    };
+
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -19,39 +53,132 @@ function openDB(): Promise<IDBDatabase> {
         db.createObjectStore(STORE_NAME);
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onblocked = () => {
+      if (!settled) {
+        settled = true;
+        clearTimer();
+        reject(new Error('IDB_OPEN_BLOCKED'));
+      }
+    };
+    req.onsuccess = () => {
+      const db = req.result;
+      attachVersionChangeGuard(db);
+      if (settled) {
+        try {
+          db.close();
+        } catch {
+          // ignore close errors
+        }
+        return;
+      }
+      settled = true;
+      clearTimer();
+      resolve(db);
+    };
+    req.onerror = () => {
+      if (!settled) {
+        settled = true;
+        clearTimer();
+        reject(req.error || new Error('IDB_OPEN_ERROR'));
+      }
+    };
   });
 }
 
-export async function loadSnapshotFromStorage(): Promise<SchoolDatabaseSnapshot | null> {
+export function readSnapshotMirrorSync(): SchoolDatabaseSnapshot | null {
   try {
-    const db = await openDB();
-    const record = await new Promise<SchoolDatabaseSnapshot | undefined>(
-      (resolve, reject) => {
-        const tx = db.transaction(STORE_NAME, 'readonly');
-        const store = tx.objectStore(STORE_NAME);
-        const req = store.get(SNAPSHOT_KEY);
-        req.onsuccess = () =>
-          resolve(req.result as SchoolDatabaseSnapshot | undefined);
-        req.onerror = () => reject(req.error);
-      },
-    );
-    db.close();
-    if (record && record.settings) return record;
-  } catch {
-    // Fall through to LocalStorage mirror
-  }
-  try {
+    if (typeof localStorage === 'undefined') return null;
     const raw = localStorage.getItem(MIRROR_LS_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as SchoolDatabaseSnapshot;
-      if (parsed && parsed.settings) return parsed;
-    }
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as SchoolDatabaseSnapshot;
+    if (parsed && parsed.settings) return parsed;
   } catch {
     // ignore corrupted mirror
   }
   return null;
+}
+
+export async function loadSnapshotFromStorageWithStatus(
+  timeoutMs = 400,
+): Promise<SnapshotLoadResult> {
+  if (typeof indexedDB !== 'undefined') {
+    let timerId: number | null = null;
+    let timedOut = false;
+
+    const idbTask = (async (): Promise<SnapshotLoadResult> => {
+      let db: IDBDatabase | null = null;
+      try {
+        db = await openDB(Math.max(timeoutMs, 2500));
+        if (timedOut) {
+          return {status: 'timeout', snapshot: null};
+        }
+        const record = await new Promise<SchoolDatabaseSnapshot | undefined>(
+          (resolve, reject) => {
+            const tx = db!.transaction(STORE_NAME, 'readonly');
+            const store = tx.objectStore(STORE_NAME);
+            const req = store.get(SNAPSHOT_KEY);
+            req.onsuccess = () =>
+              resolve(req.result as SchoolDatabaseSnapshot | undefined);
+            req.onerror = () => reject(req.error);
+          },
+        );
+        if (record && record.settings) {
+          return {status: 'loaded', snapshot: record};
+        }
+        const mirror = readSnapshotMirrorSync();
+        if (mirror) {
+          return {status: 'loaded', snapshot: mirror};
+        }
+        return {status: 'empty', snapshot: null};
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '';
+        const mirror = readSnapshotMirrorSync();
+        if (mirror) {
+          return {status: 'loaded', snapshot: mirror};
+        }
+        if (msg === 'IDB_OPEN_TIMEOUT' || msg === 'IDB_OPEN_BLOCKED') {
+          return {status: 'timeout', snapshot: null};
+        }
+        return {status: 'error', snapshot: null};
+      } finally {
+        if (db) {
+          try {
+            db.close();
+          } catch {
+            // ignore close errors
+          }
+        }
+      }
+    })();
+
+    const timeoutTask = new Promise<SnapshotLoadResult>((resolve) => {
+      timerId = window.setTimeout(() => {
+        timedOut = true;
+        resolve({status: 'timeout', snapshot: null});
+      }, timeoutMs);
+    });
+
+    try {
+      const winner = await Promise.race([idbTask, timeoutTask]);
+      if (winner.status === 'timeout') {
+        const mirror = readSnapshotMirrorSync();
+        if (mirror) {
+          return {status: 'timeout', snapshot: mirror};
+        }
+      }
+      return winner;
+    } finally {
+      if (timerId !== null) window.clearTimeout(timerId);
+    }
+  }
+
+  const mirror = readSnapshotMirrorSync();
+  return mirror ? {status: 'loaded', snapshot: mirror} : {status: 'empty', snapshot: null};
+}
+
+export async function loadSnapshotFromStorage(): Promise<SchoolDatabaseSnapshot | null> {
+  const res = await loadSnapshotFromStorageWithStatus(2500);
+  return res.snapshot;
 }
 
 export async function saveSnapshotToStorage(
@@ -66,18 +193,26 @@ export async function saveSnapshotToStorage(
     },
   };
 
+  let db: IDBDatabase | null = null;
   try {
-    const db = await openDB();
+    db = await openDB(3000);
     await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const tx = db!.transaction(STORE_NAME, 'readwrite');
       const store = tx.objectStore(STORE_NAME);
       store.put(payload, SNAPSHOT_KEY);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
-    db.close();
   } catch {
     // Keep LocalStorage mirror below
+  } finally {
+    if (db) {
+      try {
+        db.close();
+      } catch {
+        // ignore close errors
+      }
+    }
   }
 
   try {
@@ -112,38 +247,61 @@ async function readSnapshotStrictlyReadOnly(): Promise<{
     try {
       let dbExists = true;
       if (typeof indexedDB.databases === 'function') {
-        const list = await indexedDB.databases();
-        dbExists = list.some((d) => d.name === DB_NAME);
+        const list = await Promise.race([
+          indexedDB.databases(),
+          new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 400)),
+        ]);
+        if (Array.isArray(list)) {
+          dbExists = list.some((d) => d.name === DB_NAME);
+        }
       }
       if (dbExists) {
         const idbSnap = await new Promise<SchoolDatabaseSnapshot | null>((resolve) => {
+          let settled = false;
+          const finish = (val: SchoolDatabaseSnapshot | null) => {
+            if (!settled) {
+              settled = true;
+              window.clearTimeout(timer);
+              resolve(val);
+            }
+          };
+          const timer = window.setTimeout(() => finish(null), 400);
           const req = indexedDB.open(DB_NAME);
           let aborted = false;
           req.onupgradeneeded = () => {
             aborted = true;
             req.transaction?.abort();
-            resolve(null);
+            finish(null);
           };
+          req.onblocked = () => finish(null);
           req.onsuccess = () => {
-            if (aborted) return;
             const db = req.result;
+            attachVersionChangeGuard(db);
+            if (aborted || settled) {
+              try {
+                db.close();
+              } catch {
+                // ignore close errors
+              }
+              return;
+            }
             if (!db.objectStoreNames.contains(STORE_NAME)) {
               db.close();
-              resolve(null);
+              finish(null);
               return;
             }
             const tx = db.transaction(STORE_NAME, 'readonly');
             const g = tx.objectStore(STORE_NAME).get(SNAPSHOT_KEY);
             g.onsuccess = () => {
               db.close();
-              resolve((g.result as SchoolDatabaseSnapshot) || null);
+              finish((g.result as SchoolDatabaseSnapshot) || null);
             };
             g.onerror = () => {
               db.close();
-              resolve(null);
+              finish(null);
             };
           };
-          req.onerror = () => resolve(null);
+          req.onerror = () => finish(null);
         });
         if (idbSnap && idbSnap.settings) {
           return {hasLocalDb: true, snapshot: idbSnap};
@@ -154,18 +312,9 @@ async function readSnapshotStrictlyReadOnly(): Promise<{
     }
   }
 
-  try {
-    if (typeof localStorage !== 'undefined') {
-      const raw = localStorage.getItem(MIRROR_LS_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as SchoolDatabaseSnapshot;
-        if (parsed && parsed.settings) {
-          return {hasLocalDb: true, snapshot: parsed};
-        }
-      }
-    }
-  } catch {
-    // ignore storage errors
+  const mirror = readSnapshotMirrorSync();
+  if (mirror) {
+    return {hasLocalDb: true, snapshot: mirror};
   }
 
   return {hasLocalDb: false, snapshot: null};

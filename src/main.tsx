@@ -2,31 +2,101 @@ import {createRoot} from 'react-dom/client';
 import {PublicVerificationPage} from './components/PublicVerificationPage';
 import './index.css';
 
+const PRELOAD_RELOAD_GUARD_KEY = 'bb_preload_error_reloaded_v1';
+const MIRROR_LS_KEY = 'biftu_bari_mirror_v1';
+
+// Apply saved theme synchronously before React mounts so frame 1 matches user preference
+try {
+  const rawMirror = localStorage.getItem(MIRROR_LS_KEY);
+  if (rawMirror) {
+    const parsed = JSON.parse(rawMirror) as {settings?: {theme?: string}};
+    const savedTheme = parsed?.settings?.theme;
+    if (savedTheme === 'dark' || savedTheme === 'light' || savedTheme === 'blue-white') {
+      document.documentElement.setAttribute('data-theme', savedTheme);
+      const metaTheme = document.querySelector('meta[name="theme-color"]');
+      if (metaTheme) {
+        metaTheme.setAttribute(
+          'content',
+          savedTheme === 'dark' ? '#0D1628' : savedTheme === 'light' ? '#FFFFFF' : '#0B3B8C',
+        );
+      }
+    }
+  }
+} catch {
+  // ignore corrupted local mirror
+}
+
+/**
+ * Self-heal stale chunk mismatches after a new deployment:
+ * unregister stale Service Workers, clear ONLY Cache Storage (never indexedDB
+ * or localStorage), and reload once guarded by sessionStorage.
+ */
+async function recoverFromStaleChunk(): Promise<boolean> {
+  try {
+    if (sessionStorage.getItem(PRELOAD_RELOAD_GUARD_KEY) === '1') {
+      return false;
+    }
+    sessionStorage.setItem(PRELOAD_RELOAD_GUARD_KEY, '1');
+  } catch {
+    return false;
+  }
+
+  try {
+    if ('serviceWorker' in navigator) {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      await Promise.allSettled(regs.map((r) => r.unregister()));
+    }
+  } catch {
+    // ignore SW unregister errors
+  }
+
+  try {
+    if (typeof caches !== 'undefined') {
+      const keys = await caches.keys();
+      await Promise.allSettled(keys.map((k) => caches.delete(k)));
+    }
+  } catch {
+    // ignore cache clear errors
+  }
+
+  window.location.reload();
+  return true;
+}
+
+window.addEventListener('vite:preloadError', (event) => {
+  event.preventDefault();
+  void recoverFromStaleChunk();
+});
+
 // Check for Public QR Verification Sandbox BEFORE importing or mounting auth,
 // sidebar, header, or IndexedDB write hooks.
 const isPublicVerifySandbox =
   new URLSearchParams(window.location.search).get('verify') === '1';
 
 const rootEl = document.getElementById('root')!;
-
 const root = createRoot(rootEl);
 
-async function loadAppWithRetry(attempts = 3): Promise<void> {
-  let lastError: unknown;
+async function loadAppWithRetry(attempts = 2): Promise<void> {
   for (let i = 0; i < attempts; i++) {
     try {
       const {default: App} = await import('./App');
       root.render(<App />);
+      try {
+        sessionStorage.removeItem(PRELOAD_RELOAD_GUARD_KEY);
+      } catch {
+        // ignore storage errors
+      }
       return;
-    } catch (err) {
-      lastError = err;
+    } catch {
       if (i < attempts - 1) {
-        await new Promise((resolve) => setTimeout(resolve, 400 * (i + 1)));
+        await new Promise((resolve) => setTimeout(resolve, 250));
       }
     }
   }
 
-  console.error('Failed to load application module:', lastError);
+  const triggeredReload = await recoverFromStaleChunk();
+  if (triggeredReload) return;
+
   root.render(
     <div
       className="min-h-[100dvh] flex items-center justify-center p-6"
@@ -59,4 +129,3 @@ if (isPublicVerifySandbox) {
 } else {
   void loadAppWithRetry();
 }
-

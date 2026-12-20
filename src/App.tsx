@@ -27,8 +27,20 @@ const ViewFallback: React.FC = () => (
 );
 
 const WorkspaceRouter: React.FC = () => {
-  const {isHydrated, session, isAdmin, isStudent, studentTrackData, signOut, activeRoute, settings} = useSchool();
+  const {session, isAdmin, isStudent, studentTrackData, signOut, activeRoute, settings} = useSchool();
   const [searchOpen, setSearchOpen] = useState(false);
+  // Pure visual crest fade capped strictly at 250ms — never tied to async promises
+  const [crestVisible, setCrestVisible] = useState(true);
+  const [crestMounted, setCrestMounted] = useState(true);
+
+  useEffect(() => {
+    const fadeTimer = window.setTimeout(() => setCrestVisible(false), 120);
+    const unmountTimer = window.setTimeout(() => setCrestMounted(false), 250);
+    return () => {
+      window.clearTimeout(fadeTimer);
+      window.clearTimeout(unmountTimer);
+    };
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -43,155 +55,111 @@ const WorkspaceRouter: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [session.isUnlocked, isStudent]);
 
-  if (!isHydrated) {
-    const effectiveLogo = getEffectiveSchoolLogo(settings);
-    return (
-      <div
-        className="min-h-[100dvh] w-full flex flex-col items-center justify-center p-6 text-center overflow-x-clip"
-        style={{
-          background:
-            'radial-gradient(circle at top, rgba(11, 59, 140, 0.08) 0%, transparent 60%), var(--app-canvas)',
-        }}
-      >
-        <div
-          className="w-full max-w-sm rounded-2xl border p-7 flex flex-col items-center gap-4 shadow-md"
-          style={{
-            backgroundColor: 'var(--surface-card)',
-            borderColor: 'var(--border-subtle)',
-          }}
-        >
-          <div className="relative w-24 h-24 flex items-center justify-center">
-            <svg
-              aria-hidden="true"
-              viewBox="0 0 96 96"
-              className="absolute inset-0 w-full h-full animate-spin"
-              style={{animationDuration: '1.6s'}}
-            >
-              <circle
-                cx="48"
-                cy="48"
-                r="44"
-                fill="none"
-                stroke="#E2E8F0"
-                strokeWidth="3.5"
-              />
-              <circle
-                cx="48"
-                cy="48"
-                r="44"
-                fill="none"
-                stroke="#D99B26"
-                strokeWidth="3.5"
-                strokeLinecap="round"
-                strokeDasharray="96 184"
-              />
-            </svg>
-            <div className="w-[74px] h-[74px] rounded-full p-[3px] bg-[#0B2545] shadow-inner">
-              <img
-                src={effectiveLogo}
-                alt="Biftu Bari Secondary School Crest"
-                className="w-full h-full rounded-full bg-white object-cover"
-              />
-            </div>
-          </div>
+  const effectiveLogo = getEffectiveSchoolLogo(settings);
 
-          <div className="space-y-1">
-            <p className="text-[11px] font-bold uppercase tracking-[0.14em]" style={{color: '#D99B26'}}>
-              Oromia Education Bureau
-            </p>
-            <h1 className="text-lg font-bold tracking-tight" style={{color: '#0B2545'}}>
-              Biftu Bari Secondary School
-            </h1>
-            <p className="text-xs font-medium" style={{color: 'var(--text-secondary)'}}>
-              M.B. Sad. 2ffaa Biiftuu Barii • Kore Woreda
-            </p>
-          </div>
-
-          <p className="text-xs font-medium" style={{color: 'var(--text-muted)'}}>
-            Loading portal & syncing registry...
-          </p>
-        </div>
-      </div>
-    );
-  }
-
-  if (!session.isUnlocked) {
-    return <SignInPage />;
-  }
-
-  if (isStudent && studentTrackData) {
-    return (
-      <StudentTrackView
-        data={studentTrackData}
-        onExit={() => void signOut()}
-        exitLabel="Sign Out"
-      />
-    );
-  }
-
-  if (isStudent) {
-    return <SignInPage />;
-  }
-
-  const renderView = () => {
-    switch (activeRoute) {
-      case 'dashboard':
-        return <DashboardView />;
-      case 'students':
-        return <StudentsView />;
-      case 'teachers':
-        return <TeachersView />;
-      case 'subjects':
-        return <SubjectsView />;
-      case 'attendance':
-        return <AttendanceView />;
-      case 'marks':
-        return <MarksView />;
-      case 'settings':
-        return isAdmin ? <SettingsView /> : <DashboardView />;
-      case 'timetable':
-        return (
-          <Suspense fallback={<ViewFallback />}>
-            <TimetableView />
-          </Suspense>
-        );
-      case 'analytics':
-        return (
-          <Suspense fallback={<ViewFallback />}>
-            <AnalyticsView />
-          </Suspense>
-        );
-      case 'director':
-        return isAdmin ? (
-          <Suspense fallback={<ViewFallback />}>
-            <DirectorOfficeView />
-          </Suspense>
-        ) : (
-          <DashboardView />
-        );
-      case 'print':
-        return (
-          <Suspense fallback={<ViewFallback />}>
-            <PrintCenterView />
-          </Suspense>
-        );
-      case 'database':
-        return isAdmin ? (
-          <Suspense fallback={<ViewFallback />}>
-            <DatabaseView />
-          </Suspense>
-        ) : (
-          <DashboardView />
-        );
-      default:
-        return <DashboardView />;
+  const renderPrimaryScreen = () => {
+    if (!session.isUnlocked) {
+      return <SignInPage />;
     }
+
+    if (isStudent && studentTrackData) {
+      return (
+        <StudentTrackView
+          data={studentTrackData}
+          onExit={() => void signOut()}
+          exitLabel="Sign Out"
+        />
+      );
+    }
+
+    if (isStudent) {
+      return <SignInPage />;
+    }
+
+    const renderView = () => {
+      switch (activeRoute) {
+        case 'dashboard':
+          return <DashboardView />;
+        case 'students':
+          return <StudentsView />;
+        case 'teachers':
+          return <TeachersView />;
+        case 'subjects':
+          return <SubjectsView />;
+        case 'attendance':
+          return <AttendanceView />;
+        case 'marks':
+          return <MarksView />;
+        case 'settings':
+          return isAdmin ? <SettingsView /> : <DashboardView />;
+        case 'timetable':
+          return (
+            <Suspense fallback={<ViewFallback />}>
+              <TimetableView />
+            </Suspense>
+          );
+        case 'analytics':
+          return (
+            <Suspense fallback={<ViewFallback />}>
+              <AnalyticsView />
+            </Suspense>
+          );
+        case 'director':
+          return isAdmin ? (
+            <Suspense fallback={<ViewFallback />}>
+              <DirectorOfficeView />
+            </Suspense>
+          ) : (
+            <DashboardView />
+          );
+        case 'print':
+          return (
+            <Suspense fallback={<ViewFallback />}>
+              <PrintCenterView />
+            </Suspense>
+          );
+        case 'database':
+          return isAdmin ? (
+            <Suspense fallback={<ViewFallback />}>
+              <DatabaseView />
+            </Suspense>
+          ) : (
+            <DashboardView />
+          );
+        default:
+          return <DashboardView />;
+      }
+    };
+
+    return (
+      <>
+        <AppShell onOpenSearch={() => setSearchOpen(true)}>{renderView()}</AppShell>
+        {searchOpen && <GlobalSearchModal onClose={() => setSearchOpen(false)} />}
+      </>
+    );
   };
 
   return (
     <>
-      <AppShell onOpenSearch={() => setSearchOpen(true)}>{renderView()}</AppShell>
-      {searchOpen && <GlobalSearchModal onClose={() => setSearchOpen(false)} />}
+      {renderPrimaryScreen()}
+      {crestMounted && (
+        <div
+          aria-hidden="true"
+          className="fixed inset-0 z-[100] pointer-events-none flex items-center justify-center transition-opacity duration-150"
+          style={{
+            opacity: crestVisible ? 1 : 0,
+            backgroundColor: 'var(--app-canvas)',
+          }}
+        >
+          <div className="w-16 h-16 rounded-full p-[3px] bg-[#0B2545] shadow-md">
+            <img
+              src={effectiveLogo}
+              alt=""
+              className="w-full h-full rounded-full bg-white object-cover"
+            />
+          </div>
+        </div>
+      )}
     </>
   );
 };

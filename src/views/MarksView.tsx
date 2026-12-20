@@ -1,6 +1,7 @@
 import React, {useMemo, useRef, useState} from 'react';
 import {CheckCircle2, Lock, Save, Unlock, UserX} from 'lucide-react';
 import {useSchool} from '../context/SchoolContext';
+import {HierarchicalSubjectPicker} from '../components/HierarchicalSubjectPicker';
 import {NumericInput, clampNumericValue, sanitizeNumericDraft} from '../components/NumericInput';
 import {subjectAppliesToFolder} from '../data/subjectPresets';
 import type {AttendanceRecord, MarkRecord, SemesterId} from '../types/school';
@@ -426,20 +427,17 @@ export const MarksView: React.FC = () => {
 
         <div>
           <label className="block text-xs font-medium mb-1">Subject</label>
-          <select
+          <HierarchicalSubjectPicker
             value={effectiveSubjectId}
-            onChange={(e) => {
-              setSubjectId(e.target.value);
+            onChange={(nextId) => {
+              setSubjectId(nextId);
               setDraft({});
             }}
-            className="bb-input w-full"
-          >
-            {folderSubjects.map((sub) => (
-              <option key={sub.id} value={sub.id}>
-                {sub.name} ({sub.code})
-              </option>
-            ))}
-          </select>
+            activeFolder={activeFolder}
+            availableSubjects={folderSubjects}
+            resetKey={effectiveFolderId}
+            ariaLabel="Subject"
+          />
         </div>
 
         <div>

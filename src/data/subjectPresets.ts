@@ -13,9 +13,9 @@ export function getCurriculumGroupForFolder(
 }
 
 export function getCurriculumGroupLabel(group: CurriculumGroup): string {
-  if (group === 'G9_10') return 'Grades 9 & 10 (General)';
-  if (group === 'G11_12_NATURAL') return 'Grades 11 & 12 Natural Science';
-  return 'Grades 11 & 12 Social Science';
+  if (group === 'G9_10') return 'General (Grades 9–10)';
+  if (group === 'G11_12_NATURAL') return 'Natural Science (Grades 11–12)';
+  return 'Social Science (Grades 11–12)';
 }
 
 export function curriculumGroupsToScopes(groups: CurriculumGroup[]): string[] {

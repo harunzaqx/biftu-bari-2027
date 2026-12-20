@@ -14,7 +14,8 @@ import {
   buildDemoSeedData,
 } from '../data/defaults';
 import {
-  loadSnapshotFromStorage,
+  loadSnapshotFromStorageWithStatus,
+  readSnapshotMirrorSync,
   saveSnapshotToStorage,
 } from '../services/indexedDb';
 import {
@@ -109,10 +110,12 @@ import {
   deduplicateAndMigrateSubjects,
   inferCanonicalSubjectMeta,
   inferCurriculumGroups,
+  stripSubjectCodeSuffix,
 } from '../utils/subjectDeduplication';
 import {
   applyFaviconFromLogo,
   getEffectiveSchoolLogo,
+  readCachedSchoolLogo,
   refreshPublicLogoFromWorker,
   writeCachedSchoolLogo,
 } from '../utils/schoolLogo';
@@ -484,17 +487,105 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     typeof navigator !== 'undefined' ? navigator.onLine : true,
   );
 
-  const [snapshot, setSnapshot] = useState<SchoolDatabaseSnapshot>(() =>
-    buildInitialEmptySnapshot(deviceIdRef.current),
-  );
+  const initialMirrorRef = useRef<SchoolDatabaseSnapshot | null | undefined>(undefined);
+  if (initialMirrorRef.current === undefined) {
+    initialMirrorRef.current = readSnapshotMirrorSync();
+  }
+
+  const [snapshot, setSnapshot] = useState<SchoolDatabaseSnapshot>(() => {
+    const deviceId = deviceIdRef.current;
+    const base = buildInitialEmptySnapshot(deviceId);
+    const defaults = buildDefaultSettings(deviceId);
+    const mirror = initialMirrorRef.current;
+    const cachedLogo = readCachedSchoolLogo();
+    const resolvedCloudSync = resolveEffectiveCloudSyncConfig(mirror?.settings?.cloudSync || null);
+    const logoMedia =
+      mirror?.settings?.media?.schoolLogo ||
+      (cachedLogo?.logo && cachedLogo.logo.startsWith('data:image/')
+        ? cachedLogo.logo
+        : defaults.media.schoolLogo);
+
+    if (mirror && mirror.settings) {
+      return {
+        ...base,
+        ...mirror,
+        settings: {
+          ...defaults,
+          ...mirror.settings,
+          calendarDisplayMode: mirror.settings?.calendarDisplayMode || 'dual',
+          passMark: mirror.settings?.passMark ?? 50,
+          studentSortMode: mirror.settings?.studentSortMode || 'newest',
+          teacherSortMode: mirror.settings?.teacherSortMode || 'az',
+          theme: mirror.settings?.theme || 'blue-white',
+          logoUpdatedAt: mirror.settings?.logoUpdatedAt || cachedLogo?.updatedAt,
+          media: {
+            ...defaults.media,
+            ...(mirror.settings?.media || {}),
+            schoolLogo: logoMedia,
+          },
+          cloudSync: resolvedCloudSync,
+        },
+      };
+    }
+
+    return {
+      ...base,
+      settings: {
+        ...defaults,
+        logoUpdatedAt: cachedLogo?.updatedAt,
+        media: {
+          ...defaults.media,
+          schoolLogo: logoMedia,
+        },
+        cloudSync: resolvedCloudSync,
+      },
+    };
+  });
   const snapshotRef = useRef<SchoolDatabaseSnapshot>(snapshot);
   snapshotRef.current = snapshot;
 
-  const [session, setSession] = useState<SessionState>(createEmptySession);
+  const initialSessionInfo = useMemo(() => {
+    const ban = readLocalDeviceBan();
+    if (ban.banned) {
+      return {session: createEmptySession(), route: 'dashboard' as RouteId};
+    }
+    try {
+      const rawSession = localStorage.getItem(SESSION_LS_KEY);
+      if (rawSession) {
+        const parsed = JSON.parse(rawSession) as SessionState;
+        const autoLockMins = snapshot.settings.autoLockMinutes || 15;
+        const timeoutMs = autoLockMins * 60 * 1000;
+        const latestTouch = Math.max(parsed.lastActiveAt || 0, parsed.backgroundedAt ?? 0);
+        if (
+          parsed.isUnlocked &&
+          parsed.role !== 'Student' &&
+          Date.now() - latestTouch < timeoutMs
+        ) {
+          return {
+            session: {...parsed, lastActiveAt: Date.now(), backgroundedAt: null},
+            route: (parsed.lastRouteBeforeLock || 'dashboard') as RouteId,
+          };
+        }
+        return {
+          session: {
+            ...createEmptySession(),
+            lastRouteBeforeLock: parsed.lastRouteBeforeLock || 'dashboard',
+          },
+          route: (parsed.lastRouteBeforeLock || 'dashboard') as RouteId,
+        };
+      }
+    } catch {
+      // ignore corrupted session metadata
+    }
+    return {session: createEmptySession(), route: 'dashboard' as RouteId};
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const [session, setSession] = useState<SessionState>(initialSessionInfo.session);
   const sessionRef = useRef<SessionState>(session);
   sessionRef.current = session;
 
-  const [activeRoute, setActiveRoute] = useState<RouteId>('dashboard');
+  const [activeRoute, setActiveRoute] = useState<RouteId>(initialSessionInfo.route);
   const [activeFolderId, setActiveFolderId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<string | null>(null);
   const [historyStack, setHistoryStack] = useState<HistoryEntry[]>([]);
@@ -504,7 +595,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   const [pendingDrawerRestore, setPendingDrawerRestore] = useState<DrawerRestoreTarget | null>(null);
   const [openDisclosures, setOpenDisclosures] = useState<Record<string, boolean>>({});
 
-  const [autoSaveStatus, setAutoSaveStatus] = useState('Loading storage...');
+  const [autoSaveStatus, setAutoSaveStatus] = useState('Offline-Ready • Local');
   const saveTimerRef = useRef<number | null>(null);
 
   const [undoStack, setUndoStack] = useState<UndoEntry[]>([]);
@@ -692,17 +783,97 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     };
   }, []);
 
-  // Hydrate IndexedDB FIRST before any seeding or cleanup, with hard 1.5s timeout safety fallback
+  // Hydrate IndexedDB asynchronously right after frame-1 render with 400ms timeout fallback.
+  // Never blocks UI, never overwrites real IndexedDB data on timeout, and retries cleanly.
   useEffect(() => {
     let cancelled = false;
-    (async () => {
+    let retryTimer: number | null = null;
+    const MAX_RETRIES = 4;
+
+    const triggerBackgroundCredentialPull = (
+      cloudSync: SchoolDatabaseSnapshot['settings']['cloudSync'],
+      deviceId: string,
+    ) => {
+      if (
+        cancelled ||
+        !navigator.onLine ||
+        !cloudSync.enabled ||
+        !cloudSync.endpointUrl
+      ) {
+        return;
+      }
+      window.setTimeout(() => {
+        if (cancelled || !navigator.onLine) return;
+        void (async () => {
+          try {
+            const pull = await pullRemoteCredentials(cloudSync, deviceId, 2500);
+            if (!cancelled && pull && pull.ok && pull.credentials.length > 0) {
+              setSnapshot((curr) => {
+                const mergedCreds = mergeCredentials(curr.credentials || [], pull.credentials);
+                const nextSnap = {
+                  ...curr,
+                  credentials: mergedCreds,
+                  settings: {
+                    ...curr.settings,
+                    cloudSync: {
+                      ...curr.settings.cloudSync,
+                      lastCredentialPullAt: new Date().toISOString(),
+                    },
+                  },
+                };
+                snapshotRef.current = nextSnap;
+                void saveSnapshotToStorage(nextSnap);
+                return nextSnap;
+              });
+            }
+          } catch {
+            // silent failure on slow/failing background network calls
+          }
+        })();
+      }, 60);
+    };
+
+    const hydrate = async (attempt: number) => {
       const deviceId = deviceIdRef.current;
-      const loadPromise = loadSnapshotFromStorage();
-      const timeoutPromise = new Promise<null>((resolve) =>
-        window.setTimeout(() => resolve(null), 1500),
-      );
-      const loaded = await Promise.race([loadPromise, timeoutPromise]);
+      const result = await loadSnapshotFromStorageWithStatus(400);
+      if (cancelled) return;
+
+      // On timeout/error, keep the app interactive immediately using local mirror
+      // and retry cleanly in the background — NEVER overwrite real IDB with demo data.
+      if (result.status === 'timeout' || result.status === 'error') {
+        if (result.snapshot) {
+          const defaults = buildDefaultSettings(deviceId);
+          const resolvedCloudSync = resolveEffectiveCloudSyncConfig(
+            result.snapshot.settings?.cloudSync,
+          );
+          const mirrorSnap: SchoolDatabaseSnapshot = {
+            ...buildInitialEmptySnapshot(deviceId),
+            ...result.snapshot,
+            settings: {
+              ...defaults,
+              ...result.snapshot.settings,
+              cloudSync: resolvedCloudSync,
+              media: {...defaults.media, ...(result.snapshot.settings?.media || {})},
+            },
+          };
+          setSnapshot(mirrorSnap);
+          snapshotRef.current = mirrorSnap;
+          setAutoSaveStatus('Offline-Ready • Retrying storage...');
+        } else {
+          setAutoSaveStatus('Offline-Ready • Local');
+        }
+        if (attempt < MAX_RETRIES) {
+          retryTimer = window.setTimeout(() => {
+            if (!cancelled) void hydrate(attempt + 1);
+          }, 1500);
+        } else {
+          setIsHydrated(true);
+        }
+        return;
+      }
+
       let working: SchoolDatabaseSnapshot;
+      const loaded = result.status === 'loaded' ? result.snapshot : null;
 
       if (loaded) {
         const defaults = buildDefaultSettings(deviceId);
@@ -750,9 +921,24 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           dedupRes.deletedSubjectIds.forEach((oldSid) => {
             nextOutbox = enqueueOutbox(nextOutbox, 'subjects', oldSid, 'delete');
           });
+          dedupRes.updatedMarkIds.forEach((mid) => {
+            const rec = dedupRes.marks.find((m) => m.id === mid);
+            if (rec) nextOutbox = enqueueOutbox(nextOutbox, 'marks', mid, 'upsert', rec);
+          });
+          dedupRes.updatedAttendanceIds.forEach((aid) => {
+            const rec = dedupRes.attendance.find((a) => a.id === aid);
+            if (rec) nextOutbox = enqueueOutbox(nextOutbox, 'attendance', aid, 'upsert', rec);
+          });
+          dedupRes.updatedTimetableIds.forEach((tid) => {
+            const rec = dedupRes.timetable.find((t) => t.id === tid);
+            if (rec) nextOutbox = enqueueOutbox(nextOutbox, 'timetable', tid, 'upsert', rec);
+          });
+          dedupRes.updatedTeacherIds.forEach((tcid) => {
+            const rec = dedupRes.teachers.find((t) => t.id === tcid);
+            if (rec) nextOutbox = enqueueOutbox(nextOutbox, 'teachers', tcid, 'upsert', rec);
+          });
           working.syncOutbox = nextOutbox;
         }
-
       } else {
         working = buildInitialEmptySnapshot(deviceId);
         const resolvedCloudSync = resolveEffectiveCloudSyncConfig(null);
@@ -833,7 +1019,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
             const timeoutMs = (working.settings.autoLockMinutes || 15) * 60 * 1000;
             const latestTouch = Math.max(parsed.lastActiveAt || 0, parsed.backgroundedAt ?? 0);
             const stillValid = working.credentials.some(
-              (c) => c.accountId === parsed.accountId && !c.deletedAt,
+              (c) => c.accountId === parsed.accountId && !c.deletedAt && !c.disabled,
             );
             if (parsed.isUnlocked && stillValid && Date.now() - latestTouch < timeoutMs) {
               setSession({...parsed, lastActiveAt: Date.now(), backgroundedAt: null});
@@ -865,66 +1051,21 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       applyFaviconFromLogo(effLogo);
 
       setIsHydrated(true);
+      triggerBackgroundCredentialPull(working.settings.cloudSync, deviceId);
+    };
 
-      // Defer remote checks and credential pulls to non-blocking background task with 4s timeout
-      if (
-        navigator.onLine &&
-        working.settings.cloudSync.enabled &&
-        working.settings.cloudSync.endpointUrl
-      ) {
-        window.setTimeout(() => {
-          if (cancelled) return;
-          void (async () => {
-            try {
-              const controller = new AbortController();
-              const timer = window.setTimeout(() => controller.abort(), 4000);
-              const pullPromise = pullRemoteCredentials(
-                working.settings.cloudSync,
-                deviceId,
-              );
-              const pull = await Promise.race([
-                pullPromise,
-                new Promise<any>((_, rej) =>
-                  controller.signal.addEventListener('abort', () => rej(new Error('timeout'))),
-                ),
-              ]).catch(() => null);
-              window.clearTimeout(timer);
+    void hydrate(0);
 
-              if (pull && pull.ok && pull.credentials.length > 0) {
-                setSnapshot((curr) => {
-                  const mergedCreds = mergeCredentials(curr.credentials || [], pull.credentials);
-                  const nextSnap = {
-                    ...curr,
-                    credentials: mergedCreds,
-                    settings: {
-                      ...curr.settings,
-                      cloudSync: {
-                        ...curr.settings.cloudSync,
-                        lastCredentialPullAt: new Date().toISOString(),
-                      },
-                    },
-                  };
-                  snapshotRef.current = nextSnap;
-                  void saveSnapshotToStorage(nextSnap);
-                  return nextSnap;
-                });
-              }
-            } catch {
-              // silent failure on slow/failing background network calls
-            }
-          })();
-        }, 100);
-      }
-    })();
     return () => {
       cancelled = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
     };
   }, [persistSessionMeta]);
 
-  // Pre-sign-in public Cloudflare R2 school logo sync (runs quietly online without blocking boot)
+  // Pre-sign-in public Cloudflare R2 school logo sync (skips offline; 2.5s timeout inside helper)
   const publicLogoCheckedRef = useRef(false);
   useEffect(() => {
-    if (!isHydrated || !isOnline || publicLogoCheckedRef.current) return;
+    if (!isOnline || !navigator.onLine || publicLogoCheckedRef.current) return;
     const endpoint = normalizeEndpoint(snapshotRef.current.settings.cloudSync.endpointUrl);
     if (!endpoint) return;
     publicLogoCheckedRef.current = true;
@@ -945,7 +1086,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         }
       },
     );
-  }, [isHydrated, isOnline]);
+  }, [isOnline]);
 
   // One-time post-hydration migration: upgrade untouched legacy seeded Admin account in place
   // (never overwrites custom Admin accounts whose password was manually changed later)
@@ -1410,7 +1551,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
 
   // Verify active unlocked sessions with cloud heartbeat on unlock & wake
   useEffect(() => {
-    if (!isHydrated || !session.isUnlocked || !isOnline) return;
+    if (!isHydrated || !session.isUnlocked || !isOnline || !navigator.onLine) return;
     void verifyDeviceSessionWithCloud('unlock');
 
     const handleWakeCheck = () => {
@@ -2252,11 +2393,14 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   const upsertSubject = useCallback(
     (input: Omit<Subject, 'updatedAt'> & {id?: string}): Subject => {
       const now = new Date().toISOString();
-      const id = (input.id || input.code || `SUB-${Date.now()}`).toUpperCase().replace(/[^A-Z0-9-]/g, '');
+      const cleanCode = stripSubjectCodeSuffix(input.code || '') || input.code.trim().toUpperCase();
+      const rawId = (input.id || cleanCode || `SUB-${Date.now()}`).toUpperCase().replace(/[^A-Z0-9-]/g, '');
+      const id = stripSubjectCodeSuffix(rawId) || rawId;
       const saved: Subject = {
         ...input,
         id,
         subjectId: id,
+        code: cleanCode,
         status: input.status || 'active',
         createdAt: input.createdAt || now,
         updatedAt: now,
@@ -4183,7 +4327,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   }, [session.isUnlocked]);
 
   useEffect(() => {
-    if (!isHydrated || !session.isUnlocked || !isOnline) return;
+    if (!isHydrated || !session.isUnlocked || !isOnline || !navigator.onLine) return;
     const snap = snapshotRef.current;
     const cloudCfg = snap.settings.cloudSync;
     const currentEndpoint = normalizeEndpoint(cloudCfg.endpointUrl);

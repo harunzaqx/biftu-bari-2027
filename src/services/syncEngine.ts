@@ -746,6 +746,7 @@ export async function pushRemoteCredentials(
 export async function pullRemoteCredentials(
   config: CloudSyncConfig,
   deviceId?: string,
+  timeoutMs = WORKER_REQUEST_TIMEOUT_MS,
 ): Promise<{ok: boolean; credentials: SchoolCredential[]; message: string}> {
   if (!navigator.onLine) {
     return {ok: false, credentials: [], message: 'Offline — using local credentials.'};
@@ -770,7 +771,7 @@ export async function pullRemoteCredentials(
     } else if (config.provider === 'firebase') {
       url = `${base}/school_credentials.json${config.publicKey ? `?auth=${encodeURIComponent(config.publicKey)}` : ''}`;
     }
-    const res = await fetchWithTimeout(url, {method: 'GET', headers});
+    const res = await fetchWithTimeout(url, {method: 'GET', headers}, timeoutMs);
     if (!res.ok) {
       const detail = await readHttpErrorDetail(res);
       return {
