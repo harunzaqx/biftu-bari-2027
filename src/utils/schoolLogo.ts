@@ -86,7 +86,7 @@ export async function refreshPublicLogoFromWorker(
 
   const fetchTimed = async (url: string) => {
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 12_000);
+    const timer = window.setTimeout(() => controller.abort(), 4000);
     try {
       return await fetch(url, {cache: 'no-store', signal: controller.signal});
     } finally {

@@ -672,12 +672,16 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     };
   }, []);
 
-  // Hydrate IndexedDB FIRST before any seeding or cleanup
+  // Hydrate IndexedDB FIRST before any seeding or cleanup, with hard 1.5s timeout safety fallback
   useEffect(() => {
     let cancelled = false;
     (async () => {
       const deviceId = deviceIdRef.current;
-      const loaded = await loadSnapshotFromStorage();
+      const loadPromise = loadSnapshotFromStorage();
+      const timeoutPromise = new Promise<null>((resolve) =>
+        window.setTimeout(() => resolve(null), 1500),
+      );
+      const loaded = await Promise.race([loadPromise, timeoutPromise]);
       let working: SchoolDatabaseSnapshot;
 
       if (loaded) {
@@ -766,18 +770,6 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         });
       }
 
-      if (
-        navigator.onLine &&
-        working.settings.cloudSync.enabled &&
-        working.settings.cloudSync.endpointUrl
-      ) {
-        const pull = await pullRemoteCredentials(working.settings.cloudSync, deviceId);
-        if (pull.ok && pull.credentials.length > 0) {
-          working.credentials = mergeCredentials(working.credentials || [], pull.credentials);
-          working.settings.cloudSync.lastCredentialPullAt = new Date().toISOString();
-        }
-      }
-
       if (!working.credentials || working.credentials.length === 0) {
         const defaultAdmin = await createCredentialRecord({
           accountId: 'ACC-ADMIN-001',
@@ -853,6 +845,56 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       applyFaviconFromLogo(effLogo);
 
       setIsHydrated(true);
+
+      // Defer remote checks and credential pulls to non-blocking background task with 4s timeout
+      if (
+        navigator.onLine &&
+        working.settings.cloudSync.enabled &&
+        working.settings.cloudSync.endpointUrl
+      ) {
+        window.setTimeout(() => {
+          if (cancelled) return;
+          void (async () => {
+            try {
+              const controller = new AbortController();
+              const timer = window.setTimeout(() => controller.abort(), 4000);
+              const pullPromise = pullRemoteCredentials(
+                working.settings.cloudSync,
+                deviceId,
+              );
+              const pull = await Promise.race([
+                pullPromise,
+                new Promise<any>((_, rej) =>
+                  controller.signal.addEventListener('abort', () => rej(new Error('timeout'))),
+                ),
+              ]).catch(() => null);
+              window.clearTimeout(timer);
+
+              if (pull && pull.ok && pull.credentials.length > 0) {
+                setSnapshot((curr) => {
+                  const mergedCreds = mergeCredentials(curr.credentials || [], pull.credentials);
+                  const nextSnap = {
+                    ...curr,
+                    credentials: mergedCreds,
+                    settings: {
+                      ...curr.settings,
+                      cloudSync: {
+                        ...curr.settings.cloudSync,
+                        lastCredentialPullAt: new Date().toISOString(),
+                      },
+                    },
+                  };
+                  snapshotRef.current = nextSnap;
+                  void saveSnapshotToStorage(nextSnap);
+                  return nextSnap;
+                });
+              }
+            } catch {
+              // silent failure on slow/failing background network calls
+            }
+          })();
+        }, 100);
+      }
     })();
     return () => {
       cancelled = true;
