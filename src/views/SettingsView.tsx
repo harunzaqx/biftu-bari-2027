@@ -13,6 +13,7 @@ import {
   Upload,
 } from 'lucide-react';
 import {AccountsSecurityPanel} from '../components/AccountsSecurityPanel';
+import {NumericInput} from '../components/NumericInput';
 import {RolloverWizardModal} from '../components/RolloverWizardModal';
 import {HighlightText, SearchBox} from '../components/SearchBox';
 import {StampStudio} from '../components/StampStudio';
@@ -22,7 +23,18 @@ import {subjectAppliesToFolder} from '../data/subjectPresets';
 import type {CalendarDisplayMode, SyncProvider, ThemeMode} from '../types/school';
 import {normalizeEndpoint} from '../services/syncEngine';
 import {stripTrailingSlash} from '../utils/cloudSyncConfig';
+import {getEffectiveSchoolLogo} from '../utils/schoolLogo';
 import {getMissingProfileFields, resolveDirectorSignatory} from '../utils/identity';
+
+const SETTINGS_GROUP_IDS = [
+  'settings-profile',
+  'settings-doctor',
+  'settings-appearance',
+  'settings-grading',
+  'settings-sync',
+  'settings-credentials',
+  'settings-storage',
+];
 
 export const SettingsView: React.FC = () => {
   const {
@@ -42,7 +54,7 @@ export const SettingsView: React.FC = () => {
     updateCheck,
     resolveConflict,
     openDisclosures,
-    toggleDisclosure,
+    toggleDisclosureExclusive,
     setDisclosureOpen,
     navigateAndScrollTo,
     activeTab,
@@ -88,6 +100,8 @@ export const SettingsView: React.FC = () => {
   const [purgeMsg, setPurgeMsg] = useState('');
   const [purging, setPurging] = useState(false);
   const [rolloverOpen, setRolloverOpen] = useState(false);
+  const [autoLockError, setAutoLockError] = useState<string | null>(null);
+  const [passMarkError, setPassMarkError] = useState<string | null>(null);
 
   const buildCloudSyncFromForm = () => {
     const trimmedUrl = stripTrailingSlash(endpointUrl);
@@ -216,8 +230,8 @@ export const SettingsView: React.FC = () => {
     [deepMatches],
   );
 
-  // Decoupled expansion: never mutates user's saved openDisclosures while searching
-  const isGroupOpen = (id: string, defaultOpen = true): boolean => {
+  // Decoupled expansion: collapsed by default & mutually exclusive when not searching
+  const isGroupOpen = (id: string, defaultOpen = false): boolean => {
     if (normalizedQuery) {
       if (manualSearchOverrides[id] !== undefined) {
         return manualSearchOverrides[id];
@@ -227,13 +241,13 @@ export const SettingsView: React.FC = () => {
     return defaultOpen ? openDisclosures[id] !== false : Boolean(openDisclosures[id]);
   };
 
-  const toggleGroup = (id: string, defaultOpen = true) => {
+  const toggleGroup = (id: string, defaultOpen = false) => {
     if (normalizedQuery) {
       const current = isGroupOpen(id, defaultOpen);
       setManualSearchOverrides((prev) => ({...prev, [id]: !current}));
       return;
     }
-    toggleDisclosure(id);
+    toggleDisclosureExclusive(id, SETTINGS_GROUP_IDS);
   };
 
   const clearSearch = () => {
@@ -465,15 +479,15 @@ export const SettingsView: React.FC = () => {
             title={<HighlightText text="School Profile & Photo (Stamp & Signature Studio)" query={normalizedQuery} />}
             subtitle={`${settings.schoolName} · Director: ${settings.directorName}`}
             icon={<Building2 className="w-4 h-4" style={{color: 'var(--brand-accent)'}} />}
-            isOpen={isGroupOpen('settings-profile', true)}
-            onToggle={() => toggleGroup('settings-profile', true)}
+            isOpen={isGroupOpen('settings-profile')}
+            onToggle={() => toggleGroup('settings-profile')}
             className="bb-card"
           >
             <div className="p-4 pt-2 space-y-6">
               <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-center">
                 <div className="md:col-span-3 flex flex-col items-center gap-2">
                   <img
-                    src={settings.media.schoolLogo}
+                    src={getEffectiveSchoolLogo(settings)}
                     alt="School Logo"
                     className="w-20 h-20 rounded-full object-cover bg-white border"
                     style={{borderColor: 'var(--border-subtle)'}}
@@ -495,11 +509,13 @@ export const SettingsView: React.FC = () => {
                   </label>
                   <label className="space-y-1">
                     <span className="font-semibold">School Office Phone (ID Back Notice)</span>
-                    <input
-                      type="tel"
-                      placeholder="e.g. 046-112-XXXX or 0911-XXXXXX"
+                    <NumericInput
+                      inputMode="tel"
+                      allowEmpty
+                      placeholder="e.g., 046-112-XXXX or 0911-XXXXXX"
                       value={settings.schoolPhone || ''}
-                      onChange={(e) => updateSettings({schoolPhone: e.target.value})}
+                      onRawChange={(raw) => updateSettings({schoolPhone: raw})}
+                      onCommitString={(val) => updateSettings({schoolPhone: val})}
                       className="bb-input w-full tabular-data"
                     />
                   </label>
@@ -508,14 +524,15 @@ export const SettingsView: React.FC = () => {
                     <input
                       value={settings.directorName}
                       onChange={(e) => updateSettings({directorName: e.target.value})}
+                      placeholder="e.g., Biftu Bari Director"
                       className="bb-input w-full"
                     />
                   </label>
                   <label className="space-y-1">
                     <span className="font-semibold">Director Role / Job Title</span>
                     <input
-                      placeholder="School Director"
-                      value={settings.directorTitle ?? 'School Director'}
+                      placeholder="e.g., School Director"
+                      value={settings.directorTitle ?? ''}
                       onChange={(e) => updateSettings({directorTitle: e.target.value})}
                       className="bb-input w-full"
                     />
@@ -584,8 +601,8 @@ export const SettingsView: React.FC = () => {
                 : `${doctorIssues.length} item(s) need attention — click Fix Now`
             }
             icon={<Stethoscope className="w-4 h-4" style={{color: doctorIssues.length ? 'var(--status-warning-text)' : 'var(--status-success-text)'}} />}
-            isOpen={isGroupOpen('settings-doctor', true)}
-            onToggle={() => toggleGroup('settings-doctor', true)}
+            isOpen={isGroupOpen('settings-doctor')}
+            onToggle={() => toggleGroup('settings-doctor')}
             className="bb-card"
           >
             <div className="p-4 pt-2 space-y-2">
@@ -633,8 +650,8 @@ export const SettingsView: React.FC = () => {
             id="settings-appearance"
             title={<HighlightText text="Appearance & Security Lock" query={normalizedQuery} />}
             subtitle={`Theme: ${settings.theme} · Auto-lock: ${settings.autoLockMinutes} min`}
-            isOpen={isGroupOpen('settings-appearance', true)}
-            onToggle={() => toggleGroup('settings-appearance', true)}
+            isOpen={isGroupOpen('settings-appearance')}
+            onToggle={() => toggleGroup('settings-appearance')}
             className="bb-card"
           >
         <div className="p-4 pt-2 grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -676,25 +693,56 @@ export const SettingsView: React.FC = () => {
           </div>
 
           <div className="space-y-2">
-            <label htmlFor="autolock-select" className="text-xs font-semibold block">
-              Inactivity Auto-Lock Timeout
+            <label htmlFor="autolock-input" className="text-xs font-semibold block">
+              Inactivity Auto-Lock Timeout (1–240 min)
             </label>
-            <select
-              id="autolock-select"
-              value={settings.autoLockMinutes}
-              onChange={(e) =>
-                updateSettings({
-                  autoLockMinutes: Number(e.target.value) as 5 | 10 | 15 | 30 | 60,
-                })
-              }
-              className="bb-input w-full"
-            >
-              {[5, 10, 15, 30, 60].map((m) => (
-                <option key={m} value={m}>
-                  {m} minutes
-                </option>
-              ))}
-            </select>
+            <div className="flex flex-wrap items-center gap-2">
+              <NumericInput
+                id="autolock-input"
+                inputMode="numeric"
+                min={1}
+                max={240}
+                defaultValue={15}
+                fieldLabel="Auto-Lock Timeout"
+                value={settings.autoLockMinutes}
+                onCommitNumber={(val) => updateSettings({autoLockMinutes: val})}
+                onValidationError={setAutoLockError}
+                placeholder="e.g., 15"
+                className="bb-input w-28 tabular-data"
+              />
+              <div className="flex flex-wrap gap-1.5">
+                {[5, 10, 15, 30, 60].map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => {
+                      setAutoLockError(null);
+                      updateSettings({autoLockMinutes: m});
+                    }}
+                    className="min-h-[38px] px-2.5 rounded-lg border text-xs font-semibold tabular-data"
+                    style={
+                      settings.autoLockMinutes === m
+                        ? {
+                            backgroundColor: 'var(--brand-primary)',
+                            color: 'var(--text-on-brand)',
+                            borderColor: 'var(--brand-primary)',
+                          }
+                        : {
+                            backgroundColor: 'var(--surface-elevated)',
+                            borderColor: 'var(--border-subtle)',
+                          }
+                    }
+                  >
+                    {m}m
+                  </button>
+                ))}
+              </div>
+            </div>
+            {autoLockError && (
+              <p className="text-[11px] font-medium" role="status" style={{color: 'var(--status-warning-text)'}}>
+                {autoLockError}
+              </p>
+            )}
           </div>
         </div>
       </TreeDisclosure>
@@ -709,8 +757,8 @@ export const SettingsView: React.FC = () => {
             title={<HighlightText text="Grading & Promotion" query={normalizedQuery} />}
             subtitle={`Calendar: ${settings.calendarDisplayMode.toUpperCase()} · Pass mark: ${settings.passMark} · AY ${settings.academicYear} E.C.`}
             icon={<GraduationCap className="w-4 h-4" style={{color: 'var(--brand-accent)'}} />}
-            isOpen={isGroupOpen('settings-grading', true)}
-            onToggle={() => toggleGroup('settings-grading', true)}
+            isOpen={isGroupOpen('settings-grading')}
+            onToggle={() => toggleGroup('settings-grading')}
             className="bb-card"
           >
         <div className="p-4 pt-2 space-y-4">
@@ -747,21 +795,26 @@ export const SettingsView: React.FC = () => {
 
             <div className="space-y-2">
               <label htmlFor="pass-mark-input" className="text-xs font-semibold block">
-                Promotion Pass Mark (0–100)
+                Promotion Pass Mark (30–90)
               </label>
-              <input
+              <NumericInput
                 id="pass-mark-input"
-                type="number"
+                inputMode="numeric"
                 min={30}
                 max={90}
+                defaultValue={50}
+                fieldLabel="Promotion Pass Mark"
                 value={settings.passMark}
-                onChange={(e) =>
-                  updateSettings({
-                    passMark: Math.max(30, Math.min(90, Number(e.target.value) || 50)),
-                  })
-                }
+                onCommitNumber={(val) => updateSettings({passMark: val})}
+                onValidationError={setPassMarkError}
+                placeholder="e.g., 50"
                 className="bb-input w-full tabular-data"
               />
+              {passMarkError && (
+                <p className="text-[11px] font-medium" role="status" style={{color: 'var(--status-warning-text)'}}>
+                  {passMarkError}
+                </p>
+              )}
             </div>
           </div>
 
@@ -786,8 +839,8 @@ export const SettingsView: React.FC = () => {
             title={<HighlightText text="Cloud & Device Sync" query={normalizedQuery} />}
             subtitle={`Outbox: ${snapshot.syncOutbox.length} pending · Conflicts: ${snapshot.conflicts.length}`}
             icon={<Cloud className="w-4 h-4" style={{color: 'var(--brand-accent)'}} />}
-            isOpen={isGroupOpen('settings-sync', true)}
-            onToggle={() => toggleGroup('settings-sync', true)}
+            isOpen={isGroupOpen('settings-sync')}
+            onToggle={() => toggleGroup('settings-sync')}
             className="bb-card"
           >
         <div className="p-4 pt-2 space-y-5">
@@ -817,7 +870,7 @@ export const SettingsView: React.FC = () => {
                   syncFormDirtyRef.current = true;
                   setEndpointUrl(e.target.value);
                 }}
-                placeholder="https://..."
+                placeholder="e.g., https://biftu-bari-2027.harunaman281.workers.dev"
                 className="bb-input w-full"
               />
             </div>
@@ -832,7 +885,7 @@ export const SettingsView: React.FC = () => {
                   syncFormDirtyRef.current = true;
                   setPublicKey(e.target.value);
                 }}
-                placeholder="Client key"
+                placeholder="e.g., Your school sync key"
                 className="bb-input w-full"
               />
             </div>
@@ -993,8 +1046,8 @@ export const SettingsView: React.FC = () => {
             title={<HighlightText text="Accounts & Security" query={normalizedQuery} />}
             subtitle={`${snapshot.credentials.filter((c) => !c.deletedAt).length} local salted PBKDF2 account(s)`}
             icon={<KeyRound className="w-4 h-4" style={{color: 'var(--brand-accent)'}} />}
-            isOpen={isGroupOpen('settings-credentials', false)}
-            onToggle={() => toggleGroup('settings-credentials', false)}
+            isOpen={isGroupOpen('settings-credentials')}
+            onToggle={() => toggleGroup('settings-credentials')}
             className="bb-card"
           >
             <AccountsSecurityPanel />
@@ -1013,8 +1066,8 @@ export const SettingsView: React.FC = () => {
                 ? `Demo data cleared permanently (${new Date(settings.demoDataPurgedAt!).toLocaleDateString()})`
                 : `Next IDs: ENR-${settings.academicYear}-${String(settings.nextStudentSeq).padStart(4, '0')} · TCH-${settings.academicYear}-${String(settings.nextTeacherSeq).padStart(4, '0')}`
             }
-            isOpen={isGroupOpen('settings-storage', true)}
-            onToggle={() => toggleGroup('settings-storage', true)}
+            isOpen={isGroupOpen('settings-storage')}
+            onToggle={() => toggleGroup('settings-storage')}
             className="bb-card"
           >
         <div className="p-4 pt-2 space-y-4">

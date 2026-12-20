@@ -84,7 +84,7 @@ const PasswordInputRow: React.FC<PasswordInputRowProps> = ({
         minLength={minLength}
         required={required}
         autoComplete={autoComplete}
-        className="flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 text-[16px] leading-normal text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+        className="flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 text-[16px] font-medium not-italic leading-normal text-[var(--text-primary)]"
       />
       <button
         type="button"
@@ -724,7 +724,7 @@ export const AccountsSecurityPanel: React.FC = () => {
                           type="text"
                           value={banReasonDraft}
                           onChange={(e) => setBanReasonDraft(e.target.value)}
-                          placeholder="Optional ban reason (e.g. Lost phone / unauthorized device)"
+                          placeholder="Optional ban reason (e.g., Lost phone / unauthorized device)"
                           className="bb-input w-full text-[16px]"
                         />
                         <div className="flex flex-wrap gap-2">
@@ -1295,14 +1295,14 @@ export const AccountsSecurityPanel: React.FC = () => {
         </h4>
         <input
           required
-          placeholder="Username"
+          placeholder="e.g., teacher.bekele"
           value={tUser}
           onChange={(e) => setTUser(e.target.value)}
           className="bb-input text-[16px]"
         />
         <input
           required
-          placeholder="Display Name"
+          placeholder="e.g., Bekele Tadesse"
           value={tName}
           onChange={(e) => setTName(e.target.value)}
           className="bb-input text-[16px]"
@@ -1328,7 +1328,7 @@ export const AccountsSecurityPanel: React.FC = () => {
           show={showTPwd}
           onToggleShow={() => setShowTPwd((p) => !p)}
           onBlurReset={hideAllSensitive}
-          placeholder="Password (8+ chars)"
+          placeholder="Min 8 characters"
           minLength={8}
           required
         />
@@ -1339,7 +1339,7 @@ export const AccountsSecurityPanel: React.FC = () => {
           show={showTPin}
           onToggleShow={() => setShowTPin((p) => !p)}
           onBlurReset={hideAllSensitive}
-          placeholder="Recovery PIN (default 1234)"
+          placeholder="e.g., 1234 (optional recovery PIN)"
         />
         <button type="submit" className="bb-btn-secondary min-h-[44px] text-xs">
           Add Teacher Account

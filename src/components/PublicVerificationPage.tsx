@@ -13,17 +13,14 @@ import {
   isTokenBeforePurge,
   isTokenSupersededByReissue,
   parseVerificationToken,
+  queryCloudPublicVerify,
   type VerificationBadge,
 } from '../utils/qrVerify';
-
-interface PublicVerifyApiResponse {
-  ok?: boolean;
-  exists?: boolean;
-  status?: string;
-  cardStatus?: string;
-  cardIssuedEpoch?: number;
-  demoDataPurgedAt?: string;
-}
+import {
+  applyFaviconFromLogo,
+  readCachedSchoolLogo,
+  refreshPublicLogoFromWorker,
+} from '../utils/schoolLogo';
 
 /**
  * Standalone Public QR Verification Sandbox (?verify=1).
@@ -60,9 +57,29 @@ export const PublicVerificationPage: React.FC = () => {
 
     setPayload(parsed);
 
+    const cachedLogo = readCachedSchoolLogo();
+    if (cachedLogo?.logo) {
+      setSchoolLogo(cachedLogo.logo);
+      applyFaviconFromLogo(cachedLogo.logo);
+    }
+
     let cancelled = false;
 
     const runVerification = async () => {
+      const cfg = resolveEffectiveCloudSyncConfig(null);
+      const endpoint = (
+        cfg.endpointUrl ||
+        resolveCloudflareSyncUrl() ||
+        DEFAULT_CLOUDFLARE_SYNC_URL
+      ).replace(/\/+$/, '');
+
+      // Refresh public school logo quietly in parallel when online
+      void refreshPublicLogoFromWorker(endpoint, cachedLogo?.updatedAt).then((res) => {
+        if (!cancelled && res.updated && res.logo) {
+          setSchoolLogo(res.logo);
+        }
+      });
+
       // 1. Read-only check against this browser's IndexedDB (if present)
       const localLookup = await lookupRegistryReadOnlyById(parsed.id);
       if (cancelled) return;
@@ -72,39 +89,7 @@ export const PublicVerificationPage: React.FC = () => {
       }
 
       // 2. When online, query lightweight zero-PII Worker endpoint GET /public/verify?id=[ID]
-      let cloudData: PublicVerifyApiResponse | null = null;
-      if (typeof navigator === 'undefined' || navigator.onLine) {
-        const cfg = resolveEffectiveCloudSyncConfig(null);
-        const endpoint = (
-          cfg.endpointUrl ||
-          resolveCloudflareSyncUrl() ||
-          DEFAULT_CLOUDFLARE_SYNC_URL
-        ).replace(/\/+$/, '');
-        if (endpoint && /^https?:\/\//i.test(endpoint)) {
-          const controller = new AbortController();
-          const timer = window.setTimeout(() => controller.abort(), 4500);
-          try {
-            const resp = await fetch(
-              `${endpoint}/public/verify?id=${encodeURIComponent(parsed.id)}`,
-              {
-                method: 'GET',
-                cache: 'no-store',
-                signal: controller.signal,
-              },
-            );
-            if (resp.ok) {
-              const json = (await resp.json()) as PublicVerifyApiResponse;
-              if (json && typeof json.exists === 'boolean') {
-                cloudData = json;
-              }
-            }
-          } catch {
-            // Network/CORS offline fallback handled cleanly below
-          } finally {
-            window.clearTimeout(timer);
-          }
-        }
-      }
+      const cloudData = await queryCloudPublicVerify(parsed.id, endpoint);
 
       if (cancelled) return;
 
@@ -148,6 +133,8 @@ export const PublicVerificationPage: React.FC = () => {
         const superseded = isTokenSupersededByReissue(
           parsed.iat,
           cloudData.cardIssuedEpoch ?? localLookup.record?.cardIssuedEpoch,
+          parsed.ver,
+          cloudData.cardVersion ?? localLookup.record?.cardVersion,
         );
         const liveReg =
           cloudData.status === 'Transferred' ||
@@ -162,17 +149,19 @@ export const PublicVerificationPage: React.FC = () => {
             : 'Active';
 
         const updatedDetail =
-          localLookup.exists && localLookup.record
+          cloudData.gradeOrTitle ||
+          (localLookup.exists && localLookup.record
             ? localLookup.role === 'Student' && 'grade' in localLookup.record
               ? `Grade ${localLookup.record.grade}${localLookup.record.section} • ${localLookup.record.stream}`
               : 'assignedRole' in localLookup.record
                 ? localLookup.record.assignedRole
                 : parsed.detail
-            : parsed.detail;
+            : parsed.detail);
 
         setPayload({
           ...parsed,
-          name: localLookup.record?.fullName || parsed.name,
+          name: cloudData.fullName || localLookup.record?.fullName || parsed.name,
+          role: cloudData.role || parsed.role,
           detail: updatedDetail,
           year: localLookup.record?.academicYear || parsed.year,
           reg: liveReg,
@@ -207,7 +196,12 @@ export const PublicVerificationPage: React.FC = () => {
 
         if (localLookup.record && localLookup.role) {
           const rec = localLookup.record;
-          const superseded = isTokenSupersededByReissue(parsed.iat, rec.cardIssuedEpoch);
+          const superseded = isTokenSupersededByReissue(
+            parsed.iat,
+            rec.cardIssuedEpoch,
+            parsed.ver,
+            rec.cardVersion,
+          );
           const liveReg =
             'employmentStatus' in rec && rec.employmentStatus === 'Transferred Out'
               ? 'Transferred'

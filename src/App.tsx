@@ -3,6 +3,7 @@ import {AppShell} from './components/AppShell';
 import {GlobalSearchModal} from './components/GlobalSearchModal';
 import {SignInPage} from './components/SignInPage';
 import {SchoolProvider, useSchool} from './context/SchoolContext';
+import {getEffectiveSchoolLogo} from './utils/schoolLogo';
 import {AttendanceView} from './views/AttendanceView';
 import {DashboardView} from './views/DashboardView';
 import {MarksView} from './views/MarksView';
@@ -42,20 +43,73 @@ const WorkspaceRouter: React.FC = () => {
   }, [session.isUnlocked]);
 
   if (!isHydrated) {
+    const effectiveLogo = getEffectiveSchoolLogo(settings);
     return (
       <div
-        className="min-h-[100dvh] flex flex-col items-center justify-center gap-3 p-6 text-center"
-        style={{background: 'var(--app-canvas)'}}
+        className="min-h-[100dvh] w-full flex flex-col items-center justify-center p-6 text-center overflow-x-clip"
+        style={{
+          background:
+            'radial-gradient(circle at top, rgba(11, 59, 140, 0.08) 0%, transparent 60%), var(--app-canvas)',
+        }}
       >
-        <img
-          src={settings.media.schoolLogo}
-          alt="Biftu Bari Secondary School"
-          className="w-14 h-14 rounded-full bg-white object-cover border"
-          style={{borderColor: 'var(--border-subtle)'}}
-        />
-        <p className="text-sm font-semibold" style={{color: 'var(--brand-primary)'}}>
-          Loading Biftu Bari Secondary School...
-        </p>
+        <div
+          className="w-full max-w-sm rounded-2xl border p-7 flex flex-col items-center gap-4 shadow-md"
+          style={{
+            backgroundColor: 'var(--surface-card)',
+            borderColor: 'var(--border-subtle)',
+          }}
+        >
+          <div className="relative w-24 h-24 flex items-center justify-center">
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 96 96"
+              className="absolute inset-0 w-full h-full animate-spin"
+              style={{animationDuration: '1.6s'}}
+            >
+              <circle
+                cx="48"
+                cy="48"
+                r="44"
+                fill="none"
+                stroke="#E2E8F0"
+                strokeWidth="3.5"
+              />
+              <circle
+                cx="48"
+                cy="48"
+                r="44"
+                fill="none"
+                stroke="#D99B26"
+                strokeWidth="3.5"
+                strokeLinecap="round"
+                strokeDasharray="96 184"
+              />
+            </svg>
+            <div className="w-[74px] h-[74px] rounded-full p-[3px] bg-[#0B2545] shadow-inner">
+              <img
+                src={effectiveLogo}
+                alt="Biftu Bari Secondary School Crest"
+                className="w-full h-full rounded-full bg-white object-cover"
+              />
+            </div>
+          </div>
+
+          <div className="space-y-1">
+            <p className="text-[11px] font-bold uppercase tracking-[0.14em]" style={{color: '#D99B26'}}>
+              Oromia Education Bureau
+            </p>
+            <h1 className="text-lg font-bold tracking-tight" style={{color: '#0B2545'}}>
+              Biftu Bari Secondary School
+            </h1>
+            <p className="text-xs font-medium" style={{color: 'var(--text-secondary)'}}>
+              M.B. Sad. 2ffaa Biiftuu Barii • Kore Woreda
+            </p>
+          </div>
+
+          <p className="text-xs font-medium" style={{color: 'var(--text-muted)'}}>
+            Loading portal & syncing registry...
+          </p>
+        </div>
       </div>
     );
   }

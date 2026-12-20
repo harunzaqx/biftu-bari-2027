@@ -40,6 +40,7 @@ import {
 import {useSchool} from '../context/SchoolContext';
 import type {RouteId, ThemeMode} from '../types/school';
 import {formatDateByMode} from '../utils/ethiopianDate';
+import {getEffectiveSchoolLogo} from '../utils/schoolLogo';
 import {PWAInstallButton} from './PWAInstallButton';
 import {QrScannerModal} from './QrScannerModal';
 import {TreeDisclosure} from './TreeDisclosure';
@@ -77,6 +78,7 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
     openDisclosures,
     setDisclosureOpen,
     toggleDisclosure,
+    toggleDisclosureExclusive,
     navigate,
     navigateAndScrollTo,
     goBack,
@@ -155,44 +157,18 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
     return () => document.removeEventListener('mousedown', onClick);
   }, [overflowOpen]);
 
-  // Auto-expand parent TreeDisclosure nodes when a child route/tab is active
+  // Reset sidebar disclosures when mobile drawer closes so accordions never remain stuck open
+  const prevMobileMenuRef = useRef(false);
   useEffect(() => {
-    if (activeRoute === 'students' && activeFolderId) {
-      setDisclosureOpen('nav-folders', true);
+    if (prevMobileMenuRef.current && !mobileMenuOpen) {
+      setDisclosureOpen('nav-folders', false);
+      setDisclosureOpen('nav-enroll', false);
+      setDisclosureOpen('nav-id', false);
+      setDisclosureOpen('nav-id-studio', false);
+      setDisclosureOpen('nav-academics', false);
     }
-    if ((activeRoute === 'students' || activeRoute === 'teachers') && activeTab === 'enroll') {
-      setDisclosureOpen('nav-enroll', true);
-    }
-    if (
-      activeRoute === 'print' &&
-      (activeTab === 'show-id' ||
-        activeTab === 'manage-id' ||
-        activeTab === 'edit-id' ||
-        activeTab === 'batch-pdf')
-    ) {
-      setDisclosureOpen('nav-id', true);
-      if (activeTab === 'batch-pdf') {
-        setDisclosureOpen('nav-id-studio', true);
-      }
-    }
-    if (
-      activeRoute === 'settings' &&
-      (activeTab === 'school-stamp' ||
-        activeTab === 'director-stamp' ||
-        activeTab === 'director-signature')
-    ) {
-      setDisclosureOpen('nav-id', true);
-      setDisclosureOpen('nav-id-studio', true);
-    }
-    if (
-      activeRoute === 'attendance' ||
-      activeRoute === 'marks' ||
-      activeRoute === 'timetable' ||
-      activeRoute === 'analytics'
-    ) {
-      setDisclosureOpen('nav-academics', true);
-    }
-  }, [activeRoute, activeFolderId, activeTab, setDisclosureOpen]);
+    prevMobileMenuRef.current = mobileMenuOpen;
+  }, [mobileMenuOpen, setDisclosureOpen]);
 
   // Scroll active item strictly inside the sidebar's scrollable nav container (never outer window)
   useEffect(() => {
@@ -339,7 +315,7 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
           style={{borderColor: 'var(--border-subtle)'}}
         >
           <img
-            src={settings.media.schoolLogo}
+            src={getEffectiveSchoolLogo(settings)}
             alt="Biftu Bari Crest"
             referrerPolicy="no-referrer"
             className="w-9 h-9 rounded-full object-cover bg-white border shrink-0"
@@ -431,7 +407,14 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
                 compact
                 active={activeRoute === 'students' && Boolean(activeFolderId)}
                 isOpen={Boolean(openDisclosures['nav-folders'])}
-                onToggle={() => toggleDisclosure('nav-folders')}
+                onToggle={() =>
+                  toggleDisclosureExclusive('nav-folders', [
+                    'nav-folders',
+                    'nav-enroll',
+                    'nav-id',
+                    'nav-academics',
+                  ])
+                }
                 icon={<FolderOpen className="w-4 h-4" style={{color: 'var(--brand-accent)'}} />}
               >
                 <div className="sidebar-tree-branch space-y-0.5 py-0.5">
@@ -481,7 +464,14 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
                 compact
                 active={isEnrollGroupActive}
                 isOpen={Boolean(openDisclosures['nav-enroll'])}
-                onToggle={() => toggleDisclosure('nav-enroll')}
+                onToggle={() =>
+                  toggleDisclosureExclusive('nav-enroll', [
+                    'nav-folders',
+                    'nav-enroll',
+                    'nav-id',
+                    'nav-academics',
+                  ])
+                }
                 icon={<UserPlus className="w-4 h-4" style={{color: 'var(--brand-accent)'}} />}
               >
                 <div className="sidebar-tree-branch space-y-0.5 py-0.5">
@@ -523,7 +513,14 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
                 compact
                 active={isIdGroupActive}
                 isOpen={Boolean(openDisclosures['nav-id'])}
-                onToggle={() => toggleDisclosure('nav-id')}
+                onToggle={() =>
+                  toggleDisclosureExclusive('nav-id', [
+                    'nav-folders',
+                    'nav-enroll',
+                    'nav-id',
+                    'nav-academics',
+                  ])
+                }
                 icon={<IdCard className="w-4 h-4" style={{color: 'var(--brand-accent)'}} />}
               >
                 <div className="sidebar-tree-branch space-y-0.5 py-0.5">
@@ -662,7 +659,14 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
                   activeRoute === 'analytics'
                 }
                 isOpen={Boolean(openDisclosures['nav-academics'])}
-                onToggle={() => toggleDisclosure('nav-academics')}
+                onToggle={() =>
+                  toggleDisclosureExclusive('nav-academics', [
+                    'nav-folders',
+                    'nav-enroll',
+                    'nav-id',
+                    'nav-academics',
+                  ])
+                }
                 icon={<BookOpenCheck className="w-4 h-4" style={{color: 'var(--brand-accent)'}} />}
               >
                 <div className="sidebar-tree-branch space-y-0.5 py-0.5">

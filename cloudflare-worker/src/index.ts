@@ -1295,7 +1295,7 @@ async function handleGetPublicVerify(
   const id = (url.searchParams.get('id') || '').trim();
   if (!/^[A-Za-z0-9_-]{3,64}$/.test(id)) {
     return jsonResponse(
-      {ok: false, exists: false, status: 'Invalid', cardStatus: 'Revoked'},
+      {ok: false, verified: false, exists: false, id, status: 'Invalid', cardStatus: 'Revoked'},
       400,
       publicCors,
     );
@@ -1345,7 +1345,9 @@ async function handleGetPublicVerify(
     return jsonResponse(
       {
         ok: true,
+        verified: false,
         exists: false,
+        id,
         status: 'NotFound',
         cardStatus: 'Revoked',
         ...(demoDataPurgedAt ? {demoDataPurgedAt} : {}),
@@ -1370,7 +1372,9 @@ async function handleGetPublicVerify(
     return jsonResponse(
       {
         ok: true,
+        verified: false,
         exists: false,
+        id,
         status: 'Deleted',
         cardStatus: 'Revoked',
         ...(demoDataPurgedAt ? {demoDataPurgedAt} : {}),
@@ -1408,18 +1412,127 @@ async function handleGetPublicVerify(
       ? parsedPayload.cardIssuedEpoch
       : null;
 
+  const cardVersion =
+    typeof parsedPayload.cardVersion === 'number' &&
+    Number.isFinite(parsedPayload.cardVersion) &&
+    parsedPayload.cardVersion >= 1
+      ? Math.floor(parsedPayload.cardVersion)
+      : 1;
+
+  const cardIssuedAt =
+    typeof parsedPayload.cardIssuedAt === 'string' && parsedPayload.cardIssuedAt.trim()
+      ? parsedPayload.cardIssuedAt.trim()
+      : null;
+
+  const isStudent = row.collection === 'students';
+  const role: 'Student' | 'Teacher' = isStudent ? 'Student' : 'Teacher';
+  const fullName =
+    typeof parsedPayload.fullName === 'string' && parsedPayload.fullName.trim()
+      ? parsedPayload.fullName.trim()
+      : id;
+
+  const gradeOrTitle = isStudent
+    ? `Grade ${parsedPayload.grade ?? ''}${parsedPayload.section ?? ''}${parsedPayload.stream ? ` • ${parsedPayload.stream}` : ''}`.trim()
+    : typeof parsedPayload.assignedRole === 'string' && parsedPayload.assignedRole.trim()
+      ? parsedPayload.assignedRole.trim()
+      : 'Faculty';
+
+  const section = isStudent
+    ? typeof parsedPayload.folderId === 'string'
+      ? parsedPayload.folderId
+      : `${parsedPayload.grade ?? ''}${parsedPayload.section ?? ''}`
+    : typeof parsedPayload.homeroomFolderId === 'string'
+      ? parsedPayload.homeroomFolderId
+      : '';
+
+  const verified = status === 'Active' && cardStatus === 'Active';
+
   return jsonResponse(
     {
       ok: true,
+      verified,
       exists: true,
+      id,
+      role,
+      fullName,
+      gradeOrTitle,
+      section,
       status,
       cardStatus,
+      cardVersion,
+      ...(cardIssuedAt ? {cardIssuedAt} : {}),
       ...(cardIssuedEpoch !== null ? {cardIssuedEpoch} : {}),
       ...(demoDataPurgedAt ? {demoDataPurgedAt} : {}),
     },
     200,
     publicCors,
   );
+}
+
+async function handleGetPublicLogoMeta(env: Env): Promise<Response> {
+  const publicCors = buildPublicVerifyCorsHeaders();
+  const [head, settingsRes] = await Promise.all([
+    env.MEDIA.head('media/schoolLogo'),
+    env.DB.prepare(
+      `SELECT payload_json, updated_at
+       FROM sync_records
+       WHERE collection = ? AND deleted_at IS NULL
+       ORDER BY updated_at DESC
+       LIMIT 1`,
+    )
+      .bind('settings')
+      .all<{payload_json: string; updated_at: string}>(),
+  ]);
+
+  let logoUpdatedAt: string | null = head?.customMetadata?.updatedAt || head?.uploaded?.toISOString() || null;
+  const rawSettings = settingsRes.results?.[0]?.payload_json;
+  if (rawSettings) {
+    try {
+      const parsed = JSON.parse(rawSettings) as {logoUpdatedAt?: unknown};
+      if (typeof parsed?.logoUpdatedAt === 'string' && parsed.logoUpdatedAt.trim()) {
+        logoUpdatedAt = parsed.logoUpdatedAt.trim();
+      }
+    } catch {
+      // ignore malformed settings JSON
+    }
+  }
+
+  return new Response(
+    JSON.stringify({
+      ok: true,
+      hasLogo: Boolean(head),
+      logoUpdatedAt,
+    }),
+    {
+      status: 200,
+      headers: {
+        ...publicCors,
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    },
+  );
+}
+
+async function handleGetPublicLogo(env: Env): Promise<Response> {
+  const publicCors = buildPublicVerifyCorsHeaders();
+  const obj = await env.MEDIA.get('media/schoolLogo');
+  if (!obj) {
+    return jsonResponse({ok: false, error: 'Logo not found'}, 404, publicCors);
+  }
+  const contentType = obj.httpMetadata?.contentType || 'image/png';
+  const headers: Record<string, string> = {
+    ...publicCors,
+    'Content-Type': contentType,
+    ETag: obj.httpEtag,
+    'Cache-Control': 'no-cache, no-store, must-revalidate',
+    'X-Content-Type-Options': 'nosniff',
+  };
+  if (contentType === 'image/svg+xml') {
+    headers['Content-Security-Policy'] = 'sandbox';
+  }
+  return new Response(obj.body, {status: 200, headers});
 }
 
 export default {
@@ -1439,6 +1552,36 @@ export default {
       if (request.method === 'GET') {
         try {
           return await handleGetPublicVerify(request, env);
+        } catch {
+          return jsonResponse({error: 'Internal server error'}, 500, publicCors);
+        }
+      }
+      return jsonResponse({error: 'Method not allowed'}, 405, publicCors);
+    }
+
+    if (pathname === '/public/logo-meta') {
+      const publicCors = buildPublicVerifyCorsHeaders();
+      if (request.method === 'OPTIONS') {
+        return new Response(null, {status: 204, headers: publicCors});
+      }
+      if (request.method === 'GET') {
+        try {
+          return await handleGetPublicLogoMeta(env);
+        } catch {
+          return jsonResponse({error: 'Internal server error'}, 500, publicCors);
+        }
+      }
+      return jsonResponse({error: 'Method not allowed'}, 405, publicCors);
+    }
+
+    if (pathname === '/public/logo') {
+      const publicCors = buildPublicVerifyCorsHeaders();
+      if (request.method === 'OPTIONS') {
+        return new Response(null, {status: 204, headers: publicCors});
+      }
+      if (request.method === 'GET') {
+        try {
+          return await handleGetPublicLogo(env);
         } catch {
           return jsonResponse({error: 'Internal server error'}, 500, publicCors);
         }

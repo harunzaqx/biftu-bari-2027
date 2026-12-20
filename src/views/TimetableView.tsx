@@ -10,8 +10,13 @@ import {
   X,
 } from 'lucide-react';
 import {useSchool} from '../context/SchoolContext';
-import {subjectAppliesToFolder} from '../data/subjectPresets';
+import {NumericInput, resolveBoundedNumber} from '../components/NumericInput';
+import {
+  getSubjectPeriodsForFolder,
+  subjectAppliesToFolder,
+} from '../data/subjectPresets';
 import type {TimetableConfig, TimetableSlot} from '../types/school';
+import type {TimetableSolveOutput} from '../utils/timetableSolver';
 import {computePeriodClock} from '../utils/transcriptPdf';
 
 const DAYS: Array<TimetableSlot['day']> = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
@@ -40,12 +45,21 @@ export const TimetableView: React.FC = () => {
     breakDurationMinutes: 15,
   };
 
-  const [folderId, setFolderId] = useState(visibleFolders[0]?.id || 'G9-A');
+  const cfgToDraft = (c: TimetableConfig) => ({
+    startTime: c.startTime,
+    periodDurationMinutes: String(c.periodDurationMinutes),
+    periodsPerDay: String(c.periodsPerDay),
+    breakAfterPeriod: String(c.breakAfterPeriod),
+    breakDurationMinutes: String(c.breakDurationMinutes),
+  });
+
+  const [folderId, setFolderId] = useState(visibleFolders[0]?.id || 'G9A');
   const [mobileDay, setMobileDay] = useState<TimetableSlot['day']>('Mon');
   const [configOpen, setConfigOpen] = useState(false);
-  const [draftCfg, setDraftCfg] = useState<TimetableConfig>(cfg);
+  const [draftCfg, setDraftCfg] = useState(() => cfgToDraft(cfg));
   const [swapSource, setSwapSource] = useState<{day: TimetableSlot['day']; period: number} | null>(null);
   const [editing, setEditing] = useState<{day: TimetableSlot['day']; period: number} | null>(null);
+  const [generationSummary, setGenerationSummary] = useState<TimetableSolveOutput | null>(null);
   const [subjectId, setSubjectId] = useState('');
   const [teacherId, setTeacherId] = useState('');
   const [substituteTeacherId, setSubstituteTeacherId] = useState('');
@@ -71,10 +85,9 @@ export const TimetableView: React.FC = () => {
   const folderSubjects = useMemo(() => {
     const active = snapshot.subjects.filter((s) => s.status !== 'archived');
     if (!activeFolder) return active;
-    const matched = active.filter((s) =>
+    return active.filter((s) =>
       subjectAppliesToFolder(s, activeFolder.grade, activeFolder.stream, activeFolder.id),
     );
-    return matched.length > 0 ? matched : active;
   }, [snapshot.subjects, activeFolder]);
 
   // Remaining-quota subject palette
@@ -83,10 +96,10 @@ export const TimetableView: React.FC = () => {
     slotMap.forEach((slot) => used.set(slot.subjectId, (used.get(slot.subjectId) || 0) + 1));
     return folderSubjects.map((sub) => {
       const assigned = used.get(sub.id) || 0;
-      const target = sub.weeklyPeriods || 4;
+      const target = getSubjectPeriodsForFolder(sub, activeFolder);
       return {subject: sub, assigned, target, remaining: Math.max(0, target - assigned)};
     });
-  }, [folderSubjects, slotMap]);
+  }, [folderSubjects, activeFolder, slotMap]);
 
   const conflictFreeTeachers = useMemo(() => {
     if (!editing) return snapshot.teachers.filter((t) => !t.deletedAt).map((t) => ({...t, isBusy: false, clashText: undefined as string | undefined}));
@@ -222,10 +235,10 @@ export const TimetableView: React.FC = () => {
     e.preventDefault();
     saveTimetableConfig({
       startTime: draftCfg.startTime || '08:00',
-      periodDurationMinutes: Math.max(25, Math.min(90, Number(draftCfg.periodDurationMinutes) || 40)),
-      periodsPerDay: Math.max(4, Math.min(9, Number(draftCfg.periodsPerDay) || 6)),
-      breakAfterPeriod: Math.max(1, Math.min(8, Number(draftCfg.breakAfterPeriod) || 3)),
-      breakDurationMinutes: Math.max(5, Math.min(60, Number(draftCfg.breakDurationMinutes) || 15)),
+      periodDurationMinutes: resolveBoundedNumber(draftCfg.periodDurationMinutes, {min: 25, max: 90, defaultValue: 40}).value,
+      periodsPerDay: resolveBoundedNumber(draftCfg.periodsPerDay, {min: 4, max: 9, defaultValue: 6}).value,
+      breakAfterPeriod: resolveBoundedNumber(draftCfg.breakAfterPeriod, {min: 1, max: 8, defaultValue: 3}).value,
+      breakDurationMinutes: resolveBoundedNumber(draftCfg.breakDurationMinutes, {min: 5, max: 60, defaultValue: 15}).value,
     });
     setConfigOpen(false);
   };
@@ -361,10 +374,21 @@ export const TimetableView: React.FC = () => {
             <button
               type="button"
               onClick={() => {
-                const res = autoGenerateTimetableSection(folderId);
-                showToast(`Generated ${res.placed} period(s) (${res.remaining} unplaced)`);
+                const res = autoGenerateWholeYearTimetable();
+                setGenerationSummary(res);
               }}
-              className="bb-btn-primary inline-flex items-center gap-1.5 text-xs"
+              className="bb-btn-primary min-h-[44px] inline-flex items-center gap-1.5 text-xs"
+            >
+              <Sparkles className="w-4 h-4" />
+              <span>Generate All Classes (Full Year)</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const res = autoGenerateTimetableSection(folderId);
+                setGenerationSummary(res);
+              }}
+              className="bb-btn-secondary min-h-[44px] inline-flex items-center gap-1.5 text-xs"
             >
               <Sparkles className="w-4 h-4" />
               <span>Auto-Generate Section</span>
@@ -372,18 +396,7 @@ export const TimetableView: React.FC = () => {
             <button
               type="button"
               onClick={() => {
-                const res = autoGenerateWholeYearTimetable();
-                showToast(`Generated ${res.placed} period(s) across ${res.sections} section(s)`);
-              }}
-              className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs"
-            >
-              <Sparkles className="w-4 h-4" />
-              <span>Auto-Generate Whole Year (All Sections)</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setDraftCfg(cfg);
+                setDraftCfg(cfgToDraft(cfg));
                 setConfigOpen(true);
               }}
               className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs"
@@ -661,46 +674,58 @@ export const TimetableView: React.FC = () => {
               </label>
               <label className="space-y-1">
                 <span>Period Length (min)</span>
-                <input
-                  type="number"
+                <NumericInput
+                  inputMode="numeric"
                   min={25}
                   max={90}
+                  defaultValue={40}
+                  fieldLabel="Period Length"
                   value={draftCfg.periodDurationMinutes}
-                  onChange={(e) => setDraftCfg({...draftCfg, periodDurationMinutes: Number(e.target.value)})}
-                  className="bb-input w-full"
+                  onRawChange={(raw) => setDraftCfg((prev) => ({...prev, periodDurationMinutes: raw}))}
+                  onCommitNumber={(val) => setDraftCfg((prev) => ({...prev, periodDurationMinutes: String(val)}))}
+                  className="bb-input w-full tabular-data"
                 />
               </label>
               <label className="space-y-1">
                 <span>Periods per Day</span>
-                <input
-                  type="number"
+                <NumericInput
+                  inputMode="numeric"
                   min={4}
                   max={9}
+                  defaultValue={6}
+                  fieldLabel="Periods per Day"
                   value={draftCfg.periodsPerDay}
-                  onChange={(e) => setDraftCfg({...draftCfg, periodsPerDay: Number(e.target.value)})}
-                  className="bb-input w-full"
+                  onRawChange={(raw) => setDraftCfg((prev) => ({...prev, periodsPerDay: raw}))}
+                  onCommitNumber={(val) => setDraftCfg((prev) => ({...prev, periodsPerDay: String(val)}))}
+                  className="bb-input w-full tabular-data"
                 />
               </label>
               <label className="space-y-1">
                 <span>Break After Period</span>
-                <input
-                  type="number"
+                <NumericInput
+                  inputMode="numeric"
                   min={1}
                   max={8}
+                  defaultValue={3}
+                  fieldLabel="Break After Period"
                   value={draftCfg.breakAfterPeriod}
-                  onChange={(e) => setDraftCfg({...draftCfg, breakAfterPeriod: Number(e.target.value)})}
-                  className="bb-input w-full"
+                  onRawChange={(raw) => setDraftCfg((prev) => ({...prev, breakAfterPeriod: raw}))}
+                  onCommitNumber={(val) => setDraftCfg((prev) => ({...prev, breakAfterPeriod: String(val)}))}
+                  className="bb-input w-full tabular-data"
                 />
               </label>
               <label className="col-span-2 space-y-1">
                 <span>Break Duration (min)</span>
-                <input
-                  type="number"
+                <NumericInput
+                  inputMode="numeric"
                   min={5}
                   max={60}
+                  defaultValue={15}
+                  fieldLabel="Break Duration"
                   value={draftCfg.breakDurationMinutes}
-                  onChange={(e) => setDraftCfg({...draftCfg, breakDurationMinutes: Number(e.target.value)})}
-                  className="bb-input w-full"
+                  onRawChange={(raw) => setDraftCfg((prev) => ({...prev, breakDurationMinutes: raw}))}
+                  onCommitNumber={(val) => setDraftCfg((prev) => ({...prev, breakDurationMinutes: String(val)}))}
+                  className="bb-input w-full tabular-data"
                 />
               </label>
             </div>
@@ -709,6 +734,103 @@ export const TimetableView: React.FC = () => {
               <button type="submit" className="bb-btn-primary">Apply Clock</button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Full-Year Timetable Generation Summary Modal */}
+      {generationSummary && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Timetable Generation Summary"
+        >
+          <div className="bb-card w-full max-w-lg rounded-2xl p-6 space-y-4 max-h-[85vh] overflow-y-auto">
+            <div className="flex items-center justify-between">
+              <h3 className="font-bold text-base">Full-Year Timetable Summary</h3>
+              <button
+                type="button"
+                onClick={() => setGenerationSummary(null)}
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-[var(--brand-soft)]"
+                aria-label="Close summary"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <div className="rounded-xl border p-3" style={{borderColor: 'var(--border-subtle)', backgroundColor: 'var(--surface-elevated)'}}>
+                <div style={{color: 'var(--text-muted)'}}>Sections Scheduled</div>
+                <div className="text-lg font-extrabold tabular-data mt-0.5" style={{color: 'var(--brand-primary)'}}>
+                  {generationSummary.sectionsScheduled}
+                </div>
+              </div>
+              <div className="rounded-xl border p-3" style={{borderColor: 'var(--border-subtle)', backgroundColor: 'var(--surface-elevated)'}}>
+                <div style={{color: 'var(--text-muted)'}}>Total Periods Placed</div>
+                <div className="text-lg font-extrabold tabular-data mt-0.5" style={{color: 'var(--status-success-text)'}}>
+                  {generationSummary.totalPeriodsPlaced}
+                </div>
+              </div>
+            </div>
+
+            {generationSummary.holidayNotes.length > 0 && (
+              <div className="rounded-xl border p-3 text-xs space-y-1" style={{borderColor: 'var(--border-subtle)', backgroundColor: 'var(--brand-soft)'}}>
+                <div className="font-bold" style={{color: 'var(--brand-primary)'}}>
+                  Academic Calendar Holidays Respected ({generationSummary.holidayNotes.length})
+                </div>
+                <p style={{color: 'var(--text-secondary)'}}>
+                  {generationSummary.holidayNotes.join(' · ')}
+                </p>
+              </div>
+            )}
+
+            {generationSummary.unplacedSlots.length === 0 ? (
+              <div
+                className="rounded-xl border p-3.5 text-xs font-semibold"
+                style={{
+                  backgroundColor: 'var(--status-success-bg)',
+                  borderColor: 'var(--status-success-border)',
+                  color: 'var(--status-success-text)',
+                }}
+              >
+                Zero teacher conflicts across all sections — 100% of weekly quotas placed cleanly.
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <div className="text-xs font-bold" style={{color: 'var(--status-warning-text)'}}>
+                  Unplaced Quotas ({generationSummary.unplacedSlots.length})
+                </div>
+                <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                  {generationSummary.unplacedSlots.map((u, idx) => (
+                    <div
+                      key={`${u.folderId}_${u.subjectId}_${idx}`}
+                      className="rounded-xl border p-3 text-xs space-y-0.5"
+                      style={{
+                        backgroundColor: 'var(--status-warning-bg)',
+                        borderColor: 'var(--status-warning-border)',
+                        color: 'var(--status-warning-text)',
+                      }}
+                    >
+                      <div className="font-bold">
+                        {u.folderLabel} · {u.subjectName} ({u.periodsRemaining} period(s) remaining)
+                      </div>
+                      <div>{u.reason}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="flex justify-end pt-1">
+              <button
+                type="button"
+                onClick={() => setGenerationSummary(null)}
+                className="bb-btn-primary min-h-[44px]"
+              >
+                Done
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

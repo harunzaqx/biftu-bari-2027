@@ -56,6 +56,9 @@ export interface R2Object {
   size: number;
   etag: string;
   httpEtag: string;
+  uploaded?: Date;
+  httpMetadata?: R2HttpMetadata;
+  customMetadata?: Record<string, string>;
 }
 
 export interface R2Objects {
@@ -66,6 +69,7 @@ export interface R2Objects {
 }
 
 export interface R2Bucket {
+  head(key: string): Promise<R2Object | null>;
   get(key: string): Promise<R2ObjectBody | null>;
   put(
     key: string,

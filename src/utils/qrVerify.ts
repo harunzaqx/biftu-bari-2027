@@ -6,6 +6,11 @@ import type {
   StudentRecord,
   TeacherRecord,
 } from '../types/school';
+import {
+  DEFAULT_CLOUDFLARE_SYNC_URL,
+  resolveCloudflareSyncUrl,
+  resolveEffectiveCloudSyncConfig,
+} from './cloudSyncConfig';
 
 function base64UrlEncode(input: string): string {
   const bytes = new TextEncoder().encode(input);
@@ -92,6 +97,7 @@ export function buildStudentVerificationUrl(student: StudentRecord): string {
     card: student.cardStatus,
     school: 'Biftu Bari Secondary School',
     iat: Math.max(Date.now(), student.cardIssuedEpoch || 0),
+    ver: student.cardVersion || 1,
   };
   const token = base64UrlEncode(JSON.stringify(payload));
   return `${CANONICAL_VERIFY_BASE}/?verify=1&id=${encodeURIComponent(student.id)}&t=${encodeURIComponent(token)}`;
@@ -113,6 +119,7 @@ export function buildTeacherVerificationUrl(teacher: TeacherRecord): string {
     card: teacher.cardStatus,
     school: 'Biftu Bari Secondary School',
     iat: Math.max(Date.now(), teacher.cardIssuedEpoch || 0),
+    ver: teacher.cardVersion || 1,
   };
   const token = base64UrlEncode(JSON.stringify(payload));
   return `${CANONICAL_VERIFY_BASE}/?verify=1&id=${encodeURIComponent(teacher.id)}&t=${encodeURIComponent(token)}`;
@@ -131,6 +138,10 @@ export function parseVerificationToken(
       typeof raw.iat === 'number' && Number.isFinite(raw.iat) && raw.iat > 0
         ? Math.floor(raw.iat)
         : undefined;
+    const ver =
+      typeof raw.ver === 'number' && Number.isFinite(raw.ver) && raw.ver >= 1
+        ? Math.floor(raw.ver)
+        : undefined;
     return {
       v: 1,
       id: String(raw.id),
@@ -142,6 +153,7 @@ export function parseVerificationToken(
       card: normalizeCardStatus(raw.card),
       school: 'Biftu Bari Secondary School',
       ...(iat ? {iat} : {}),
+      ...(ver ? {ver} : {}),
     };
   } catch {
     return null;
@@ -211,11 +223,74 @@ export function isTokenBeforePurge(
 export function isTokenSupersededByReissue(
   tokenIat: number | undefined,
   cardIssuedEpoch: number | undefined | null,
+  tokenVer?: number,
+  liveCardVersion?: number | null,
 ): boolean {
+  if (
+    typeof liveCardVersion === 'number' &&
+    Number.isFinite(liveCardVersion) &&
+    liveCardVersion > 1
+  ) {
+    if (!tokenVer || tokenVer < liveCardVersion) return true;
+  }
   if (typeof cardIssuedEpoch !== 'number' || !Number.isFinite(cardIssuedEpoch)) {
     return false;
   }
   return !tokenIat || tokenIat < cardIssuedEpoch;
+}
+
+export interface PublicVerifyApiResponse {
+  ok?: boolean;
+  verified?: boolean;
+  exists?: boolean;
+  id?: string;
+  role?: 'Student' | 'Teacher';
+  fullName?: string;
+  gradeOrTitle?: string;
+  section?: string;
+  status?: string;
+  cardStatus?: string;
+  cardIssuedAt?: string;
+  cardIssuedEpoch?: number;
+  cardVersion?: number;
+  demoDataPurgedAt?: string;
+}
+
+export async function queryCloudPublicVerify(
+  id: string,
+  customEndpoint?: string,
+): Promise<PublicVerifyApiResponse | null> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return null;
+  }
+  const cfg = resolveEffectiveCloudSyncConfig(null);
+  const endpoint = (
+    customEndpoint ||
+    cfg.endpointUrl ||
+    resolveCloudflareSyncUrl() ||
+    DEFAULT_CLOUDFLARE_SYNC_URL
+  ).replace(/\/+$/, '');
+  if (!endpoint || !/^https?:\/\//i.test(endpoint)) {
+    return null;
+  }
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 4500);
+  try {
+    const resp = await fetch(
+      `${endpoint}/public/verify?id=${encodeURIComponent(id)}`,
+      {method: 'GET', cache: 'no-store', signal: controller.signal},
+    );
+    if (!resp.ok) return null;
+    const json = (await resp.json()) as PublicVerifyApiResponse;
+    if (json && typeof json.exists === 'boolean') {
+      return json;
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(timer);
+  }
 }
 
 export interface LiveVerificationResolution {
@@ -271,6 +346,8 @@ export function resolveLiveVerificationAgainstSnapshot(
     const superseded = isTokenSupersededByReissue(
       parsed.iat,
       student.cardIssuedEpoch,
+      parsed.ver,
+      student.cardVersion,
     );
     const liveReg = normalizeRegStatus(student.registrationStatus);
     const liveCard: CardStatus = superseded ? 'Revoked' : normalizeCardStatus(student.cardStatus);
@@ -314,6 +391,8 @@ export function resolveLiveVerificationAgainstSnapshot(
     const superseded = isTokenSupersededByReissue(
       parsed.iat,
       teacher.cardIssuedEpoch,
+      parsed.ver,
+      teacher.cardVersion,
     );
     const liveReg: RegistrationStatus =
       teacher.employmentStatus === 'Transferred Out'

@@ -4,8 +4,12 @@ import {Camera, Flashlight, Upload, X} from 'lucide-react';
 import {useSchool} from '../context/SchoolContext';
 import type {PublicVerificationPayload} from '../types/school';
 import {
+  computeVerificationBadge,
   extractTokenFromScannedText,
+  isTokenBeforePurge,
+  isTokenSupersededByReissue,
   parseVerificationToken,
+  queryCloudPublicVerify,
   resolveLiveVerificationAgainstSnapshot,
   type LiveVerificationResolution,
 } from '../utils/qrVerify';
@@ -16,7 +20,7 @@ interface Props {
 }
 
 export const QrScannerModal: React.FC<Props> = ({onClose, onVerified}) => {
-  const {snapshot} = useSchool();
+  const {snapshot, settings} = useSchool();
   const [camActive, setCamActive] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
   const [torchSupported, setTorchSupported] = useState(false);
@@ -42,7 +46,7 @@ export const QrScannerModal: React.FC<Props> = ({onClose, onVerified}) => {
     return () => stopCamera();
   }, []);
 
-  const handleDecoded = (text: string) => {
+  const handleDecoded = async (text: string) => {
     const trimmed = text.trim();
     const token = extractTokenFromScannedText(trimmed);
     const parsed = parseVerificationToken(token);
@@ -64,12 +68,78 @@ export const QrScannerModal: React.FC<Props> = ({onClose, onVerified}) => {
       // raw token or non-URL format handled via parsed.id
     }
 
-    const liveResult = resolveLiveVerificationAgainstSnapshot(parsed, snapshot);
-    setErrorMsg('');
-    setResolution(liveResult);
     stopCamera();
-    if (liveResult.exists && liveResult.badge.valid) {
-      onVerified?.(liveResult.payload);
+    setErrorMsg('');
+
+    // 1. Check live D1 cloud registry first when online
+    const cloudData = await queryCloudPublicVerify(
+      parsed.id,
+      settings.cloudSync?.endpointUrl,
+    );
+    const localResult = resolveLiveVerificationAgainstSnapshot(parsed, snapshot);
+
+    if (cloudData) {
+      if (
+        isTokenBeforePurge(parsed.iat, cloudData.demoDataPurgedAt) ||
+        !cloudData.exists
+      ) {
+        setResolution({
+          exists: false,
+          payload: {...parsed, card: 'Revoked'},
+          badge: {
+            label: 'NOT FOUND • DELETED OR PURGED',
+            tone: 'danger',
+            valid: false,
+          },
+          detailNote: 'Verified live against Cloud D1: record deleted or purged.',
+        });
+        return;
+      }
+
+      const superseded = isTokenSupersededByReissue(
+        parsed.iat,
+        cloudData.cardIssuedEpoch,
+        parsed.ver,
+        cloudData.cardVersion,
+      );
+      const liveReg =
+        cloudData.status === 'Transferred' ||
+        cloudData.status === 'Withdrawn' ||
+        cloudData.status === 'Graduated'
+          ? cloudData.status
+          : 'Active';
+      const liveCard = superseded
+        ? 'Revoked'
+        : cloudData.cardStatus === 'Revoked' || cloudData.cardStatus === 'Expired'
+          ? cloudData.cardStatus
+          : 'Active';
+      const badge = computeVerificationBadge(liveReg, liveCard);
+      const cloudRes: LiveVerificationResolution = {
+        exists: true,
+        payload: {
+          ...parsed,
+          name: cloudData.fullName || localResult.payload.name,
+          role: cloudData.role || parsed.role,
+          detail: cloudData.gradeOrTitle || localResult.payload.detail,
+          reg: liveReg,
+          card: liveCard,
+        },
+        badge,
+        detailNote: superseded
+          ? 'Verified live against Cloud D1: a newer card version superseded this card.'
+          : 'Verified live against Cloud D1 registry.',
+      };
+      setResolution(cloudRes);
+      if (cloudRes.exists && cloudRes.badge.valid) {
+        onVerified?.(cloudRes.payload);
+      }
+      return;
+    }
+
+    // 2. Offline fallback against local IndexedDB snapshot
+    setResolution(localResult);
+    if (localResult.exists && localResult.badge.valid) {
+      onVerified?.(localResult.payload);
     }
   };
 
@@ -262,8 +332,8 @@ export const QrScannerModal: React.FC<Props> = ({onClose, onVerified}) => {
               <input
                 value={manualText}
                 onChange={(e) => setManualText(e.target.value)}
-                placeholder="https://biftu-bar.vercel.app/?verify=1&id=...&t=..."
-                className="bb-input flex-1 text-xs"
+                placeholder="e.g., https://biftu-bar.vercel.app/?verify=1&id=...&t=..."
+                className="bb-input flex-1"
               />
               <button
                 type="button"

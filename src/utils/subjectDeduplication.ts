@@ -1,228 +1,447 @@
 import type {
-  MarkRecord,
   AttendanceRecord,
-  SchoolDatabaseSnapshot,
+  CurriculumGroup,
+  MarkRecord,
   Subject,
+  TeacherRecord,
   TimetableSlot,
 } from '../types/school';
+import {
+  CANONICAL_SHARED_PRESETS,
+  curriculumGroupsToScopes,
+  deriveGradesAndStreamFromGroups,
+  scopesToCurriculumGroups,
+} from '../data/subjectPresets';
 
-export function canonicalizeSubjectName(name: string): string {
-  const clean = name.trim().toLowerCase().replace(/\s+/g, ' ');
-  if (clean === 'afaan oromo' || clean === 'afaan oromoo') {
-    return 'Afaan Oromo';
-  }
-  if (
-    clean === 'citizenship' ||
-    clean === 'citizenship education' ||
-    clean === 'civics' ||
-    clean === 'civics and ethical education'
-  ) {
-    return 'Citizenship Education';
-  }
-  if (clean === 'information technology' || clean === 'ict') {
-    return 'Information Technology';
-  }
-  if (clean === 'health & physical education' || clean === 'physical education' || clean === 'hpe') {
-    return 'Health & Physical Education';
-  }
-  if (
-    clean === 'mathematics' ||
-    clean === 'math' ||
-    clean === 'mathematics (natural science)' ||
-    clean === 'mathematics (social science)'
-  ) {
-    return 'Mathematics';
-  }
-  if (clean === 'english') {
-    return 'English';
-  }
-  if (clean === 'amharic') {
-    return 'Amharic';
-  }
-  if (clean === 'physics') {
-    return 'Physics';
-  }
-  if (clean === 'chemistry') {
-    return 'Chemistry';
-  }
-  if (clean === 'biology') {
-    return 'Biology';
-  }
-  if (clean === 'history') {
-    return 'History';
-  }
-  if (clean === 'geography') {
-    return 'Geography';
-  }
-  if (clean === 'economics') {
-    return 'Economics';
-  }
-  return name.trim();
+export interface SubjectDedupResult {
+  changed: boolean;
+  subjects: Subject[];
+  marks: MarkRecord[];
+  attendance: AttendanceRecord[];
+  timetable: TimetableSlot[];
+  teachers: TeacherRecord[];
+  updatedSubjectIds: string[];
+  deletedSubjectIds: string[];
+  idMap: Record<string, string>;
 }
 
-export function getCanonicalSubjectId(name: string): string {
-  const canon = canonicalizeSubjectName(name);
-  switch (canon) {
-    case 'Mathematics':
-      return 'MATH';
-    case 'English':
-      return 'ENG';
-    case 'Afaan Oromo':
-      return 'AFO';
-    case 'Citizenship Education':
-      return 'CIV';
-    case 'Physics':
-      return 'PHY';
-    case 'Chemistry':
-      return 'CHEM';
-    case 'Biology':
-      return 'BIO';
-    case 'History':
-      return 'HIST';
-    case 'Geography':
-      return 'GEO';
-    case 'Economics':
-      return 'ECON';
-    case 'Information Technology':
-      return 'ICT';
-    case 'Amharic':
-      return 'AMH';
-    case 'Health & Physical Education':
-      return 'HPE';
-    default:
-      return name.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6) || 'SUB';
-  }
+const CANONICAL_BY_NORMALIZED: Record<
+  string,
+  {id: string; name: string; code: string; forcedExcludeGroups?: CurriculumGroup[]}
+> = {
+  mathematics: {id: 'MATH', name: 'Mathematics', code: 'MTH'},
+  math: {id: 'MATH', name: 'Mathematics', code: 'MTH'},
+  maths: {id: 'MATH', name: 'Mathematics', code: 'MTH'},
+
+  english: {id: 'ENG', name: 'English', code: 'ENG'},
+  eng: {id: 'ENG', name: 'English', code: 'ENG'},
+
+  'afaan oromo': {id: 'AFO', name: 'Afaan Oromo', code: 'AFO'},
+  'afaan oromoo': {id: 'AFO', name: 'Afaan Oromo', code: 'AFO'},
+  'afan oromo': {id: 'AFO', name: 'Afaan Oromo', code: 'AFO'},
+  oromoo: {id: 'AFO', name: 'Afaan Oromo', code: 'AFO'},
+  oromo: {id: 'AFO', name: 'Afaan Oromo', code: 'AFO'},
+
+  amharic: {id: 'AMH', name: 'Amharic', code: 'AMH'},
+  amh: {id: 'AMH', name: 'Amharic', code: 'AMH'},
+
+  physics: {id: 'PHY', name: 'Physics', code: 'PHY', forcedExcludeGroups: ['G11_12_SOCIAL']},
+  phy: {id: 'PHY', name: 'Physics', code: 'PHY', forcedExcludeGroups: ['G11_12_SOCIAL']},
+
+  chemistry: {id: 'CHEM', name: 'Chemistry', code: 'CHM', forcedExcludeGroups: ['G11_12_SOCIAL']},
+  chem: {id: 'CHEM', name: 'Chemistry', code: 'CHM', forcedExcludeGroups: ['G11_12_SOCIAL']},
+  chm: {id: 'CHEM', name: 'Chemistry', code: 'CHM', forcedExcludeGroups: ['G11_12_SOCIAL']},
+
+  biology: {id: 'BIO', name: 'Biology', code: 'BIO', forcedExcludeGroups: ['G11_12_SOCIAL']},
+  bio: {id: 'BIO', name: 'Biology', code: 'BIO', forcedExcludeGroups: ['G11_12_SOCIAL']},
+
+  agriculture: {
+    id: 'AGR',
+    name: 'Agriculture',
+    code: 'AGR',
+    forcedExcludeGroups: ['G9_10', 'G11_12_SOCIAL'],
+  },
+  agr: {
+    id: 'AGR',
+    name: 'Agriculture',
+    code: 'AGR',
+    forcedExcludeGroups: ['G9_10', 'G11_12_SOCIAL'],
+  },
+  'general agriculture': {
+    id: 'AGR',
+    name: 'Agriculture',
+    code: 'AGR',
+    forcedExcludeGroups: ['G9_10', 'G11_12_SOCIAL'],
+  },
+
+  'technical drawing': {
+    id: 'TD',
+    name: 'Technical Drawing',
+    code: 'TD',
+    forcedExcludeGroups: ['G9_10', 'G11_12_SOCIAL'],
+  },
+  td: {
+    id: 'TD',
+    name: 'Technical Drawing',
+    code: 'TD',
+    forcedExcludeGroups: ['G9_10', 'G11_12_SOCIAL'],
+  },
+
+  history: {id: 'HIST', name: 'History', code: 'HIS', forcedExcludeGroups: ['G11_12_NATURAL']},
+  hist: {id: 'HIST', name: 'History', code: 'HIS', forcedExcludeGroups: ['G11_12_NATURAL']},
+  his: {id: 'HIST', name: 'History', code: 'HIS', forcedExcludeGroups: ['G11_12_NATURAL']},
+
+  geography: {id: 'GEO', name: 'Geography', code: 'GEO', forcedExcludeGroups: ['G11_12_NATURAL']},
+  geo: {id: 'GEO', name: 'Geography', code: 'GEO', forcedExcludeGroups: ['G11_12_NATURAL']},
+
+  economics: {id: 'ECON', name: 'Economics', code: 'ECO', forcedExcludeGroups: ['G11_12_NATURAL']},
+  econ: {id: 'ECON', name: 'Economics', code: 'ECO', forcedExcludeGroups: ['G11_12_NATURAL']},
+  eco: {id: 'ECON', name: 'Economics', code: 'ECO', forcedExcludeGroups: ['G11_12_NATURAL']},
+
+  citizenship: {id: 'CIV', name: 'Citizenship Education', code: 'CIV'},
+  'citizenship education': {id: 'CIV', name: 'Citizenship Education', code: 'CIV'},
+  civics: {id: 'CIV', name: 'Citizenship Education', code: 'CIV'},
+  'civic and ethical education': {id: 'CIV', name: 'Citizenship Education', code: 'CIV'},
+  'civics and ethical education': {id: 'CIV', name: 'Citizenship Education', code: 'CIV'},
+
+  ict: {id: 'ICT', name: 'Information Technology', code: 'ICT'},
+  it: {id: 'ICT', name: 'Information Technology', code: 'ICT'},
+  'information technology': {id: 'ICT', name: 'Information Technology', code: 'ICT'},
+  'information communication technology': {
+    id: 'ICT',
+    name: 'Information Technology',
+    code: 'ICT',
+  },
+
+  hpe: {id: 'HPE', name: 'Health and Physical Education', code: 'HPE', forcedExcludeGroups: ['G11_12_NATURAL', 'G11_12_SOCIAL']},
+  'health and physical education': {
+    id: 'HPE',
+    name: 'Health and Physical Education',
+    code: 'HPE',
+    forcedExcludeGroups: ['G11_12_NATURAL', 'G11_12_SOCIAL'],
+  },
+  'physical education': {
+    id: 'HPE',
+    name: 'Health and Physical Education',
+    code: 'HPE',
+    forcedExcludeGroups: ['G11_12_NATURAL', 'G11_12_SOCIAL'],
+  },
+};
+
+export function normalizeSubjectBaseKey(rawNameOrCode: string): string {
+  return (rawNameOrCode || '')
+    .replace(/&/g, ' and ')
+    .replace(/\((grade|g)\s*(9|10|11|12|9-10|11-12)[^)]*\)/gi, ' ')
+    .replace(/[-_](9|10|11|12|nat|soc|ns|ss|g9|g10|g11|g12)\b/gi, ' ')
+    .replace(/\b(grade|g)\s*(9|10|11|12)\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
 }
 
-export function getScopesForSubjectDef(sub: Subject): string[] {
-  if (sub.applicableScopes && sub.applicableScopes.length > 0) {
-    return sub.applicableScopes;
-  }
-  const scopes: string[] = [];
-  const grades = sub.targetClasses?.length ? sub.targetClasses : (sub.grades || [9, 10, 11, 12]);
-  grades.forEach((g) => {
-    if (g <= 10) {
-      scopes.push(`Grade ${g}`);
-    } else {
-      if (sub.stream === 'All' || sub.stream === 'Natural Science') {
-        scopes.push(`Grade ${g} Natural`);
-      }
-      if (sub.stream === 'All' || sub.stream === 'Social Science') {
-        scopes.push(`Grade ${g} Social`);
-      }
-    }
-  });
-  return Array.from(new Set(scopes));
+export function canonicalizeSubjectName(rawName: string): string {
+  const key = normalizeSubjectBaseKey(rawName);
+  const matched = CANONICAL_BY_NORMALIZED[key];
+  if (matched) return matched.name;
+  return rawName
+    .replace(/&/g, ' and ')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
-export function computeSubjectCanonicalKey(sub: Subject): string {
-  const nameKey = canonicalizeSubjectName(sub.name).toLowerCase();
-  const scopesKey = [...getScopesForSubjectDef(sub)].sort().join(',');
-  return `${scopesKey}::${nameKey}`;
-}
-
-export function migrateAndDeduplicateSubjects(
-  snapshot: SchoolDatabaseSnapshot,
-): {subjects: Subject[]; changed: boolean} {
-  const oldSubjects = snapshot.subjects || [];
-  if (oldSubjects.length === 0) {
-    return {subjects: oldSubjects, changed: false};
-  }
-
-  const idMap = new Map<string, string>(); // oldId -> survivingId
-  const canonMap = new Map<string, Subject>(); // canonicalName -> survivingSubject
-
-  oldSubjects.forEach((sub) => {
-    const canonName = canonicalizeSubjectName(sub.name);
-    const survId = getCanonicalSubjectId(canonName);
-    const scopes = getScopesForSubjectDef(sub);
-
-    if (canonMap.has(canonName)) {
-      const existing = canonMap.get(canonName)!;
-      idMap.set(sub.id, existing.id);
-      if (sub.subjectId) idMap.set(sub.subjectId, existing.id);
-
-      const unionScopes = Array.from(new Set([...(existing.applicableScopes || []), ...scopes]));
-      const mergedPeriods = Math.max(existing.weeklyPeriods || 4, sub.weeklyPeriods || 4);
-
-      canonMap.set(canonName, {
-        ...existing,
-        applicableScopes: unionScopes,
-        weeklyPeriods: mergedPeriods,
-        status: existing.status === 'archived' && sub.status === 'archived' ? 'archived' : 'active',
-        updatedAt: new Date().toISOString(),
-      });
-    } else {
-      const normalized: Subject = {
-        id: survId,
-        code: sub.code || survId.slice(0, 3).toUpperCase(),
-        name: canonName,
-        applicableScopes: scopes,
-        grades: sub.grades || [9, 10, 11, 12],
-        stream: sub.stream || 'All',
-        weeklyPeriods: sub.weeklyPeriods || 4,
-        assessmentWeights: sub.assessmentWeights || {continuous: 40, midterm: 20, finalExam: 40},
-        passThreshold: sub.passThreshold || 50,
-        status: sub.status || 'active',
-        createdAt: sub.createdAt || new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      };
-      canonMap.set(canonName, normalized);
-      idMap.set(sub.id, survId);
-      if (sub.subjectId) idMap.set(sub.subjectId, survId);
-    }
-  });
-
-  const survivingSubjects = Array.from(canonMap.values());
-  const hasIdChanges = oldSubjects.some((s) => idMap.get(s.id) !== s.id);
-  const hasCountChanges = survivingSubjects.length !== oldSubjects.length;
-  const needsScopeCheck = oldSubjects.some((s) => !s.applicableScopes || s.applicableScopes.length === 0);
-
-  if (!hasIdChanges && !hasCountChanges && !needsScopeCheck) {
-    return {subjects: oldSubjects, changed: false};
-  }
-
-  // Remap references in marks
-  const nextMarks: MarkRecord[] = (snapshot.marks || []).map((m) => {
-    const remappedId = idMap.get(m.subjectId);
-    if (remappedId && remappedId !== m.subjectId) {
-      return {...m, subjectId: remappedId};
-    }
-    return m;
-  });
-
-  // Remap references in attendance
-  const nextAttendance: AttendanceRecord[] = (snapshot.attendance || []).map((a) => {
-    if (a.subjectId === 'homeroom') return a;
-    const remappedId = idMap.get(a.subjectId);
-    if (remappedId && remappedId !== a.subjectId) {
-      return {...a, subjectId: remappedId};
-    }
-    return a;
-  });
-
-  // Remap references in timetable
-  const nextTimetable: TimetableSlot[] = (snapshot.timetable || []).map((t) => {
-    const remappedId = idMap.get(t.subjectId);
-    if (remappedId && remappedId !== t.subjectId) {
-      return {...t, subjectId: remappedId};
-    }
-    return t;
-  });
-
-  // Remap references in teacher subjects
-  const nextTeachers = (snapshot.teachers || []).map((tch) => {
-    const remappedSubs = (tch.subjects || []).map((sId) => idMap.get(sId) || sId);
+export function inferCanonicalSubjectMeta(sub: Pick<Subject, 'id' | 'code' | 'name'>): {
+  canonicalId?: string;
+  canonicalName: string;
+  canonicalCode: string;
+  forcedExcludeGroups: CurriculumGroup[];
+} {
+  const byName = CANONICAL_BY_NORMALIZED[normalizeSubjectBaseKey(sub.name)];
+  const byId = CANONICAL_BY_NORMALIZED[normalizeSubjectBaseKey(sub.id)];
+  const byCode = CANONICAL_BY_NORMALIZED[normalizeSubjectBaseKey(sub.code)];
+  const matched = byName || byId || byCode;
+  if (matched) {
     return {
-      ...tch,
-      subjects: Array.from(new Set(remappedSubs)),
+      canonicalId: matched.id,
+      canonicalName: matched.name,
+      canonicalCode: matched.code,
+      forcedExcludeGroups: matched.forcedExcludeGroups || [],
     };
+  }
+  return {
+    canonicalId: undefined,
+    canonicalName: canonicalizeSubjectName(sub.name),
+    canonicalCode: sub.code,
+    forcedExcludeGroups: [],
+  };
+}
+
+export function inferCurriculumGroups(
+  sub: Subject,
+  forcedExcludeGroups: CurriculumGroup[] = [],
+): CurriculumGroup[] {
+  const set = new Set<CurriculumGroup>();
+
+  if (Array.isArray(sub.curriculumGroups) && sub.curriculumGroups.length > 0) {
+    sub.curriculumGroups.forEach((g) => set.add(g));
+  } else if (Array.isArray(sub.applicableScopes) && sub.applicableScopes.length > 0) {
+    scopesToCurriculumGroups(sub.applicableScopes).forEach((g) => set.add(g));
+  } else {
+    const grades = Array.isArray(sub.grades) ? sub.grades : [];
+    if (grades.includes(9) || grades.includes(10)) {
+      set.add('G9_10');
+    }
+    if (grades.includes(11) || grades.includes(12)) {
+      if (sub.stream === 'Natural Science') set.add('G11_12_NATURAL');
+      else if (sub.stream === 'Social Science') set.add('G11_12_SOCIAL');
+      else {
+        set.add('G11_12_NATURAL');
+        set.add('G11_12_SOCIAL');
+      }
+    }
+  }
+
+  // Ensure canonical rules strip forbidden groups (e.g., no AGR in Grades 9–10, no HIST/GEO/ECON in Natural, no PHY/CHEM/BIO/TD in Social)
+  forcedExcludeGroups.forEach((ex) => set.delete(ex));
+
+  // If canonical preset exists and record ended up with zero groups after stripping, use preset default groups
+  const meta = inferCanonicalSubjectMeta(sub);
+  if (meta.canonicalId && set.size === 0) {
+    const preset = CANONICAL_SHARED_PRESETS.find((p) => p.id === meta.canonicalId);
+    preset?.curriculumGroups.forEach((g) => set.add(g));
+  }
+
+  return Array.from(set);
+}
+
+export function deduplicateAndMigrateSubjects(input: {
+  subjects: Subject[];
+  marks: MarkRecord[];
+  attendance: AttendanceRecord[];
+  timetable: TimetableSlot[];
+  teachers: TeacherRecord[];
+}): SubjectDedupResult {
+  const oldSubjects = input.subjects || [];
+  if (oldSubjects.length === 0) {
+    return {
+      changed: false,
+      subjects: [],
+      marks: input.marks || [],
+      attendance: input.attendance || [],
+      timetable: input.timetable || [],
+      teachers: input.teachers || [],
+      updatedSubjectIds: [],
+      deletedSubjectIds: [],
+      idMap: {},
+    };
+  }
+
+  const survivingByKey = new Map<string, Subject>();
+  const idMap: Record<string, string> = {};
+  const updatedSubjectIds = new Set<string>();
+  const deletedSubjectIds = new Set<string>();
+  let changed = false;
+
+  const markIdSet = new Set((input.marks || []).map((m) => m.subjectId));
+
+  // First pass: prefer official canonical ID record (e.g. MATH, ENG, AFO, AGR, HPE, CIV, ICT, ECON)
+  const sorted = [...oldSubjects].sort((a, b) => {
+    const aMeta = inferCanonicalSubjectMeta(a);
+    const bMeta = inferCanonicalSubjectMeta(b);
+    const aIsCanonId = aMeta.canonicalId === a.id ? 0 : 1;
+    const bIsCanonId = bMeta.canonicalId === b.id ? 0 : 1;
+    if (aIsCanonId !== bIsCanonId) return aIsCanonId - bIsCanonId;
+    const aHasMarks = markIdSet.has(a.id) ? 0 : 1;
+    const bHasMarks = markIdSet.has(b.id) ? 0 : 1;
+    return aHasMarks - bHasMarks;
   });
 
-  snapshot.marks = nextMarks;
-  snapshot.attendance = nextAttendance;
-  snapshot.timetable = nextTimetable;
-  snapshot.teachers = nextTeachers;
+  const now = new Date().toISOString();
 
-  return {subjects: survivingSubjects, changed: true};
+  for (const sub of sorted) {
+    const meta = inferCanonicalSubjectMeta(sub);
+    const canonKey = meta.canonicalId || `custom:${normalizeSubjectBaseKey(sub.name)}`;
+    const targetId = meta.canonicalId || sub.id;
+    const rawGroups = inferCurriculumGroups(sub, meta.forcedExcludeGroups);
+
+    // Special canonical repair: seed G9_10 on ECON if missing (curriculum mandates ECON in G9_10 too)
+    const preset = meta.canonicalId
+      ? CANONICAL_SHARED_PRESETS.find((p) => p.id === meta.canonicalId)
+      : undefined;
+    if (meta.canonicalId === 'ECON' && !rawGroups.includes('G9_10')) {
+      rawGroups.push('G9_10');
+    }
+
+    const existing = survivingByKey.get(canonKey);
+    if (!existing) {
+      const mergedByGroup: Partial<Record<CurriculumGroup, number>> = {
+        ...(preset?.periodsPerWeekByGroup || {}),
+        ...(sub.periodsPerWeekByGroup || {}),
+      };
+      const groups = rawGroups.length > 0 ? rawGroups : preset?.curriculumGroups || [];
+      const scopes = curriculumGroupsToScopes(groups);
+      const {grades, stream} = deriveGradesAndStreamFromGroups(groups);
+
+      const normalizedSub: Subject = {
+        ...sub,
+        id: targetId,
+        subjectId: targetId,
+        name: meta.canonicalName,
+        code: meta.canonicalCode || sub.code,
+        curriculumGroups: groups,
+        applicableScopes: scopes,
+        periodsPerWeekByGroup: mergedByGroup,
+        includedSectionIds: sub.includedSectionIds ? Array.from(new Set(sub.includedSectionIds)) : [],
+        excludedSectionIds: sub.excludedSectionIds ? Array.from(new Set(sub.excludedSectionIds)) : [],
+        grades,
+        stream,
+        weeklyPeriods: sub.weeklyPeriods || preset?.weeklyPeriods || 3,
+      };
+
+      const recordMutated =
+        sub.id !== normalizedSub.id ||
+        sub.name !== normalizedSub.name ||
+        sub.code !== normalizedSub.code ||
+        JSON.stringify(sub.curriculumGroups || []) !== JSON.stringify(normalizedSub.curriculumGroups) ||
+        JSON.stringify(sub.applicableScopes || []) !== JSON.stringify(normalizedSub.applicableScopes);
+
+      if (recordMutated) {
+        normalizedSub.updatedAt = now;
+        changed = true;
+        updatedSubjectIds.add(normalizedSub.id);
+      }
+
+      survivingByKey.set(canonKey, normalizedSub);
+      idMap[sub.id] = normalizedSub.id;
+      if (sub.id !== normalizedSub.id) {
+        deletedSubjectIds.add(sub.id);
+        changed = true;
+      }
+    } else {
+      changed = true;
+      const unionGroups = Array.from(
+        new Set([...(existing.curriculumGroups || []), ...rawGroups]),
+      ).filter((g) => !meta.forcedExcludeGroups.includes(g));
+      const unionScopes = curriculumGroupsToScopes(unionGroups);
+      const {grades, stream} = deriveGradesAndStreamFromGroups(unionGroups);
+      const mergedPeriodsByGroup: Partial<Record<CurriculumGroup, number>> = {
+        ...(existing.periodsPerWeekByGroup || {}),
+        ...(sub.periodsPerWeekByGroup || {}),
+      };
+      const mergedIncluded = Array.from(
+        new Set([...(existing.includedSectionIds || []), ...(sub.includedSectionIds || [])]),
+      );
+      const mergedExcluded = Array.from(
+        new Set([...(existing.excludedSectionIds || []), ...(sub.excludedSectionIds || [])]),
+      ).filter((id) => !mergedIncluded.includes(id));
+
+      const mergedSub: Subject = {
+        ...existing,
+        curriculumGroups: unionGroups,
+        applicableScopes: unionScopes,
+        periodsPerWeekByGroup: mergedPeriodsByGroup,
+        periodsPerWeekByScope: {
+          ...(existing.periodsPerWeekByScope || {}),
+          ...(sub.periodsPerWeekByScope || {}),
+        },
+        includedSectionIds: mergedIncluded,
+        excludedSectionIds: mergedExcluded,
+        grades,
+        stream,
+        weeklyPeriods: Math.max(existing.weeklyPeriods || 0, sub.weeklyPeriods || 0) || existing.weeklyPeriods,
+        updatedAt: now,
+      };
+      survivingByKey.set(canonKey, mergedSub);
+      updatedSubjectIds.add(existing.id);
+      idMap[sub.id] = existing.id;
+      if (sub.id !== existing.id) {
+        deletedSubjectIds.add(sub.id);
+      }
+    }
+  }
+
+  let dedupedSubjects = Array.from(survivingByKey.values());
+
+  // Ensure HPE exists in G9_10 if core G9_10 catalog exists but HPE was missing
+  const hasG910Subjects = dedupedSubjects.some((s) => s.curriculumGroups?.includes('G9_10'));
+  if (hasG910Subjects && !dedupedSubjects.some((s) => s.id === 'HPE')) {
+    const hpePreset = CANONICAL_SHARED_PRESETS.find((p) => p.id === 'HPE');
+    if (hpePreset) {
+      const hpeSub: Subject = {
+        ...hpePreset,
+        subjectId: 'HPE',
+        includedSectionIds: [],
+        excludedSectionIds: [],
+        status: 'active',
+        updatedAt: now,
+      };
+      dedupedSubjects.push(hpeSub);
+      updatedSubjectIds.add('HPE');
+      changed = true;
+    }
+  }
+
+  // Ensure no orphan IDs in deletedSubjectIds collide with surviving IDs
+  const survivingIdSet = new Set(dedupedSubjects.map((s) => s.id));
+  for (const id of Array.from(deletedSubjectIds)) {
+    if (survivingIdSet.has(id)) {
+      deletedSubjectIds.delete(id);
+    }
+  }
+
+  // Remap foreign keys only when needed
+  let marks = input.marks || [];
+  let attendance = input.attendance || [];
+  let timetable = input.timetable || [];
+  let teachers = input.teachers || [];
+
+  const hasIdRemaps = Object.entries(idMap).some(([k, v]) => k !== v);
+  if (hasIdRemaps) {
+    const remapId = (sid: string) => idMap[sid] || sid;
+    marks = marks.map((m) =>
+      idMap[m.subjectId] && idMap[m.subjectId] !== m.subjectId
+        ? {...m, subjectId: remapId(m.subjectId), updatedAt: now}
+        : m,
+    );
+    attendance = attendance.map((a) =>
+      a.subjectId && idMap[a.subjectId] && idMap[a.subjectId] !== a.subjectId
+        ? {...a, subjectId: remapId(a.subjectId), updatedAt: now}
+        : a,
+    );
+    timetable = timetable.map((t) =>
+      idMap[t.subjectId] && idMap[t.subjectId] !== t.subjectId
+        ? {...t, subjectId: remapId(t.subjectId), updatedAt: now}
+        : t,
+    );
+    teachers = teachers.map((tc) => {
+      const nextSubjects = Array.from(new Set(tc.subjects.map(remapId)));
+      const nextPairs = tc.subjectSectionPairs
+        ? Array.from(
+            new Set(
+              tc.subjectSectionPairs.map((p) => {
+                const [sid, fld] = p.split('::');
+                return `${remapId(sid)}::${fld}`;
+              }),
+            ),
+          )
+        : tc.subjectSectionPairs;
+      const teacherChanged =
+        JSON.stringify(nextSubjects) !== JSON.stringify(tc.subjects) ||
+        JSON.stringify(nextPairs || []) !== JSON.stringify(tc.subjectSectionPairs || []);
+      return teacherChanged
+        ? {...tc, subjects: nextSubjects, subjectSectionPairs: nextPairs, updatedAt: now}
+        : tc;
+    });
+  }
+
+  return {
+    changed,
+    subjects: dedupedSubjects,
+    marks,
+    attendance,
+    timetable,
+    teachers,
+    updatedSubjectIds: Array.from(updatedSubjectIds),
+    deletedSubjectIds: Array.from(deletedSubjectIds),
+    idMap,
+  };
 }

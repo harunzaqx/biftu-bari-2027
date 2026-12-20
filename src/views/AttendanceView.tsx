@@ -1,6 +1,7 @@
 import React, {useMemo, useState} from 'react';
 import {Save} from 'lucide-react';
 import {useSchool} from '../context/SchoolContext';
+import {subjectAppliesToFolder} from '../data/subjectPresets';
 import type {AttendanceRecord, AttendanceStatus} from '../types/school';
 import {todayISO} from '../utils/ethiopianDate';
 
@@ -16,17 +17,35 @@ export const AttendanceView: React.FC = () => {
     showToast,
   } = useSchool();
 
-  const [folderId, setFolderId] = useState(visibleFolders[0]?.id || 'G9-A');
+  const [folderId, setFolderId] = useState(visibleFolders[0]?.id || 'G9A');
   const [date, setDate] = useState(todayISO());
   const [subjectId, setSubjectId] = useState<string>('homeroom');
   const [draft, setDraft] = useState<Record<string, AttendanceStatus>>({});
 
+  const activeFolder = useMemo(
+    () => visibleFolders.find((f) => f.id === folderId) || visibleFolders[0],
+    [visibleFolders, folderId],
+  );
+
+  const folderSubjects = useMemo(() => {
+    const active = visibleSubjects.filter((s) => s.status !== 'archived');
+    if (!activeFolder) return active;
+    return active.filter((s) =>
+      subjectAppliesToFolder(s, activeFolder.grade, activeFolder.stream, activeFolder.id),
+    );
+  }, [visibleSubjects, activeFolder]);
+
+  const effectiveSubjectId =
+    subjectId === 'homeroom' || folderSubjects.some((s) => s.id === subjectId)
+      ? subjectId
+      : 'homeroom';
+
   const students = useMemo(
     () =>
       visibleStudents.filter(
-        (s) => s.folderId === folderId && s.registrationStatus === 'Active',
+        (s) => s.folderId === (activeFolder?.id || folderId) && s.registrationStatus === 'Active',
       ),
-    [visibleStudents, folderId],
+    [visibleStudents, activeFolder, folderId],
   );
 
   const existingMap = useMemo(() => {
@@ -35,12 +54,12 @@ export const AttendanceView: React.FC = () => {
       .filter(
         (a) =>
           a.date === date &&
-          a.folderId === folderId &&
-          a.subjectId === subjectId,
+          a.folderId === (activeFolder?.id || folderId) &&
+          a.subjectId === effectiveSubjectId,
       )
       .forEach((a) => map.set(a.studentId, a.status));
     return map;
-  }, [snapshot.attendance, date, folderId, subjectId]);
+  }, [snapshot.attendance, date, activeFolder, folderId, effectiveSubjectId]);
 
   const statusFor = (studentId: string): AttendanceStatus =>
     draft[studentId] || existingMap.get(studentId) || 'Present';
@@ -55,11 +74,12 @@ export const AttendanceView: React.FC = () => {
 
   const handleSave = () => {
     const now = new Date().toISOString();
+    const targetFolderId = activeFolder?.id || folderId;
     const batch: AttendanceRecord[] = students.map((s) => ({
-      id: `${date}_${folderId}_${subjectId}_${s.id}`,
+      id: `${date}_${targetFolderId}_${effectiveSubjectId}_${s.id}`,
       date,
-      folderId,
-      subjectId,
+      folderId: targetFolderId,
+      subjectId: effectiveSubjectId,
       studentId: s.id,
       status: statusFor(s.id),
       recordedBy: session.username || 'Admin',
@@ -91,9 +111,10 @@ export const AttendanceView: React.FC = () => {
         <div>
           <label className="block text-xs font-medium mb-1">Class Section</label>
           <select
-            value={folderId}
+            value={activeFolder?.id || folderId}
             onChange={(e) => {
               setFolderId(e.target.value);
+              setSubjectId('homeroom');
               setDraft({});
             }}
             className="bb-input w-full"
@@ -108,7 +129,7 @@ export const AttendanceView: React.FC = () => {
         <div>
           <label className="block text-xs font-medium mb-1">Roll-Call Mode</label>
           <select
-            value={subjectId}
+            value={effectiveSubjectId}
             onChange={(e) => {
               setSubjectId(e.target.value);
               setDraft({});
@@ -116,7 +137,7 @@ export const AttendanceView: React.FC = () => {
             className="bb-input w-full"
           >
             <option value="homeroom">Homeroom Daily</option>
-            {visibleSubjects.map((sub) => (
+            {folderSubjects.map((sub) => (
               <option key={sub.id} value={sub.id}>
                 Subject: {sub.name}
               </option>

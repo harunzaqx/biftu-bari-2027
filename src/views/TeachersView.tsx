@@ -115,8 +115,8 @@ export const TeachersView: React.FC = () => {
               id: pickColumn(row, ['teacher id', 'tch', 'id']) || undefined,
               fullName,
               gender: (/^f/i.test(pickColumn(row, ['gender', 'sex'])) ? 'Female' : 'Male') as 'Male' | 'Female',
-              assignedRole: pickColumn(row, ['role', 'assigned role']) || 'Subject Teacher',
-              qualification: pickColumn(row, ['qualification', 'degree']) || 'B.Ed.',
+              assignedRole: pickColumn(row, ['role', 'assigned role']) || '',
+              qualification: pickColumn(row, ['qualification', 'degree']) || '',
               phone: pickColumn(row, ['phone', 'mobile', 'tel']),
               weeklyPeriods: Number(pickColumn(row, ['weekly periods', 'periods'])) || 0,
             };
@@ -319,7 +319,7 @@ export const TeachersView: React.FC = () => {
             <div>
               <div className="font-bold">{qrTeacher.fullName}</div>
               <div className="text-xs tabular-data" style={{color: 'var(--text-muted)'}}>
-                {qrTeacher.id} · {qrTeacher.assignedRole}
+                {qrTeacher.id} · {qrTeacher.assignedRole || 'Faculty'}
               </div>
             </div>
             <div className="flex flex-wrap gap-2">

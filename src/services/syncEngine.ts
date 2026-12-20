@@ -13,6 +13,10 @@ import type {
   TeacherRecord,
   UserRole,
 } from '../types/school';
+import {
+  applyFaviconFromLogo,
+  writeCachedSchoolLogo,
+} from '../utils/schoolLogo';
 
 export interface SyncProgressInfo {
   phase: 'seeding' | 'records' | 'credentials' | 'media' | 'pull';
@@ -532,6 +536,27 @@ async function uploadMediaAssetBinary(
   return {ok: true, uploaded: true};
 }
 
+export async function pushMediaAssetImmediately(
+  config: CloudSyncConfig,
+  assetKey: 'schoolLogo' | 'schoolStamp' | 'directorStamp' | 'directorSignature' | string,
+  source: string,
+  deviceId?: string,
+): Promise<{ok: boolean; uploaded: boolean}> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return {ok: false, uploaded: false};
+  }
+  const base = normalizeEndpoint(config.endpointUrl);
+  if (!config.enabled || config.provider !== 'cloudflare-worker' || !base || !source?.trim()) {
+    return {ok: false, uploaded: false};
+  }
+  try {
+    const res = await uploadMediaAssetBinary(base, config, assetKey, source, deviceId);
+    return {ok: res.ok, uploaded: res.uploaded};
+  } catch {
+    return {ok: false, uploaded: false};
+  }
+}
+
 export async function pushRemoteCredentials(
   config: CloudSyncConfig,
   credentials: SchoolCredential[],
@@ -1016,15 +1041,27 @@ async function hydrateRemoteMediaFromR2(
 
   const tasks: Array<() => Promise<void>> = [];
 
+  const localLogoAt = Date.parse(snapshot.settings?.logoUpdatedAt || '');
+  const remoteLogoAt = Date.parse(patch.settings?.logoUpdatedAt || '');
+  const remoteLogoNewer =
+    !Number.isNaN(remoteLogoAt) && (Number.isNaN(localLogoAt) || remoteLogoAt > localLogoAt);
+
   for (const key of mediaKeys) {
     const existing = nextMedia[key];
-    const shouldFetch = !existing || !existing.startsWith('data:image/');
+    const shouldFetch =
+      !existing ||
+      !existing.startsWith('data:image/') ||
+      (key === 'schoolLogo' && remoteLogoNewer);
     if (shouldFetch) {
       tasks.push(async () => {
         const dataUrl = await fetchMediaAssetAsDataUrl(base, config, key, deviceId);
         if (dataUrl) {
           nextMedia[key] = dataUrl;
           downloadedCount++;
+          if (key === 'schoolLogo') {
+            writeCachedSchoolLogo(dataUrl, patch.settings?.logoUpdatedAt);
+            applyFaviconFromLogo(dataUrl);
+          }
         }
       });
     }

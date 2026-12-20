@@ -26,6 +26,7 @@ import {
   pullRemoteCredentials,
   purgeCloudDemoData,
   pushAndPullCloudSync,
+  pushMediaAssetImmediately,
   pushRemoteCredentials,
   pushSanitizedSettingsRecord,
   runFullInitialCloudSync,
@@ -41,6 +42,7 @@ import type {
   CalendarDisplayMode,
   ClassFolder,
   CloudSyncConfig,
+  CurriculumGroup,
   DeviceManageAction,
   DeviceSessionRecord,
   DirectorLog,
@@ -72,9 +74,9 @@ import type {
   UndoEntry,
 } from '../types/school';
 import {
-  materializePresetSubjects,
-  subjectAppliesToFolder,
-  type PresetKey,
+  curriculumGroupsToScopes,
+  deriveGradesAndStreamFromGroups,
+  getPresetSubjectsForGroup,
 } from '../data/subjectPresets';
 import {
   createCredentialRecord,
@@ -101,9 +103,20 @@ import {
 } from '../utils/identity';
 import {
   canonicalizeSubjectName,
-  computeSubjectCanonicalKey,
-  migrateAndDeduplicateSubjects,
+  deduplicateAndMigrateSubjects,
+  inferCanonicalSubjectMeta,
+  inferCurriculumGroups,
 } from '../utils/subjectDeduplication';
+import {
+  applyFaviconFromLogo,
+  getEffectiveSchoolLogo,
+  refreshPublicLogoFromWorker,
+  writeCachedSchoolLogo,
+} from '../utils/schoolLogo';
+import {
+  solveTimetable,
+  type TimetableSolveOutput,
+} from '../utils/timetableSolver';
 
 const SESSION_LS_KEY = 'biftu_bari_session_v1';
 const DEVICE_BAN_LS_KEY = 'biftu_bari_device_ban_v1';
@@ -195,6 +208,7 @@ interface SchoolContextValue {
   openDisclosures: Record<string, boolean>;
   setDisclosureOpen: (id: string, open: boolean) => void;
   toggleDisclosure: (id: string) => void;
+  toggleDisclosureExclusive: (id: string, groupIds: string[]) => void;
   navigate: (
     route: RouteId,
     opts?: {
@@ -262,7 +276,15 @@ interface SchoolContextValue {
   // Academics
   upsertSubject: (sub: Omit<Subject, 'updatedAt'> & {id?: string}) => Subject;
   archiveSubject: (subjectId: string, archived: boolean) => void;
-  applySubjectPreset: (key: PresetKey) => {added: number};
+  applySubjectPreset: (key: CurriculumGroup) => {added: number};
+  toggleSubjectSectionScope: (
+    subjectId: string,
+    opts: {
+      mode: 'remove-group' | 'exclude-section' | 'include-section' | 'restore-group';
+      group?: CurriculumGroup;
+      folderId?: string;
+    },
+  ) => void;
   assignTeacherToSubjectSection: (subjectId: string, folderId: string, teacherId: string) => void;
   bulkUpsertSubjects: (rows: Subject[]) => {added: number; updated: number};
   saveMarksBatch: (records: MarkRecord[]) => void;
@@ -276,8 +298,8 @@ interface SchoolContextValue {
   saveTimetableConfig: (cfg: TimetableConfig) => void;
   saveTimetableSlot: (slot: TimetableSlot) => void;
   deleteTimetableSlot: (slotId: string) => void;
-  autoGenerateTimetableSection: (folderId: string) => {placed: number; remaining: number};
-  autoGenerateWholeYearTimetable: () => {sections: number; placed: number};
+  autoGenerateTimetableSection: (folderId: string) => TimetableSolveOutput;
+  autoGenerateWholeYearTimetable: () => TimetableSolveOutput;
   saveTeacherAttendance: (log: TeacherAttendanceLog) => void;
   addCalendarEvent: (ev: Omit<AcademicCalendarEvent, 'id'>) => void;
   deleteCalendarEvent: (id: string) => void;
@@ -444,10 +466,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   historyStackRef.current = historyStack;
   const [idCardTarget, setIdCardTarget] = useState<IdCardTarget | null>(null);
   const [pendingDrawerRestore, setPendingDrawerRestore] = useState<DrawerRestoreTarget | null>(null);
-  const [openDisclosures, setOpenDisclosures] = useState<Record<string, boolean>>({
-    'nav-academics': true,
-    'nav-folders': true,
-  });
+  const [openDisclosures, setOpenDisclosures] = useState<Record<string, boolean>>({});
 
   const [autoSaveStatus, setAutoSaveStatus] = useState('Loading storage...');
   const saveTimerRef = useRef<number | null>(null);
@@ -663,16 +682,28 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         if (!working.classFolders || working.classFolders.length === 0) {
           working.classFolders = buildDefaultClassFolders(working.settings.academicYear || '2019');
         }
-        const dedupRes = migrateAndDeduplicateSubjects(working);
+        const dedupRes = deduplicateAndMigrateSubjects({
+          subjects: working.subjects,
+          marks: working.marks,
+          attendance: working.attendance,
+          timetable: working.timetable,
+          teachers: working.teachers,
+        });
         if (dedupRes.changed) {
           working.subjects = dedupRes.subjects;
-          working.syncOutbox = enqueueOutbox(
-            working.syncOutbox || [],
-            'subjects',
-            'migrated_deduplicate',
-            'upsert',
-            {migrated: true},
-          );
+          working.marks = dedupRes.marks;
+          working.attendance = dedupRes.attendance;
+          working.timetable = dedupRes.timetable;
+          working.teachers = dedupRes.teachers;
+          let nextOutbox = working.syncOutbox || [];
+          dedupRes.updatedSubjectIds.forEach((sid) => {
+            const sub = dedupRes.subjects.find((s) => s.id === sid);
+            if (sub) nextOutbox = enqueueOutbox(nextOutbox, 'subjects', sid, 'upsert', sub);
+          });
+          dedupRes.deletedSubjectIds.forEach((oldSid) => {
+            nextOutbox = enqueueOutbox(nextOutbox, 'subjects', oldSid, 'delete');
+          });
+          working.syncOutbox = nextOutbox;
         }
 
       } else {
@@ -786,12 +817,50 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         }
       }
 
+      const effLogo = getEffectiveSchoolLogo(working.settings);
+      if (effLogo && effLogo.startsWith('data:image/')) {
+        writeCachedSchoolLogo(effLogo, working.settings.logoUpdatedAt);
+        if (working.settings.media.schoolLogo !== effLogo) {
+          working.settings = {
+            ...working.settings,
+            media: {...working.settings.media, schoolLogo: effLogo},
+          };
+        }
+      }
+      applyFaviconFromLogo(effLogo);
+
       setIsHydrated(true);
     })();
     return () => {
       cancelled = true;
     };
   }, [persistSessionMeta]);
+
+  // Pre-sign-in public Cloudflare R2 school logo sync (runs quietly online without blocking boot)
+  const publicLogoCheckedRef = useRef(false);
+  useEffect(() => {
+    if (!isHydrated || !isOnline || publicLogoCheckedRef.current) return;
+    const endpoint = normalizeEndpoint(snapshotRef.current.settings.cloudSync.endpointUrl);
+    if (!endpoint) return;
+    publicLogoCheckedRef.current = true;
+    void refreshPublicLogoFromWorker(endpoint, snapshotRef.current.settings.logoUpdatedAt).then(
+      (res) => {
+        if (res.updated && res.logo) {
+          setSnapshot((curr) => ({
+            ...curr,
+            settings: {
+              ...curr.settings,
+              logoUpdatedAt: res.logoUpdatedAt || curr.settings.logoUpdatedAt,
+              media: {
+                ...curr.settings.media,
+                schoolLogo: res.logo!,
+              },
+            },
+          }));
+        }
+      },
+    );
+  }, [isHydrated, isOnline]);
 
   // One-time post-hydration migration: upgrade untouched legacy seeded Admin account in place
   // (never overwrites custom Admin accounts whose password was manually changed later)
@@ -849,6 +918,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
 
   const lockSession = useCallback(async () => {
     await flushSaveNow();
+    setOpenDisclosures({});
     setSession((prev) => {
       const next: SessionState = {
         ...prev,
@@ -947,6 +1017,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           );
         }
         setActiveRoute(route);
+        setOpenDisclosures({});
         sessionRef.current = {...sessionRef.current, lastRouteBeforeLock: route};
         persistSessionMeta(sessionRef.current);
         if (typeof window !== 'undefined') {
@@ -964,6 +1035,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
 
   const goBack = useCallback(() => {
     const prev = historyStackRef.current;
+    setOpenDisclosures({});
     if (prev.length === 0) {
       setActiveRoute('dashboard');
       setActiveFolderId(null);
@@ -984,6 +1056,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   useEffect(() => {
     const onPopState = (e: PopStateEvent) => {
       if (e.state && e.state.route) {
+        setOpenDisclosures({});
         setActiveRoute(e.state.route as RouteId);
         setActiveFolderId('folderId' in e.state ? (e.state.folderId ?? null) : null);
         setActiveTab('tab' in e.state ? (e.state.tab ?? null) : null);
@@ -1005,17 +1078,22 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     setOpenDisclosures((prev) => ({...prev, [id]: !prev[id]}));
   }, []);
 
+  const toggleDisclosureExclusive = useCallback((id: string, groupIds: string[]) => {
+    setOpenDisclosures((prev) => {
+      const willOpen = !prev[id];
+      const next = {...prev};
+      groupIds.forEach((gid) => {
+        delete next[gid];
+      });
+      if (willOpen) {
+        next[id] = true;
+      }
+      return next;
+    });
+  }, []);
+
   const navigateAndScrollTo = useCallback(
     (intent: NavigationIntent) => {
-      if (intent.disclosureIds?.length) {
-        setOpenDisclosures((prev) => {
-          const next = {...prev};
-          intent.disclosureIds!.forEach((dId) => {
-            next[dId] = true;
-          });
-          return next;
-        });
-      }
       if (intent.personId && intent.personKind) {
         setIdCardTarget({
           id: intent.personId,
@@ -1028,6 +1106,15 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         tab: intent.tab,
         returnDrawer: intent.returnDrawer,
       });
+      if (intent.disclosureIds?.length) {
+        const next: Record<string, boolean> = {};
+        intent.disclosureIds.forEach((dId) => {
+          next[dId] = true;
+        });
+        setOpenDisclosures(next);
+      } else {
+        setOpenDisclosures({});
+      }
       if (intent.targetId) {
         window.setTimeout(() => {
           const el = document.getElementById(intent.targetId!);
@@ -1100,6 +1187,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   const forceRemoteLogout = useCallback(
     async (notice: string) => {
       await saveSnapshotToStorage(snapshotRef.current);
+      setOpenDisclosures({});
       const empty = createEmptySession();
       sessionRef.current = empty;
       setSession(empty);
@@ -1306,6 +1394,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
 
   const signOut = useCallback(async () => {
     await flushSaveNow();
+    setOpenDisclosures({});
     const empty = createEmptySession();
     setSession(empty);
     persistSessionMeta(empty);
@@ -1403,6 +1492,18 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   }, []);
 
   const updateSettings = useCallback((patch: Partial<SchoolSettings>) => {
+    const prevSettings = snapshotRef.current.settings;
+    let nextLogoUpdatedAt = patch.logoUpdatedAt ?? prevSettings.logoUpdatedAt;
+    const nextMedia = patch.media
+      ? {...prevSettings.media, ...patch.media}
+      : prevSettings.media;
+
+    if (patch.media?.schoolLogo && patch.media.schoolLogo !== prevSettings.media.schoolLogo) {
+      nextLogoUpdatedAt = new Date().toISOString();
+      writeCachedSchoolLogo(patch.media.schoolLogo, nextLogoUpdatedAt);
+      applyFaviconFromLogo(patch.media.schoolLogo);
+    }
+
     setSnapshot((curr) => {
       let nextCloudSync = curr.settings.cloudSync;
       if (patch.cloudSync) {
@@ -1423,18 +1524,50 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           postUnlockSyncDoneRef.current = false;
         }
       }
+      const nextSettings: SchoolSettings = {
+        ...curr.settings,
+        ...patch,
+        logoUpdatedAt: nextLogoUpdatedAt,
+        cloudSync: nextCloudSync,
+        media: patch.media ? {...curr.settings.media, ...patch.media} : curr.settings.media,
+      };
       return {
         ...curr,
-        settings: {
-          ...curr.settings,
-          ...patch,
-          cloudSync: nextCloudSync,
-          media: patch.media
-            ? {...curr.settings.media, ...patch.media}
-            : curr.settings.media,
-        },
+        settings: nextSettings,
       };
     });
+
+    const syncCfg = patch.cloudSync
+      ? {
+          ...prevSettings.cloudSync,
+          ...patch.cloudSync,
+          endpointUrl: stripTrailingSlash(
+            patch.cloudSync.endpointUrl || prevSettings.cloudSync.endpointUrl || '',
+          ),
+          publicKey: (patch.cloudSync.publicKey ?? prevSettings.cloudSync.publicKey ?? '').trim(),
+        }
+      : prevSettings.cloudSync;
+
+    if (patch.media?.schoolLogo && patch.media.schoolLogo !== prevSettings.media.schoolLogo) {
+      void pushMediaAssetImmediately(syncCfg, 'schoolLogo', nextMedia.schoolLogo, deviceIdRef.current);
+    }
+    if (patch.media?.schoolStamp && patch.media.schoolStamp !== prevSettings.media.schoolStamp) {
+      void pushMediaAssetImmediately(syncCfg, 'schoolStamp', nextMedia.schoolStamp, deviceIdRef.current);
+    }
+    if (patch.media?.directorStamp && patch.media.directorStamp !== prevSettings.media.directorStamp) {
+      void pushMediaAssetImmediately(syncCfg, 'directorStamp', nextMedia.directorStamp, deviceIdRef.current);
+    }
+    if (
+      patch.media?.directorSignature &&
+      patch.media.directorSignature !== prevSettings.media.directorSignature
+    ) {
+      void pushMediaAssetImmediately(
+        syncCfg,
+        'directorSignature',
+        nextMedia.directorSignature,
+        deviceIdRef.current,
+      );
+    }
   }, []);
 
   // Shared classFolders live CRUD
@@ -1566,10 +1699,25 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       const finalId = input.id
         ? input.id
         : resolvePersonId('Student', currSnap.settings.academicYear, allIds);
+      const existingStudent = prevStudents.find((s) => s.id === finalId);
+      const shouldRevoke =
+        input.registrationStatus === 'Transferred' ||
+        input.registrationStatus === 'Withdrawn';
+      const nextCardStatus = shouldRevoke ? 'Revoked' : input.cardStatus;
+      const prevVersion = Math.max(1, existingStudent?.cardVersion ?? 1);
+      const reissueBumped =
+        Boolean(existingStudent) &&
+        Boolean(input.cardIssuedAt && input.cardIssuedAt !== existingStudent?.cardIssuedAt);
+      const nextCardVersion = Math.max(
+        1,
+        input.cardVersion ?? (reissueBumped ? prevVersion + 1 : prevVersion),
+      );
 
       const saved: StudentRecord = {
         ...input,
         id: finalId,
+        cardStatus: nextCardStatus,
+        cardVersion: nextCardVersion,
         phone: normalizePhone(input.phone),
         emergencyPhone: normalizePhone(input.emergencyPhone),
         fin: normalizeFin(input.fin),
@@ -1692,9 +1840,24 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       const finalId = input.id
         ? input.id
         : resolvePersonId('Teacher', currSnap.settings.academicYear, allIds);
+      const existingTeacher = prevTeachers.find((t) => t.id === finalId);
+      const shouldRevoke =
+        input.registrationStatus === 'Transferred' || input.registrationStatus === 'Withdrawn';
+      const nextCardStatus = shouldRevoke ? 'Revoked' : input.cardStatus;
+      const prevVersion = Math.max(1, existingTeacher?.cardVersion ?? 1);
+      const reissueBumped =
+        Boolean(existingTeacher) &&
+        Boolean(input.cardIssuedAt && input.cardIssuedAt !== existingTeacher?.cardIssuedAt);
+      const nextCardVersion = Math.max(
+        1,
+        input.cardVersion ?? (reissueBumped ? prevVersion + 1 : prevVersion),
+      );
+
       const saved: TeacherRecord = {
         ...input,
         id: finalId,
+        cardStatus: nextCardStatus,
+        cardVersion: nextCardVersion,
         phone: normalizePhone(input.phone),
         emergencyPhone: normalizePhone(input.emergencyPhone),
         createdAt: input.createdAt || now,
@@ -1843,46 +2006,138 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   );
 
   const applySubjectPreset = useCallback(
-    (key: PresetKey) => {
-      const presetSubjects = materializePresetSubjects(key);
+    (key: CurriculumGroup) => {
+      const now = new Date().toISOString();
+      const presetSubjects = getPresetSubjectsForGroup(key, now);
       let updatedCount = 0;
+
       setSnapshot((curr) => {
         let subjects = [...curr.subjects];
+        let outbox = curr.syncOutbox || [];
+
         presetSubjects.forEach((ps) => {
           const canonName = canonicalizeSubjectName(ps.name);
-          const existing = subjects.find((s) => canonicalizeSubjectName(s.name) === canonName);
+          const existing = subjects.find(
+            (s) =>
+              s.id === ps.id ||
+              canonicalizeSubjectName(s.name) === canonName ||
+              inferCanonicalSubjectMeta(s).canonicalId === ps.id,
+          );
+
           if (existing) {
-            const unionScopes = Array.from(new Set([...(existing.applicableScopes || []), ...(ps.applicableScopes || [])]));
+            const prevGroups = inferCurriculumGroups(existing);
+            const unionGroups = Array.from(new Set([...prevGroups, key]));
+            const unionScopes = curriculumGroupsToScopes(unionGroups);
+            const {grades, stream} = deriveGradesAndStreamFromGroups(unionGroups);
             const nextSub: Subject = {
               ...existing,
+              curriculumGroups: unionGroups,
               applicableScopes: unionScopes,
-              weeklyPeriods: Math.max(existing.weeklyPeriods || 4, ps.weeklyPeriods),
-              updatedAt: new Date().toISOString(),
+              grades,
+              stream,
+              periodsPerWeekByGroup: {
+                ...(existing.periodsPerWeekByGroup || {}),
+                [key]:
+                  existing.periodsPerWeekByGroup?.[key] ??
+                  ps.periodsPerWeekByGroup?.[key] ??
+                  ps.weeklyPeriods,
+              },
+              status: 'active',
+              updatedAt: now,
             };
             subjects = subjects.map((s) => (s.id === existing.id ? nextSub : s));
+            outbox = enqueueOutbox(outbox, 'subjects', nextSub.id, 'upsert', nextSub);
             updatedCount++;
           } else {
-            subjects.push({
+            const created: Subject = {
               ...ps,
-              createdAt: new Date().toISOString(),
-              updatedAt: new Date().toISOString(),
-            });
+              subjectId: ps.id,
+              includedSectionIds: [],
+              excludedSectionIds: [],
+              createdAt: now,
+              updatedAt: now,
+            };
+            subjects.push(created);
+            outbox = enqueueOutbox(outbox, 'subjects', created.id, 'upsert', created);
             updatedCount++;
           }
         });
-        const outbox = [...curr.syncOutbox];
-        subjects.forEach((sub) => {
-          outbox.push(...enqueueOutbox([], 'subjects', sub.id, 'upsert', sub));
-        });
+
         return {
           ...curr,
           subjects,
           syncOutbox: outbox,
         };
       });
-      logAudit('Preset Applied', `${key} (idempotent scope sync)`);
-      showToast(`Applied ${key} preset idempotently`);
+
+      logAudit('Preset Applied', `${key} (idempotent shared group sync)`);
+      showToast(`Synced ${key} canonical preset (${updatedCount} subject(s))`);
       return {added: updatedCount};
+    },
+    [logAudit, showToast],
+  );
+
+  const toggleSubjectSectionScope = useCallback(
+    (
+      subjectId: string,
+      opts: {
+        mode: 'remove-group' | 'exclude-section' | 'include-section' | 'restore-group';
+        group?: CurriculumGroup;
+        folderId?: string;
+      },
+    ) => {
+      const now = new Date().toISOString();
+      setSnapshot((curr) => {
+        const target = curr.subjects.find((s) => s.id === subjectId);
+        if (!target) return curr;
+
+        let groups = [...(target.curriculumGroups || inferCurriculumGroups(target))];
+        let included = [...(target.includedSectionIds || [])];
+        let excluded = [...(target.excludedSectionIds || [])];
+
+        if (opts.mode === 'remove-group' && opts.group) {
+          groups = groups.filter((g) => g !== opts.group);
+          const groupFolderIds = new Set(
+            curr.classFolders
+              .filter((f) => {
+                if (opts.group === 'G9_10') return f.grade <= 10;
+                if (opts.group === 'G11_12_SOCIAL') return f.grade >= 11 && f.stream === 'Social Science';
+                return f.grade >= 11 && f.stream !== 'Social Science';
+              })
+              .map((f) => f.id),
+          );
+          included = included.filter((fid) => !groupFolderIds.has(fid));
+        } else if (opts.mode === 'restore-group' && opts.group) {
+          if (!groups.includes(opts.group)) groups.push(opts.group);
+        } else if (opts.mode === 'exclude-section' && opts.folderId) {
+          if (!excluded.includes(opts.folderId)) excluded.push(opts.folderId);
+          included = included.filter((fid) => fid !== opts.folderId);
+        } else if (opts.mode === 'include-section' && opts.folderId) {
+          if (!included.includes(opts.folderId)) included.push(opts.folderId);
+          excluded = excluded.filter((fid) => fid !== opts.folderId);
+        }
+
+        const scopes = curriculumGroupsToScopes(groups);
+        const {grades, stream} = deriveGradesAndStreamFromGroups(groups);
+        const nextSub: Subject = {
+          ...target,
+          curriculumGroups: groups,
+          applicableScopes: scopes,
+          grades,
+          stream,
+          includedSectionIds: Array.from(new Set(included)),
+          excludedSectionIds: Array.from(new Set(excluded)),
+          updatedAt: now,
+        };
+
+        return {
+          ...curr,
+          subjects: curr.subjects.map((s) => (s.id === subjectId ? nextSub : s)),
+          syncOutbox: enqueueOutbox(curr.syncOutbox, 'subjects', subjectId, 'upsert', nextSub),
+        };
+      });
+      logAudit('Subject Scope Updated', `${subjectId}: ${opts.mode}`);
+      showToast('Updated curriculum scope');
     },
     [logAudit, showToast],
   );
@@ -1890,22 +2145,54 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   const assignTeacherToSubjectSection = useCallback(
     (subjectId: string, folderId: string, teacherId: string) => {
       const now = new Date().toISOString();
-      setSnapshot((curr) => ({
-        ...curr,
-        teachers: curr.teachers.map((t) => {
-          if (t.id === teacherId) {
-            return {
+      const pairKey = `${subjectId}::${folderId}`;
+      setSnapshot((curr) => {
+        let outbox = curr.syncOutbox || [];
+        const nextTeachers = curr.teachers.map((t) => {
+          const prevPairs = Array.isArray(t.subjectSectionPairs) ? t.subjectSectionPairs : [];
+          const hasPair = prevPairs.includes(pairKey);
+
+          if (teacherId && t.id === teacherId) {
+            const nextPairs = Array.from(new Set([...prevPairs, pairKey]));
+            const nextTeacher: TeacherRecord = {
               ...t,
               subjects: Array.from(new Set([...t.subjects, subjectId])),
               assignedFolderIds: Array.from(new Set([...t.assignedFolderIds, folderId])),
+              subjectSectionPairs: nextPairs,
               updatedAt: now,
             };
+            outbox = enqueueOutbox(outbox, 'teachers', t.id, 'upsert', nextTeacher);
+            return nextTeacher;
           }
+
+          if (hasPair) {
+            const nextPairs = prevPairs.filter((p) => p !== pairKey);
+            const stillTeachesSubject = nextPairs.some((p) => p.startsWith(`${subjectId}::`));
+            const stillInFolder = nextPairs.some((p) => p.endsWith(`::${folderId}`));
+            const nextTeacher: TeacherRecord = {
+              ...t,
+              subjectSectionPairs: nextPairs,
+              subjects: stillTeachesSubject ? t.subjects : t.subjects.filter((s) => s !== subjectId),
+              assignedFolderIds: stillInFolder
+                ? t.assignedFolderIds
+                : t.assignedFolderIds.filter((f) => f !== folderId),
+              updatedAt: now,
+            };
+            outbox = enqueueOutbox(outbox, 'teachers', t.id, 'upsert', nextTeacher);
+            return nextTeacher;
+          }
+
           return t;
-        }),
-      }));
-      logAudit('Teacher Assigned', `${subjectId} @ ${folderId} -> ${teacherId}`);
-      showToast('Updated subject-section assignment');
+        });
+
+        return {
+          ...curr,
+          teachers: nextTeachers,
+          syncOutbox: outbox,
+        };
+      });
+      logAudit('Teacher Assigned', `${subjectId} @ ${folderId} -> ${teacherId || 'Unassigned'}`);
+      showToast(teacherId ? 'Updated subject-section assignment' : 'Cleared section teacher assignment');
     },
     [logAudit, showToast],
   );
@@ -2069,84 +2356,91 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   );
 
   const autoGenerateTimetableSection = useCallback(
-    (folderId: string) => {
+    (folderId: string): TimetableSolveOutput => {
       const curr = snapshotRef.current;
       const folder = curr.classFolders.find((f) => f.id === folderId);
-      if (!folder) return {placed: 0, remaining: 0};
-      const cfg = curr.settings.timetableConfig || {
-        startTime: '08:00',
-        periodDurationMinutes: 40,
-        periodsPerDay: 6,
-        breakAfterPeriod: 3,
-        breakDurationMinutes: 15,
-      };
-      const days: Array<TimetableSlot['day']> = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
-      const applicable = curr.subjects.filter((s) =>
-        subjectAppliesToFolder(s, folder.grade, folder.stream, folder.id),
-      );
-      const otherSlots = curr.timetable.filter((t) => t.folderId !== folderId);
-      const busyTeacherAt = (day: TimetableSlot['day'], period: number, tId: string) =>
-        Boolean(tId) && otherSlots.some((o) => o.day === day && o.period === period && o.teacherId === tId);
-
-      const queue: Array<{subjectId: string; teacherId: string}> = [];
-      applicable.forEach((sub) => {
-        const teacher = curr.teachers.find(
-          (t) => !t.deletedAt && t.subjects.includes(sub.id) && t.assignedFolderIds.includes(folderId),
-        ) || curr.teachers.find((t) => !t.deletedAt && t.subjects.includes(sub.id));
-        const quota = Math.max(1, sub.weeklyPeriods || 2);
-        for (let i = 0; i < quota; i++) {
-          queue.push({subjectId: sub.id, teacherId: teacher?.id || ''});
-        }
+      const res = solveTimetable({
+        folders: curr.classFolders,
+        subjects: curr.subjects,
+        teachers: curr.teachers,
+        existingSlots: curr.timetable,
+        timetableConfig: curr.settings.timetableConfig,
+        calendarEvents: curr.calendarEvents,
+        targetFolderIds: [folderId],
+        deviceId: deviceIdRef.current,
       });
 
-      const generated: TimetableSlot[] = [];
-      const now = new Date().toISOString();
-      let placed = 0;
-      const pool = [...queue];
-
-      for (const day of days) {
-        for (let period = 1; period <= cfg.periodsPerDay; period++) {
-          const pickIdx = pool.findIndex(
-            (q) => !busyTeacherAt(day, period, q.teacherId),
-          );
-          if (pickIdx >= 0) {
-            const picked = pool.splice(pickIdx, 1)[0];
-            generated.push({
-              id: `${folderId}_${day}_${period}`,
-              folderId,
-              day,
-              period,
-              subjectId: picked.subjectId,
-              teacherId: picked.teacherId,
-              updatedAt: now,
-              deviceId: deviceIdRef.current,
-            });
-            placed++;
-          }
-        }
-      }
-
-      pushUndo(`Auto-generate ${folder.label} timetable`, {timetable: curr.timetable});
-      setSnapshot((prev) => ({
-        ...prev,
-        timetable: [...prev.timetable.filter((t) => t.folderId !== folderId), ...generated],
-      }));
-      logAudit('Timetable Generated', `${folder.label}: ${placed} placed, ${pool.length} remaining`);
-      showToast(`Generated ${placed} periods (${pool.length} left over)`);
-      return {placed, remaining: pool.length};
+      pushUndo(`Auto-generate ${folder?.label || folderId} timetable`, {
+        timetable: curr.timetable,
+      });
+      setSnapshot((prev) => {
+        let outbox = prev.syncOutbox || [];
+        res.changedSlotIds.forEach((sid) => {
+          const slot = res.nextTimetable.find((s) => s.id === sid);
+          if (slot) outbox = enqueueOutbox(outbox, 'timetable', sid, 'upsert', slot);
+        });
+        res.deletedSlotIds.forEach((sid) => {
+          outbox = enqueueOutbox(outbox, 'timetable', sid, 'delete');
+        });
+        return {
+          ...prev,
+          timetable: res.nextTimetable,
+          syncOutbox: outbox,
+        };
+      });
+      logAudit(
+        'Timetable Generated',
+        `${folder?.label || folderId}: ${res.totalPeriodsPlaced} periods placed`,
+      );
+      showToast(
+        res.unplacedSlots.length === 0
+          ? `Conflict-free schedule ready (${res.totalPeriodsPlaced} periods)`
+          : `Scheduled ${res.totalPeriodsPlaced} periods (${res.unplacedSlots.length} notice(s))`,
+      );
+      return res;
     },
     [pushUndo, logAudit, showToast],
   );
 
-  const autoGenerateWholeYearTimetable = useCallback(() => {
-    const folders = snapshotRef.current.classFolders;
-    let totalPlaced = 0;
-    folders.forEach((f) => {
-      totalPlaced += autoGenerateTimetableSection(f.id).placed;
+  const autoGenerateWholeYearTimetable = useCallback((): TimetableSolveOutput => {
+    const curr = snapshotRef.current;
+    const res = solveTimetable({
+      folders: curr.classFolders,
+      subjects: curr.subjects,
+      teachers: curr.teachers,
+      existingSlots: curr.timetable,
+      timetableConfig: curr.settings.timetableConfig,
+      calendarEvents: curr.calendarEvents,
+      deviceId: deviceIdRef.current,
     });
-    showToast(`Auto-generated ${folders.length} sections (${totalPlaced} total periods)`);
-    return {sections: folders.length, placed: totalPlaced};
-  }, [autoGenerateTimetableSection, showToast]);
+
+    pushUndo(`Generate All Classes (${res.sectionsScheduled} sections)`, {
+      timetable: curr.timetable,
+    });
+    setSnapshot((prev) => {
+      let outbox = prev.syncOutbox || [];
+      res.changedSlotIds.forEach((sid) => {
+        const slot = res.nextTimetable.find((s) => s.id === sid);
+        if (slot) outbox = enqueueOutbox(outbox, 'timetable', sid, 'upsert', slot);
+      });
+      res.deletedSlotIds.forEach((sid) => {
+        outbox = enqueueOutbox(outbox, 'timetable', sid, 'delete');
+      });
+      return {
+        ...prev,
+        timetable: res.nextTimetable,
+        syncOutbox: outbox,
+      };
+    });
+    logAudit(
+      'Full-Year Timetable Generated',
+      `${res.sectionsScheduled} sections, ${res.totalPeriodsPlaced} total periods`,
+    );
+    showToast(
+      `Generated ${res.sectionsScheduled} conflict-free sections (${res.totalPeriodsPlaced} periods)`,
+    );
+    return res;
+  }, [pushUndo, logAudit, showToast]);
 
   const saveTeacherAttendance = useCallback((log: TeacherAttendanceLog) => {
     setSnapshot((curr) => {
@@ -3558,6 +3852,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     openDisclosures,
     setDisclosureOpen,
     toggleDisclosure,
+    toggleDisclosureExclusive,
     navigate,
     navigateAndScrollTo,
     goBack,
@@ -3599,6 +3894,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     upsertSubject,
     archiveSubject,
     applySubjectPreset,
+    toggleSubjectSectionScope,
     assignTeacherToSubjectSection,
     bulkUpsertSubjects,
     saveMarksBatch,

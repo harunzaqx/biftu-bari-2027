@@ -1,5 +1,5 @@
 import React, {useEffect, useRef, useState} from 'react';
-import {Eraser, RotateCcw, Sparkles, Undo2, Upload} from 'lucide-react';
+import {Check, Eraser, PenLine, RotateCcw, SlidersHorizontal, Sparkles, Undo2, Upload, X} from 'lucide-react';
 import {useSchool} from '../context/SchoolContext';
 import type {StampTransform} from '../types/school';
 import {
@@ -11,6 +11,15 @@ import {
   processStampImage,
 } from '../utils/imagePipeline';
 import {resolveDirectorSignatory} from '../utils/identity';
+import {NumericInput} from './NumericInput';
+
+const sanitizeSignedInt = (raw: string) => raw.replace(/(?!^-)-|[^0-9-]/g, '');
+const sanitizeSignedDecimal = (raw: string) => {
+  const cleaned = raw.replace(/(?!^-)-|[^0-9.-]/g, '');
+  const firstDot = cleaned.indexOf('.');
+  if (firstDot === -1) return cleaned;
+  return `${cleaned.slice(0, firstDot + 1)}${cleaned.slice(firstDot + 1).replace(/\./g, '')}`;
+};
 
 const INK_COLORS: Array<{label: string; value: StampTransform['inkColor']}> = [
   {label: 'Original', value: 'original'},
@@ -21,11 +30,15 @@ const INK_COLORS: Array<{label: string; value: StampTransform['inkColor']}> = [
 ];
 
 export const StampStudio: React.FC = () => {
-  const {settings, snapshot, activeTab, updateSettings, replaceImportedData, showToast} = useSchool();
+  const {settings, snapshot, activeTab, activeRoute, updateSettings, replaceImportedData, showToast} = useSchool();
   const [activeTarget, setActiveTarget] = useState<'schoolStamp' | 'directorStamp'>('schoolStamp');
+  const [stampEditorOpen, setStampEditorOpen] = useState(false);
+  const [sigEditorOpen, setSigEditorOpen] = useState(false);
 
-  // Switch active stamp studio tab when navigated directly from sidebar ID Studio links
+  // Switch active stamp studio tab when navigated directly from sidebar ID Studio links & auto-collapse editors on route/tab switches
   useEffect(() => {
+    setStampEditorOpen(false);
+    setSigEditorOpen(false);
     if (activeTab === 'school-stamp') {
       setActiveTarget('schoolStamp');
       setRawSource('');
@@ -35,7 +48,12 @@ export const StampStudio: React.FC = () => {
       setRawSource('');
       setEraserMode(false);
     }
-  }, [activeTab]);
+    return () => {
+      setStampEditorOpen(false);
+      setSigEditorOpen(false);
+      setEraserMode(false);
+    };
+  }, [activeTab, activeRoute]);
   const [rawSource, setRawSource] = useState<string>('');
   const [eraserMode, setEraserMode] = useState(false);
   const [rebuilding, setRebuilding] = useState(false);
@@ -282,11 +300,24 @@ export const StampStudio: React.FC = () => {
     }
   };
 
+  const saveDrawnSignatureAndClose = () => {
+    const canvas = sigCanvasRef.current;
+    if (canvas) {
+      updateSettings({
+        media: {...settings.media, directorSignature: canvas.toDataURL('image/png')},
+      });
+      showToast('Director signature saved');
+    }
+    setSigStrokes([]);
+    setSigEditorOpen(false);
+  };
+
   const clearSignature = () => {
     const canvas = sigCanvasRef.current;
     canvas?.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height);
     setSigStrokes([]);
     updateSettings({media: {...settings.media, directorSignature: ''}});
+    showToast('Cleared signature');
   };
 
   const handleUploadSignature = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -400,7 +431,7 @@ export const StampStudio: React.FC = () => {
                 type="button"
                 disabled={!currentStamp}
                 onClick={() => setEraserMode((v) => !v)}
-                className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs"
+                className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs min-h-[44px]"
                 style={
                   eraserMode
                     ? {backgroundColor: 'var(--status-warning-bg)', color: 'var(--status-warning-text)'}
@@ -410,6 +441,20 @@ export const StampStudio: React.FC = () => {
                 <Eraser className="w-3.5 h-3.5" />
                 <span>{eraserMode ? 'Done Erasing' : 'Manual Eraser'}</span>
               </button>
+              <button
+                type="button"
+                onClick={() => setStampEditorOpen((v) => !v)}
+                aria-expanded={stampEditorOpen}
+                className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs min-h-[44px]"
+                style={
+                  stampEditorOpen
+                    ? {backgroundColor: 'var(--brand-soft)', color: 'var(--brand-primary)'}
+                    : undefined
+                }
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                <span>{stampEditorOpen ? 'Done Editing' : 'Tap to Edit'}</span>
+              </button>
             </div>
             {rebuilding && (
               <p className="text-[11px]" style={{color: 'var(--brand-primary)'}}>
@@ -418,131 +463,263 @@ export const StampStudio: React.FC = () => {
             )}
           </div>
 
-          {/* Controls */}
+          {/* Controls — Collapsed by default behind Tap to Edit */}
           <div className="lg:col-span-7 space-y-3 text-xs">
-            <div>
-              <span className="font-semibold block mb-1.5">Ink Recolor</span>
-              <div className="flex flex-wrap gap-1.5">
-                {INK_COLORS.map((c) => (
-                  <button
-                    key={c.value}
-                    type="button"
-                    onClick={() => updateTransform({inkColor: c.value})}
-                    className="min-h-[36px] px-2.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5"
-                    style={
-                      transform.inkColor === c.value
-                        ? {borderColor: 'var(--brand-primary)', backgroundColor: 'var(--brand-soft)'}
-                        : {borderColor: 'var(--border-subtle)'}
-                    }
-                  >
-                    {c.value !== 'original' && (
-                      <span className="w-3 h-3 rounded-full" style={{backgroundColor: c.value}} />
-                    )}
-                    <span>{c.label}</span>
-                  </button>
-                ))}
+            {!stampEditorOpen ? (
+              <div
+                className="rounded-xl border p-4 space-y-2"
+                style={{backgroundColor: 'var(--surface-elevated)', borderColor: 'var(--border-subtle)'}}
+              >
+                <div className="font-semibold text-xs" style={{color: 'var(--text-primary)'}}>
+                  Stamp Adjustments Collapsed
+                </div>
+                <p className="text-[11px] leading-relaxed" style={{color: 'var(--text-muted)'}}>
+                  Ink color: <strong>{transform.inkColor}</strong> · Threshold{' '}
+                  <span className="tabular-data">{transform.threshold}</span> · Scale{' '}
+                  <span className="tabular-data">{Math.round(transform.scale * 100)}%</span>
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setStampEditorOpen(true)}
+                  className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs min-h-[44px]"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                  <span>Tap to Edit Recolor & Tuning</span>
+                </button>
               </div>
-            </div>
+            ) : (
+              <div
+                className="rounded-xl border p-4 space-y-3"
+                style={{backgroundColor: 'var(--surface-elevated)', borderColor: 'var(--border-subtle)'}}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold">Ink Recolor & Tuning</span>
+                  <button
+                    type="button"
+                    onClick={() => setStampEditorOpen(false)}
+                    className="bb-btn-primary text-xs min-h-[38px] px-3 inline-flex items-center gap-1"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    <span>Done Editing</span>
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {INK_COLORS.map((c) => (
+                    <button
+                      key={c.value}
+                      type="button"
+                      onClick={() => updateTransform({inkColor: c.value})}
+                      className="min-h-[36px] px-2.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5"
+                      style={
+                        transform.inkColor === c.value
+                          ? {borderColor: 'var(--brand-primary)', backgroundColor: 'var(--brand-soft)'}
+                          : {borderColor: 'var(--border-subtle)'}
+                      }
+                    >
+                      {c.value !== 'original' && (
+                        <span className="w-3 h-3 rounded-full" style={{backgroundColor: c.value}} />
+                      )}
+                      <span>{c.label}</span>
+                    </button>
+                  ))}
+                </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <Slider label={`Threshold (${transform.threshold})`} min={140} max={245} value={transform.threshold} onChange={(v) => updateTransform({threshold: v})} />
-              <Slider label={`Edge Softness (${transform.softness})`} min={2} max={40} value={transform.softness} onChange={(v) => updateTransform({softness: v})} />
-              <Slider label={`Ink Boost (${transform.inkBoost.toFixed(2)}×)`} min={0.8} max={2.2} step={0.05} value={transform.inkBoost} onChange={(v) => updateTransform({inkBoost: v})} />
-              <Slider label={`Rotation (${transform.rotationDeg}°)`} min={-25} max={25} value={transform.rotationDeg} onChange={(v) => updateTransform({rotationDeg: v})} />
-              <Slider label={`Scale (${Math.round(transform.scale * 100)}%)`} min={0.6} max={1.3} step={0.05} value={transform.scale} onChange={(v) => updateTransform({scale: v})} />
-              <Slider label={`Opacity (${Math.round(transform.opacity * 100)}%)`} min={0.4} max={0.95} step={0.05} value={transform.opacity} onChange={(v) => updateTransform({opacity: v})} />
-              <Slider label={`Offset X (${transform.offsetX}px)`} min={-20} max={20} value={transform.offsetX} onChange={(v) => updateTransform({offsetX: v})} />
-              <Slider label={`Offset Y (${transform.offsetY}px)`} min={-20} max={20} value={transform.offsetY} onChange={(v) => updateTransform({offsetY: v})} />
-            </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <Slider label={`Threshold (${transform.threshold})`} min={140} max={245} value={transform.threshold} onChange={(v) => updateTransform({threshold: v})} />
+                  <Slider label={`Edge Softness (${transform.softness})`} min={2} max={40} value={transform.softness} onChange={(v) => updateTransform({softness: v})} />
+                  <Slider label={`Ink Boost (${transform.inkBoost.toFixed(2)}×)`} min={0.8} max={2.2} step={0.05} value={transform.inkBoost} onChange={(v) => updateTransform({inkBoost: v})} />
+                  <Slider label={`Rotation (${transform.rotationDeg}°)`} min={-25} max={25} value={transform.rotationDeg} onChange={(v) => updateTransform({rotationDeg: v})} />
+                  <Slider label={`Scale (${Math.round(transform.scale * 100)}%)`} min={0.6} max={1.3} step={0.05} value={transform.scale} onChange={(v) => updateTransform({scale: v})} />
+                  <Slider label={`Opacity (${Math.round(transform.opacity * 100)}%)`} min={0.4} max={0.95} step={0.05} value={transform.opacity} onChange={(v) => updateTransform({opacity: v})} />
+                  <Slider label={`Offset X (${transform.offsetX}px)`} min={-20} max={20} value={transform.offsetX} onChange={(v) => updateTransform({offsetX: v})} />
+                  <Slider label={`Offset Y (${transform.offsetY}px)`} min={-20} max={20} value={transform.offsetY} onChange={(v) => updateTransform({offsetY: v})} />
+                </div>
 
-            <button
-              type="button"
-              onClick={() =>
-                updateTransform(
-                  activeTarget === 'schoolStamp'
-                    ? DEFAULT_SCHOOL_STAMP_TRANSFORM
-                    : DEFAULT_DIRECTOR_STAMP_TRANSFORM,
-                )
-              }
-              className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              <span>Reset Adjustments</span>
-            </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateTransform(
+                      activeTarget === 'schoolStamp'
+                        ? DEFAULT_SCHOOL_STAMP_TRANSFORM
+                        : DEFAULT_DIRECTOR_STAMP_TRANSFORM,
+                    )
+                  }
+                  className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs min-h-[40px]"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Reset Adjustments</span>
+                </button>
+              </div>
+            )}
           </div>
         </div>
       </div>
 
-      {/* Director Signature Studio */}
+      {/* Director Signature Studio — Pad Collapsed by Default behind Tap to Sign */}
       <div id="studio-director-signature" className="scroll-target pt-5 border-t space-y-4" style={{borderColor: 'var(--border-subtle)'}}>
         <div>
           <h4 className="text-sm font-bold">Director Signature Studio</h4>
           <p className="text-xs" style={{color: 'var(--text-muted)'}}>
-            Draw smoothly with finger, stylus, or mouse, or upload a signature photo for background cleanup and tilt straightening.
+            Tap Sign to open the drawing pad, upload a cleaned signature photo, or preview the ID Card Back Seal Band.
           </p>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          <div className="lg:col-span-7 space-y-2.5">
-            <canvas
-              ref={sigCanvasRef}
-              width={520}
-              height={160}
-              onPointerDown={onSigDown}
-              onPointerMove={onSigMove}
-              onPointerUp={onSigUp}
-              onPointerCancel={onSigUp}
-              style={{touchAction: 'none'}}
-              className="w-full h-36 rounded-xl border bg-white cursor-crosshair"
-            />
-            <div className="flex flex-wrap items-center gap-2 text-xs">
-              {(['#0B2545', '#0B3B8C', '#111827'] as const).map((hex) => (
-                <button
-                  key={hex}
-                  type="button"
-                  onClick={() => setSigInkColor(hex)}
-                  className="w-8 h-8 rounded-full border-2"
-                  style={{
-                    backgroundColor: hex,
-                    borderColor: sigInkColor === hex ? '#D99B26' : 'transparent',
-                  }}
-                  aria-label={`Ink color ${hex}`}
+          <div className="lg:col-span-7 space-y-3">
+            {!sigEditorOpen ? (
+              <div
+                className="rounded-xl border p-4 space-y-3"
+                style={{backgroundColor: 'var(--surface-elevated)', borderColor: 'var(--border-subtle)'}}
+              >
+                <div className="h-24 rounded-lg border bg-white flex items-center justify-center p-2" style={{borderColor: 'var(--border-subtle)'}}>
+                  {settings.media.directorSignature ? (
+                    <img
+                      src={settings.media.directorSignature}
+                      alt="Saved Director Signature"
+                      className="max-h-20 max-w-full object-contain"
+                      style={{mixBlendMode: 'multiply'}}
+                    />
+                  ) : (
+                    <span className="text-xs text-slate-400">No signature saved yet</span>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSigStrokes([]);
+                      setSigEditorOpen(true);
+                    }}
+                    className="bb-btn-primary inline-flex items-center gap-1.5 text-xs min-h-[44px] px-3.5"
+                  >
+                    <PenLine className="w-3.5 h-3.5" />
+                    <span>Tap to Sign</span>
+                  </button>
+                  <label className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs min-h-[44px] px-3 cursor-pointer">
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>Upload Photo</span>
+                    <input type="file" accept="image/*" onChange={handleUploadSignature} className="hidden" />
+                  </label>
+                  {settings.media.directorSignature && (
+                    <button
+                      type="button"
+                      onClick={clearSignature}
+                      className="bb-btn-secondary text-xs min-h-[44px] px-3"
+                      style={{color: 'var(--status-danger-text)'}}
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div
+                className="rounded-xl border p-3.5 space-y-2.5"
+                style={{backgroundColor: 'var(--surface-elevated)', borderColor: 'var(--border-strong)'}}
+              >
+                <canvas
+                  ref={sigCanvasRef}
+                  width={520}
+                  height={160}
+                  onPointerDown={onSigDown}
+                  onPointerMove={onSigMove}
+                  onPointerUp={onSigUp}
+                  onPointerCancel={onSigUp}
+                  style={{touchAction: 'none'}}
+                  className="w-full h-36 rounded-xl border bg-white cursor-crosshair"
                 />
-              ))}
-              <input
-                type="range"
-                min={1.5}
-                max={6}
-                step={0.5}
-                value={sigWidth}
-                onChange={(e) => setSigWidth(Number(e.target.value))}
-                className="w-24"
-                aria-label="Pen width"
-              />
-              <button type="button" onClick={undoSigStroke} className="bb-btn-secondary inline-flex items-center gap-1 text-xs min-h-[38px] px-2.5">
-                <Undo2 className="w-3.5 h-3.5" />
-                <span>Undo Stroke</span>
-              </button>
-              <button type="button" onClick={clearSignature} className="bb-btn-secondary text-xs min-h-[38px] px-2.5">
-                Clear
-              </button>
-              <label className="bb-btn-secondary inline-flex items-center gap-1 text-xs min-h-[38px] px-2.5 cursor-pointer">
-                <Upload className="w-3.5 h-3.5" />
-                <span>Upload Photo</span>
-                <input type="file" accept="image/*" onChange={handleUploadSignature} className="hidden" />
-              </label>
-              <label className="flex items-center gap-1.5 text-[11px]">
-                <span>Tilt {sigTilt}°</span>
-                <input
-                  type="range"
-                  min={-15}
-                  max={15}
-                  value={sigTilt}
-                  onChange={(e) => setSigTilt(Number(e.target.value))}
-                  className="w-20"
-                />
-              </label>
-            </div>
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  {(['#0B2545', '#0B3B8C', '#111827'] as const).map((hex) => (
+                    <button
+                      key={hex}
+                      type="button"
+                      onClick={() => setSigInkColor(hex)}
+                      className="w-8 h-8 rounded-full border-2"
+                      style={{
+                        backgroundColor: hex,
+                        borderColor: sigInkColor === hex ? '#D99B26' : 'transparent',
+                      }}
+                      aria-label={`Ink color ${hex}`}
+                    />
+                  ))}
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="range"
+                      min={1.5}
+                      max={6}
+                      step={0.5}
+                      value={sigWidth}
+                      onChange={(e) => setSigWidth(Number(e.target.value))}
+                      className="w-24"
+                      aria-label="Pen width"
+                    />
+                    <NumericInput
+                      inputMode="decimal"
+                      min={1.5}
+                      max={6}
+                      defaultValue={2.6}
+                      fieldLabel="Pen width"
+                      value={sigWidth}
+                      onCommitNumber={setSigWidth}
+                      aria-label="Pen width value"
+                      className="bb-input w-16 py-1 px-2 text-right tabular-data min-h-[38px]"
+                    />
+                  </div>
+                  <button type="button" onClick={undoSigStroke} className="bb-btn-secondary inline-flex items-center gap-1 text-xs min-h-[44px] px-2.5">
+                    <Undo2 className="w-3.5 h-3.5" />
+                    <span>Undo Stroke</span>
+                  </button>
+                  <button type="button" onClick={clearSignature} className="bb-btn-secondary text-xs min-h-[44px] px-2.5">
+                    Clear
+                  </button>
+                  <div className="flex items-center gap-1.5 text-[11px]">
+                    <span>Tilt °</span>
+                    <input
+                      type="range"
+                      min={-15}
+                      max={15}
+                      value={sigTilt}
+                      onChange={(e) => setSigTilt(Number(e.target.value))}
+                      className="w-20"
+                      aria-label="Signature tilt slider"
+                    />
+                    <NumericInput
+                      inputMode="numeric"
+                      min={-15}
+                      max={15}
+                      defaultValue={-3}
+                      sanitize={sanitizeSignedInt}
+                      fieldLabel="Signature tilt"
+                      value={sigTilt}
+                      onCommitNumber={setSigTilt}
+                      aria-label="Signature tilt degrees"
+                      className="bb-input w-16 py-1 px-2 text-right tabular-data min-h-[38px]"
+                    />
+                  </div>
+                </div>
+                <div className="flex flex-wrap justify-end gap-2 pt-1 border-t" style={{borderColor: 'var(--border-subtle)'}}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSigStrokes([]);
+                      setSigEditorOpen(false);
+                    }}
+                    className="bb-btn-secondary inline-flex items-center gap-1 text-xs min-h-[44px] px-3"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>Cancel</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={saveDrawnSignatureAndClose}
+                    className="bb-btn-primary inline-flex items-center gap-1.5 text-xs min-h-[44px] px-3.5"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    <span>Save Signature</span>
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Live Card Back Engraved Seal Band Preview */}
@@ -642,17 +819,44 @@ const Slider: React.FC<{
   step?: number;
   value: number;
   onChange: (v: number) => void;
-}> = ({label, min, max, step = 1, value, onChange}) => (
-  <label className="space-y-1 block">
-    <span className="font-medium" style={{color: 'var(--text-secondary)'}}>{label}</span>
-    <input
-      type="range"
-      min={min}
-      max={max}
-      step={step}
-      value={value}
-      onChange={(e) => onChange(Number(e.target.value))}
-      className="w-full accent-[var(--brand-primary)]"
-    />
-  </label>
-);
+}> = ({label, min, max, step = 1, value, onChange}) => {
+  const isDecimal = step < 1;
+  const allowNegative = min < 0;
+  return (
+    <div className="space-y-1">
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-medium" style={{color: 'var(--text-secondary)'}}>
+          {label}
+        </span>
+        <NumericInput
+          inputMode={isDecimal ? 'decimal' : 'numeric'}
+          min={min}
+          max={max}
+          defaultValue={value}
+          sanitize={
+            allowNegative
+              ? isDecimal
+                ? sanitizeSignedDecimal
+                : sanitizeSignedInt
+              : undefined
+          }
+          fieldLabel={label.replace(/\s*\(.*\)$/, '')}
+          value={Number(value.toFixed(isDecimal ? 2 : 0))}
+          onCommitNumber={onChange}
+          aria-label={label}
+          className="bb-input w-20 py-0.5 px-2 text-right tabular-data min-h-[34px]"
+        />
+      </div>
+      <input
+        type="range"
+        min={min}
+        max={max}
+        step={step}
+        value={value}
+        onChange={(e) => onChange(Number(e.target.value))}
+        aria-label={`${label} slider`}
+        className="w-full accent-[var(--brand-primary)]"
+      />
+    </div>
+  );
+};

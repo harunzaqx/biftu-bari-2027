@@ -8,6 +8,7 @@ import {
   Upload,
 } from 'lucide-react';
 import {HistoricalImportWizard} from '../components/HistoricalImportWizard';
+import {NumericInput} from '../components/NumericInput';
 import {SearchBox} from '../components/SearchBox';
 import {useSchool} from '../context/SchoolContext';
 import type {MarkRecord, SchoolDatabaseSnapshot, StreamType} from '../types/school';
@@ -147,11 +148,11 @@ export const DatabaseView: React.FC = () => {
   const handleInlineMarkUpdate = (
     m: MarkRecord,
     field: 'continuous' | 'midterm' | 'finalExam',
-    raw: string,
+    val: number,
   ) => {
     const sub = snapshot.subjects.find((s) => s.id === m.subjectId);
     const maxMap = sub?.assessmentWeights || {continuous: 40, midterm: 20, finalExam: 40};
-    const nextVal = Math.max(0, Math.min(maxMap[field], Number(raw) || 0));
+    const nextVal = Math.max(0, Math.min(maxMap[field], val));
     const updated: MarkRecord = {
       ...m,
       [field]: nextVal,
@@ -323,7 +324,7 @@ export const DatabaseView: React.FC = () => {
               <input
                 value={newSection}
                 onChange={(e) => setNewSection(e.target.value.toUpperCase().slice(0, 2))}
-                placeholder="Section (A, B, C)"
+                placeholder="e.g., A, B, or C"
                 className="bb-input"
               />
               <button type="submit" className="bb-btn-primary inline-flex items-center justify-center gap-1.5 text-sm">
@@ -547,6 +548,7 @@ export const DatabaseView: React.FC = () => {
               {filteredMarks.map((m) => {
                 const st = snapshot.students.find((s) => s.id === m.studentId);
                 const sub = snapshot.subjects.find((s) => s.id === m.subjectId);
+                const maxMap = sub?.assessmentWeights || {continuous: 40, midterm: 20, finalExam: 40};
                 return (
                   <tr key={m.id}>
                     <td className="py-2 px-4">
@@ -556,27 +558,39 @@ export const DatabaseView: React.FC = () => {
                     <td className="py-2 px-3 tabular-data">{m.academicYear} · {m.semester}</td>
                     <td className="py-2 px-3">{sub?.name || m.subjectId}</td>
                     <td className="py-2 px-2">
-                      <input
-                        type="number"
+                      <NumericInput
+                        inputMode="decimal"
+                        min={0}
+                        max={maxMap.continuous}
+                        defaultValue={0}
+                        fieldLabel="Continuous"
                         value={m.continuous}
-                        onChange={(e) => handleInlineMarkUpdate(m, 'continuous', e.target.value)}
-                        className="bb-input w-16 py-1 px-2 text-xs tabular-data"
+                        onCommitNumber={(val) => handleInlineMarkUpdate(m, 'continuous', val)}
+                        className="bb-input w-20 py-1 px-2 tabular-data"
                       />
                     </td>
                     <td className="py-2 px-2">
-                      <input
-                        type="number"
+                      <NumericInput
+                        inputMode="decimal"
+                        min={0}
+                        max={maxMap.midterm}
+                        defaultValue={0}
+                        fieldLabel="Midterm"
                         value={m.midterm}
-                        onChange={(e) => handleInlineMarkUpdate(m, 'midterm', e.target.value)}
-                        className="bb-input w-16 py-1 px-2 text-xs tabular-data"
+                        onCommitNumber={(val) => handleInlineMarkUpdate(m, 'midterm', val)}
+                        className="bb-input w-20 py-1 px-2 tabular-data"
                       />
                     </td>
                     <td className="py-2 px-2">
-                      <input
-                        type="number"
+                      <NumericInput
+                        inputMode="decimal"
+                        min={0}
+                        max={maxMap.finalExam}
+                        defaultValue={0}
+                        fieldLabel="Final Exam"
                         value={m.finalExam}
-                        onChange={(e) => handleInlineMarkUpdate(m, 'finalExam', e.target.value)}
-                        className="bb-input w-16 py-1 px-2 text-xs tabular-data"
+                        onCommitNumber={(val) => handleInlineMarkUpdate(m, 'finalExam', val)}
+                        className="bb-input w-20 py-1 px-2 tabular-data"
                       />
                     </td>
                     <td className="py-2 px-4 text-right font-bold tabular-data" style={{color: 'var(--brand-primary)'}}>

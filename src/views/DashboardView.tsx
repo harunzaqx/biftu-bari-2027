@@ -11,9 +11,9 @@ import {
   GraduationCap,
   Plus,
   Printer,
-  RefreshCw,
   Users,
 } from 'lucide-react';
+import {DashboardHeroCarousel} from '../components/DashboardHeroCarousel';
 import {useSchool} from '../context/SchoolContext';
 import {subjectAppliesToFolder} from '../data/subjectPresets';
 import {formatDateByMode, todayISO} from '../utils/ethiopianDate';
@@ -27,8 +27,6 @@ export const DashboardView: React.FC = () => {
     visibleFolders,
     isAdmin,
     navigateAndScrollTo,
-    checkForUpdateAndSync,
-    isSyncing,
     updateCheck,
   } = useSchool();
 
@@ -158,63 +156,7 @@ export const DashboardView: React.FC = () => {
 
   return (
     <div className="space-y-6 max-w-7xl mx-auto">
-      {/* Institutional banner — wraps naturally on small phones */}
-      <section
-        className="bb-card rounded-2xl p-5 sm:p-7 flex flex-col md:flex-row md:items-center justify-between gap-5"
-        style={{
-          background:
-            settings.theme === 'blue-white'
-              ? 'linear-gradient(125deg, #0B3B8C 0%, #1D4ED8 100%)'
-              : 'var(--surface-card)',
-          color: settings.theme === 'blue-white' ? '#FFFFFF' : 'var(--text-primary)',
-          borderColor:
-            settings.theme === 'blue-white'
-              ? '#0B3B8C'
-              : 'var(--border-subtle)',
-        }}
-      >
-        <div className="flex items-start sm:items-center gap-4 min-w-0">
-          <img
-            src={settings.media.schoolLogo}
-            alt="Biftu Bari Secondary School Crest"
-            referrerPolicy="no-referrer"
-            className="w-14 h-14 sm:w-16 sm:h-16 rounded-full object-cover bg-white border-2 border-white/80 shrink-0"
-          />
-          <div className="min-w-0">
-            <h2 className="fluid-hero font-bold tracking-tight break-words">
-              {settings.schoolName}
-            </h2>
-            <p
-              className="text-sm mt-1"
-              style={{
-                color:
-                  settings.theme === 'blue-white'
-                    ? 'rgba(219, 234, 254, 0.96)'
-                    : 'var(--text-secondary)',
-              }}
-            >
-              {settings.locationLine} · Academic Year {settings.academicYear} ({settings.activeSemester})
-            </p>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap gap-2.5 shrink-0">
-          <button
-            type="button"
-            onClick={() => checkForUpdateAndSync()}
-            disabled={isSyncing}
-            className="min-h-[44px] px-4 py-2 rounded-xl text-sm font-semibold inline-flex items-center gap-2 transition-transform active:scale-[0.98]"
-            style={
-              settings.theme === 'blue-white'
-                ? {backgroundColor: '#FFFFFF', color: '#0B3B8C'}
-                : {backgroundColor: 'var(--brand-primary)', color: 'var(--text-on-brand)'}
-            }
-          >
-            <RefreshCw className={`w-4 h-4 ${isSyncing ? 'animate-spin' : ''}`} />
-            <span>{isSyncing ? 'Syncing...' : 'Sync & Update'}</span>
-          </button>
-        </div>
-      </section>
+      <DashboardHeroCarousel />
 
       {updateCheck.message && (
         <div

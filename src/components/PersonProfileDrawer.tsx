@@ -397,7 +397,7 @@ export const TeacherProfileDrawer: React.FC<TeacherDrawerProps> = ({
             <div className="min-w-0">
               <h2 className="text-base font-bold truncate">{teacher.fullName}</h2>
               <p className="text-xs tabular-data" style={{color: 'var(--text-muted)'}}>
-                {teacher.id} · {teacher.assignedRole}
+                {teacher.id} · {teacher.assignedRole || 'Faculty'}
               </p>
               <div className="flex flex-wrap gap-2 mt-1 text-[11px] font-semibold">
                 <span style={{color: teacher.registrationStatus === 'Active' ? 'var(--status-success-text)' : 'var(--status-warning-text)'}}>

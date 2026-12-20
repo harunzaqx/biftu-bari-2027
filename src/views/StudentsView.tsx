@@ -51,7 +51,7 @@ export const StudentsView: React.FC = () => {
     bulkUpsertStudents,
     deleteStudent,
     openDisclosures,
-    toggleDisclosure,
+    toggleDisclosureExclusive,
     pendingDrawerRestore,
     clearPendingDrawerRestore,
     showToast,
@@ -211,7 +211,7 @@ export const StudentsView: React.FC = () => {
               stream,
               folderId: targetFolderId,
               motherName: pickColumn(row, ['mother', 'mother name']),
-              guardianName: pickColumn(row, ['guardian', 'parent']) || 'Parent / Guardian',
+              guardianName: pickColumn(row, ['guardian', 'parent']) || '',
               phone: pickColumn(row, ['phone', 'tel', 'mobile']),
               emergencyPhone: pickColumn(row, ['emergency phone', 'emergency']),
               fin: pickColumn(row, ['fin']),
@@ -380,7 +380,10 @@ export const StudentsView: React.FC = () => {
           {Array.from(groupedByFolder.entries()).map(([folderId, students]) => {
             const folder = visibleFolders.find((f) => f.id === folderId);
             const discId = `students-folder-${folderId}`;
-            const isOpen = openDisclosures[discId] !== false;
+            const isOpen = Boolean(openDisclosures[discId]);
+            const allFolderDiscIds = Array.from(groupedByFolder.keys()).map(
+              (id) => `students-folder-${id}`,
+            );
             return (
               <TreeDisclosure
                 key={folderId}
@@ -392,7 +395,7 @@ export const StudentsView: React.FC = () => {
                 }
                 subtitle={`${students.length} student(s)`}
                 isOpen={isOpen}
-                onToggle={() => toggleDisclosure(discId)}
+                onToggle={() => toggleDisclosureExclusive(discId, allFolderDiscIds)}
                 className="bb-card overflow-hidden"
                 headerClassName="border-b rounded-none rounded-t-xl"
                 actions={

@@ -71,7 +71,7 @@ export const SearchBox: React.FC<SearchBoxProps> = ({
           onKeyDown={onKeyDown}
           placeholder={placeholder}
           aria-label={ariaLabel ?? placeholder}
-          className="flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 text-[16px] leading-normal text-[var(--text-primary)] placeholder:text-[var(--text-secondary)] [&::-webkit-search-cancel-button]:hidden [&::-webkit-search-decoration]:hidden"
+          className="flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 text-[16px] font-medium not-italic leading-normal text-[var(--text-primary)] [&::-webkit-search-cancel-button]:hidden [&::-webkit-search-decoration]:hidden"
         />
         {value.length > 0 && (
           <button

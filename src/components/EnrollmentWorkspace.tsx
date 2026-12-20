@@ -27,9 +27,13 @@ import {
   X,
 } from 'lucide-react';
 import {IdentityPhotoCapture} from './IdentityPhotoCapture';
+import {NumericInput} from './NumericInput';
 import {TreeDisclosure} from './TreeDisclosure';
 import {useSchool} from '../context/SchoolContext';
-import {subjectAppliesToFolder} from '../data/subjectPresets';
+import {
+  getSubjectPeriodsForFolder,
+  subjectAppliesToFolder,
+} from '../data/subjectPresets';
 import type {
   AddressInfo,
   CardStatus,
@@ -107,6 +111,32 @@ function advanceFocusOnEnter(e: React.KeyboardEvent<HTMLInputElement>, next?: HT
     e.preventDefault();
     next.focus();
   }
+}
+
+const KNOWN_PLACEHOLDER_STRINGS = new Set([
+  'parent / guardian',
+  'parent or legal guardian',
+  'dd/mm/yyyy',
+  '12 digits',
+  '16 digits',
+  '0911223344',
+  'year e.c.',
+  'avg %',
+  'region',
+  'zone',
+  'woreda',
+  'town',
+  'kebele',
+  'emergency contact name',
+  'emergency phone',
+]);
+
+function cleanEnteredValue(val: string | undefined): string {
+  const trimmed = (val || '').trim();
+  if (!trimmed) return '';
+  if (/^e\.g\.,?\s+/i.test(trimmed)) return '';
+  if (KNOWN_PLACEHOLDER_STRINGS.has(trimmed.toLowerCase())) return '';
+  return trimmed;
 }
 
 const AutoGrowTextarea: React.FC<{
@@ -389,14 +419,16 @@ const DualDobField: React.FC<{
               {isEthiopianLeapYear(ec.year) ? 'Leap · Pagume 6' : 'Pagume 5'}
             </span>
           </div>
-          <input
-            type="text"
+          <NumericInput
             inputMode="numeric"
+            allowEmpty
             autoComplete="off"
-            placeholder="DD/MM/YYYY"
+            placeholder="e.g., DD/MM/YYYY"
             aria-label="Date of birth Ethiopian Calendar DD/MM/YYYY"
             value={ecText}
-            onChange={(e) => handleEcTextChange(e.target.value)}
+            sanitize={formatMaskedDateInput}
+            onRawChange={handleEcTextChange}
+            onCommitString={handleEcTextChange}
             maxLength={10}
             className="enroll-field tabular-data"
           />
@@ -477,14 +509,16 @@ const DualDobField: React.FC<{
               DD/MM/YYYY
             </span>
           </div>
-          <input
-            type="text"
+          <NumericInput
             inputMode="numeric"
+            allowEmpty
             autoComplete="off"
-            placeholder="DD/MM/YYYY"
+            placeholder="e.g., DD/MM/YYYY"
             aria-label="Date of birth Gregorian Calendar DD/MM/YYYY"
             value={gcText}
-            onChange={(e) => handleGcTextChange(e.target.value)}
+            sanitize={formatMaskedDateInput}
+            onRawChange={handleGcTextChange}
+            onCommitString={handleGcTextChange}
             maxLength={10}
             className="enroll-field tabular-data"
           />
@@ -713,8 +747,8 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
   const [tcFullName, setTcFullName] = useState(initialTeacher?.fullName || '');
   const [tcGender, setTcGender] = useState<'Male' | 'Female'>(initialTeacher?.gender || 'Male');
   const [tcDob, setTcDob] = useState(initialTeacher?.dateOfBirth || '1992-01-01');
-  const [tcRole, setTcRole] = useState(initialTeacher?.assignedRole || 'Subject Teacher');
-  const [tcQual, setTcQual] = useState(initialTeacher?.qualification || 'B.Ed.');
+  const [tcRole, setTcRole] = useState(initialTeacher?.assignedRole || '');
+  const [tcQual, setTcQual] = useState(initialTeacher?.qualification || '');
   const [tcPhone, setTcPhone] = useState(initialTeacher?.phone || '');
   const [tcFin, setTcFin] = useState(initialTeacher?.fin || '');
   const [tcFan, setTcFan] = useState(initialTeacher?.fan || '');
@@ -815,8 +849,8 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
         setTcFullName(d.tcFullName || '');
         setTcGender(d.tcGender === 'Female' ? 'Female' : 'Male');
         setTcDob(d.tcDob || '1992-01-01');
-        setTcRole(d.tcRole || 'Subject Teacher');
-        setTcQual(d.tcQual || 'B.Ed.');
+        setTcRole(d.tcRole || '');
+        setTcQual(d.tcQual || '');
         setTcPhone(d.tcPhone || '');
         setTcFin(d.tcFin || '');
         setTcFan(d.tcFan || '');
@@ -950,6 +984,8 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
       setStTransferCertNo('');
     } else {
       setTcFullName('');
+      setTcRole('');
+      setTcQual('');
       setTcPhone('');
       setTcFin('');
       setTcFan('');
@@ -1018,14 +1054,17 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
       subjectIds.add(subId);
       folderIds.add(fldId);
       const sub = activeSubjects.find((s) => s.id === subId);
-      totalPeriods += sub?.weeklyPeriods || 0;
+      const fld = snapshot.classFolders.find((f) => f.id === fldId);
+      if (sub) {
+        totalPeriods += fld ? getSubjectPeriodsForFolder(sub, fld) : sub.weeklyPeriods || 0;
+      }
     });
     return {
       subjectIds: Array.from(subjectIds),
       folderIds: Array.from(folderIds),
       totalPeriods,
     };
-  }, [tcPairs, activeSubjects]);
+  }, [tcPairs, activeSubjects, snapshot.classFolders]);
 
   const existingHomeroomTeacher = useMemo(() => {
     if (!tcHomeroomId) return null;
@@ -1087,25 +1126,32 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
     );
   }, [mode, snapshot.teachers, initialTeacher?.id, tcPhone, tcFullName]);
 
-  // Profile completeness calculation (zero blood/medical filler)
+  // Profile completeness calculation (excludes empty or example placeholder strings)
   const completeness = useMemo(() => {
     if (mode === 'student') {
+      const addrOk = Boolean(
+        cleanEnteredValue(stAddr.region) ||
+          cleanEnteredValue(stAddr.zone) ||
+          cleanEnteredValue(stAddr.woreda) ||
+          cleanEnteredValue(stAddr.town) ||
+          cleanEnteredValue(stAddr.kebele),
+      );
       const checks = [
-        {label: 'Full Name', ok: stFullName.trim().length >= 2},
-        {label: 'Mother Name', ok: stMotherName.trim().length >= 2},
+        {label: 'Full Name', ok: cleanEnteredValue(stFullName).length >= 2},
+        {label: 'Mother Name', ok: cleanEnteredValue(stMotherName).length >= 2},
         {label: 'Phone', ok: Boolean(normalizePhone(stPhone)) && isValidEthiopianPhone(stPhone)},
         {label: 'FIN (12 digits)', ok: normalizeFin(stFin).length === 12},
         {label: 'FAN (16 digits)', ok: normalizeFan(stFan).length === 16},
         {label: 'Portrait Photo', ok: Boolean(stPhotoRaw)},
-        {label: 'Address', ok: Boolean(formatAddressParts(stAddr))},
+        {label: 'Address', ok: addrOk},
       ];
       const passed = checks.filter((c) => c.ok).length;
       const missing = checks.filter((c) => !c.ok).map((c) => c.label);
       return {pct: Math.round((passed / checks.length) * 100), missing};
     }
     const checks = [
-      {label: 'Full Name', ok: tcFullName.trim().length >= 2},
-      {label: 'Qualification', ok: tcQual.trim().length >= 2},
+      {label: 'Full Name', ok: cleanEnteredValue(tcFullName).length >= 2},
+      {label: 'Qualification', ok: cleanEnteredValue(tcQual).length >= 2},
       {label: 'Phone', ok: Boolean(normalizePhone(tcPhone)) && isValidEthiopianPhone(tcPhone)},
       {label: 'Portrait Photo', ok: Boolean(tcPhotoRaw)},
       {label: 'Subject × Section', ok: tcPairs.length > 0},
@@ -1254,9 +1300,9 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
       registrationStatus: mappedReg,
       enrollmentType: (stEnrollStatus === 'Transferred In' ? 'Transferred In' : 'Active') as 'Transferred In' | 'Active',
       cardStatus: (mappedReg !== 'Active' && stCardStatus === 'Active' ? 'Revoked' : stCardStatus) as CardStatus,
-      guardianName: stGuardianName.trim() || stEmContactName.trim() || 'Parent / Guardian',
-      motherName: stMotherName.trim(),
-      emergencyContactName: stEmContactName.trim() || undefined,
+      guardianName: cleanEnteredValue(stGuardianName) || cleanEnteredValue(stEmContactName),
+      motherName: cleanEnteredValue(stMotherName),
+      emergencyContactName: cleanEnteredValue(stEmContactName) || undefined,
       phone: normalizePhone(stPhone),
       emergencyPhone: normalizePhone(stEmPhone),
       fin: normalizeFin(stFin),
@@ -1268,10 +1314,10 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
       emergencyAddress: stEmAddr,
       origin: {
         ...stAddr,
-        previousSchoolName: stOriginSchool.trim(),
-        lastGradeCompleted: stOriginGrade.trim(),
-        previousStream: stOriginStream.trim(),
-        transferCertNo: stTransferCertNo.trim() || undefined,
+        previousSchoolName: cleanEnteredValue(stOriginSchool),
+        lastGradeCompleted: cleanEnteredValue(stOriginGrade),
+        previousStream: cleanEnteredValue(stOriginStream),
+        transferCertNo: cleanEnteredValue(stTransferCertNo) || undefined,
       },
       previousTranscripts: stPrevTranscripts,
       schoolYearHistory: mergeTarget?.schoolYearHistory || initialStudent?.schoolYearHistory || {},
@@ -1291,17 +1337,17 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
           : 'Active';
     return {
       id: mergeTarget?.id || initialTeacher?.id || savedPersonId || undefined,
-      fullName: tcFullName.trim(),
+      fullName: cleanEnteredValue(tcFullName),
       gender: tcGender,
       dateOfBirth: tcDob,
-      assignedRole: tcRole.trim() || 'Subject Teacher',
-      qualification: tcQual.trim() || 'B.Ed.',
+      assignedRole: cleanEnteredValue(tcRole),
+      qualification: cleanEnteredValue(tcQual),
       phone: normalizePhone(tcPhone),
       fin: normalizeFin(tcFin),
       fan: normalizeFan(tcFan),
       address: formatAddressParts(tcAddr),
       addressParts: tcAddr,
-      emergencyContactName: tcEmName.trim() || undefined,
+      emergencyContactName: cleanEnteredValue(tcEmName) || undefined,
       emergencyPhone: normalizePhone(tcEmPhone),
       emergencyAddress: tcEmAddr,
       subjects: teacherLoadSummary.subjectIds,
@@ -2125,7 +2171,7 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                           value={stFullName}
                           onChange={(e) => setStFullName(e.target.value)}
                           onKeyDown={(e) => advanceFocusOnEnter(e, stMotherRef.current)}
-                          placeholder="e.g. Chaltu Gemechu Tadesse"
+                          placeholder="e.g., Chaltu Gemechu Tadesse"
                         />
                       </div>
 
@@ -2137,7 +2183,7 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                           value={stMotherName}
                           onChange={(e) => setStMotherName(e.target.value)}
                           onKeyDown={(e) => advanceFocusOnEnter(e, stPhoneRef.current)}
-                          placeholder="e.g. Aster Bekele"
+                          placeholder="e.g., Aster Bekele"
                         />
                       </div>
 
@@ -2157,14 +2203,17 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                         <label className="block text-xs font-semibold mb-1.5">
                           Phone (09…/07… or +251…)
                         </label>
-                        <input
+                        <NumericInput
                           ref={stPhoneRef}
-                          type="tel"
+                          inputMode="tel"
+                          allowEmpty
+                          sanitize={normalizePhone}
                           className="enroll-field tabular-data"
                           value={stPhone}
-                          onChange={(e) => setStPhone(normalizePhone(e.target.value))}
+                          onRawChange={setStPhone}
+                          onCommitString={setStPhone}
                           onKeyDown={(e) => advanceFocusOnEnter(e, stFinRef.current)}
-                          placeholder="0911223344"
+                          placeholder="e.g., 0911223344"
                         />
                       </div>
 
@@ -2176,7 +2225,7 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                           className="enroll-field"
                           value={stGuardianName}
                           onChange={(e) => setStGuardianName(e.target.value)}
-                          placeholder="Parent or legal guardian"
+                          placeholder="e.g., Gemechu Tadesse (parent or guardian)"
                         />
                       </div>
 
@@ -2190,14 +2239,18 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                             {stFin.length}/12
                           </span>
                         </div>
-                        <input
+                        <NumericInput
                           ref={stFinRef}
                           inputMode="numeric"
+                          allowEmpty
+                          sanitize={normalizeFin}
+                          maxLength={12}
                           className="enroll-field tabular-data"
                           value={stFin}
-                          onChange={(e) => setStFin(normalizeFin(e.target.value))}
+                          onRawChange={setStFin}
+                          onCommitString={setStFin}
                           onKeyDown={(e) => advanceFocusOnEnter(e, stFanRef.current)}
-                          placeholder="12 digits"
+                          placeholder="e.g., 12 digits"
                         />
                         <div
                           className="mt-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold tabular-data break-all"
@@ -2221,13 +2274,17 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                             {stFan.length}/16
                           </span>
                         </div>
-                        <input
+                        <NumericInput
                           ref={stFanRef}
                           inputMode="numeric"
+                          allowEmpty
+                          sanitize={normalizeFan}
+                          maxLength={16}
                           className="enroll-field tabular-data"
                           value={stFan}
-                          onChange={(e) => setStFan(normalizeFan(e.target.value))}
-                          placeholder="16 digits"
+                          onRawChange={setStFan}
+                          onCommitString={setStFan}
+                          placeholder="e.g., 16 digits"
                         />
                         <div
                           className="mt-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold tabular-data break-all"
@@ -2402,7 +2459,7 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                           <AutoGrowTextarea
                             value={stOriginSchool}
                             onChange={setStOriginSchool}
-                            placeholder="Enter full name of the student's previous school"
+                            placeholder="e.g., Kore Secondary School"
                             ariaLabel="Previous school name"
                           />
                         </div>
@@ -2412,15 +2469,22 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                             className="enroll-field tabular-data"
                             value={stTransferCertNo}
                             onChange={(e) => setStTransferCertNo(e.target.value)}
+                            placeholder="e.g., TR-2018-042"
                           />
                         </div>
                         <div className="min-w-0">
                           <label className="block text-xs font-semibold mb-1.5">Last Grade Completed</label>
-                          <input
-                            className="enroll-field"
+                          <NumericInput
+                            inputMode="numeric"
+                            allowEmpty
+                            min={1}
+                            max={12}
+                            fieldLabel="Last Grade Completed"
+                            className="enroll-field tabular-data"
                             value={stOriginGrade}
-                            onChange={(e) => setStOriginGrade(e.target.value)}
-                            placeholder="e.g. 8"
+                            onRawChange={setStOriginGrade}
+                            onCommitString={setStOriginGrade}
+                            placeholder="e.g., 8"
                           />
                         </div>
                         <div className="col-span-full min-w-0">
@@ -2429,6 +2493,7 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                             className="enroll-field"
                             value={stOriginStream}
                             onChange={(e) => setStOriginStream(e.target.value)}
+                            placeholder="e.g., General"
                           />
                         </div>
                       </div>
@@ -2458,11 +2523,18 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                             <option value="naturalScience">Natural Sci</option>
                             <option value="socialScience">Social Sci</option>
                           </select>
-                          <input
+                          <NumericInput
+                            inputMode="numeric"
+                            allowEmpty
+                            maxLength={4}
+                            min={1950}
+                            max={2099}
+                            fieldLabel="Prior Academic Year"
                             className="enroll-field tabular-data"
-                            placeholder="Year E.C."
+                            placeholder="e.g., 2018"
                             value={ptYearEc}
-                            onChange={(e) => setPtYearEc(e.target.value)}
+                            onRawChange={setPtYearEc}
+                            onCommitString={setPtYearEc}
                           />
                           <select
                             value={ptGrade}
@@ -2473,22 +2545,24 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                               <option key={g} value={g}>G{g}</option>
                             ))}
                           </select>
-                          <input
-                            type="number"
+                          <NumericInput
+                            inputMode="decimal"
+                            allowEmpty
                             min={0}
                             max={100}
-                            step="0.01"
+                            fieldLabel="Prior Average"
                             className="enroll-field tabular-data"
-                            placeholder="Avg %"
+                            placeholder="e.g., 84.5"
                             value={ptAvg}
-                            onChange={(e) => setPtAvg(e.target.value)}
+                            onRawChange={setPtAvg}
+                            onCommitString={setPtAvg}
                           />
                           <div className="col-span-full min-w-0">
                             <label className="block text-xs font-semibold mb-1.5">School Name</label>
                             <AutoGrowTextarea
                               value={ptSchool}
                               onChange={setPtSchool}
-                              placeholder="Previous school name for this transcript year"
+                              placeholder="e.g., Kore Secondary School"
                               ariaLabel="Prior transcript school name"
                             />
                           </div>
@@ -2497,7 +2571,7 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                             <AutoGrowTextarea
                               value={ptRemarks}
                               onChange={setPtRemarks}
-                              placeholder="Add optional verification notes or remarks"
+                              placeholder="e.g., Verified official signed transcript"
                               ariaLabel="Prior transcript notes"
                             />
                           </div>
@@ -2580,7 +2654,7 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                             if (stPasteBox.trim()) setStAddr(parsePastedAddress(stPasteBox));
                           }
                         }}
-                        placeholder={LOCAL_PRESET}
+                        placeholder={`e.g., ${LOCAL_PRESET}`}
                         ariaLabel="Paste full address"
                       />
                       <button
@@ -2597,7 +2671,7 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                         <label className="block text-xs font-semibold mb-1.5">Region</label>
                         <input
                           className="enroll-field"
-                          placeholder="Region"
+                          placeholder="e.g., Oromia"
                           value={stAddr.region}
                           onChange={(e) => setStAddr({...stAddr, region: e.target.value})}
                           onKeyDown={(e) => advanceFocusOnEnter(e, stZoneRef.current)}
@@ -2608,7 +2682,7 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                         <input
                           ref={stZoneRef}
                           className="enroll-field"
-                          placeholder="Zone"
+                          placeholder="e.g., West Arsi Zone"
                           value={stAddr.zone}
                           onChange={(e) => setStAddr({...stAddr, zone: e.target.value})}
                           onKeyDown={(e) => advanceFocusOnEnter(e, stWoredaRef.current)}
@@ -2619,7 +2693,7 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                         <input
                           ref={stWoredaRef}
                           className="enroll-field"
-                          placeholder="Woreda"
+                          placeholder="e.g., Kore Woreda"
                           value={stAddr.woreda}
                           onChange={(e) => setStAddr({...stAddr, woreda: e.target.value})}
                           onKeyDown={(e) => advanceFocusOnEnter(e, stTownRef.current)}
@@ -2630,7 +2704,7 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                         <input
                           ref={stTownRef}
                           className="enroll-field"
-                          placeholder="Town"
+                          placeholder="e.g., Kore Town"
                           value={stAddr.town}
                           onChange={(e) => setStAddr({...stAddr, town: e.target.value})}
                           onKeyDown={(e) => advanceFocusOnEnter(e, stKebeleRef.current)}
@@ -2641,7 +2715,7 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                         <input
                           ref={stKebeleRef}
                           className="enroll-field"
-                          placeholder="Kebele"
+                          placeholder="e.g., Kore 01 Kebele"
                           value={stAddr.kebele}
                           onChange={(e) => setStAddr({...stAddr, kebele: e.target.value})}
                           onKeyDown={(e) => advanceFocusOnEnter(e, stEmNameRef.current)}
@@ -2677,6 +2751,7 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                           <input
                             ref={stEmNameRef}
                             className="enroll-field"
+                            placeholder="e.g., Aster Bekele"
                             value={stEmContactName}
                             onChange={(e) => setStEmContactName(e.target.value)}
                             onKeyDown={(e) => advanceFocusOnEnter(e, stEmPhoneRef.current)}
@@ -2684,13 +2759,16 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                         </div>
                         <div className="col-span-full min-w-0">
                           <label className="block text-xs font-semibold mb-1.5">Emergency Phone</label>
-                          <input
+                          <NumericInput
                             ref={stEmPhoneRef}
-                            type="tel"
+                            inputMode="tel"
+                            allowEmpty
+                            sanitize={normalizePhone}
                             className="enroll-field tabular-data"
                             value={stEmPhone}
-                            onChange={(e) => setStEmPhone(normalizePhone(e.target.value))}
-                            placeholder="0911223344"
+                            onRawChange={setStEmPhone}
+                            onCommitString={setStEmPhone}
+                            placeholder="e.g., 0911223344"
                           />
                         </div>
                         <div className="col-span-full min-w-0">
@@ -2698,7 +2776,7 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                           <AutoGrowTextarea
                             value={formatAddressParts(stEmAddr)}
                             onChange={(val) => setStEmAddr(parsePastedAddress(val))}
-                            placeholder="Copy from above or enter full emergency caller address"
+                            placeholder="e.g., Kore Town, 01 Kebele (or copy from above)"
                             ariaLabel="Emergency caller address"
                           />
                         </div>
@@ -2958,7 +3036,7 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                           value={tcFullName}
                           onChange={(e) => setTcFullName(e.target.value)}
                           onKeyDown={(e) => advanceFocusOnEnter(e, tcPhoneRef.current)}
-                          placeholder="e.g. Tolosa Kebede"
+                          placeholder="e.g., Tolosa Kebede"
                         />
                       </div>
 
@@ -2993,6 +3071,7 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                         <label className="block text-xs font-semibold mb-1.5">Assigned Role</label>
                         <input
                           className="enroll-field"
+                          placeholder="e.g., Subject Teacher"
                           value={tcRole}
                           onChange={(e) => setTcRole(e.target.value)}
                         />
@@ -3002,6 +3081,7 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                         <label className="block text-xs font-semibold mb-1.5">Qualification</label>
                         <input
                           className="enroll-field"
+                          placeholder="e.g., B.Ed. in Mathematics"
                           value={tcQual}
                           onChange={(e) => setTcQual(e.target.value)}
                         />
@@ -3009,14 +3089,17 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
 
                       <div className="min-w-0">
                         <label className="block text-xs font-semibold mb-1.5">Phone</label>
-                        <input
+                        <NumericInput
                           ref={tcPhoneRef}
-                          type="tel"
+                          inputMode="tel"
+                          allowEmpty
+                          sanitize={normalizePhone}
                           className="enroll-field tabular-data"
                           value={tcPhone}
-                          onChange={(e) => setTcPhone(normalizePhone(e.target.value))}
+                          onRawChange={setTcPhone}
+                          onCommitString={setTcPhone}
                           onKeyDown={(e) => advanceFocusOnEnter(e, tcFinRef.current)}
-                          placeholder="0911223344"
+                          placeholder="e.g., 0911223344"
                         />
                       </div>
 
@@ -3043,14 +3126,18 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                             {tcFin.length}/12
                           </span>
                         </div>
-                        <input
+                        <NumericInput
                           ref={tcFinRef}
                           inputMode="numeric"
+                          allowEmpty
+                          sanitize={normalizeFin}
+                          maxLength={12}
                           className="enroll-field tabular-data"
                           value={tcFin}
-                          onChange={(e) => setTcFin(normalizeFin(e.target.value))}
+                          onRawChange={setTcFin}
+                          onCommitString={setTcFin}
                           onKeyDown={(e) => advanceFocusOnEnter(e, tcFanRef.current)}
-                          placeholder="12 digits"
+                          placeholder="e.g., 12 digits"
                         />
                         <div
                           className="mt-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold tabular-data break-all"
@@ -3074,13 +3161,17 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                             {tcFan.length}/16
                           </span>
                         </div>
-                        <input
+                        <NumericInput
                           ref={tcFanRef}
                           inputMode="numeric"
+                          allowEmpty
+                          sanitize={normalizeFan}
+                          maxLength={16}
                           className="enroll-field tabular-data"
                           value={tcFan}
-                          onChange={(e) => setTcFan(normalizeFan(e.target.value))}
-                          placeholder="16 digits"
+                          onRawChange={setTcFan}
+                          onCommitString={setTcFan}
+                          placeholder="e.g., 16 digits"
                         />
                         <div
                           className="mt-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold tabular-data break-all"
@@ -3126,7 +3217,7 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                               if (tcPasteBox.trim()) setTcAddr(parsePastedAddress(tcPasteBox));
                             }
                           }}
-                          placeholder={`Paste Full Address: ${LOCAL_PRESET}`}
+                          placeholder={`e.g., ${LOCAL_PRESET}`}
                           ariaLabel="Paste teacher full address"
                         />
                         <button
@@ -3140,7 +3231,7 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-2 gap-4">
                         <input
                           className="enroll-field"
-                          placeholder="Region"
+                          placeholder="e.g., Oromia"
                           value={tcAddr.region}
                           onChange={(e) => setTcAddr({...tcAddr, region: e.target.value})}
                           onKeyDown={(e) => advanceFocusOnEnter(e, tcZoneRef.current)}
@@ -3148,7 +3239,7 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                         <input
                           ref={tcZoneRef}
                           className="enroll-field"
-                          placeholder="Zone"
+                          placeholder="e.g., West Arsi Zone"
                           value={tcAddr.zone}
                           onChange={(e) => setTcAddr({...tcAddr, zone: e.target.value})}
                           onKeyDown={(e) => advanceFocusOnEnter(e, tcWoredaRef.current)}
@@ -3156,7 +3247,7 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                         <input
                           ref={tcWoredaRef}
                           className="enroll-field"
-                          placeholder="Woreda"
+                          placeholder="e.g., Kore Woreda"
                           value={tcAddr.woreda}
                           onChange={(e) => setTcAddr({...tcAddr, woreda: e.target.value})}
                           onKeyDown={(e) => advanceFocusOnEnter(e, tcTownRef.current)}
@@ -3164,7 +3255,7 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                         <input
                           ref={tcTownRef}
                           className="enroll-field"
-                          placeholder="Town"
+                          placeholder="e.g., Kore Town"
                           value={tcAddr.town}
                           onChange={(e) => setTcAddr({...tcAddr, town: e.target.value})}
                           onKeyDown={(e) => advanceFocusOnEnter(e, tcKebeleRef.current)}
@@ -3173,7 +3264,7 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                           <input
                             ref={tcKebeleRef}
                             className="enroll-field"
-                            placeholder="Kebele"
+                            placeholder="e.g., Kore 01 Kebele"
                             value={tcAddr.kebele}
                             onChange={(e) => setTcAddr({...tcAddr, kebele: e.target.value})}
                           />
@@ -3188,19 +3279,22 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                           <label className="block text-xs font-semibold mb-1.5">Emergency Contact Name</label>
                           <input
                             className="enroll-field"
-                            placeholder="Emergency Contact Name"
+                            placeholder="e.g., Bekelech Tadesse"
                             value={tcEmName}
                             onChange={(e) => setTcEmName(e.target.value)}
                           />
                         </div>
                         <div className="col-span-full min-w-0">
                           <label className="block text-xs font-semibold mb-1.5">Emergency Phone</label>
-                          <input
-                            type="tel"
+                          <NumericInput
+                            inputMode="tel"
+                            allowEmpty
+                            sanitize={normalizePhone}
                             className="enroll-field tabular-data"
-                            placeholder="Emergency Phone"
+                            placeholder="e.g., 0911223344"
                             value={tcEmPhone}
-                            onChange={(e) => setTcEmPhone(normalizePhone(e.target.value))}
+                            onRawChange={setTcEmPhone}
+                            onCommitString={setTcEmPhone}
                           />
                         </div>
                         <div className="col-span-full min-w-0">
@@ -3208,7 +3302,7 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                           <AutoGrowTextarea
                             value={formatAddressParts(tcEmAddr)}
                             onChange={(val) => setTcEmAddr(parsePastedAddress(val))}
-                            placeholder="Enter full emergency caller address"
+                            placeholder="e.g., Kore Town, 01 Kebele"
                             ariaLabel="Teacher emergency caller address"
                           />
                         </div>

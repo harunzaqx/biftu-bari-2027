@@ -2,6 +2,7 @@ import React, {useMemo, useState} from 'react';
 import {AlertTriangle, ArrowRight, GraduationCap, X} from 'lucide-react';
 import {useSchool} from '../context/SchoolContext';
 import type {RolloverDecision} from '../types/school';
+import {NumericInput} from './NumericInput';
 
 export const RolloverWizardModal: React.FC<{onClose: () => void}> = ({onClose}) => {
   const {snapshot, settings, executeAcademicRollover} = useSchool();
@@ -137,12 +138,18 @@ export const RolloverWizardModal: React.FC<{onClose: () => void}> = ({onClose}) 
               <label className="block text-xs font-semibold mb-1">
                 New Academic Year (E.C.)
               </label>
-              <input
-                type="text"
+              <NumericInput
+                inputMode="numeric"
+                maxLength={4}
+                min={2000}
+                max={2099}
+                defaultValue={Number(defaultNextYear)}
+                fieldLabel="New Academic Year"
                 value={nextYearEc}
-                onChange={(e) => setNextYearEc(e.target.value)}
+                onRawChange={setNextYearEc}
+                onCommitString={setNextYearEc}
                 className="bb-input w-full tabular-data"
-                placeholder="2020"
+                placeholder="e.g., 2020"
               />
             </div>
 

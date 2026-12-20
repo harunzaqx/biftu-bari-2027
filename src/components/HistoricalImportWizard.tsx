@@ -4,6 +4,7 @@ import {Upload, X} from 'lucide-react';
 import {useSchool} from '../context/SchoolContext';
 import type {StreamType} from '../types/school';
 import {detectHistoryLayout, pickColumn} from '../utils/excel';
+import {NumericInput} from './NumericInput';
 
 export const HistoricalImportWizard: React.FC<{onClose: () => void}> = ({onClose}) => {
   const {importHistoricalRecords} = useSchool();
@@ -142,10 +143,17 @@ export const HistoricalImportWizard: React.FC<{onClose: () => void}> = ({onClose
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
             <label className="block text-xs font-medium mb-1">Default Academic Year (E.C.)</label>
-            <input
-              type="text"
+            <NumericInput
+              inputMode="numeric"
+              maxLength={4}
+              min={1950}
+              max={2099}
+              defaultValue={2018}
+              fieldLabel="Default Academic Year"
               value={defaultYearEc}
-              onChange={(e) => setDefaultYearEc(e.target.value)}
+              onRawChange={setDefaultYearEc}
+              onCommitString={setDefaultYearEc}
+              placeholder="e.g., 2018"
               className="bb-input w-full tabular-data"
             />
           </div>

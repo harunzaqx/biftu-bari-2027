@@ -1,8 +1,9 @@
-import React, {useMemo, useState} from 'react';
+import React, {useEffect, useMemo, useState} from 'react';
 import * as XLSX from 'xlsx';
 import {
   Archive,
   Download,
+  Layers,
   Plus,
   RotateCcw,
   Sparkles,
@@ -13,78 +14,122 @@ import {
 import {SearchBox, HighlightText} from '../components/SearchBox';
 import {TreeDisclosure} from '../components/TreeDisclosure';
 import {useSchool} from '../context/SchoolContext';
+import {NumericInput, resolveBoundedNumber} from '../components/NumericInput';
 import {
-  ETHIOPIAN_SUBJECT_PRESETS,
+  curriculumGroupsToScopes,
+  deriveGradesAndStreamFromGroups,
+  getCurriculumGroupForFolder,
+  getSubjectPeriodsForFolder,
   subjectAppliesToFolder,
-  type PresetKey,
 } from '../data/subjectPresets';
-import type {Subject} from '../types/school';
+import type {CurriculumGroup, Subject} from '../types/school';
 import {pickColumn} from '../utils/excel';
-import {getScopesForSubjectDef} from '../utils/subjectDeduplication';
+import {
+  canonicalizeSubjectName,
+  inferCanonicalSubjectMeta,
+  inferCurriculumGroups,
+} from '../utils/subjectDeduplication';
 
-type ScopeKey = 'G9' | 'G10' | 'G11-NAT' | 'G11-SOC' | 'G12-NAT' | 'G12-SOC';
-
-interface ScopeConfig {
-  key: ScopeKey;
+interface GroupOption {
+  key: CurriculumGroup;
   label: string;
+  shortLabel: string;
   grade: number;
   stream: 'General' | 'Natural Science' | 'Social Science';
-  presetKey?: PresetKey;
 }
 
-const SCOPES: ScopeConfig[] = [
-  {key: 'G9', label: 'Grade 9', grade: 9, stream: 'General', presetKey: 'general'},
-  {key: 'G10', label: 'Grade 10', grade: 10, stream: 'General', presetKey: 'general'},
-  {key: 'G11-NAT', label: 'Grade 11 • Natural', grade: 11, stream: 'Natural Science', presetKey: 'naturalScience'},
-  {key: 'G11-SOC', label: 'Grade 11 • Social', grade: 11, stream: 'Social Science', presetKey: 'socialScience'},
-  {key: 'G12-NAT', label: 'Grade 12 • Natural', grade: 12, stream: 'Natural Science', presetKey: 'naturalScience'},
-  {key: 'G12-SOC', label: 'Grade 12 • Social', grade: 12, stream: 'Social Science', presetKey: 'socialScience'},
+const GROUPS: GroupOption[] = [
+  {
+    key: 'G9_10',
+    label: 'Grades 9 & 10 (General)',
+    shortLabel: 'Grades 9–10',
+    grade: 9,
+    stream: 'General',
+  },
+  {
+    key: 'G11_12_NATURAL',
+    label: 'Grades 11 & 12 Natural',
+    shortLabel: 'G11–12 Natural',
+    grade: 11,
+    stream: 'Natural Science',
+  },
+  {
+    key: 'G11_12_SOCIAL',
+    label: 'Grades 11 & 12 Social',
+    shortLabel: 'G11–12 Social',
+    grade: 11,
+    stream: 'Social Science',
+  },
 ];
 
 export const SubjectsView: React.FC = () => {
   const {
     snapshot,
+    activeRoute,
     isAdmin,
     upsertSubject,
     archiveSubject,
     applySubjectPreset,
+    toggleSubjectSectionScope,
     assignTeacherToSubjectSection,
     bulkUpsertSubjects,
     openDisclosures,
+    setDisclosureOpen,
     toggleDisclosure,
     showToast,
   } = useSchool();
 
-  const [activeScope, setActiveScope] = useState<ScopeKey>('G9');
+  const [activeGroup, setActiveGroup] = useState<CurriculumGroup>('G9_10');
+  const [selectedSectionId, setSelectedSectionId] = useState<string>('ALL');
   const [editing, setEditing] = useState<Subject | 'new' | null>(null);
+  const [removePromptSubject, setRemovePromptSubject] = useState<Subject | null>(null);
   const [showArchived, setShowArchived] = useState(false);
   const [subjectQuery, setSubjectQuery] = useState('');
 
-  const currentScopeConfig = useMemo(
-    () => SCOPES.find((s) => s.key === activeScope) || SCOPES[0],
-    [activeScope],
+  useEffect(() => {
+    return () => {
+      setDisclosureOpen('subjects-matrix', false);
+    };
+  }, [activeRoute, setDisclosureOpen]);
+
+  const currentGroupConfig = useMemo(
+    () => GROUPS.find((g) => g.key === activeGroup) || GROUPS[0],
+    [activeGroup],
   );
 
-  const scopeFolders = useMemo(
+  const groupFolders = useMemo(
     () =>
       snapshot.classFolders.filter(
-        (f) =>
-          f.grade === currentScopeConfig.grade &&
-          (currentScopeConfig.grade <= 10 || f.stream === currentScopeConfig.stream),
+        (f) => getCurriculumGroupForFolder(f.grade, f.stream) === activeGroup,
       ),
-    [snapshot.classFolders, currentScopeConfig],
+    [snapshot.classFolders, activeGroup],
+  );
+
+  const inspectedFolders = useMemo(
+    () =>
+      selectedSectionId === 'ALL'
+        ? groupFolders
+        : groupFolders.filter((f) => f.id === selectedSectionId),
+    [groupFolders, selectedSectionId],
+  );
+
+  const activeSection = useMemo(
+    () =>
+      selectedSectionId === 'ALL'
+        ? null
+        : groupFolders.find((f) => f.id === selectedSectionId) || null,
+    [groupFolders, selectedSectionId],
   );
 
   const scopedSubjects = useMemo(() => {
     const q = subjectQuery.trim().toLowerCase();
     return snapshot.subjects.filter((s) => {
       if (!showArchived && s.status === 'archived') return false;
-      const applies = subjectAppliesToFolder(
-        s,
-        currentScopeConfig.grade,
-        currentScopeConfig.stream,
-        scopeFolders[0]?.id,
-      );
+      const applies = activeSection
+        ? subjectAppliesToFolder(s, activeSection.grade, activeSection.stream, activeSection.id)
+        : groupFolders.length > 0
+          ? groupFolders.some((f) => subjectAppliesToFolder(s, f.grade, f.stream, f.id))
+          : Boolean(s.curriculumGroups?.includes(activeGroup));
       if (!applies) return false;
       if (!q) return true;
       return (
@@ -94,11 +139,24 @@ export const SubjectsView: React.FC = () => {
         s.stream.toLowerCase().includes(q)
       );
     });
-  }, [snapshot.subjects, showArchived, subjectQuery, currentScopeConfig, scopeFolders]);
+  }, [
+    snapshot.subjects,
+    showArchived,
+    subjectQuery,
+    activeSection,
+    groupFolders,
+    activeGroup,
+  ]);
 
   const totalWeeklyPeriods = useMemo(
-    () => scopedSubjects.reduce((acc, s) => acc + (s.weeklyPeriods || 4), 0),
-    [scopedSubjects],
+    () =>
+      scopedSubjects.reduce((acc, s) => {
+        if (activeSection) {
+          return acc + getSubjectPeriodsForFolder(s, activeSection);
+        }
+        return acc + (s.periodsPerWeekByGroup?.[activeGroup] ?? s.weeklyPeriods ?? 0);
+      }, 0),
+    [scopedSubjects, activeSection, activeGroup],
   );
 
   const activeTeachers = useMemo(
@@ -112,6 +170,7 @@ export const SubjectsView: React.FC = () => {
       subjectId: s.id,
       name: s.name,
       code: s.code,
+      curriculumGroups: (s.curriculumGroups || inferCurriculumGroups(s)).join(','),
       grades: s.grades.join(','),
       stream: s.stream,
       weeklyPeriods: String(s.weeklyPeriods),
@@ -135,10 +194,24 @@ export const SubjectsView: React.FC = () => {
         const now = new Date().toISOString();
         const mapped: Subject[] = [];
         rows.forEach((r) => {
-          const name = pickColumn(r, ['name', 'subject']);
-          if (!name) return;
-          const code = pickColumn(r, ['code']) || name.slice(0, 3).toUpperCase();
-          const id = pickColumn(r, ['subjectId', 'id']) || code;
+          const rawName = pickColumn(r, ['name', 'subject']);
+          if (!rawName) return;
+          const rawCode = pickColumn(r, ['code']) || rawName.slice(0, 3).toUpperCase();
+          const rawId = pickColumn(r, ['subjectId', 'id']) || rawCode;
+          const meta = inferCanonicalSubjectMeta({id: rawId, code: rawCode, name: rawName});
+          const id = meta.canonicalId || rawId.toUpperCase().replace(/[^A-Z0-9-]/g, '');
+
+          const groupsCol = pickColumn(r, ['curriculumGroups', 'groups']);
+          const explicitGroups: CurriculumGroup[] = groupsCol
+            ? (groupsCol
+                .split(/[,\s]+/)
+                .map((x) => x.trim())
+                .filter(
+                  (x): x is CurriculumGroup =>
+                    x === 'G9_10' || x === 'G11_12_NATURAL' || x === 'G11_12_SOCIAL',
+                ))
+            : [];
+
           const gradesStr = pickColumn(r, ['grades', 'classes']) || '9,10,11,12';
           const grades = gradesStr
             .split(/[,\s]+/)
@@ -154,8 +227,9 @@ export const SubjectsView: React.FC = () => {
           const tempSub: Subject = {
             id,
             subjectId: id,
-            code,
-            name,
+            code: meta.canonicalCode || rawCode.toUpperCase(),
+            name: canonicalizeSubjectName(rawName),
+            curriculumGroups: explicitGroups.length ? explicitGroups : undefined,
             applicableScopes: [],
             grades: targetGrades,
             stream,
@@ -164,7 +238,12 @@ export const SubjectsView: React.FC = () => {
             status: /archived/i.test(pickColumn(r, ['status'])) ? 'archived' : 'active',
             updatedAt: now,
           };
-          tempSub.applicableScopes = getScopesForSubjectDef(tempSub);
+          const inferredGroups = inferCurriculumGroups(tempSub, meta.forcedExcludeGroups);
+          const derived = deriveGradesAndStreamFromGroups(inferredGroups);
+          tempSub.curriculumGroups = inferredGroups;
+          tempSub.applicableScopes = curriculumGroupsToScopes(inferredGroups);
+          tempSub.grades = derived.grades;
+          tempSub.stream = derived.stream;
           mapped.push(tempSub);
         });
         bulkUpsertSubjects(mapped);
@@ -178,81 +257,128 @@ export const SubjectsView: React.FC = () => {
 
   return (
     <div className="space-y-5 max-w-7xl mx-auto">
-      {/* Sticky Segmented Grade & Stream Scope Selector */}
-      <section className="sticky top-0 z-30 bb-card rounded-2xl p-3 shadow-md bg-[var(--surface-card)]">
-        <div className="flex items-center gap-2 overflow-x-auto scrollbar-none pb-1">
-          {SCOPES.map((sc) => {
-            const active = activeScope === sc.key;
-            return (
-              <button
-                key={sc.key}
-                type="button"
-                onClick={() => setActiveScope(sc.key)}
-                className="min-h-[44px] px-4 rounded-xl text-xs font-bold shrink-0 border transition-all"
-                style={
-                  active
-                    ? {
-                        backgroundColor: 'var(--brand-primary)',
-                        color: 'var(--text-on-brand)',
-                        borderColor: 'var(--brand-primary)',
-                      }
-                    : {
-                        backgroundColor: 'var(--surface-elevated)',
-                        color: 'var(--text-secondary)',
-                        borderColor: 'var(--border-subtle)',
-                      }
-                }
-              >
-                {sc.label}
-              </button>
-            );
-          })}
+      {/* Sticky 3-Group Curriculum Selector + Section Scope Selector */}
+      <section className="sticky top-0 z-30 bb-card rounded-2xl p-3 shadow-md bg-[var(--surface-card)] space-y-2.5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2 overflow-x-auto scrollbar-none pb-0.5">
+            {GROUPS.map((grp) => {
+              const active = activeGroup === grp.key;
+              return (
+                <button
+                  key={grp.key}
+                  type="button"
+                  onClick={() => {
+                    setActiveGroup(grp.key);
+                    setSelectedSectionId('ALL');
+                  }}
+                  className="min-h-[44px] px-3.5 rounded-xl text-xs font-bold shrink-0 border transition-all whitespace-nowrap"
+                  style={
+                    active
+                      ? {
+                          backgroundColor: 'var(--brand-primary)',
+                          color: 'var(--text-on-brand)',
+                          borderColor: 'var(--brand-primary)',
+                        }
+                      : {
+                          backgroundColor: 'var(--surface-elevated)',
+                          color: 'var(--text-secondary)',
+                          borderColor: 'var(--border-subtle)',
+                        }
+                  }
+                >
+                  {grp.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <label
+              htmlFor="subjects-section-scope"
+              className="text-[11px] font-semibold whitespace-nowrap hidden sm:inline"
+              style={{color: 'var(--text-muted)'}}
+            >
+              Section Scope
+            </label>
+            <select
+              id="subjects-section-scope"
+              value={selectedSectionId}
+              onChange={(e) => setSelectedSectionId(e.target.value)}
+              className="bb-input text-xs min-h-[44px] w-full sm:w-52"
+              aria-label="Filter by section scope"
+            >
+              <option value="ALL">All paired group sections ({groupFolders.length})</option>
+              {groupFolders.map((f) => (
+                <option key={f.id} value={f.id}>
+                  Section only: {f.label}
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
       </section>
 
-      {/* Unified Management Card for Selected Grade/Stream */}
+      {/* Unified Shared Catalog Management Card */}
       <section className="bb-card rounded-2xl overflow-hidden">
         <div
-          className="px-5 py-4 border-b flex flex-col md:flex-row md:items-center justify-between gap-3"
+          className="px-4 sm:px-5 py-4 border-b flex flex-col lg:flex-row lg:items-center justify-between gap-3"
           style={{backgroundColor: 'var(--surface-elevated)', borderColor: 'var(--border-subtle)'}}
         >
-          <div>
-            <h2 className="text-base font-bold" style={{color: 'var(--brand-primary)'}}>
-              {currentScopeConfig.label} — Subjects Registry
-            </h2>
-            <p className="text-xs mt-0.5 tabular-data" style={{color: 'var(--text-secondary)'}}>
-              {scopedSubjects.length} active subject(s) · {totalWeeklyPeriods} total weekly periods across {scopeFolders.length} section(s)
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h2 className="text-base font-bold" style={{color: 'var(--brand-primary)'}}>
+                {activeSection
+                  ? `${activeSection.label} — Subject Catalog`
+                  : `${currentGroupConfig.label} — Shared Subject Catalog`}
+              </h2>
+              <span
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-semibold whitespace-nowrap"
+                style={{
+                  backgroundColor: 'var(--brand-soft)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--brand-primary)',
+                }}
+              >
+                <Layers className="w-3 h-3" />
+                One canonical record per subject
+              </span>
+            </div>
+            <p className="text-xs mt-1 tabular-data" style={{color: 'var(--text-secondary)'}}>
+              {scopedSubjects.length} active subject(s) · {totalWeeklyPeriods} weekly periods · Shared across{' '}
+              {activeSection ? activeSection.label : `${groupFolders.length} paired section(s)`}
             </p>
           </div>
 
           {isAdmin && (
             <div className="flex flex-wrap gap-2">
-              {currentScopeConfig.presetKey && (
-                <button
-                  type="button"
-                  onClick={() => applySubjectPreset(currentScopeConfig.presetKey!)}
-                  className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs"
-                >
-                  <Sparkles className="w-3.5 h-3.5" />
-                  <span>Apply Preset for {currentScopeConfig.label}</span>
-                </button>
-              )}
-              <label className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs cursor-pointer">
+              <button
+                type="button"
+                onClick={() => applySubjectPreset(activeGroup)}
+                className="bb-btn-secondary min-h-[44px] inline-flex items-center gap-1.5 text-xs whitespace-nowrap"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>Apply {currentGroupConfig.shortLabel} Preset</span>
+              </button>
+              <label className="bb-btn-secondary min-h-[44px] inline-flex items-center gap-1.5 text-xs cursor-pointer whitespace-nowrap">
                 <Upload className="w-4 h-4" />
                 <span>Import .xlsx</span>
                 <input type="file" accept=".xlsx,.xls,.csv" onChange={importSubjectsExcel} className="hidden" />
               </label>
-              <button type="button" onClick={exportSubjectsExcel} className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs">
+              <button
+                type="button"
+                onClick={exportSubjectsExcel}
+                className="bb-btn-secondary min-h-[44px] inline-flex items-center gap-1.5 text-xs whitespace-nowrap"
+              >
                 <Download className="w-4 h-4" />
                 <span>Export .xlsx</span>
               </button>
               <button
                 type="button"
                 onClick={() => setEditing('new')}
-                className="bb-btn-primary inline-flex items-center gap-1.5 text-xs"
+                className="bb-btn-primary min-h-[44px] inline-flex items-center gap-1.5 text-xs whitespace-nowrap"
               >
                 <Plus className="w-4 h-4" />
-                <span>+ Add Subject to {currentScopeConfig.label}</span>
+                <span>Add Subject</span>
               </button>
             </div>
           )}
@@ -263,7 +389,7 @@ export const SubjectsView: React.FC = () => {
             stableKey="scoped-subjects-search"
             value={subjectQuery}
             onChange={setSubjectQuery}
-            placeholder={`Search subjects in ${currentScopeConfig.label}...`}
+            placeholder={`Search subjects in ${activeSection ? activeSection.label : currentGroupConfig.label}...`}
             ariaLabel="Search scoped subjects"
             actions={
               <button
@@ -277,12 +403,107 @@ export const SubjectsView: React.FC = () => {
           />
         </div>
 
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-sm min-w-[760px]">
+        {/* Mobile Stacked Card Layout (< 640px) — Zero Cramped Columns or Clipped Badges */}
+        <div className="sm:hidden divide-y" style={{borderColor: 'var(--border-subtle)'}}>
+          {scopedSubjects.length === 0 ? (
+            <div className="p-6 text-center text-xs" style={{color: 'var(--text-muted)'}}>
+              No subjects found for this scope. Tap <strong>Apply Preset</strong> or <strong>Add Subject</strong> above.
+            </div>
+          ) : (
+            scopedSubjects.map((s) => {
+              const targetFolders = inspectedFolders.length > 0 ? inspectedFolders : groupFolders;
+              const staffedCount = targetFolders.filter((f) =>
+                activeTeachers.some(
+                  (t) =>
+                    (t.subjectSectionPairs?.includes(`${s.id}::${f.id}`) ||
+                      (t.subjects.includes(s.id) && t.assignedFolderIds.includes(f.id))),
+                ),
+              ).length;
+              const staffedAll = targetFolders.length > 0 && staffedCount === targetFolders.length;
+              const periodVal = activeSection
+                ? getSubjectPeriodsForFolder(s, activeSection)
+                : s.periodsPerWeekByGroup?.[activeGroup] ?? s.weeklyPeriods;
+
+              return (
+                <div
+                  key={s.id}
+                  className={`p-4 space-y-2.5 ${s.status === 'archived' ? 'opacity-60' : ''}`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-bold text-sm leading-snug break-words">
+                        <HighlightText text={s.name} query={subjectQuery} />
+                      </div>
+                      <div className="text-xs font-mono mt-0.5 tabular-data" style={{color: 'var(--text-secondary)'}}>
+                        {s.code} · {periodVal} periods/wk · Pass {s.passThreshold ?? 50}%
+                      </div>
+                    </div>
+                    <span
+                      className="inline-flex items-center px-2 py-1 rounded-md border text-[11px] font-semibold whitespace-nowrap shrink-0"
+                      style={
+                        staffedAll
+                          ? {
+                              backgroundColor: 'var(--status-success-bg)',
+                              color: 'var(--status-success-text)',
+                              borderColor: 'var(--status-success-border)',
+                            }
+                          : {
+                              backgroundColor: 'var(--status-warning-bg)',
+                              color: 'var(--status-warning-text)',
+                              borderColor: 'var(--status-warning-border)',
+                            }
+                      }
+                    >
+                      {staffedAll
+                        ? 'Staffed'
+                        : `${staffedCount}/${targetFolders.length} Staffed`}
+                    </span>
+                  </div>
+
+                  {isAdmin && (
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setEditing(s)}
+                        className="bb-btn-secondary min-h-[40px] px-3 text-xs font-semibold flex-1"
+                      >
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setRemovePromptSubject(s)}
+                        className="bb-btn-secondary min-h-[40px] px-3 text-xs font-semibold inline-flex items-center justify-center gap-1"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Scope</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => archiveSubject(s.id, s.status !== 'archived')}
+                        className="bb-btn-secondary min-h-[40px] px-3 text-xs font-semibold inline-flex items-center justify-center gap-1"
+                      >
+                        {s.status === 'archived' ? (
+                          <><RotateCcw className="w-3.5 h-3.5" />Restore</>
+                        ) : (
+                          <><Archive className="w-3.5 h-3.5" />Archive</>
+                        )}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        {/* Desktop Table Layout (>= 640px) */}
+        <div className="hidden sm:block overflow-x-auto">
+          <table className="w-full text-left text-sm min-w-[740px]">
             <thead>
               <tr className="border-b text-xs" style={{borderColor: 'var(--border-subtle)', color: 'var(--text-muted)'}}>
-                <th className="py-2.5 px-4 font-medium">Subject & Code</th>
-                <th className="py-2.5 px-3 font-medium">Section Staffing Status</th>
+                <th className="py-2.5 px-4 font-medium">Subject &amp; Code</th>
+                <th className="py-2.5 px-3 font-medium">Shared Curriculum Groups</th>
+                <th className="py-2.5 px-3 font-medium">Section Staffing</th>
                 <th className="py-2.5 px-3 font-medium text-right">Weekly Periods</th>
                 <th className="py-2.5 px-3 font-medium text-right">Pass %</th>
                 <th className="py-2.5 px-4 font-medium text-right">Actions</th>
@@ -291,17 +512,30 @@ export const SubjectsView: React.FC = () => {
             <tbody className="divide-y" style={{borderColor: 'var(--border-subtle)'}}>
               {scopedSubjects.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="py-8 text-center text-xs" style={{color: 'var(--text-muted)'}}>
-                    No subjects found in {currentScopeConfig.label}. Click <strong>Apply Preset</strong> or <strong>+ Add Subject</strong> above.
+                  <td colSpan={6} className="py-8 text-center text-xs" style={{color: 'var(--text-muted)'}}>
+                    No subjects found in this scope. Click <strong>Apply Preset</strong> or <strong>Add Subject</strong> above.
                   </td>
                 </tr>
               ) : (
                 scopedSubjects.map((s) => {
-                  const staffedInAllSections = scopeFolders.every((f) =>
+                  const targetFolders = inspectedFolders.length > 0 ? inspectedFolders : groupFolders;
+                  const staffedCount = targetFolders.filter((f) =>
                     activeTeachers.some(
-                      (t) => t.subjects.includes(s.id) && t.assignedFolderIds.includes(f.id),
+                      (t) =>
+                        (t.subjectSectionPairs?.includes(`${s.id}::${f.id}`) ||
+                          (t.subjects.includes(s.id) && t.assignedFolderIds.includes(f.id))),
                     ),
-                  );
+                  ).length;
+                  const staffedAll = targetFolders.length > 0 && staffedCount === targetFolders.length;
+                  const periodVal = activeSection
+                    ? getSubjectPeriodsForFolder(s, activeSection)
+                    : s.periodsPerWeekByGroup?.[activeGroup] ?? s.weeklyPeriods;
+                  const groups = s.curriculumGroups || inferCurriculumGroups(s);
+                  const isSectionOnlyIncluded =
+                    activeSection &&
+                    s.includedSectionIds?.includes(activeSection.id) &&
+                    !groups.includes(activeGroup);
+
                   return (
                     <tr key={s.id} className={s.status === 'archived' ? 'opacity-60' : ''}>
                       <td className="py-3 px-4">
@@ -316,35 +550,72 @@ export const SubjectsView: React.FC = () => {
                         )}
                       </td>
                       <td className="py-3 px-3 text-xs">
-                        {scopeFolders.length === 0 ? (
+                        <div className="flex flex-wrap gap-1">
+                          {groups.map((g) => (
+                            <span
+                              key={g}
+                              className="inline-flex items-center px-2 py-0.5 rounded-md border text-[10px] font-semibold whitespace-nowrap"
+                              style={{
+                                backgroundColor: 'var(--surface-elevated)',
+                                borderColor: 'var(--border-subtle)',
+                                color: 'var(--text-secondary)',
+                              }}
+                            >
+                              {g === 'G9_10'
+                                ? 'G9–10'
+                                : g === 'G11_12_NATURAL'
+                                  ? 'G11–12 Nat'
+                                  : 'G11–12 Soc'}
+                            </span>
+                          ))}
+                          {isSectionOnlyIncluded && activeSection && (
+                            <span
+                              className="inline-flex items-center px-2 py-0.5 rounded-md border text-[10px] font-semibold whitespace-nowrap"
+                              style={{
+                                backgroundColor: 'var(--brand-soft)',
+                                borderColor: 'var(--border-subtle)',
+                                color: 'var(--brand-primary)',
+                              }}
+                            >
+                              +{activeSection.id}
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="py-3 px-3 text-xs">
+                        {targetFolders.length === 0 ? (
                           <span style={{color: 'var(--text-muted)'}}>No sections</span>
-                        ) : staffedInAllSections ? (
+                        ) : staffedAll ? (
                           <span
-                            className="inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-semibold"
+                            className="inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-semibold whitespace-nowrap"
                             style={{
                               backgroundColor: 'var(--status-success-bg)',
                               color: 'var(--status-success-text)',
                               borderColor: 'var(--status-success-border)',
                             }}
                           >
-                            Assigned (All Sections)
+                            Assigned ({staffedCount}/{targetFolders.length})
                           </span>
                         ) : (
                           <span
-                            className="inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-semibold"
+                            className="inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-semibold whitespace-nowrap"
                             style={{
                               backgroundColor: 'var(--status-warning-bg)',
                               color: 'var(--status-warning-text)',
                               borderColor: 'var(--status-warning-border)',
                             }}
                           >
-                            Needs Teacher Staffing
+                            Staffed {staffedCount}/{targetFolders.length}
                           </span>
                         )}
                       </td>
-                      <td className="py-3 px-3 text-right tabular-data font-semibold">{s.weeklyPeriods}</td>
-                      <td className="py-3 px-3 text-right tabular-data">{s.passThreshold ?? 50}%</td>
-                      <td className="py-3 px-4 text-right">
+                      <td className="py-3 px-3 text-right tabular-data font-semibold whitespace-nowrap">
+                        {periodVal}
+                      </td>
+                      <td className="py-3 px-3 text-right tabular-data whitespace-nowrap">
+                        {s.passThreshold ?? 50}%
+                      </td>
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
                         {isAdmin && (
                           <div className="inline-flex gap-1.5">
                             <button
@@ -353,6 +624,13 @@ export const SubjectsView: React.FC = () => {
                               className="min-h-[36px] px-2.5 rounded-lg text-xs font-semibold hover:bg-[var(--brand-soft)]"
                             >
                               Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setRemovePromptSubject(s)}
+                              className="min-h-[36px] px-2.5 rounded-lg text-xs font-semibold hover:bg-[var(--brand-soft)]"
+                            >
+                              Remove
                             </button>
                             <button
                               type="button"
@@ -377,17 +655,17 @@ export const SubjectsView: React.FC = () => {
         </div>
       </section>
 
-      {/* Inline Section × Teacher Assignment Matrix for Scoped Sections */}
+      {/* Collapsible Section × Teacher Assignment Matrix (Auto-Collapsed on Load & Navigation) */}
       <TreeDisclosure
         id="subjects-matrix"
         title="Section × Teacher Assignment Matrix"
-        subtitle="Assign teachers to every section inside this grade & stream scope"
+        subtitle={`Assign teachers independently for each section in ${activeSection ? activeSection.label : currentGroupConfig.label}`}
         isOpen={Boolean(openDisclosures['subjects-matrix'])}
         onToggle={() => toggleDisclosure('subjects-matrix')}
         className="bb-card"
       >
         <div className="p-3 space-y-4">
-          {scopeFolders.map((folder) => {
+          {inspectedFolders.map((folder) => {
             const applicable = snapshot.subjects.filter((s) =>
               subjectAppliesToFolder(s, folder.grade, folder.stream, folder.id),
             );
@@ -398,13 +676,18 @@ export const SubjectsView: React.FC = () => {
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
                   {applicable.map((sub) => {
-                    const assigned = activeTeachers.find(
-                      (t) => t.subjects.includes(sub.id) && t.assignedFolderIds.includes(folder.id),
-                    );
+                    const assigned =
+                      activeTeachers.find((t) =>
+                        t.subjectSectionPairs?.includes(`${sub.id}::${folder.id}`),
+                      ) ||
+                      activeTeachers.find(
+                        (t) =>
+                          t.subjects.includes(sub.id) && t.assignedFolderIds.includes(folder.id),
+                      );
                     return (
                       <div
                         key={sub.id}
-                        className="p-2.5 rounded-xl border flex items-center justify-between gap-2 text-xs"
+                        className="p-2.5 rounded-xl border flex items-center justify-between gap-2 text-xs min-w-0"
                         style={{borderColor: 'var(--border-subtle)', backgroundColor: 'var(--surface-elevated)'}}
                       >
                         <span className="font-semibold truncate">{sub.name}</span>
@@ -434,11 +717,13 @@ export const SubjectsView: React.FC = () => {
         </div>
       </TreeDisclosure>
 
+      {/* Add / Edit Subject Modal */}
       {editing && (
         <SubjectModal
           initial={editing === 'new' ? null : editing}
-          defaultGrade={currentScopeConfig.grade}
-          defaultStream={currentScopeConfig.stream}
+          defaultGroup={activeGroup}
+          activeSection={activeSection}
+          groupFolders={groupFolders}
           onClose={() => setEditing(null)}
           onSave={(sub) => {
             upsertSubject(sub);
@@ -446,113 +731,346 @@ export const SubjectsView: React.FC = () => {
           }}
         />
       )}
+
+      {/* Remove from Scope Confirmation Modal ("This section only" vs "Apply to paired group") */}
+      {removePromptSubject && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Remove Subject from Scope"
+        >
+          <div className="bb-card w-full max-w-md rounded-2xl p-6 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-bold text-base">
+                Remove {removePromptSubject.name}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setRemovePromptSubject(null)}
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-[var(--brand-soft)]"
+                aria-label="Close"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-xs leading-relaxed" style={{color: 'var(--text-secondary)'}}>
+              Choose whether to remove <strong>{removePromptSubject.name}</strong> from a single section or from the entire{' '}
+              <strong>{currentGroupConfig.label}</strong> group. Historical marks and transcripts remain safely preserved.
+            </p>
+            <div className="space-y-2">
+              <button
+                type="button"
+                onClick={() => {
+                  toggleSubjectSectionScope(removePromptSubject.id, {
+                    mode: 'remove-group',
+                    group: activeGroup,
+                  });
+                  setRemovePromptSubject(null);
+                }}
+                className="w-full bb-btn-primary min-h-[44px] text-xs justify-center"
+              >
+                Apply to Paired Group ({currentGroupConfig.label})
+              </button>
+              {activeSection ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    toggleSubjectSectionScope(removePromptSubject.id, {
+                      mode: 'exclude-section',
+                      folderId: activeSection.id,
+                      group: activeGroup,
+                    });
+                    setRemovePromptSubject(null);
+                  }}
+                  className="w-full bb-btn-secondary min-h-[44px] text-xs justify-center"
+                >
+                  This Section Only ({activeSection.label})
+                </button>
+              ) : (
+                groupFolders.length > 0 && (
+                  <div className="pt-1 space-y-1.5">
+                    <div className="text-[11px] font-semibold" style={{color: 'var(--text-muted)'}}>
+                      Or exclude from a single section only:
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {groupFolders.map((f) => (
+                        <button
+                          key={f.id}
+                          type="button"
+                          onClick={() => {
+                            toggleSubjectSectionScope(removePromptSubject.id, {
+                              mode: 'exclude-section',
+                              folderId: f.id,
+                              group: activeGroup,
+                            });
+                            setRemovePromptSubject(null);
+                          }}
+                          className="bb-btn-secondary min-h-[38px] px-2.5 text-[11px]"
+                        >
+                          {f.id} only
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
 
 const SubjectModal: React.FC<{
   initial: Subject | null;
-  defaultGrade: number;
-  defaultStream: 'General' | 'Natural Science' | 'Social Science';
+  defaultGroup: CurriculumGroup;
+  activeSection: {id: string; label: string} | null;
+  groupFolders: Array<{id: string; label: string}>;
   onClose: () => void;
   onSave: (sub: Omit<Subject, 'updatedAt'> & {id?: string}) => void;
-}> = ({initial, defaultGrade, defaultStream, onClose, onSave}) => {
+}> = ({initial, defaultGroup, activeSection, onClose, onSave}) => {
+  const initialGroups = initial
+    ? initial.curriculumGroups && initial.curriculumGroups.length > 0
+      ? initial.curriculumGroups
+      : inferCurriculumGroups(initial)
+    : [defaultGroup];
+
   const [name, setName] = useState(initial?.name || '');
   const [code, setCode] = useState(initial?.code || '');
-  const [weeklyPeriods, setWeeklyPeriods] = useState(initial?.weeklyPeriods || 4);
-  const [passThreshold, setPassThreshold] = useState(initial?.passThreshold ?? 50);
-  const [stream, setStream] = useState<Subject['stream']>(
-    (initial?.stream as Subject['stream']) || (defaultGrade >= 11 ? defaultStream : 'All'),
+  const defaultPeriods =
+    initial?.periodsPerWeekByGroup?.[defaultGroup] ?? initial?.weeklyPeriods ?? 4;
+  const defaultPass = initial?.passThreshold ?? 50;
+  const [weeklyPeriodsDraft, setWeeklyPeriodsDraft] = useState(String(defaultPeriods));
+  const [passThresholdDraft, setPassThresholdDraft] = useState(String(defaultPass));
+  const [numError, setNumError] = useState<string | null>(null);
+  const [groups, setGroups] = useState<CurriculumGroup[]>(initialGroups);
+  const [scopeMode, setScopeMode] = useState<'group' | 'section'>(
+    !initial && activeSection ? 'section' : 'group',
   );
-  const [grades, setGrades] = useState<number[]>(initial?.grades || [defaultGrade]);
 
-  const toggleGrade = (g: number) =>
-    setGrades((prev) => (prev.includes(g) ? prev.filter((x) => x !== g) : [...prev, g].sort()));
+  const toggleGroup = (g: CurriculumGroup) =>
+    setGroups((prev) => (prev.includes(g) ? prev.filter((x) => x !== g) : [...prev, g]));
 
   return (
     <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4" role="dialog" aria-modal="true">
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          const targetGrades = grades.length ? grades : [defaultGrade];
+          const cleanName = canonicalizeSubjectName(name.trim());
+          const cleanCode = code.trim().toUpperCase();
+          const resolvedPeriods = resolveBoundedNumber(weeklyPeriodsDraft, {
+            min: 1,
+            max: 12,
+            defaultValue: defaultPeriods,
+          }).value;
+          const resolvedPass = resolveBoundedNumber(passThresholdDraft, {
+            min: 30,
+            max: 90,
+            defaultValue: defaultPass,
+          }).value;
+          const meta = inferCanonicalSubjectMeta({
+            id: initial?.id || cleanCode,
+            code: cleanCode,
+            name: cleanName,
+          });
+          const canonicalId = initial?.id || meta.canonicalId || cleanCode;
+
+          if (!initial && scopeMode === 'section' && activeSection) {
+            const tempSub: Subject = {
+              id: canonicalId,
+              subjectId: canonicalId,
+              code: cleanCode || meta.canonicalCode,
+              name: cleanName,
+              curriculumGroups: [],
+              applicableScopes: [],
+              includedSectionIds: [activeSection.id],
+              excludedSectionIds: [],
+              grades: [],
+              stream: 'All',
+              weeklyPeriods: resolvedPeriods,
+              passThreshold: resolvedPass,
+              status: 'active',
+              updatedAt: new Date().toISOString(),
+            };
+            onSave(tempSub);
+            return;
+          }
+
+          const targetGroups = (groups.length ? groups : [defaultGroup]).filter(
+            (g) => !meta.forcedExcludeGroups.includes(g),
+          );
+          const finalGroups = targetGroups.length ? targetGroups : [defaultGroup];
+          const derived = deriveGradesAndStreamFromGroups(finalGroups);
+
+          const nextByGroup: Partial<Record<CurriculumGroup, number>> = {
+            ...(initial?.periodsPerWeekByGroup || {}),
+            [defaultGroup]: resolvedPeriods,
+          };
+
           const tempSub: Subject = {
-            id: initial?.id || code.toUpperCase(),
-            code: code.toUpperCase(),
-            name: name.trim(),
-            applicableScopes: [],
-            grades: targetGrades,
-            stream,
-            weeklyPeriods,
-            passThreshold,
+            id: canonicalId,
+            subjectId: canonicalId,
+            code: cleanCode || meta.canonicalCode,
+            name: cleanName,
+            curriculumGroups: finalGroups,
+            applicableScopes: curriculumGroupsToScopes(finalGroups),
+            periodsPerWeekByGroup: nextByGroup,
+            includedSectionIds: initial?.includedSectionIds || [],
+            excludedSectionIds: (initial?.excludedSectionIds || []).filter((id) =>
+              activeSection ? id !== activeSection.id : true,
+            ),
+            grades: derived.grades,
+            stream: derived.stream,
+            weeklyPeriods: resolvedPeriods,
+            passThreshold: resolvedPass,
             status: initial?.status || 'active',
             updatedAt: new Date().toISOString(),
           };
-          tempSub.applicableScopes = getScopesForSubjectDef(tempSub);
           onSave(tempSub);
         }}
-        className="bb-card w-full max-w-md rounded-2xl p-6 space-y-4"
+        className="bb-card w-full max-w-md rounded-2xl p-6 space-y-4 max-h-[90vh] overflow-y-auto"
       >
         <div className="flex items-center justify-between">
           <h3 className="font-bold text-base">
-            {initial ? `Edit Subject (${initial.id})` : `Add Subject to Grade ${defaultGrade}`}
+            {initial ? `Edit Subject (${initial.id})` : 'Add Canonical Subject'}
           </h3>
-          <button type="button" onClick={onClose} className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-[var(--brand-soft)]">
+          <button
+            type="button"
+            onClick={onClose}
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-[var(--brand-soft)]"
+            aria-label="Close modal"
+          >
             <X className="w-5 h-5" />
           </button>
         </div>
 
         <div className="space-y-3">
           <div>
-            <label className="block text-xs font-medium mb-1">Subject Name (safe rename preserves ID)</label>
-            <input required className="bb-input w-full" value={name} onChange={(e) => setName(e.target.value)} />
+            <label className="block text-xs font-medium mb-1">Subject Name (canonical shared catalog)</label>
+            <input
+              required
+              className="bb-input w-full"
+              placeholder="e.g., Applied Mathematics"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+            />
           </div>
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-medium mb-1">Code</label>
-              <input required disabled={Boolean(initial)} className="bb-input w-full uppercase" value={code} onChange={(e) => setCode(e.target.value)} />
+              <input
+                required
+                disabled={Boolean(initial)}
+                className="bb-input w-full uppercase"
+                placeholder="e.g., MATH"
+                value={code}
+                onChange={(e) => setCode(e.target.value)}
+              />
             </div>
             <div>
-              <label className="block text-xs font-medium mb-1">Stream Scope</label>
-              <select className="bb-input w-full" value={stream} onChange={(e) => setStream(e.target.value as Subject['stream'])}>
-                <option value="All">All (Grades 9–12)</option>
-                <option value="Natural Science">Natural Science</option>
-                <option value="Social Science">Social Science</option>
-              </select>
+              <label className="block text-xs font-medium mb-1">Weekly Periods (1–12)</label>
+              <NumericInput
+                inputMode="numeric"
+                min={1}
+                max={12}
+                defaultValue={defaultPeriods}
+                fieldLabel="Weekly Periods"
+                className="bb-input w-full tabular-data"
+                placeholder="e.g., 5"
+                value={weeklyPeriodsDraft}
+                onRawChange={setWeeklyPeriodsDraft}
+                onCommitNumber={(val) => setWeeklyPeriodsDraft(String(val))}
+                onValidationError={setNumError}
+              />
             </div>
-            <div>
-              <label className="block text-xs font-medium mb-1">Weekly Periods</label>
-              <input type="number" min={1} max={12} className="bb-input w-full tabular-data" value={weeklyPeriods} onChange={(e) => setWeeklyPeriods(Number(e.target.value) || 1)} />
-            </div>
-            <div>
-              <label className="block text-xs font-medium mb-1">Pass %</label>
-              <input type="number" min={30} max={90} className="bb-input w-full tabular-data" value={passThreshold} onChange={(e) => setPassThreshold(Number(e.target.value) || 50)} />
+            <div className="col-span-2">
+              <label className="block text-xs font-medium mb-1">Pass Threshold % (30–90)</label>
+              <NumericInput
+                inputMode="numeric"
+                min={30}
+                max={90}
+                defaultValue={defaultPass}
+                fieldLabel="Pass Threshold %"
+                className="bb-input w-full tabular-data"
+                placeholder="e.g., 50"
+                value={passThresholdDraft}
+                onRawChange={setPassThresholdDraft}
+                onCommitNumber={(val) => setPassThresholdDraft(String(val))}
+                onValidationError={setNumError}
+              />
             </div>
           </div>
-          <div>
-            <span className="block text-xs font-medium mb-1">Target Grades</span>
-            <div className="flex gap-2">
-              {[9, 10, 11, 12].map((g) => (
+          {numError && (
+            <p className="text-[11px] font-medium" role="status" style={{color: 'var(--status-warning-text)'}}>
+              {numError}
+            </p>
+          )}
+
+          {!initial && activeSection && (
+            <div className="rounded-xl border p-3 space-y-2" style={{borderColor: 'var(--border-subtle)', backgroundColor: 'var(--surface-elevated)'}}>
+              <div className="text-xs font-semibold">Application Scope</div>
+              <div className="grid grid-cols-2 gap-2">
                 <button
-                  key={g}
                   type="button"
-                  onClick={() => toggleGrade(g)}
-                  className="min-h-[40px] flex-1 rounded-xl text-xs font-bold border"
+                  onClick={() => setScopeMode('section')}
+                  className="min-h-[40px] px-2.5 rounded-lg text-xs font-bold border"
                   style={
-                    grades.includes(g)
+                    scopeMode === 'section'
                       ? {backgroundColor: 'var(--brand-primary)', color: 'var(--text-on-brand)', borderColor: 'var(--brand-primary)'}
-                      : {backgroundColor: 'var(--surface-elevated)', borderColor: 'var(--border-subtle)'}
+                      : {backgroundColor: 'var(--surface-card)', borderColor: 'var(--border-subtle)'}
                   }
                 >
-                  G{g}
+                  This section only ({activeSection.id})
                 </button>
-              ))}
+                <button
+                  type="button"
+                  onClick={() => setScopeMode('group')}
+                  className="min-h-[40px] px-2.5 rounded-lg text-xs font-bold border"
+                  style={
+                    scopeMode === 'group'
+                      ? {backgroundColor: 'var(--brand-primary)', color: 'var(--text-on-brand)', borderColor: 'var(--brand-primary)'}
+                      : {backgroundColor: 'var(--surface-card)', borderColor: 'var(--border-subtle)'}
+                  }
+                >
+                  Apply to paired group
+                </button>
+              </div>
             </div>
-          </div>
+          )}
+
+          {scopeMode === 'group' && (
+            <div>
+              <span className="block text-xs font-medium mb-1.5">Shared Curriculum Groups</span>
+              <div className="space-y-1.5">
+                {GROUPS.map((g) => {
+                  const selected = groups.includes(g.key);
+                  return (
+                    <button
+                      key={g.key}
+                      type="button"
+                      onClick={() => toggleGroup(g.key)}
+                      className="w-full min-h-[40px] px-3 rounded-xl text-xs font-bold border text-left flex items-center justify-between"
+                      style={
+                        selected
+                          ? {backgroundColor: 'var(--brand-primary)', color: 'var(--text-on-brand)', borderColor: 'var(--brand-primary)'}
+                          : {backgroundColor: 'var(--surface-elevated)', borderColor: 'var(--border-subtle)'}
+                      }
+                    >
+                      <span>{g.label}</span>
+                      <span>{selected ? 'Active' : 'Off'}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="flex justify-end gap-2 pt-2">
-          <button type="button" onClick={onClose} className="bb-btn-secondary">Cancel</button>
-          <button type="submit" className="bb-btn-primary">Save Subject</button>
+          <button type="button" onClick={onClose} className="bb-btn-secondary min-h-[44px]">Cancel</button>
+          <button type="submit" className="bb-btn-primary min-h-[44px]">Save Subject</button>
         </div>
       </form>
     </div>

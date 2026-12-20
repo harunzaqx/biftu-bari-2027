@@ -13,6 +13,7 @@ import {
   buildStudentVerificationUrl,
   buildTeacherVerificationUrl,
 } from './qrVerify';
+import {getEffectiveSchoolLogo} from './schoolLogo';
 
 // ISO/IEC 7810 ID-1 dimensions in mm and 300 DPI canvas pixels
 const CARD_W_MM = 85.6;
@@ -196,7 +197,7 @@ export async function renderIdCardFaces(
   const goldHex = '#D99B26';
 
   const [logoImg, photoImg, schoolStampImg, dirStampImg, dirSigImg] = await Promise.all([
-    loadImg(settings.media.schoolLogo),
+    loadImg(getEffectiveSchoolLogo(settings)),
     loadImg(photoRaw),
     loadImg(settings.media.schoolStamp),
     loadImg(settings.media.directorStamp),

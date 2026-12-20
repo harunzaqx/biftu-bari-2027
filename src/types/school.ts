@@ -68,13 +68,19 @@ export interface AssessmentWeights {
   finalExam: number;
 }
 
+export type CurriculumGroup = 'G9_10' | 'G11_12_NATURAL' | 'G11_12_SOCIAL';
+
 export interface Subject {
   id: string;
   subjectId?: string;
   code: string;
   name: string;
+  curriculumGroups?: CurriculumGroup[];
   applicableScopes: string[];
+  periodsPerWeekByGroup?: Partial<Record<CurriculumGroup, number>>;
   periodsPerWeekByScope?: Record<string, number>;
+  includedSectionIds?: string[];
+  excludedSectionIds?: string[];
   grades: number[];
   stream: 'All' | 'Natural Science' | 'Social Science';
   targetScope?: 'general' | 'naturalScience' | 'socialScience' | 'custom';
@@ -204,6 +210,7 @@ export interface StudentRecord {
   cardPrintStatus?: CardPrintStatus;
   cardIssuedAt?: string;
   cardIssuedEpoch?: number;
+  cardVersion?: number;
   cardValidUntil?: string;
   previousTranscripts?: PreviousTranscriptGroups;
   schoolYearHistory?: Record<string, StudentYearSummary>;
@@ -243,6 +250,7 @@ export interface TeacherRecord {
   cardPrintStatus?: CardPrintStatus;
   cardIssuedAt?: string;
   cardIssuedEpoch?: number;
+  cardVersion?: number;
   cardValidUntil?: string;
   isLegacyArchive?: boolean;
   createdAt?: string;
@@ -444,7 +452,7 @@ export interface SchoolSettings {
   studentSortMode: SortMode;
   teacherSortMode: SortMode;
   theme: ThemeMode;
-  autoLockMinutes: 5 | 10 | 15 | 30 | 60;
+  autoLockMinutes: number;
   nextStudentSeq: number;
   nextTeacherSeq: number;
   demoDataPurgedAt?: string;
@@ -456,6 +464,7 @@ export interface SchoolSettings {
   timetableConfig?: TimetableConfig;
   cloudSync: CloudSyncConfig;
   media: SchoolMediaAssets;
+  logoUpdatedAt?: string;
   lastSavedAt?: string;
 }
 
@@ -512,6 +521,7 @@ export interface PublicVerificationPayload {
   card: CardStatus;
   school: string;
   iat?: number;
+  ver?: number;
 }
 
 export interface DrawerRestoreTarget {

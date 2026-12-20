@@ -20,6 +20,7 @@
   --text-primary: #0F172A;
   --text-secondary: #334155;
   --text-muted: #475569;
+  --placeholder-ink: #94A3B8;
   --text-on-brand: #FFFFFF;
   --status-success-bg: #ECFDF5;
   --status-success-text: #065F46;
@@ -53,6 +54,7 @@
   --text-primary: #0F172A;
   --text-secondary: #334155;
   --text-muted: #64748B;
+  --placeholder-ink: #94A3B8;
   --text-on-brand: #FFFFFF;
   --status-success-bg: #ECFDF5;
   --status-success-text: #065F46;
@@ -86,6 +88,7 @@
   --text-primary: #F8FAFC;
   --text-secondary: #CBD5E1;
   --text-muted: #94A3B8;
+  --placeholder-ink: #64748B;
   --text-on-brand: #FFFFFF;
   --status-success-bg: #052E23;
   --status-success-text: #6EE7B7;
@@ -120,6 +123,14 @@
     padding-right: env(safe-area-inset-right);
     font-size: clamp(0.875rem, 0.85rem + 0.15vw, 0.9375rem);
     line-height: 1.5;
+  }
+
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]),
+  textarea {
+    color: var(--text-primary);
+    font-style: normal;
+    font-weight: 500;
+    font-size: 16px;
   }
 
   /* Ensure mobile inputs never trigger auto-zoom on focus */
@@ -191,14 +202,13 @@
   background-color: var(--surface-card);
   border: 1px solid var(--border-strong);
   color: var(--text-primary);
+  font-size: 16px;
+  font-weight: 500;
+  font-style: normal;
   border-radius: 0.625rem;
   min-height: 44px;
   padding: 0.5rem 0.75rem;
   transition: border-color 180ms ease, box-shadow 180ms ease, background-color 180ms ease;
-}
-
-.bb-input::placeholder {
-  color: var(--text-muted);
 }
 
 .bb-input:focus {
@@ -218,14 +228,12 @@
   width: 100%;
   padding: 0.75rem 1rem;
   font-size: 16px !important;
+  font-weight: 500;
+  font-style: normal;
   line-height: 1.45;
   scroll-margin-top: 96px;
   scroll-margin-bottom: 136px;
   transition: border-color 180ms ease, box-shadow 180ms ease, background-color 180ms ease;
-}
-
-.enroll-field::placeholder {
-  color: var(--text-muted);
 }
 
 .enroll-field:focus {
@@ -240,6 +248,17 @@
   overflow: hidden;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+/* Unified global placeholder hint appearance across every input & textarea */
+input::placeholder,
+textarea::placeholder,
+.bb-input::placeholder,
+.enroll-field::placeholder {
+  color: var(--placeholder-ink) !important;
+  opacity: 0.72 !important;
+  font-style: italic !important;
+  font-weight: 400 !important;
 }
 
 .bb-btn-primary {

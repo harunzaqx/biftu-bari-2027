@@ -1,6 +1,7 @@
 import React, {useMemo, useRef, useState} from 'react';
 import {CheckCircle2, Lock, Save, Unlock, UserX} from 'lucide-react';
 import {useSchool} from '../context/SchoolContext';
+import {NumericInput, clampNumericValue, sanitizeNumericDraft} from '../components/NumericInput';
 import {subjectAppliesToFolder} from '../data/subjectPresets';
 import type {AttendanceRecord, MarkRecord, SemesterId} from '../types/school';
 import {todayISO} from '../utils/ethiopianDate';
@@ -48,10 +49,9 @@ export const MarksView: React.FC = () => {
   const folderSubjects = useMemo(() => {
     const active = visibleSubjects.filter((s) => s.status !== 'archived');
     if (!activeFolder) return active;
-    const matched = active.filter((s) =>
+    return active.filter((s) =>
       subjectAppliesToFolder(s, activeFolder.grade, activeFolder.stream, activeFolder.id),
     );
-    return matched.length > 0 ? matched : active;
   }, [visibleSubjects, activeFolder]);
 
   const [subjectId, setSubjectId] = useState(folderSubjects[0]?.id || 'MATH');
@@ -59,7 +59,7 @@ export const MarksView: React.FC = () => {
     () => folderSubjects.find((s) => s.id === subjectId) || folderSubjects[0],
     [folderSubjects, subjectId],
   );
-  const effectiveSubjectId = selectedSubject?.id || subjectId;
+  const effectiveSubjectId = selectedSubject?.id || folderSubjects[0]?.id || '';
 
   const weights = selectedSubject?.assessmentWeights || {
     continuous: 40,
@@ -251,18 +251,10 @@ export const MarksView: React.FC = () => {
   const setStudentField = (
     studentId: string,
     field: 'continuous' | 'midterm' | 'finalExam',
-    max: number,
     raw: string,
   ) => {
     if (isLocked) return;
-    const cleaned = raw.replace(/[^0-9.]/g, '');
-    let nextVal = cleaned;
-    if (cleaned !== '' && cleaned !== '.') {
-      const num = parseFloat(cleaned);
-      if (!Number.isNaN(num)) {
-        nextVal = String(Math.max(0, Math.min(max, num)));
-      }
-    }
+    const cleaned = sanitizeNumericDraft(raw, 'decimal');
     const curRow = rowsWithRank.find((r) => r.student.id === studentId);
     setDraft((prev) => ({
       ...prev,
@@ -271,7 +263,7 @@ export const MarksView: React.FC = () => {
         midterm: prev[studentId]?.midterm ?? curRow?.mStr ?? '',
         finalExam: prev[studentId]?.finalExam ?? curRow?.fStr ?? '',
         absentSkip: false,
-        [field]: nextVal,
+        [field]: cleaned,
       },
     }));
   };
@@ -314,23 +306,31 @@ export const MarksView: React.FC = () => {
     const now = new Date().toISOString();
     const batch: MarkRecord[] = rowsWithRank
       .filter((r) => r.graded || r.absentSkip)
-      .map((r) => ({
-        id: `${settings.academicYear}_${semester}_${r.student.id}_${effectiveSubjectId}`,
-        studentId: r.student.id,
-        folderId,
-        subjectId: effectiveSubjectId,
-        academicYear: settings.academicYear,
-        semester,
-        continuous: r.absentSkip ? 0 : r.continuous,
-        midterm: r.absentSkip ? 0 : r.midterm,
-        finalExam: r.absentSkip ? 0 : r.finalExam,
-        total: r.absentSkip ? 0 : r.total,
-        absentSkip: r.absentSkip,
-        locked: false,
-        updatedBy: session.username || 'Admin',
-        updatedAt: now,
-        deviceId: settings.deviceId,
-      }));
+      .map((r) => {
+        const continuous = r.absentSkip ? 0 : clampNumericValue(r.continuous, 0, weights.continuous);
+        const midterm = r.absentSkip ? 0 : clampNumericValue(r.midterm, 0, weights.midterm);
+        const finalExam = r.absentSkip ? 0 : clampNumericValue(r.finalExam, 0, weights.finalExam);
+        const total = r.absentSkip
+          ? 0
+          : Math.min(100, Number((continuous + midterm + finalExam).toFixed(2)));
+        return {
+          id: `${settings.academicYear}_${semester}_${r.student.id}_${effectiveSubjectId}`,
+          studentId: r.student.id,
+          folderId,
+          subjectId: effectiveSubjectId,
+          academicYear: settings.academicYear,
+          semester,
+          continuous,
+          midterm,
+          finalExam,
+          total,
+          absentSkip: r.absentSkip,
+          locked: false,
+          updatedBy: session.username || 'Admin',
+          updatedAt: now,
+          deviceId: settings.deviceId,
+        };
+      });
     saveMarksBatch(batch);
     setDraft({});
     showToast(`Saved ${batch.length} gradebook record(s) for ${selectedSubject?.name || effectiveSubjectId}`);
@@ -377,8 +377,20 @@ export const MarksView: React.FC = () => {
           <select
             value={folderId}
             onChange={(e) => {
-              setFolderId(e.target.value);
+              const nextFolderId = e.target.value;
+              setFolderId(nextFolderId);
               setDraft({});
+              const nextFolder = visibleFolders.find((f) => f.id === nextFolderId);
+              if (nextFolder) {
+                const validSubjects = visibleSubjects.filter(
+                  (s) =>
+                    s.status !== 'archived' &&
+                    subjectAppliesToFolder(s, nextFolder.grade, nextFolder.stream, nextFolder.id),
+                );
+                if (!validSubjects.some((s) => s.id === subjectId)) {
+                  setSubjectId(validSubjects[0]?.id || '');
+                }
+              }
             }}
             className="bb-input w-full"
           >
@@ -600,52 +612,58 @@ export const MarksView: React.FC = () => {
                   </div>
                 </td>
                 <td className="py-2 px-2">
-                  <input
+                  <NumericInput
                     ref={(el) => {
                       inputRefs.current[`${r.student.id}_continuous`] = el;
                     }}
-                    type="text"
                     inputMode="decimal"
+                    allowEmpty
+                    min={0}
+                    max={weights.continuous}
+                    fieldLabel="Continuous Assessment"
                     disabled={isLocked || r.absentSkip}
                     value={r.absentSkip ? '' : r.cStr}
                     placeholder={r.absentSkip ? 'Skip' : '—'}
-                    onChange={(e) =>
-                      setStudentField(r.student.id, 'continuous', weights.continuous, e.target.value)
-                    }
+                    onRawChange={(raw) => setStudentField(r.student.id, 'continuous', raw)}
+                    onCommitString={(val) => setStudentField(r.student.id, 'continuous', val)}
                     onKeyDown={(e) => handleEnterAdvance(e, rowIdx, 'continuous')}
                     className="bb-input w-20 tabular-data"
                   />
                 </td>
                 <td className="py-2 px-2">
-                  <input
+                  <NumericInput
                     ref={(el) => {
                       inputRefs.current[`${r.student.id}_midterm`] = el;
                     }}
-                    type="text"
                     inputMode="decimal"
+                    allowEmpty
+                    min={0}
+                    max={weights.midterm}
+                    fieldLabel="Midterm Exam"
                     disabled={isLocked || r.absentSkip}
                     value={r.absentSkip ? '' : r.mStr}
                     placeholder={r.absentSkip ? 'Skip' : '—'}
-                    onChange={(e) =>
-                      setStudentField(r.student.id, 'midterm', weights.midterm, e.target.value)
-                    }
+                    onRawChange={(raw) => setStudentField(r.student.id, 'midterm', raw)}
+                    onCommitString={(val) => setStudentField(r.student.id, 'midterm', val)}
                     onKeyDown={(e) => handleEnterAdvance(e, rowIdx, 'midterm')}
                     className="bb-input w-20 tabular-data"
                   />
                 </td>
                 <td className="py-2 px-2">
-                  <input
+                  <NumericInput
                     ref={(el) => {
                       inputRefs.current[`${r.student.id}_finalExam`] = el;
                     }}
-                    type="text"
                     inputMode="decimal"
+                    allowEmpty
+                    min={0}
+                    max={weights.finalExam}
+                    fieldLabel="Final Exam"
                     disabled={isLocked || r.absentSkip}
                     value={r.absentSkip ? '' : r.fStr}
                     placeholder={r.absentSkip ? 'Skip' : '—'}
-                    onChange={(e) =>
-                      setStudentField(r.student.id, 'finalExam', weights.finalExam, e.target.value)
-                    }
+                    onRawChange={(raw) => setStudentField(r.student.id, 'finalExam', raw)}
+                    onCommitString={(val) => setStudentField(r.student.id, 'finalExam', val)}
                     onKeyDown={(e) => handleEnterAdvance(e, rowIdx, 'finalExam')}
                     className="bb-input w-20 tabular-data"
                   />

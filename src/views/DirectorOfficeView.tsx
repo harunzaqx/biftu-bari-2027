@@ -18,6 +18,7 @@ import {useSchool} from '../context/SchoolContext';
 import {subjectAppliesToFolder} from '../data/subjectPresets';
 import type {AcademicCalendarEvent, DirectorLog, TeacherAttendanceLog} from '../types/school';
 import {formatDateByMode, todayISO} from '../utils/ethiopianDate';
+import {getEffectiveSchoolLogo} from '../utils/schoolLogo';
 
 type OfficeTab =
   | 'overview'
@@ -328,11 +329,23 @@ export const DirectorOfficeView: React.FC = () => {
               </div>
               <div>
                 <label className="block text-xs font-medium mb-1">Title</label>
-                <input required value={title} onChange={(e) => setTitle(e.target.value)} className="bb-input w-full" />
+                <input
+                  required
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  placeholder="e.g., Grade 11 Science Exam Notice"
+                  className="bb-input w-full"
+                />
               </div>
               <div>
                 <label className="block text-xs font-medium mb-1">Details</label>
-                <textarea rows={3} value={details} onChange={(e) => setDetails(e.target.value)} className="bb-input w-full" />
+                <textarea
+                  rows={3}
+                  value={details}
+                  onChange={(e) => setDetails(e.target.value)}
+                  placeholder="e.g., Official summary or compliance details..."
+                  className="bb-input w-full"
+                />
               </div>
               <button type="submit" className="bb-btn-primary w-full inline-flex items-center justify-center gap-2">
                 <Plus className="w-4 h-4" />
@@ -513,7 +526,7 @@ export const DirectorOfficeView: React.FC = () => {
               <input
                 value={letterRecipient}
                 onChange={(e) => setLetterRecipient(e.target.value)}
-                placeholder="e.g. Parent of Chaltu Bekele (ENR-2019-0001)"
+                placeholder="e.g., Parent of Chaltu Bekele (ENR-2019-0001)"
                 className="bb-input w-full"
               />
             </label>
@@ -523,7 +536,7 @@ export const DirectorOfficeView: React.FC = () => {
                 rows={5}
                 value={letterBody}
                 onChange={(e) => setLetterBody(e.target.value)}
-                placeholder="Enter official details..."
+                placeholder="e.g., Requesting parent/guardian meeting regarding semester progress..."
                 className="bb-input w-full"
               />
             </label>
@@ -545,7 +558,7 @@ export const DirectorOfficeView: React.FC = () => {
                   {settings.locationLine} · {settings.regionLine}
                 </p>
               </div>
-              <img src={settings.media.schoolLogo} alt="" className="w-12 h-12 rounded-full object-cover" />
+              <img src={getEffectiveSchoolLogo(settings)} alt="" className="w-12 h-12 rounded-full object-cover" />
             </div>
             <div className="text-right text-xs text-slate-600 tabular-data">
               Date: {formatDateByMode(new Date(), settings.calendarDisplayMode)}
@@ -740,7 +753,7 @@ export const DirectorOfficeView: React.FC = () => {
               required
               value={evTitle}
               onChange={(e) => setEvTitle(e.target.value)}
-              placeholder="e.g. Semester 1 Final Exams"
+              placeholder="e.g., Semester 1 Final Exams"
               className="bb-input w-full"
             />
             <input

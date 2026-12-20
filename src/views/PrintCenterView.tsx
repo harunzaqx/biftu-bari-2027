@@ -147,6 +147,7 @@ export const PrintCenterView: React.FC = () => {
             cardStatus: 'Active' as const,
             cardIssuedAt: nowIso,
             cardIssuedEpoch: Date.now(),
+            cardVersion: (item.cardVersion || 1) + 1,
           };
     if (kind === 'Student') {
       upsertStudent({...(item as StudentRecord), ...nextPatch});
@@ -459,8 +460,8 @@ export const PrintCenterView: React.FC = () => {
                   <input
                     value={filenameDraft}
                     onChange={(e) => setFilenameDraft(e.target.value)}
-                    className="bb-input w-full text-xs"
-                    placeholder="Full Name"
+                    className="bb-input w-full"
+                    placeholder="e.g., Chaltu Gemechu Tadesse"
                   />
                 </div>
                 <div className="flex flex-wrap gap-2 items-end pt-2 sm:pt-0">

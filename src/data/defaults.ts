@@ -10,6 +10,7 @@ import type {
   TeacherRecord,
   TimetableSlot,
 } from '../types/school';
+import {CANONICAL_SHARED_PRESETS} from './subjectPresets';
 import {getDefaultCloudSyncConfig} from '../utils/cloudSyncConfig';
 
 export const SCHOOL_CREST_URL = '/src/assets/images/biftu_bari_crest_1797686940238.jpg';
@@ -93,20 +94,12 @@ export function buildDefaultClassFolders(academicYear = '2019'): ClassFolder[] {
 
 export function buildDefaultSubjects(): Subject[] {
   const now = new Date().toISOString();
-  return [
-    {id: 'MATH', code: 'MTH', name: 'Mathematics', applicableScopes: ['Grade 9', 'Grade 10', 'Grade 11 Natural', 'Grade 11 Social', 'Grade 12 Natural', 'Grade 12 Social'], grades: [9, 10, 11, 12], stream: 'All', weeklyPeriods: 5, updatedAt: now},
-    {id: 'ENG', code: 'ENG', name: 'English', applicableScopes: ['Grade 9', 'Grade 10', 'Grade 11 Natural', 'Grade 11 Social', 'Grade 12 Natural', 'Grade 12 Social'], grades: [9, 10, 11, 12], stream: 'All', weeklyPeriods: 5, updatedAt: now},
-    {id: 'AFO', code: 'AFO', name: 'Afaan Oromoo', applicableScopes: ['Grade 9', 'Grade 10', 'Grade 11 Natural', 'Grade 11 Social', 'Grade 12 Natural', 'Grade 12 Social'], grades: [9, 10, 11, 12], stream: 'All', weeklyPeriods: 4, updatedAt: now},
-    {id: 'AMH', code: 'AMH', name: 'Amharic', applicableScopes: ['Grade 9', 'Grade 10'], grades: [9, 10], stream: 'All', weeklyPeriods: 3, updatedAt: now},
-    {id: 'PHY', code: 'PHY', name: 'Physics', applicableScopes: ['Grade 9', 'Grade 10', 'Grade 11 Natural', 'Grade 12 Natural'], grades: [9, 10, 11, 12], stream: 'Natural Science', weeklyPeriods: 4, updatedAt: now},
-    {id: 'CHEM', code: 'CHM', name: 'Chemistry', applicableScopes: ['Grade 9', 'Grade 10', 'Grade 11 Natural', 'Grade 12 Natural'], grades: [9, 10, 11, 12], stream: 'Natural Science', weeklyPeriods: 4, updatedAt: now},
-    {id: 'BIO', code: 'BIO', name: 'Biology', applicableScopes: ['Grade 9', 'Grade 10', 'Grade 11 Natural', 'Grade 12 Natural'], grades: [9, 10, 11, 12], stream: 'Natural Science', weeklyPeriods: 4, updatedAt: now},
-    {id: 'HIST', code: 'HIS', name: 'History', applicableScopes: ['Grade 9', 'Grade 10', 'Grade 11 Social', 'Grade 12 Social'], grades: [9, 10, 11, 12], stream: 'Social Science', weeklyPeriods: 3, updatedAt: now},
-    {id: 'GEO', code: 'GEO', name: 'Geography', applicableScopes: ['Grade 9', 'Grade 10', 'Grade 11 Social', 'Grade 12 Social'], grades: [9, 10, 11, 12], stream: 'Social Science', weeklyPeriods: 3, updatedAt: now},
-    {id: 'ECON', code: 'ECO', name: 'Economics', applicableScopes: ['Grade 11 Social', 'Grade 12 Social'], grades: [11, 12], stream: 'Social Science', weeklyPeriods: 4, updatedAt: now},
-    {id: 'CIV', code: 'CIV', name: 'Citizenship', applicableScopes: ['Grade 9', 'Grade 10', 'Grade 11 Natural', 'Grade 11 Social', 'Grade 12 Natural', 'Grade 12 Social'], grades: [9, 10, 11, 12], stream: 'All', weeklyPeriods: 2, updatedAt: now},
-    {id: 'ICT', code: 'ICT', name: 'ICT', applicableScopes: ['Grade 9', 'Grade 10', 'Grade 11 Natural', 'Grade 11 Social', 'Grade 12 Natural', 'Grade 12 Social'], grades: [9, 10, 11, 12], stream: 'All', weeklyPeriods: 2, updatedAt: now},
-  ];
+  return CANONICAL_SHARED_PRESETS.map((preset) => ({
+    ...preset,
+    subjectId: preset.id,
+    createdAt: now,
+    updatedAt: now,
+  }));
 }
 
 export function buildDefaultSettings(deviceId: string): SchoolSettings {

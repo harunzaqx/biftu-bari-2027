@@ -37,6 +37,7 @@ import {
   formatDualDateWithWeekday,
   msUntilNextLocalMidnight,
 } from '../utils/ethiopianDate';
+import {getEffectiveSchoolLogo} from '../utils/schoolLogo';
 
 /**
  * Institutional Sign-In portal for Biftu Bari Secondary School.
@@ -352,7 +353,7 @@ export const SignInPage: React.FC = () => {
         <header className="lg:hidden order-1 flex flex-col items-center text-center px-2 pt-1 pb-1">
           <div className="w-[72px] h-[72px] rounded-full p-[3px] bg-[#D99B26] shadow-md mb-3">
             <img
-              src={settings.media.schoolLogo}
+              src={getEffectiveSchoolLogo(settings)}
               alt="Biftu Bari Secondary School Crest"
               className="w-full h-full rounded-full object-cover bg-white"
             />
@@ -451,7 +452,7 @@ export const SignInPage: React.FC = () => {
             <div className="flex flex-col sm:flex-row sm:items-center gap-4 lg:gap-5">
               <div className="w-[76px] h-[76px] lg:w-[88px] lg:h-[88px] rounded-full p-[3px] bg-[#D99B26] shadow-lg shrink-0">
                 <img
-                  src={settings.media.schoolLogo}
+                  src={getEffectiveSchoolLogo(settings)}
                   alt="Biftu Bari Secondary School Crest"
                   className="w-full h-full rounded-full object-cover bg-white"
                 />
@@ -624,7 +625,7 @@ export const SignInPage: React.FC = () => {
                         value={username}
                         onChange={(e) => setUsername(e.target.value)}
                         onBlur={hideAllSensitive}
-                        className="flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 text-[16px] leading-normal text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+                        className="flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 text-[16px] font-medium not-italic leading-normal text-[var(--text-primary)]"
                         placeholder="Enter username"
                         autoComplete="username"
                         autoCapitalize="none"
@@ -662,7 +663,7 @@ export const SignInPage: React.FC = () => {
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
                         onBlur={hideAllSensitive}
-                        className="flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 text-[16px] leading-normal text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+                        className="flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 text-[16px] font-medium not-italic leading-normal text-[var(--text-primary)]"
                         placeholder="Enter password"
                         autoComplete="current-password"
                         required
@@ -836,7 +837,7 @@ export const SignInPage: React.FC = () => {
                             type="text"
                             value={username}
                             onChange={(e) => setUsername(e.target.value)}
-                            className="flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 text-[16px] leading-normal text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+                            className="flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 text-[16px] font-medium not-italic leading-normal text-[var(--text-primary)]"
                             placeholder="Account username"
                             autoCapitalize="none"
                             spellCheck={false}
@@ -871,7 +872,7 @@ export const SignInPage: React.FC = () => {
                             value={recoveryCode}
                             onChange={(e) => setRecoveryCode(e.target.value)}
                             onBlur={hideAllSensitive}
-                            className="flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 text-[16px] leading-normal text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+                            className="flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 text-[16px] font-medium not-italic leading-normal text-[var(--text-primary)]"
                             placeholder="Enter Recovery PIN or Code"
                             required
                           />
@@ -918,7 +919,7 @@ export const SignInPage: React.FC = () => {
                             value={newPassword}
                             onChange={(e) => setNewPassword(e.target.value)}
                             onBlur={hideAllSensitive}
-                            className="flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 text-[16px] leading-normal text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+                            className="flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 text-[16px] font-medium not-italic leading-normal text-[var(--text-primary)]"
                             placeholder="Choose new password"
                             minLength={8}
                             required
@@ -966,7 +967,7 @@ export const SignInPage: React.FC = () => {
                             value={confirmNewPassword}
                             onChange={(e) => setConfirmNewPassword(e.target.value)}
                             onBlur={hideAllSensitive}
-                            className="flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 text-[16px] leading-normal text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+                            className="flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 text-[16px] font-medium not-italic leading-normal text-[var(--text-primary)]"
                             placeholder="Re-enter new password"
                             minLength={8}
                             required
@@ -1104,7 +1105,7 @@ export const SignInPage: React.FC = () => {
                             value={bundlePassphrase}
                             onChange={(e) => setBundlePassphrase(e.target.value)}
                             onBlur={hideAllSensitive}
-                            className="flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 text-[16px] leading-normal text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+                            className="flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 text-[16px] font-medium not-italic leading-normal text-[var(--text-primary)]"
                             placeholder="Enter bundle passphrase"
                           />
                           <button
@@ -1191,14 +1192,14 @@ export const SignInPage: React.FC = () => {
                     type="url"
                     value={cloudUrlInput}
                     onChange={(e) => setCloudUrlInput(e.target.value)}
-                    placeholder={DEFAULT_CLOUDFLARE_SYNC_URL}
+                    placeholder={`e.g., ${DEFAULT_CLOUDFLARE_SYNC_URL}`}
                     aria-label="Cloudflare Worker sync URL"
-                    className="w-full min-h-[40px] rounded-lg border px-2.5 text-xs bg-transparent text-[var(--text-primary)]"
+                    className="w-full min-h-[44px] rounded-lg border px-2.5 text-[16px] font-medium not-italic bg-transparent text-[var(--text-primary)]"
                     style={{borderColor: 'var(--border-strong)'}}
                     required
                   />
                   <div
-                    className="flex items-center gap-1.5 min-h-[40px] w-full rounded-lg border pl-2.5 pr-1"
+                    className="flex items-center gap-1.5 min-h-[44px] w-full rounded-lg border pl-2.5 pr-1"
                     style={{borderColor: 'var(--border-strong)'}}
                   >
                     <input
@@ -1208,7 +1209,7 @@ export const SignInPage: React.FC = () => {
                       onBlur={hideAllSensitive}
                       placeholder="Enter School Sync Key"
                       aria-label="School Sync Key"
-                      className="flex-1 min-w-0 bg-transparent border-0 outline-none text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+                      className="flex-1 min-w-0 bg-transparent border-0 outline-none text-[16px] font-medium not-italic text-[var(--text-primary)]"
                       required
                     />
                     <button
