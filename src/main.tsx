@@ -1,4 +1,5 @@
 import {createRoot} from 'react-dom/client';
+import {OnlineEnrollmentPage} from './components/OnlineEnrollmentPage';
 import {PublicVerificationPage} from './components/PublicVerificationPage';
 import './index.css';
 
@@ -68,10 +69,11 @@ window.addEventListener('vite:preloadError', (event) => {
   void recoverFromStaleChunk();
 });
 
-// Check for Public QR Verification Sandbox BEFORE importing or mounting auth,
-// sidebar, header, or IndexedDB write hooks.
-const isPublicVerifySandbox =
-  new URLSearchParams(window.location.search).get('verify') === '1';
+// Check for Public QR Verification or Online Enrollment Sandbox BEFORE
+// importing or mounting auth, sidebar, header, or IndexedDB write hooks.
+const initialParams = new URLSearchParams(window.location.search);
+const isPublicVerifySandbox = initialParams.get('verify') === '1';
+const isPublicEnrollSandbox = initialParams.get('enroll') === '1';
 
 const rootEl = document.getElementById('root')!;
 const root = createRoot(rootEl);
@@ -126,6 +128,8 @@ async function loadAppWithRetry(attempts = 2): Promise<void> {
 
 if (isPublicVerifySandbox) {
   root.render(<PublicVerificationPage />);
+} else if (isPublicEnrollSandbox) {
+  root.render(<OnlineEnrollmentPage />);
 } else {
   void loadAppWithRetry();
 }

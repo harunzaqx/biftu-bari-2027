@@ -48,27 +48,79 @@ export function getEffectiveSchoolLogo(settings?: SchoolSettings | null): string
   return settingsLogo || SCHOOL_CREST_URL;
 }
 
-export function applyFaviconFromLogo(logo: string): void {
+export const PUBLIC_SCHOOL_LOGO_URL =
+  'https://biftu-bari-2027.harunaman281.workers.dev/public/school-logo';
+
+function appendCacheVersion(url: string, version?: string): string {
+  if (!url || url.startsWith('data:')) return url;
+  const ver = (version || '').trim();
+  if (!ver) return url;
+  const cleaned = url.replace(/([?&])v=[^&]*&?/g, '$1').replace(/[?&]$/, '');
+  const sep = cleaned.includes('?') ? '&' : '?';
+  return `${cleaned}${sep}v=${encodeURIComponent(ver)}`;
+}
+
+export function applyFaviconFromLogo(logo: string, logoUpdatedAt?: string): void {
   if (typeof document === 'undefined' || !logo) return;
   try {
     const head = document.head;
     if (!head) return;
 
-    let icon = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
-    if (!icon) {
-      icon = document.createElement('link');
-      icon.rel = 'icon';
-      head.appendChild(icon);
-    }
-    icon.href = logo;
+    const version = (logoUpdatedAt || String(Date.now())).trim();
+    const isDataUrl = logo.startsWith('data:');
+    const nextHref = isDataUrl ? logo : appendCacheVersion(logo, version);
 
-    let appleIcon = document.querySelector<HTMLLinkElement>('link[rel="apple-touch-icon"]');
-    if (!appleIcon) {
-      appleIcon = document.createElement('link');
-      appleIcon.rel = 'apple-touch-icon';
-      head.appendChild(appleIcon);
+    // Update every existing <link rel*="icon"> tag (including icon, shortcut icon, apple-touch-icon)
+    // and replace each node so Chrome reliably invalidates its cached omnibox favicon.
+    const existingIcons = Array.from(
+      head.querySelectorAll<HTMLLinkElement>('link[rel*="icon"]'),
+    );
+
+    if (existingIcons.length === 0) {
+      const icon = document.createElement('link');
+      icon.rel = 'icon';
+      icon.href = nextHref;
+      head.appendChild(icon);
+
+      const shortcut = document.createElement('link');
+      shortcut.rel = 'shortcut icon';
+      shortcut.href = nextHref;
+      head.appendChild(shortcut);
+
+      const apple = document.createElement('link');
+      apple.rel = 'apple-touch-icon';
+      apple.href = nextHref;
+      head.appendChild(apple);
+      return;
     }
-    appleIcon.href = logo;
+
+    for (const oldLink of existingIcons) {
+      const cloned = oldLink.cloneNode(false) as HTMLLinkElement;
+      const rel = (cloned.getAttribute('rel') || '').toLowerCase();
+      if (isDataUrl) {
+        cloned.removeAttribute('sizes');
+        const mimeMatch = logo.match(/^data:(image\/[a-zA-Z0-9+.-]+);/);
+        if (mimeMatch) {
+          cloned.type = mimeMatch[1];
+        } else {
+          cloned.removeAttribute('type');
+        }
+        cloned.href = nextHref;
+      } else if (rel.includes('apple-touch-icon')) {
+        cloned.href = nextHref;
+      } else {
+        cloned.href = appendCacheVersion(cloned.getAttribute('href') || nextHref, version);
+      }
+      oldLink.parentNode?.replaceChild(cloned, oldLink);
+    }
+
+    // Keep social preview tags aligned when a remote URL version changes
+    if (!isDataUrl) {
+      const ogImg = head.querySelector<HTMLMetaElement>('meta[property="og:image"]');
+      if (ogImg?.content) {
+        ogImg.content = appendCacheVersion(ogImg.content, version);
+      }
+    }
   } catch {
     // ignore DOM favicon errors
   }
@@ -109,7 +161,7 @@ export async function refreshPublicLogoFromWorker(
       return {updated: false};
     }
 
-    const imgRes = await fetchTimed(`${base}/public/logo`);
+    const imgRes = await fetchTimed(`${base}/public/school-logo`);
     if (!imgRes.ok) return {updated: false};
     const blob = await imgRes.blob();
     if (!blob || blob.size === 0) return {updated: false};
@@ -124,7 +176,7 @@ export async function refreshPublicLogoFromWorker(
 
     const nextUpdatedAt = meta.logoUpdatedAt || new Date().toISOString();
     writeCachedSchoolLogo(dataUrl, nextUpdatedAt);
-    applyFaviconFromLogo(dataUrl);
+    applyFaviconFromLogo(dataUrl, nextUpdatedAt);
     return {updated: true, logo: dataUrl, logoUpdatedAt: nextUpdatedAt};
   } catch {
     return {updated: false};

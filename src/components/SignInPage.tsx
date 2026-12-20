@@ -1283,6 +1283,17 @@ export const SignInPage: React.FC = () => {
                       <span>Connect Cloud Sync</span>
                     </button>
                   )}
+                  <a
+                    href="/?enroll=1"
+                    className="inline-flex items-center gap-1.5 min-h-[36px] px-3 rounded-lg border text-xs font-semibold transition-colors hover:opacity-90"
+                    style={{
+                      backgroundColor: 'var(--brand-soft)',
+                      borderColor: 'var(--border-strong)',
+                      color: 'var(--brand-primary)',
+                    }}
+                  >
+                    <span>Online Enrollment</span>
+                  </a>
                 </div>
                 <p className="text-[11px]" style={{color: 'var(--text-muted)'}}>
                   © Biftu Bari Secondary School • Kore Woreda

@@ -91,3 +91,31 @@ CREATE INDEX IF NOT EXISTS idx_device_sessions_last_login
 CREATE INDEX IF NOT EXISTS idx_device_sessions_status
   ON device_sessions (status);
 
+-- Public Online Student Self-Enrollment applications (pending Admin approval).
+-- Portal password verifiers are stored as salted PBKDF2-SHA256 only (never plaintext).
+CREATE TABLE IF NOT EXISTS online_enrollments (
+  application_code TEXT PRIMARY KEY,
+  student_type TEXT NOT NULL CHECK (student_type IN ('New', 'Promoted', 'Repeated')),
+  expected_fee_etb REAL NOT NULL DEFAULT 0,
+  applicant_json TEXT NOT NULL,
+  portal_cred_salt TEXT,
+  portal_cred_hash TEXT,
+  receipt_r2_key TEXT NOT NULL,
+  portrait_r2_key TEXT,
+  decision_status TEXT NOT NULL DEFAULT 'PENDING_APPROVAL' CHECK (
+    decision_status IN ('PENDING_APPROVAL', 'APPROVED', 'REJECTED')
+  ),
+  admin_feedback TEXT NOT NULL DEFAULT '',
+  assigned_enrollment_id TEXT,
+  assigned_grade INTEGER,
+  assigned_section TEXT,
+  submitted_at TEXT NOT NULL,
+  decided_at TEXT,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_online_enrollments_status_submitted
+  ON online_enrollments (decision_status, submitted_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_online_enrollments_submitted
+  ON online_enrollments (submitted_at DESC);

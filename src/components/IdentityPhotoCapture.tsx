@@ -2,6 +2,7 @@ import React, {useRef, useState} from 'react';
 import {Camera, Upload, X} from 'lucide-react';
 import {useSchool} from '../context/SchoolContext';
 import {buildStampedIdentityPhoto, cropIdentityPhoto} from '../utils/imagePipeline';
+import {compressImageForUpload} from '../utils/imageCompression';
 
 interface Props {
   valueRaw?: string;
@@ -19,6 +20,8 @@ export const IdentityPhotoCapture: React.FC<Props> = ({
   const {settings, showToast} = useSchool();
   const [camOpen, setCamOpen] = useState(false);
   const [processing, setProcessing] = useState(false);
+  const [sizeNote, setSizeNote] = useState('');
+  const [uploadError, setUploadError] = useState('');
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const fallbackInputRef = useRef<HTMLInputElement | null>(null);
@@ -46,13 +49,26 @@ export const IdentityPhotoCapture: React.FC<Props> = ({
     }
   };
 
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => applyImageSrc(String(reader.result));
-    reader.readAsDataURL(file);
     e.target.value = '';
+    if (!file) return;
+    setUploadError('');
+    setSizeNote('');
+    setProcessing(true);
+    try {
+      const result = await compressImageForUpload(file, {
+        kind: 'portrait',
+        preserveAlpha: false,
+      });
+      await applyImageSrc(result.dataUrl);
+      setSizeNote(result.summary);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not process identity photo.';
+      setUploadError(msg);
+      showToast(msg);
+      setProcessing(false);
+    }
   };
 
   const openSelfie = async () => {
@@ -130,8 +146,8 @@ export const IdentityPhotoCapture: React.FC<Props> = ({
             <span>Upload Photo</span>
             <input
               type="file"
-              accept="image/*"
-              onChange={handleFileChange}
+              accept="image/png,image/jpeg,image/webp"
+              onChange={(e) => void handleFileChange(e)}
               className="hidden"
             />
           </label>
@@ -140,16 +156,20 @@ export const IdentityPhotoCapture: React.FC<Props> = ({
           <input
             ref={fallbackInputRef}
             type="file"
-            accept="image/*"
+            accept="image/png,image/jpeg,image/webp"
             capture="user"
-            onChange={handleFileChange}
+            onChange={(e) => void handleFileChange(e)}
             className="hidden"
           />
 
           {(valueRaw || valueStamped) && (
             <button
               type="button"
-              onClick={() => onChange('', '')}
+              onClick={() => {
+                onChange('', '');
+                setSizeNote('');
+                setUploadError('');
+              }}
               className="min-h-[44px] px-2.5 rounded-xl text-xs font-medium hover:bg-[var(--status-danger-bg)]"
               style={{color: 'var(--status-danger-text)'}}
             >
@@ -158,6 +178,12 @@ export const IdentityPhotoCapture: React.FC<Props> = ({
           )}
         </div>
       </div>
+      {sizeNote && (
+        <p className="text-[11px] font-semibold text-emerald-700">{sizeNote}</p>
+      )}
+      {uploadError && (
+        <p className="text-[11px] font-semibold text-red-600">{uploadError}</p>
+      )}
 
       {/* Live Selfie Modal with Oval Framing Guide */}
       {camOpen && (

@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import {EnrollmentModal} from '../components/EnrollmentWorkspace';
+import {PendingApprovalsPanel} from '../components/PendingApprovalsPanel';
 import {StudentProfileDrawer} from '../components/PersonProfileDrawer';
 import {QrScannerModal} from '../components/QrScannerModal';
 import {SearchBox} from '../components/SearchBox';
@@ -54,6 +55,7 @@ export const StudentsView: React.FC = () => {
     toggleDisclosureExclusive,
     pendingDrawerRestore,
     clearPendingDrawerRestore,
+    pendingEnrollmentCount,
     showToast,
   } = useSchool();
 
@@ -241,8 +243,60 @@ export const StudentsView: React.FC = () => {
     e.target.value = '';
   };
 
+  const isPendingTab = isAdmin && activeTab === 'pending-approvals';
+
   return (
     <div id="students-list-section" className="scroll-target space-y-5 max-w-7xl mx-auto">
+      {isAdmin && (
+        <div
+          className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl border max-w-md"
+          style={{
+            backgroundColor: 'var(--surface-card)',
+            borderColor: 'var(--border-subtle)',
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => navigate('students', {folderId: activeFolderId || null})}
+            className="min-h-[44px] px-3 rounded-xl text-xs sm:text-sm font-semibold transition-colors"
+            style={
+              !isPendingTab
+                ? {backgroundColor: '#0B2545', color: '#FFFFFF'}
+                : {color: 'var(--text-secondary)'}
+            }
+          >
+            Enrolled Students
+          </button>
+          <button
+            type="button"
+            onClick={() => navigate('students', {tab: 'pending-approvals'})}
+            className="min-h-[44px] px-3 rounded-xl text-xs sm:text-sm font-semibold transition-colors inline-flex items-center justify-center gap-1.5"
+            style={
+              isPendingTab
+                ? {backgroundColor: '#0B2545', color: '#FFFFFF'}
+                : {color: 'var(--text-secondary)'}
+            }
+          >
+            <span className="truncate">Pending Approvals</span>
+            {pendingEnrollmentCount > 0 && (
+              <span
+                className="px-1.5 py-0.5 rounded-full text-[10px] font-bold leading-none tabular-data shrink-0"
+                style={{
+                  backgroundColor: isPendingTab ? '#D99B26' : '#B91C1C',
+                  color: isPendingTab ? '#0B2545' : '#FFFFFF',
+                }}
+              >
+                {pendingEnrollmentCount > 99 ? '99+' : pendingEnrollmentCount}
+              </span>
+            )}
+          </button>
+        </div>
+      )}
+
+      {isPendingTab ? (
+        <PendingApprovalsPanel />
+      ) : (
+        <>
       {/* Executive Filter & Unified Action Panel */}
       <div className="bb-card rounded-2xl p-3.5 sm:p-4 space-y-2.5">
         <SearchBox
@@ -667,6 +721,8 @@ export const StudentsView: React.FC = () => {
       )}
 
       {scannerOpen && <QrScannerModal onClose={() => setScannerOpen(false)} />}
+        </>
+      )}
     </div>
   );
 };

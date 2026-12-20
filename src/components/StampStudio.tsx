@@ -11,6 +11,7 @@ import {
   processStampImage,
 } from '../utils/imagePipeline';
 import {resolveDirectorSignatory} from '../utils/identity';
+import {compressImageForUpload} from '../utils/imageCompression';
 import {NumericInput} from './NumericInput';
 
 const sanitizeSignedInt = (raw: string) => raw.replace(/(?!^-)-|[^0-9-]/g, '');
@@ -165,19 +166,34 @@ export const StampStudio: React.FC = () => {
     }
   };
 
-  const handleUploadStamp = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const [stampSizeNote, setStampSizeNote] = useState('');
+  const [stampUploadError, setStampUploadError] = useState('');
+  const [sigSizeNote, setSigSizeNote] = useState('');
+  const [sigUploadError, setSigUploadError] = useState('');
+
+  const handleUploadStamp = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = async () => {
-      const raw = String(reader.result);
-      setRawSource(raw);
-      const cleaned = await processStampImage(raw, transform);
-      saveStampAndTransform(cleaned, transform);
-      showToast(`Processed ${activeTarget === 'schoolStamp' ? 'School Stamp' : 'Director Stamp'}`);
-    };
-    reader.readAsDataURL(file);
     e.target.value = '';
+    if (!file) return;
+    setStampSizeNote('');
+    setStampUploadError('');
+    try {
+      const result = await compressImageForUpload(file, {
+        kind: 'media',
+        preserveAlpha: true,
+      });
+      setRawSource(result.dataUrl);
+      const cleaned = await processStampImage(result.dataUrl, transform);
+      saveStampAndTransform(cleaned, transform);
+      setStampSizeNote(result.summary);
+      showToast(
+        `Processed ${activeTarget === 'schoolStamp' ? 'School Stamp' : 'Director Stamp'} (${result.summary})`,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not process stamp image.';
+      setStampUploadError(msg);
+      showToast(msg);
+    }
   };
 
   const applyPresetStamp = () => {
@@ -320,21 +336,30 @@ export const StampStudio: React.FC = () => {
     showToast('Cleared signature');
   };
 
-  const handleUploadSignature = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleUploadSignature = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = async () => {
+    setSigSizeNote('');
+    setSigUploadError('');
+    try {
+      const result = await compressImageForUpload(file, {
+        kind: 'media',
+        preserveAlpha: true,
+      });
       const cleaned = await processStampImage(
-        String(reader.result),
+        result.dataUrl,
         {threshold: 210, softness: 16, inkBoost: 1.45, inkColor: sigInkColor},
         sigTilt,
       );
       updateSettings({media: {...settings.media, directorSignature: cleaned}});
-      showToast('Cleaned & straightened uploaded signature');
-    };
-    reader.readAsDataURL(file);
-    e.target.value = '';
+      setSigSizeNote(result.summary);
+      showToast(`Cleaned & straightened signature (${result.summary})`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not process signature image.';
+      setSigUploadError(msg);
+      showToast(msg);
+    }
   };
 
   return (
@@ -417,8 +442,23 @@ export const StampStudio: React.FC = () => {
               <label className="bb-btn-primary inline-flex items-center gap-1.5 text-xs cursor-pointer">
                 <Upload className="w-3.5 h-3.5" />
                 <span>Upload Stamp</span>
-                <input type="file" accept="image/*" onChange={handleUploadStamp} className="hidden" />
+                <input
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp"
+                  onChange={(e) => void handleUploadStamp(e)}
+                  className="hidden"
+                />
               </label>
+              {stampSizeNote && (
+                <span className="self-center text-[11px] font-semibold text-emerald-700">
+                  {stampSizeNote}
+                </span>
+              )}
+              {stampUploadError && (
+                <span className="self-center text-[11px] font-semibold text-red-600">
+                  {stampUploadError}
+                </span>
+              )}
               <button
                 type="button"
                 onClick={applyPresetStamp}
@@ -598,8 +638,23 @@ export const StampStudio: React.FC = () => {
                   <label className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs min-h-[44px] px-3 cursor-pointer">
                     <Upload className="w-3.5 h-3.5" />
                     <span>Upload Photo</span>
-                    <input type="file" accept="image/*" onChange={handleUploadSignature} className="hidden" />
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      onChange={(e) => void handleUploadSignature(e)}
+                      className="hidden"
+                    />
                   </label>
+                  {sigSizeNote && (
+                    <span className="text-[11px] font-semibold text-emerald-700">
+                      {sigSizeNote}
+                    </span>
+                  )}
+                  {sigUploadError && (
+                    <span className="text-[11px] font-semibold text-red-600">
+                      {sigUploadError}
+                    </span>
+                  )}
                   {settings.media.directorSignature && (
                     <button
                       type="button"

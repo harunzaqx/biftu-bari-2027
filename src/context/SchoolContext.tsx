@@ -18,6 +18,7 @@ import {
   readSnapshotMirrorSync,
   saveSnapshotToStorage,
 } from '../services/indexedDb';
+import {fetchAdminEnrollmentSummary} from '../services/onlineEnrollmentService';
 import {
   buildLocalStudentTrackData,
   fetchConnectedDevices,
@@ -55,6 +56,7 @@ import type {
   IdCardTarget,
   MarkRecord,
   NavigationIntent,
+  OnlineEnrollmentSummary,
   PreviousTranscript,
   RolloverDecision,
   RouteId,
@@ -115,6 +117,7 @@ import {
 import {
   applyFaviconFromLogo,
   getEffectiveSchoolLogo,
+  PUBLIC_SCHOOL_LOGO_URL,
   readCachedSchoolLogo,
   refreshPublicLogoFromWorker,
   writeCachedSchoolLogo,
@@ -412,6 +415,16 @@ interface SchoolContextValue {
   checkForUpdateAndSync: () => Promise<void>;
   applyPendingUpdate: () => Promise<void>;
   resolveConflict: (conflictId: string, winner: 'local' | 'remote') => void;
+  pendingEnrollmentCount: number;
+  latestPendingEnrollmentCode: string | null;
+  enrollmentAlert: {
+    addedCount: number;
+    pendingCount: number;
+    latestCode: string | null;
+  } | null;
+  dismissEnrollmentAlert: () => void;
+  applyEnrollmentSummary: (summary: OnlineEnrollmentSummary) => void;
+  refreshPendingEnrollmentSummary: () => Promise<void>;
   toastMessage: string | null;
   showToast: (msg: string) => void;
 }
@@ -637,6 +650,15 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   }>({active: 0, loggedOut: 0, banned: 0});
   const [isLoadingDevices, setIsLoadingDevices] = useState(false);
   const [devicesError, setDevicesError] = useState('');
+  const [pendingEnrollmentCount, setPendingEnrollmentCount] = useState(0);
+  const [latestPendingEnrollmentCode, setLatestPendingEnrollmentCode] = useState<string | null>(null);
+  const [enrollmentAlert, setEnrollmentAlert] = useState<{
+    addedCount: number;
+    pendingCount: number;
+    latestCode: string | null;
+  } | null>(null);
+  const prevPendingEnrollmentCountRef = useRef<number | null>(null);
+  const lastEnrollmentPollAtRef = useRef<number>(0);
   const lastHeartbeatAtRef = useRef<number>(0);
   const initialCloudPullEndpointRef = useRef<string | null>(null);
   const postUnlockSyncDoneRef = useRef<boolean>(false);
@@ -1048,7 +1070,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           };
         }
       }
-      applyFaviconFromLogo(effLogo);
+      applyFaviconFromLogo(effLogo, working.settings.logoUpdatedAt);
 
       setIsHydrated(true);
       triggerBackgroundCredentialPull(working.settings.cloudSync, deviceId);
@@ -1932,7 +1954,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     if (patch.media?.schoolLogo && patch.media.schoolLogo !== prevSettings.media.schoolLogo) {
       nextLogoUpdatedAt = new Date().toISOString();
       writeCachedSchoolLogo(patch.media.schoolLogo, nextLogoUpdatedAt);
-      applyFaviconFromLogo(patch.media.schoolLogo);
+      applyFaviconFromLogo(patch.media.schoolLogo, nextLogoUpdatedAt);
     }
 
     setSnapshot((curr) => {
@@ -1980,7 +2002,17 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       : prevSettings.cloudSync;
 
     if (patch.media?.schoolLogo && patch.media.schoolLogo !== prevSettings.media.schoolLogo) {
-      void pushMediaAssetImmediately(syncCfg, 'schoolLogo', nextMedia.schoolLogo, deviceIdRef.current);
+      const updatedVersion = nextLogoUpdatedAt || new Date().toISOString();
+      void pushMediaAssetImmediately(
+        syncCfg,
+        'schoolLogo',
+        nextMedia.schoolLogo,
+        deviceIdRef.current,
+      ).then((res) => {
+        if (res.ok && res.uploaded) {
+          applyFaviconFromLogo(PUBLIC_SCHOOL_LOGO_URL, updatedVersion);
+        }
+      });
     }
     if (patch.media?.schoolStamp && patch.media.schoolStamp !== prevSettings.media.schoolStamp) {
       void pushMediaAssetImmediately(syncCfg, 'schoolStamp', nextMedia.schoolStamp, deviceIdRef.current);
@@ -1998,6 +2030,34 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         nextMedia.directorSignature,
         deviceIdRef.current,
       );
+    }
+
+    if (patch.onlineEnrollment) {
+      const nextSettingsObj: SchoolSettings = {
+        ...prevSettings,
+        ...patch,
+        logoUpdatedAt: nextLogoUpdatedAt,
+        cloudSync: syncCfg,
+        media: nextMedia,
+      };
+      const sanitizedSettingsObj: SchoolSettings = {
+        ...nextSettingsObj,
+        cloudSync: {...nextSettingsObj.cloudSync, publicKey: ''},
+      };
+      setSnapshot((curr) => ({
+        ...curr,
+        syncOutbox: enqueueOutbox(
+          curr.syncOutbox,
+          'settings',
+          'school-settings',
+          'upsert',
+          sanitizedSettingsObj,
+        ),
+      }));
+      void pushSanitizedSettingsRecord({
+        ...snapshotRef.current,
+        settings: nextSettingsObj,
+      });
     }
   }, [showToast]);
 
@@ -3347,6 +3407,111 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     [isAdmin, showToast],
   );
 
+  // Admin-only lightweight pending online enrollment summary polling
+  const dismissEnrollmentAlert = useCallback(() => {
+    setEnrollmentAlert(null);
+  }, []);
+
+  const applyEnrollmentSummary = useCallback((summary: OnlineEnrollmentSummary) => {
+    const nextCount = Math.max(0, Number(summary.pendingCount || 0));
+    const latestCode = summary.latestApplicationCode || null;
+    prevPendingEnrollmentCountRef.current = nextCount;
+    setPendingEnrollmentCount(nextCount);
+    setLatestPendingEnrollmentCode(latestCode);
+    if (nextCount === 0) {
+      setEnrollmentAlert(null);
+    }
+  }, []);
+
+  const refreshPendingEnrollmentSummary = useCallback(async () => {
+    if (!sessionRef.current.isUnlocked || sessionRef.current.role !== 'Admin') {
+      return;
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return;
+    }
+    const currSettings = snapshotRef.current.settings;
+    if (
+      currSettings.cloudSync.provider !== 'cloudflare-worker' ||
+      !currSettings.cloudSync.publicKey?.trim()
+    ) {
+      return;
+    }
+    lastEnrollmentPollAtRef.current = Date.now();
+    const res = await fetchAdminEnrollmentSummary(
+      currSettings.cloudSync,
+      deviceIdRef.current,
+      4000,
+    );
+    if (!res.ok || !res.summary) return;
+    if (!sessionRef.current.isUnlocked || sessionRef.current.role !== 'Admin') return;
+
+    const nextCount = Math.max(0, Number(res.summary.pendingCount || 0));
+    const latestCode = res.summary.latestApplicationCode || null;
+    const prevCount = prevPendingEnrollmentCountRef.current;
+
+    setPendingEnrollmentCount(nextCount);
+    setLatestPendingEnrollmentCode(latestCode);
+    prevPendingEnrollmentCountRef.current = nextCount;
+
+    if (prevCount !== null && nextCount > prevCount) {
+      const addedCount = nextCount - prevCount;
+      setEnrollmentAlert({addedCount, pendingCount: nextCount, latestCode});
+
+      if (
+        currSettings.onlineEnrollment?.browserAlertsEnabled &&
+        typeof Notification !== 'undefined' &&
+        Notification.permission === 'granted'
+      ) {
+        const bodyText =
+          addedCount === 1
+            ? `1 new online application awaiting review${latestCode ? ` (${latestCode})` : ''}.`
+            : `${addedCount} new online applications awaiting review.`;
+        try {
+          if ('serviceWorker' in navigator) {
+            const reg = await navigator.serviceWorker.ready;
+            await reg.showNotification('Biftu Bari — New Online Enrollment', {
+              body: bodyText,
+              tag: 'bb-online-enrollment',
+            });
+          } else {
+            new Notification('Biftu Bari — New Online Enrollment', {body: bodyText});
+          }
+        } catch {
+          // ignore browser notification failures
+        }
+      }
+    } else if (nextCount === 0) {
+      setEnrollmentAlert(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!session.isUnlocked || session.role !== 'Admin') {
+      prevPendingEnrollmentCountRef.current = null;
+      setPendingEnrollmentCount(0);
+      setLatestPendingEnrollmentCode(null);
+      setEnrollmentAlert(null);
+      return;
+    }
+    if (!isHydrated || !isOnline || !navigator.onLine) return;
+
+    void refreshPendingEnrollmentSummary();
+
+    const handleEnrollmentFocus = () => {
+      if (document.hidden) return;
+      if (!sessionRef.current.isUnlocked || sessionRef.current.role !== 'Admin') return;
+      if (Date.now() - lastEnrollmentPollAtRef.current < 20000) return;
+      void refreshPendingEnrollmentSummary();
+    };
+    document.addEventListener('visibilitychange', handleEnrollmentFocus);
+    window.addEventListener('focus', handleEnrollmentFocus);
+    return () => {
+      document.removeEventListener('visibilitychange', handleEnrollmentFocus);
+      window.removeEventListener('focus', handleEnrollmentFocus);
+    };
+  }, [isHydrated, session.isUnlocked, session.role, isOnline, refreshPendingEnrollmentSummary]);
+
   // Credentials & Sync
   const refreshConnectedDevices = useCallback(async () => {
     const cloudCfg = snapshotRef.current.settings.cloudSync;
@@ -4268,7 +4433,10 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
             };
           });
           await flushSaveNow();
-          if (isAdmin) void refreshConnectedDevices();
+          if (isAdmin) {
+            void refreshConnectedDevices();
+            void refreshPendingEnrollmentSummary();
+          }
         }
 
         if (!result.ok) {
@@ -4313,6 +4481,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     flushSaveNow,
     isAdmin,
     refreshConnectedDevices,
+    refreshPendingEnrollmentSummary,
     runSyncWithSingleFlight,
     showToast,
     verifyDeviceSessionWithCloud,
@@ -4674,6 +4843,12 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     checkForUpdateAndSync,
     applyPendingUpdate,
     resolveConflict,
+    pendingEnrollmentCount,
+    latestPendingEnrollmentCode,
+    enrollmentAlert,
+    dismissEnrollmentAlert,
+    applyEnrollmentSummary,
+    refreshPendingEnrollmentSummary,
     toastMessage,
     showToast,
   };

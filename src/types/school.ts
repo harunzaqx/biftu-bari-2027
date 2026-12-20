@@ -486,6 +486,89 @@ export interface SchoolMediaAssets {
   directorStampTransform?: StampTransform;
 }
 
+export type StudentAdmissionType = 'New' | 'Promoted' | 'Repeated';
+
+export type OnlineEnrollmentDecisionStatus =
+  | 'PENDING_APPROVAL'
+  | 'APPROVED'
+  | 'REJECTED';
+
+export interface OnlineEnrollmentConfig {
+  bankName: string;
+  accountHolderName: string;
+  accountNumber: string;
+  paymentInstruction: string;
+  fees: Record<StudentAdmissionType, number>;
+  browserAlertsEnabled?: boolean;
+}
+
+export interface PublicEnrollmentConfig {
+  schoolName: string;
+  academicYear: string;
+  bankName: string;
+  accountHolderName: string;
+  accountNumber: string;
+  paymentInstruction: string;
+  fees: Record<StudentAdmissionType, number>;
+  configured: boolean;
+}
+
+export interface OnlineEnrollmentApplicantProfile {
+  fullName: string;
+  gender: 'Male' | 'Female';
+  dateOfBirth: string;
+  grade: number;
+  section: string;
+  stream: StreamType;
+  motherName?: string;
+  guardianName?: string;
+  phone?: string;
+  emergencyPhone?: string;
+  fin?: string;
+  fan?: string;
+  previousSchool?: string;
+  address?: string;
+  paymentReference?: string;
+  addressParts?: AddressInfo;
+}
+
+export interface OnlineEnrollmentApplication {
+  applicationCode: string;
+  studentType: StudentAdmissionType;
+  expectedFeeEtb: number;
+  applicant: OnlineEnrollmentApplicantProfile;
+  hasPortalCredential: boolean;
+  receiptKey: string;
+  portraitKey: string | null;
+  decisionStatus: OnlineEnrollmentDecisionStatus;
+  adminFeedback: string;
+  assignedEnrollmentId: string | null;
+  assignedGrade: number | null;
+  assignedSection: string | null;
+  submittedAt: string;
+  decidedAt: string | null;
+  updatedAt: string;
+}
+
+export interface OnlineEnrollmentSummary {
+  pendingCount: number;
+  latestPendingAt: string | null;
+  latestApplicationCode: string | null;
+}
+
+export interface PublicEnrollmentStatus {
+  found: boolean;
+  message?: string;
+  applicationCode?: string;
+  studentType?: StudentAdmissionType;
+  decisionStatus?: OnlineEnrollmentDecisionStatus;
+  decidedAt?: string | null;
+  adminFeedback?: string;
+  assignedEnrollmentId?: string | null;
+  assignedGrade?: number | null;
+  assignedSection?: string | null;
+}
+
 export interface SchoolSettings {
   schoolName: string;
   locationLine: string;
@@ -508,6 +591,7 @@ export interface SchoolSettings {
   directorTitle?: string;
   deviceId: string;
   timetableConfig?: TimetableConfig;
+  onlineEnrollment?: OnlineEnrollmentConfig;
   cloudSync: CloudSyncConfig;
   media: SchoolMediaAssets;
   logoUpdatedAt?: string;

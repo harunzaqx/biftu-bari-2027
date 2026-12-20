@@ -19,6 +19,7 @@ import {subjectAppliesToFolder} from '../data/subjectPresets';
 import type {AcademicCalendarEvent, DirectorLog, TeacherAttendanceLog} from '../types/school';
 import {formatDateByMode, todayISO} from '../utils/ethiopianDate';
 import {getEffectiveSchoolLogo} from '../utils/schoolLogo';
+import {compressImageForUpload} from '../utils/imageCompression';
 
 type OfficeTab =
   | 'overview'
@@ -122,20 +123,26 @@ export const DirectorOfficeView: React.FC = () => {
     );
   }
 
-  const handleAssetUpload = (
+  const handleAssetUpload = async (
     key: 'schoolLogo' | 'schoolStamp' | 'directorStamp' | 'directorSignature',
     e: React.ChangeEvent<HTMLInputElement>,
   ) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      updateSettings({
-        media: {...settings.media, [key]: String(reader.result)},
+    try {
+      const result = await compressImageForUpload(file, {
+        kind: 'media',
+        preserveAlpha: true,
       });
-      showToast(`Updated ${key} asset offline`);
-    };
-    reader.readAsDataURL(file);
+      updateSettings({
+        media: {...settings.media, [key]: result.dataUrl},
+      });
+      showToast(`Updated ${key} (${result.summary})`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : `Could not process ${key} image.`;
+      showToast(msg);
+    }
   };
 
   const submitLog = (e: React.FormEvent) => {
@@ -307,7 +314,12 @@ export const DirectorOfficeView: React.FC = () => {
                   <label className="bb-btn-secondary w-full inline-flex items-center justify-center gap-1.5 text-xs cursor-pointer">
                     <Upload className="w-3.5 h-3.5" />
                     <span>Upload</span>
-                    <input type="file" accept="image/*" onChange={(e) => handleAssetUpload(item.key, e)} className="hidden" />
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      onChange={(e) => void handleAssetUpload(item.key, e)}
+                      className="hidden"
+                    />
                   </label>
                 </div>
               ))}

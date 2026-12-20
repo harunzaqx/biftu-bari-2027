@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import {AccountsSecurityPanel} from '../components/AccountsSecurityPanel';
 import {NumericInput} from '../components/NumericInput';
+import {OnlineEnrollmentSettingsPanel} from '../components/OnlineEnrollmentSettingsPanel';
 import {RolloverWizardModal} from '../components/RolloverWizardModal';
 import {HighlightText, SearchBox} from '../components/SearchBox';
 import {StampStudio} from '../components/StampStudio';
@@ -26,6 +27,7 @@ import {normalizeEndpoint} from '../services/syncEngine';
 import {stripTrailingSlash} from '../utils/cloudSyncConfig';
 import {getEffectiveSchoolLogo} from '../utils/schoolLogo';
 import {getMissingProfileFields, resolveDirectorSignatory} from '../utils/identity';
+import {compressImageForUpload} from '../utils/imageCompression';
 
 const SETTINGS_GROUP_IDS = [
   'settings-profile',
@@ -33,6 +35,7 @@ const SETTINGS_GROUP_IDS = [
   'settings-appearance',
   'settings-grading',
   'settings-sync',
+  'settings-online-enrollment',
   'settings-credentials',
   'settings-storage',
 ];
@@ -104,6 +107,8 @@ export const SettingsView: React.FC = () => {
   const [rolloverOpen, setRolloverOpen] = useState(false);
   const [autoLockError, setAutoLockError] = useState<string | null>(null);
   const [passMarkError, setPassMarkError] = useState<string | null>(null);
+  const [logoSizeNote, setLogoSizeNote] = useState('');
+  const [logoUploadError, setLogoUploadError] = useState('');
 
   const buildCloudSyncFromForm = () => {
     const trimmedUrl = stripTrailingSlash(endpointUrl);
@@ -201,6 +206,15 @@ export const SettingsView: React.FC = () => {
         label: 'Cloud & Device Sync',
         description: 'Cloudflare Worker (D1), Supabase, Firebase sync, outbox, and side-by-side conflict resolver',
         keywords: 'sync cloudflare supabase firebase endpoint conflict outbox update printer qr excel',
+      },
+      {
+        disclosureId: 'settings-online-enrollment',
+        targetId: 'settings-online-enrollment',
+        label: 'Online Enrollment & Fees',
+        description:
+          'Public self-enrollment bank/mobile money account, ETB fees for New, Promoted, and Repeated students, and browser alerts',
+        keywords:
+          'online enrollment fees etb bank telebirr cbe account number new promoted repeated registration payment receipt alerts',
       },
       {
         disclosureId: 'settings-credentials',
@@ -370,16 +384,25 @@ export const SettingsView: React.FC = () => {
     return issues;
   }, [snapshot, settings.media, navigateAndScrollTo]);
 
-  const handleLogoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      updateSettings({media: {...settings.media, schoolLogo: String(reader.result)}});
-      showToast('Updated school crest logo');
-    };
-    reader.readAsDataURL(file);
     e.target.value = '';
+    if (!file) return;
+    setLogoSizeNote('');
+    setLogoUploadError('');
+    try {
+      const result = await compressImageForUpload(file, {
+        kind: 'media',
+        preserveAlpha: true,
+      });
+      updateSettings({media: {...settings.media, schoolLogo: result.dataUrl}});
+      setLogoSizeNote(result.summary);
+      showToast(`Updated school crest logo (${result.summary})`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not process school logo image.';
+      setLogoUploadError(msg);
+      showToast(msg);
+    }
   };
 
   const sectionMatched = (id: string) =>
@@ -497,8 +520,23 @@ export const SettingsView: React.FC = () => {
                   <label className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs cursor-pointer">
                     <Upload className="w-3.5 h-3.5" />
                     <span>Upload Logo</span>
-                    <input type="file" accept="image/*" onChange={handleLogoUpload} className="hidden" />
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      onChange={(e) => void handleLogoUpload(e)}
+                      className="hidden"
+                    />
                   </label>
+                  {logoSizeNote && (
+                    <span className="text-[11px] font-semibold text-emerald-700 text-center">
+                      {logoSizeNote}
+                    </span>
+                  )}
+                  {logoUploadError && (
+                    <span className="text-[11px] font-semibold text-red-600 text-center">
+                      {logoUploadError}
+                    </span>
+                  )}
                 </div>
                 <div className="md:col-span-9 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                   <label className="space-y-1">
@@ -1056,6 +1094,27 @@ export const SettingsView: React.FC = () => {
           </div>
         </div>
       </TreeDisclosure>
+        </div>
+      )}
+
+      {/* Online Enrollment & Fees (Admin only) */}
+      {isAdmin && sectionMatched('settings-online-enrollment') && (
+        <div id="settings-online-enrollment" className="scroll-target">
+          <TreeDisclosure
+            id="settings-online-enrollment"
+            title={<HighlightText text="Online Enrollment & Fees" query={normalizedQuery} />}
+            subtitle={
+              settings.onlineEnrollment?.bankName && settings.onlineEnrollment?.accountNumber
+                ? `${settings.onlineEnrollment.bankName} · New ${settings.onlineEnrollment.fees?.New ?? 0} / Promoted ${settings.onlineEnrollment.fees?.Promoted ?? 0} / Repeated ${settings.onlineEnrollment.fees?.Repeated ?? 0} ETB`
+                : 'Set bank/mobile money account & ETB fees for public applicants'
+            }
+            icon={<GraduationCap className="w-4 h-4" style={{color: 'var(--brand-accent)'}} />}
+            isOpen={isGroupOpen('settings-online-enrollment')}
+            onToggle={() => toggleGroup('settings-online-enrollment')}
+            className="bb-card"
+          >
+            <OnlineEnrollmentSettingsPanel />
+          </TreeDisclosure>
         </div>
       )}
 

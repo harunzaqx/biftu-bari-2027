@@ -23,11 +23,17 @@ export default defineConfig(() => {
         registerType: 'autoUpdate',
         injectRegister: false,
         includeAssets: [
+          'favicon.ico',
+          'favicon.svg',
+          'favicon-32x32.png',
+          'favicon-192x192.png',
+          'icon-512x512.png',
           'icon.svg',
           'apple-touch-icon.png',
           'pwa-192x192.png',
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
+          'school-crest.png',
         ],
         manifest: {
           id: '/',
@@ -42,13 +48,13 @@ export default defineConfig(() => {
           scope: '/',
           icons: [
             {
-              src: '/pwa-192x192.png',
+              src: '/favicon-192x192.png',
               sizes: '192x192',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-512x512.png',
+              src: '/icon-512x512.png',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'any',

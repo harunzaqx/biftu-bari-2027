@@ -122,6 +122,18 @@ export function buildDefaultSettings(deviceId: string): SchoolSettings {
     directorName: 'Gadisa Tadesse',
     directorTitle: 'School Director',
     deviceId,
+    onlineEnrollment: {
+      bankName: '',
+      accountHolderName: '',
+      accountNumber: '',
+      paymentInstruction: '',
+      fees: {
+        New: 0,
+        Promoted: 0,
+        Repeated: 0,
+      },
+      browserAlertsEnabled: false,
+    },
     cloudSync: getDefaultCloudSyncConfig(),
     media: {
       schoolLogo: SCHOOL_CREST_URL,

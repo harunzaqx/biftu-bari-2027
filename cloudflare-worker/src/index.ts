@@ -302,6 +302,49 @@ function sanitizeAssetKey(rawKey: string): string | null {
   return decoded;
 }
 
+const PRIVATE_ENROLLMENT_MEDIA_RE = /^enrollment(?:Receipt|Portrait)\/APP-\d{4}-\d{4,6}$/;
+const APPLICATION_CODE_RE = /^APP-\d{4}-\d{4,6}$/;
+const PUBLIC_UPLOAD_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const FORBIDDEN_PLAINTEXT_KEYS = [
+  'password',
+  'portalPassword',
+  'plainPassword',
+  'rawPassword',
+  'confirmPassword',
+  'recoveryPin',
+];
+
+function sanitizePrivateEnrollmentMediaKey(rawKey: string): string | null {
+  let decoded = '';
+  try {
+    decoded = decodeURIComponent(rawKey).trim();
+  } catch {
+    return null;
+  }
+  if (!decoded || decoded.includes('..') || decoded.includes('\\')) {
+    return null;
+  }
+  return PRIVATE_ENROLLMENT_MEDIA_RE.test(decoded) ? decoded : null;
+}
+
+function isValidBase64Range(value: unknown, minLen: number, maxLen: number): value is string {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (trimmed.length < minLen || trimmed.length > maxLen) return false;
+  return /^[A-Za-z0-9+/]+={0,2}$/.test(trimmed);
+}
+
+function sanitizeOptionalText(value: unknown, maxLen = 200): string {
+  if (typeof value !== 'string') return '';
+  return value.trim().slice(0, maxLen);
+}
+
+function toNonNegativeFee(value: unknown): number {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < 0) return 0;
+  return Math.round(num * 100) / 100;
+}
+
 function decodeBase64ToBytes(base64: string): Uint8Array {
   const clean = base64.replace(/\s+/g, '');
   const binary = atob(clean);
@@ -1911,6 +1954,748 @@ async function handleGetPublicLogo(env: Env): Promise<Response> {
   return new Response(obj.body, {status: 200, headers});
 }
 
+const STATIC_CREST_FALLBACK_URL = 'https://biftu-bar.vercel.app/favicon-192x192.png';
+
+async function handleGetPublicSchoolLogo(env: Env): Promise<Response> {
+  const publicCors = buildPublicVerifyCorsHeaders();
+  const obj =
+    (await env.MEDIA.get('media/schoolLogo')) ||
+    (await env.MEDIA.get('schoolLogo'));
+  if (!obj) {
+    return new Response(null, {
+      status: 302,
+      headers: {
+        ...publicCors,
+        Location: STATIC_CREST_FALLBACK_URL,
+        'Cache-Control': 'public, max-age=300',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  }
+  const contentType = obj.httpMetadata?.contentType || 'image/png';
+  const headers: Record<string, string> = {
+    ...publicCors,
+    'Content-Type': contentType,
+    ETag: obj.httpEtag,
+    'Cache-Control': 'public, max-age=300',
+    'X-Content-Type-Options': 'nosniff',
+  };
+  if (contentType === 'image/svg+xml') {
+    headers['Content-Security-Policy'] = 'sandbox';
+  }
+  return new Response(obj.body, {status: 200, headers});
+}
+
+type AdmissionStudentType = 'New' | 'Promoted' | 'Repeated';
+
+interface PublicEnrollmentConfigPayload {
+  schoolName: string;
+  academicYear: string;
+  bankName: string;
+  accountHolderName: string;
+  accountNumber: string;
+  paymentInstruction: string;
+  fees: Record<AdmissionStudentType, number>;
+  configured: boolean;
+}
+
+interface OnlineEnrollmentRow {
+  application_code: string;
+  student_type: AdmissionStudentType;
+  expected_fee_etb: number;
+  applicant_json: string;
+  portal_cred_salt: string | null;
+  portal_cred_hash: string | null;
+  receipt_r2_key: string;
+  portrait_r2_key: string | null;
+  decision_status: 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED';
+  admin_feedback: string;
+  assigned_enrollment_id: string | null;
+  assigned_grade: number | null;
+  assigned_section: string | null;
+  submitted_at: string;
+  decided_at: string | null;
+  updated_at: string;
+}
+
+async function readPublicEnrollmentConfigFromDb(
+  db: D1Database,
+): Promise<PublicEnrollmentConfigPayload> {
+  const row = await db
+    .prepare(
+      `SELECT payload_json
+       FROM sync_records
+       WHERE collection = ? AND deleted_at IS NULL
+       ORDER BY CASE WHEN record_id = 'school-settings' THEN 0 ELSE 1 END, updated_at DESC
+       LIMIT 1`,
+    )
+    .bind('settings')
+    .first<{payload_json: string}>();
+
+  let schoolName = 'Biftu Bari Secondary School';
+  let academicYear = '2019';
+  let bankName = '';
+  let accountHolderName = '';
+  let accountNumber = '';
+  let paymentInstruction = '';
+  const fees: Record<AdmissionStudentType, number> = {
+    New: 0,
+    Promoted: 0,
+    Repeated: 0,
+  };
+
+  if (row?.payload_json) {
+    try {
+      const parsed = JSON.parse(row.payload_json) as {
+        schoolName?: unknown;
+        academicYear?: unknown;
+        onlineEnrollment?: {
+          bankName?: unknown;
+          accountHolderName?: unknown;
+          accountNumber?: unknown;
+          paymentInstruction?: unknown;
+          fees?: {New?: unknown; Promoted?: unknown; Repeated?: unknown};
+        };
+      };
+      if (typeof parsed.schoolName === 'string' && parsed.schoolName.trim()) {
+        schoolName = parsed.schoolName.trim().slice(0, 120);
+      }
+      if (typeof parsed.academicYear === 'string' && parsed.academicYear.trim()) {
+        academicYear = parsed.academicYear.trim().slice(0, 20);
+      }
+      const oe = parsed.onlineEnrollment;
+      if (oe && typeof oe === 'object') {
+        bankName = sanitizeOptionalText(oe.bankName, 120);
+        accountHolderName = sanitizeOptionalText(oe.accountHolderName, 120);
+        accountNumber = sanitizeOptionalText(oe.accountNumber, 80);
+        paymentInstruction = sanitizeOptionalText(oe.paymentInstruction, 280);
+        if (oe.fees && typeof oe.fees === 'object') {
+          fees.New = toNonNegativeFee(oe.fees.New);
+          fees.Promoted = toNonNegativeFee(oe.fees.Promoted);
+          fees.Repeated = toNonNegativeFee(oe.fees.Repeated);
+        }
+      }
+    } catch {
+      // ignore malformed settings JSON
+    }
+  }
+
+  return {
+    schoolName,
+    academicYear,
+    bankName,
+    accountHolderName,
+    accountNumber,
+    paymentInstruction,
+    fees,
+    configured: Boolean(bankName && accountNumber),
+  };
+}
+
+async function handleGetPublicEnrollmentConfig(env: Env): Promise<Response> {
+  const publicCors = buildPublicVerifyCorsHeaders();
+  const config = await readPublicEnrollmentConfigFromDb(env.DB);
+  return jsonResponse({ok: true, ...config}, 200, publicCors);
+}
+
+function parsePublicImageUpload(
+  dataUrl: unknown,
+): {contentType: string; bytes: Uint8Array} | null {
+  if (typeof dataUrl !== 'string' || !dataUrl.trim()) return null;
+  const parsed = parseImageDataUrl(dataUrl);
+  if (!parsed) return null;
+  if (!PUBLIC_UPLOAD_IMAGE_TYPES.has(parsed.contentType)) return null;
+  if (parsed.bytes.byteLength === 0 || parsed.bytes.byteLength > MAX_MEDIA_BYTES) return null;
+  return parsed;
+}
+
+function hasForbiddenPlaintextKey(obj: Record<string, unknown>): boolean {
+  for (const key of FORBIDDEN_PLAINTEXT_KEYS) {
+    if (key in obj && obj[key] !== undefined && obj[key] !== null && obj[key] !== '') {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function generateNextApplicationCode(db: D1Database): Promise<string> {
+  const year = String(new Date().getFullYear());
+  const prefix = `APP-${year}-`;
+  const existing = await db
+    .prepare(
+      `SELECT application_code
+       FROM online_enrollments
+       WHERE application_code LIKE ?
+       ORDER BY application_code DESC
+       LIMIT 1`,
+    )
+    .bind(`${prefix}%`)
+    .first<{application_code: string}>();
+
+  let nextNum = 1;
+  if (existing?.application_code) {
+    const suffix = existing.application_code.slice(prefix.length);
+    const parsedNum = parseInt(suffix, 10);
+    if (Number.isFinite(parsedNum) && parsedNum >= 1) {
+      nextNum = parsedNum + 1;
+    }
+  }
+  return `${prefix}${String(nextNum).padStart(4, '0')}`;
+}
+
+async function handlePostPublicEnroll(
+  request: Request,
+  env: Env,
+): Promise<Response> {
+  const publicCors = buildPublicVerifyCorsHeaders();
+  let body: Record<string, unknown>;
+  try {
+    const raw = (await request.json()) as unknown;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return jsonResponse({ok: false, error: 'Invalid application payload.'}, 400, publicCors);
+    }
+    body = raw as Record<string, unknown>;
+  } catch {
+    return jsonResponse({ok: false, error: 'Invalid JSON request body.'}, 400, publicCors);
+  }
+
+  if (hasForbiddenPlaintextKey(body)) {
+    return jsonResponse(
+      {ok: false, error: 'Plaintext passwords must not be sent. Hash client-side first.'},
+      400,
+      publicCors,
+    );
+  }
+
+  const rawStudentType = body.studentType;
+  const studentType: AdmissionStudentType | null =
+    rawStudentType === 'New' || rawStudentType === 'Promoted' || rawStudentType === 'Repeated'
+      ? rawStudentType
+      : null;
+  if (!studentType) {
+    return jsonResponse({ok: false, error: 'Please select a valid student type.'}, 400, publicCors);
+  }
+
+  const fullName = sanitizeOptionalText(body.fullName, 120);
+  const gender = body.gender === 'Male' || body.gender === 'Female' ? body.gender : null;
+  const dateOfBirth = sanitizeOptionalText(body.dateOfBirth, 20);
+  const gradeNum = Number(body.grade);
+  const section = sanitizeOptionalText(body.section, 12).toUpperCase() || 'A';
+
+  if (fullName.length < 2) {
+    return jsonResponse({ok: false, error: 'Full name is required.'}, 400, publicCors);
+  }
+  if (!gender) {
+    return jsonResponse({ok: false, error: 'Gender is required.'}, 400, publicCors);
+  }
+  if (!dateOfBirth || !/^\d{4}-\d{2}-\d{2}$/.test(dateOfBirth)) {
+    return jsonResponse({ok: false, error: 'Valid date of birth is required.'}, 400, publicCors);
+  }
+  if (!Number.isInteger(gradeNum) || gradeNum < 9 || gradeNum > 12) {
+    return jsonResponse({ok: false, error: 'Grade must be between 9 and 12.'}, 400, publicCors);
+  }
+
+  const stream =
+    gradeNum <= 10
+      ? 'General'
+      : body.stream === 'Social Science'
+        ? 'Social Science'
+        : 'Natural Science';
+
+  const receipt = parsePublicImageUpload(body.receiptDataUrl);
+  if (!receipt) {
+    return jsonResponse(
+      {
+        ok: false,
+        error: 'A valid payment screenshot/receipt image (PNG, JPEG, or WebP, max 5 MB) is required.',
+      },
+      400,
+      publicCors,
+    );
+  }
+
+  let portrait: {contentType: string; bytes: Uint8Array} | null = null;
+  if (body.portraitDataUrl !== undefined && body.portraitDataUrl !== null && body.portraitDataUrl !== '') {
+    portrait = parsePublicImageUpload(body.portraitDataUrl);
+    if (!portrait) {
+      return jsonResponse(
+        {ok: false, error: 'Portrait photo must be PNG, JPEG, or WebP under 5 MB.'},
+        400,
+        publicCors,
+      );
+    }
+  }
+
+  let portalCredSalt: string | null = null;
+  let portalCredHash: string | null = null;
+  if (body.portalCredential !== undefined && body.portalCredential !== null) {
+    if (typeof body.portalCredential !== 'object' || Array.isArray(body.portalCredential)) {
+      return jsonResponse({ok: false, error: 'Invalid portal credential verifier.'}, 400, publicCors);
+    }
+    const credObj = body.portalCredential as Record<string, unknown>;
+    if (hasForbiddenPlaintextKey(credObj)) {
+      return jsonResponse(
+        {ok: false, error: 'Plaintext passwords must not be sent. Hash client-side first.'},
+        400,
+        publicCors,
+      );
+    }
+    if (
+      !isValidBase64Range(credObj.passwordSalt, 20, 36) ||
+      !isValidBase64Range(credObj.passwordHash, 40, 64)
+    ) {
+      return jsonResponse(
+        {ok: false, error: 'Invalid salted PBKDF2 portal credential verifier.'},
+        400,
+        publicCors,
+      );
+    }
+    portalCredSalt = credObj.passwordSalt.trim();
+    portalCredHash = credObj.passwordHash.trim();
+  }
+
+  const config = await readPublicEnrollmentConfigFromDb(env.DB);
+  const expectedFeeEtb = toNonNegativeFee(config.fees[studentType]);
+  const applicationCode = await generateNextApplicationCode(env.DB);
+  const receiptKey = `enrollmentReceipt/${applicationCode}`;
+  const portraitKey = portrait ? `enrollmentPortrait/${applicationCode}` : null;
+  const now = new Date().toISOString();
+
+  await env.MEDIA.put(`media/${receiptKey}`, receipt.bytes, {
+    httpMetadata: {
+      contentType: receipt.contentType,
+      cacheControl: 'private, no-store',
+    },
+    customMetadata: {
+      applicationCode,
+      kind: 'enrollmentReceipt',
+      uploadedAt: now,
+    },
+  });
+
+  if (portrait && portraitKey) {
+    await env.MEDIA.put(`media/${portraitKey}`, portrait.bytes, {
+      httpMetadata: {
+        contentType: portrait.contentType,
+        cacheControl: 'private, no-store',
+      },
+      customMetadata: {
+        applicationCode,
+        kind: 'enrollmentPortrait',
+        uploadedAt: now,
+      },
+    });
+  }
+
+  const applicantProfile = {
+    fullName,
+    gender,
+    dateOfBirth,
+    grade: gradeNum,
+    section,
+    stream,
+    motherName: sanitizeOptionalText(body.motherName, 120),
+    guardianName: sanitizeOptionalText(body.guardianName, 120),
+    phone: sanitizeOptionalText(body.phone, 40),
+    emergencyPhone: sanitizeOptionalText(body.emergencyPhone, 40),
+    fin: sanitizeOptionalText(body.fin, 40),
+    fan: sanitizeOptionalText(body.fan, 40),
+    previousSchool: sanitizeOptionalText(body.previousSchool, 140),
+    address: sanitizeOptionalText(body.address, 240),
+    paymentReference: sanitizeOptionalText(body.paymentReference, 100),
+    addressParts:
+      body.addressParts && typeof body.addressParts === 'object' && !Array.isArray(body.addressParts)
+        ? {
+            region: sanitizeOptionalText((body.addressParts as Record<string, unknown>).region, 80),
+            zone: sanitizeOptionalText((body.addressParts as Record<string, unknown>).zone, 80),
+            woreda: sanitizeOptionalText((body.addressParts as Record<string, unknown>).woreda, 80),
+            kebele: sanitizeOptionalText((body.addressParts as Record<string, unknown>).kebele, 80),
+            houseNo: sanitizeOptionalText((body.addressParts as Record<string, unknown>).houseNo, 40),
+          }
+        : undefined,
+  };
+
+  try {
+    await env.DB.prepare(
+      `INSERT INTO online_enrollments (
+        application_code, student_type, expected_fee_etb, applicant_json,
+        portal_cred_salt, portal_cred_hash, receipt_r2_key, portrait_r2_key,
+        decision_status, admin_feedback, assigned_enrollment_id,
+        assigned_grade, assigned_section, submitted_at, decided_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', '', NULL, NULL, NULL, ?, NULL, ?)`,
+    )
+      .bind(
+        applicationCode,
+        studentType,
+        expectedFeeEtb,
+        JSON.stringify(applicantProfile),
+        portalCredSalt,
+        portalCredHash,
+        receiptKey,
+        portraitKey,
+        now,
+        now,
+      )
+      .run();
+  } catch (err) {
+    // Best-effort cleanup of uploaded R2 objects if D1 insert failed
+    await env.MEDIA.delete(`media/${receiptKey}`).catch(() => {});
+    if (portraitKey) {
+      await env.MEDIA.delete(`media/${portraitKey}`).catch(() => {});
+    }
+    throw err;
+  }
+
+  return jsonResponse(
+    {
+      ok: true,
+      applicationCode,
+      studentType,
+      expectedFeeEtb,
+      decisionStatus: 'PENDING_APPROVAL',
+      submittedAt: now,
+    },
+    201,
+    publicCors,
+  );
+}
+
+async function handleGetPublicEnrollmentStatus(
+  request: Request,
+  env: Env,
+): Promise<Response> {
+  const publicCors = buildPublicVerifyCorsHeaders();
+  const url = new URL(request.url);
+  const rawCode = (url.searchParams.get('code') || '').trim().toUpperCase();
+  if (!APPLICATION_CODE_RE.test(rawCode)) {
+    return jsonResponse(
+      {found: false, message: 'No matching application found.'},
+      200,
+      publicCors,
+    );
+  }
+
+  const row = await env.DB.prepare(
+    `SELECT application_code, student_type, decision_status, decided_at,
+            admin_feedback, assigned_enrollment_id, assigned_grade, assigned_section
+     FROM online_enrollments
+     WHERE application_code = ?
+     LIMIT 1`,
+  )
+    .bind(rawCode)
+    .first<{
+      application_code: string;
+      student_type: AdmissionStudentType;
+      decision_status: 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED';
+      decided_at: string | null;
+      admin_feedback: string;
+      assigned_enrollment_id: string | null;
+      assigned_grade: number | null;
+      assigned_section: string | null;
+    }>();
+
+  if (!row) {
+    return jsonResponse(
+      {found: false, message: 'No matching application found.'},
+      200,
+      publicCors,
+    );
+  }
+
+  return jsonResponse(
+    {
+      found: true,
+      applicationCode: row.application_code,
+      studentType: row.student_type,
+      decisionStatus: row.decision_status,
+      decidedAt: row.decided_at || null,
+      adminFeedback: row.admin_feedback || '',
+      assignedEnrollmentId: row.assigned_enrollment_id || null,
+      assignedGrade: row.assigned_grade ?? null,
+      assignedSection: row.assigned_section || null,
+    },
+    200,
+    publicCors,
+  );
+}
+
+async function buildEnrollmentSummary(db: D1Database): Promise<{
+  pendingCount: number;
+  latestPendingAt: string | null;
+  latestApplicationCode: string | null;
+}> {
+  const agg = await db
+    .prepare(
+      `SELECT COUNT(*) AS cnt, MAX(submitted_at) AS latest_at
+       FROM online_enrollments
+       WHERE decision_status = 'PENDING_APPROVAL'`,
+    )
+    .first<{cnt: number; latest_at: string | null}>();
+
+  const latestRow = await db
+    .prepare(
+      `SELECT application_code, submitted_at
+       FROM online_enrollments
+       WHERE decision_status = 'PENDING_APPROVAL'
+       ORDER BY submitted_at DESC
+       LIMIT 1`,
+    )
+    .first<{application_code: string; submitted_at: string}>();
+
+  return {
+    pendingCount: Number(agg?.cnt || 0),
+    latestPendingAt: latestRow?.submitted_at || agg?.latest_at || null,
+    latestApplicationCode: latestRow?.application_code || null,
+  };
+}
+
+function mapAdminEnrollmentRow(row: OnlineEnrollmentRow): Record<string, unknown> {
+  let applicant: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(row.applicant_json) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      applicant = parsed as Record<string, unknown>;
+    }
+  } catch {
+    applicant = {};
+  }
+
+  return {
+    applicationCode: row.application_code,
+    studentType: row.student_type,
+    expectedFeeEtb: Number(row.expected_fee_etb || 0),
+    applicant,
+    hasPortalCredential: Boolean(row.portal_cred_salt && row.portal_cred_hash),
+    receiptKey: row.receipt_r2_key,
+    portraitKey: row.portrait_r2_key || null,
+    decisionStatus: row.decision_status,
+    adminFeedback: row.admin_feedback || '',
+    assignedEnrollmentId: row.assigned_enrollment_id || null,
+    assignedGrade: row.assigned_grade ?? null,
+    assignedSection: row.assigned_section || null,
+    submittedAt: row.submitted_at,
+    decidedAt: row.decided_at || null,
+    updatedAt: row.updated_at,
+  };
+}
+
+async function handleGetAdminEnrollments(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  const url = new URL(request.url);
+  const summary = await buildEnrollmentSummary(env.DB);
+  if (url.searchParams.get('summary') === '1') {
+    return jsonResponse({ok: true, ...summary}, 200, corsHeaders);
+  }
+
+  const pendingRes = await env.DB.prepare(
+    `SELECT application_code, student_type, expected_fee_etb, applicant_json,
+            portal_cred_salt, portal_cred_hash, receipt_r2_key, portrait_r2_key,
+            decision_status, admin_feedback, assigned_enrollment_id,
+            assigned_grade, assigned_section, submitted_at, decided_at, updated_at
+     FROM online_enrollments
+     WHERE decision_status = 'PENDING_APPROVAL'
+     ORDER BY submitted_at ASC`,
+  ).all<OnlineEnrollmentRow>();
+
+  const recentRes = await env.DB.prepare(
+    `SELECT application_code, student_type, expected_fee_etb, applicant_json,
+            portal_cred_salt, portal_cred_hash, receipt_r2_key, portrait_r2_key,
+            decision_status, admin_feedback, assigned_enrollment_id,
+            assigned_grade, assigned_section, submitted_at, decided_at, updated_at
+     FROM online_enrollments
+     WHERE decision_status != 'PENDING_APPROVAL'
+     ORDER BY decided_at DESC, updated_at DESC
+     LIMIT 50`,
+  ).all<OnlineEnrollmentRow>();
+
+  const combined = [...(pendingRes.results || []), ...(recentRes.results || [])];
+  return jsonResponse(
+    {
+      ok: true,
+      ...summary,
+      applications: combined.map(mapAdminEnrollmentRow),
+    },
+    200,
+    corsHeaders,
+  );
+}
+
+async function handlePostAdminEnrollmentDecide(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  let body: {
+    applicationCode?: unknown;
+    decision?: unknown;
+    adminFeedback?: unknown;
+    assignedEnrollmentId?: unknown;
+    assignedGrade?: unknown;
+    assignedSection?: unknown;
+    deviceId?: unknown;
+  };
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return jsonResponse({ok: false, error: 'Invalid JSON request body.'}, 400, corsHeaders);
+  }
+
+  const applicationCode = sanitizeOptionalText(body.applicationCode, 32).toUpperCase();
+  if (!APPLICATION_CODE_RE.test(applicationCode)) {
+    return jsonResponse({ok: false, error: 'Invalid application code.'}, 400, corsHeaders);
+  }
+
+  const decision =
+    body.decision === 'APPROVED' || body.decision === 'REJECTED' ? body.decision : null;
+  if (!decision) {
+    return jsonResponse({ok: false, error: 'Decision must be APPROVED or REJECTED.'}, 400, corsHeaders);
+  }
+
+  const adminFeedback = sanitizeOptionalText(body.adminFeedback, 500);
+  const existing = await env.DB.prepare(
+    `SELECT application_code, student_type, expected_fee_etb, applicant_json,
+            portal_cred_salt, portal_cred_hash, receipt_r2_key, portrait_r2_key,
+            decision_status, admin_feedback, assigned_enrollment_id,
+            assigned_grade, assigned_section, submitted_at, decided_at, updated_at
+     FROM online_enrollments
+     WHERE application_code = ?
+     LIMIT 1`,
+  )
+    .bind(applicationCode)
+    .first<OnlineEnrollmentRow>();
+
+  if (!existing) {
+    return jsonResponse({ok: false, error: 'Application not found.'}, 404, corsHeaders);
+  }
+  if (existing.decision_status !== 'PENDING_APPROVAL') {
+    return jsonResponse(
+      {ok: false, error: `Application has already been ${existing.decision_status.toLowerCase()}.`},
+      409,
+      corsHeaders,
+    );
+  }
+
+  const now = new Date().toISOString();
+  let assignedEnrollmentId: string | null = null;
+  let assignedGrade: number | null = null;
+  let assignedSection: string | null = null;
+  let portalCredentialProvisioned = false;
+
+  if (decision === 'APPROVED') {
+    assignedEnrollmentId = sanitizeOptionalText(body.assignedEnrollmentId, 60).toUpperCase();
+    const gNum = Number(body.assignedGrade);
+    assignedSection = sanitizeOptionalText(body.assignedSection, 12).toUpperCase() || 'A';
+
+    if (!assignedEnrollmentId || !/^ENR-[A-Z0-9-]+$/.test(assignedEnrollmentId)) {
+      return jsonResponse(
+        {ok: false, error: 'A valid official enrollment ID (ENR-...) is required for approval.'},
+        400,
+        corsHeaders,
+      );
+    }
+    if (!Number.isInteger(gNum) || gNum < 9 || gNum > 12) {
+      return jsonResponse(
+        {ok: false, error: 'Assigned grade must be between 9 and 12.'},
+        400,
+        corsHeaders,
+      );
+    }
+    assignedGrade = gNum;
+
+    if (existing.portal_cred_salt && existing.portal_cred_hash) {
+      let displayName = assignedEnrollmentId;
+      try {
+        const parsedApplicant = JSON.parse(existing.applicant_json) as {fullName?: unknown};
+        if (typeof parsedApplicant?.fullName === 'string' && parsedApplicant.fullName.trim()) {
+          displayName = parsedApplicant.fullName.trim().slice(0, 120);
+        }
+      } catch {
+        // fallback to enrollment ID
+      }
+      const accountId = `ACC-ST-${assignedEnrollmentId}`;
+      const username = assignedEnrollmentId.toLowerCase();
+      const deviceId = sanitizeOptionalText(body.deviceId, 80) || 'SERVER-ENROLL';
+
+      await env.DB.prepare(
+        `INSERT INTO school_credentials (
+          account_id, username, display_name, role, teacher_id, student_id,
+          password_salt, password_hash, recovery_pin_hash, disabled,
+          session_epoch, password_updated_at, device_id, updated_at, deleted_at
+        ) VALUES (?, ?, ?, 'Student', NULL, ?, ?, ?, 'NONE', 0, 1, ?, ?, ?, NULL)
+        ON CONFLICT(account_id) DO UPDATE SET
+          username = excluded.username,
+          display_name = excluded.display_name,
+          role = 'Student',
+          student_id = excluded.student_id,
+          password_salt = excluded.password_salt,
+          password_hash = excluded.password_hash,
+          disabled = 0,
+          password_updated_at = excluded.password_updated_at,
+          device_id = excluded.device_id,
+          updated_at = excluded.updated_at,
+          deleted_at = NULL`,
+      )
+        .bind(
+          accountId,
+          username,
+          displayName,
+          assignedEnrollmentId,
+          existing.portal_cred_salt,
+          existing.portal_cred_hash,
+          now,
+          deviceId,
+          now,
+        )
+        .run();
+      portalCredentialProvisioned = true;
+    }
+  }
+
+  await env.DB.prepare(
+    `UPDATE online_enrollments
+     SET decision_status = ?,
+         admin_feedback = ?,
+         assigned_enrollment_id = ?,
+         assigned_grade = ?,
+         assigned_section = ?,
+         decided_at = ?,
+         updated_at = ?
+     WHERE application_code = ?`,
+  )
+    .bind(
+      decision,
+      adminFeedback,
+      assignedEnrollmentId,
+      assignedGrade,
+      assignedSection,
+      now,
+      now,
+      applicationCode,
+    )
+    .run();
+
+  const summary = await buildEnrollmentSummary(env.DB);
+  return jsonResponse(
+    {
+      ok: true,
+      applicationCode,
+      decisionStatus: decision,
+      decidedAt: now,
+      adminFeedback,
+      assignedEnrollmentId,
+      assignedGrade,
+      assignedSection,
+      portalCredentialProvisioned,
+      ...summary,
+    },
+    200,
+    corsHeaders,
+  );
+}
+
 export default {
   async fetch(
     request: Request,
@@ -1965,6 +2750,28 @@ export default {
       return jsonResponse({error: 'Method not allowed'}, 405, publicCors);
     }
 
+    if (pathname === '/public/school-logo') {
+      const publicCors = buildPublicVerifyCorsHeaders();
+      if (request.method === 'OPTIONS') {
+        return new Response(null, {status: 204, headers: publicCors});
+      }
+      if (request.method === 'GET') {
+        try {
+          return await handleGetPublicSchoolLogo(env);
+        } catch {
+          return new Response(null, {
+            status: 302,
+            headers: {
+              ...publicCors,
+              Location: STATIC_CREST_FALLBACK_URL,
+              'Cache-Control': 'public, max-age=300',
+            },
+          });
+        }
+      }
+      return jsonResponse({error: 'Method not allowed'}, 405, publicCors);
+    }
+
     if (pathname === '/student/track') {
       const publicCors = buildPublicVerifyCorsHeaders();
       if (request.method === 'OPTIONS') {
@@ -1975,6 +2782,59 @@ export default {
           return await handlePostStudentTrack(request, env);
         } catch {
           return jsonResponse({ok: false, error: 'Invalid credentials.'}, 401, publicCors);
+        }
+      }
+      return jsonResponse({error: 'Method not allowed'}, 405, publicCors);
+    }
+
+    if (pathname === '/public/enrollment-config') {
+      const publicCors = buildPublicVerifyCorsHeaders();
+      if (request.method === 'OPTIONS') {
+        return new Response(null, {status: 204, headers: publicCors});
+      }
+      if (request.method === 'GET') {
+        try {
+          return await handleGetPublicEnrollmentConfig(env);
+        } catch {
+          return jsonResponse({ok: false, error: 'Internal server error'}, 500, publicCors);
+        }
+      }
+      return jsonResponse({error: 'Method not allowed'}, 405, publicCors);
+    }
+
+    if (pathname === '/public/enroll') {
+      const publicCors = buildPublicVerifyCorsHeaders();
+      if (request.method === 'OPTIONS') {
+        return new Response(null, {status: 204, headers: publicCors});
+      }
+      if (request.method === 'POST') {
+        try {
+          return await handlePostPublicEnroll(request, env);
+        } catch {
+          return jsonResponse(
+            {ok: false, error: 'Could not submit application right now.'},
+            500,
+            publicCors,
+          );
+        }
+      }
+      return jsonResponse({error: 'Method not allowed'}, 405, publicCors);
+    }
+
+    if (pathname === '/public/enrollment-status') {
+      const publicCors = buildPublicVerifyCorsHeaders();
+      if (request.method === 'OPTIONS') {
+        return new Response(null, {status: 204, headers: publicCors});
+      }
+      if (request.method === 'GET') {
+        try {
+          return await handleGetPublicEnrollmentStatus(request, env);
+        } catch {
+          return jsonResponse(
+            {found: false, message: 'No matching application found.'},
+            200,
+            publicCors,
+          );
         }
       }
       return jsonResponse({error: 'Method not allowed'}, 405, publicCors);
@@ -2039,8 +2899,29 @@ export default {
         return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
       }
 
+      if (pathname === '/admin/enrollments') {
+        if (request.method === 'GET') {
+          return await handleGetAdminEnrollments(request, env, corsHeaders);
+        }
+        return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
+      }
+
+      if (pathname === '/admin/enrollments/decide') {
+        if (request.method === 'POST') {
+          return await handlePostAdminEnrollmentDecide(request, env, corsHeaders);
+        }
+        return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
+      }
+
       if (pathname.startsWith('/media/')) {
         const rawKey = pathname.slice('/media/'.length);
+        const privateEnrollKey = sanitizePrivateEnrollmentMediaKey(rawKey);
+        if (privateEnrollKey) {
+          if (request.method === 'GET') {
+            return await handleGetMedia(env, privateEnrollKey, corsHeaders);
+          }
+          return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
+        }
         const assetKey = sanitizeAssetKey(rawKey);
         if (!assetKey) {
           return jsonResponse({error: 'Invalid media asset key'}, 400, corsHeaders);

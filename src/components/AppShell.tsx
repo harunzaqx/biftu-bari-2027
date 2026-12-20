@@ -2,6 +2,7 @@ import React, {useEffect, useRef, useState} from 'react';
 import {
   ArrowLeft,
   BarChart3,
+  Bell,
   BookOpen,
   BookOpenCheck,
   Building2,
@@ -93,6 +94,9 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
     performUndo,
     setTheme,
     lockSession,
+    pendingEnrollmentCount,
+    enrollmentAlert,
+    dismissEnrollmentAlert,
     signOut,
     isSyncing,
     isUploading,
@@ -255,7 +259,8 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
   ];
 
   const isEnrollGroupActive =
-    (activeRoute === 'students' || activeRoute === 'teachers') && activeTab === 'enroll';
+    (activeRoute === 'students' || activeRoute === 'teachers') &&
+    (activeTab === 'enroll' || activeTab === 'pending-approvals');
 
   const isIdStudioGroupActive =
     (activeRoute === 'settings' &&
@@ -469,7 +474,19 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
               {/* Hierarchical Enroll Group */}
               <TreeDisclosure
                 id="nav-enroll"
-                title="Enroll"
+                title={
+                  <span className="inline-flex items-center gap-1.5">
+                    <span>Enroll</span>
+                    {isAdmin && pendingEnrollmentCount > 0 && (
+                      <span
+                        className="px-1.5 py-0.5 rounded-full text-[10px] font-bold leading-none tabular-data"
+                        style={{backgroundColor: '#B91C1C', color: '#FFFFFF'}}
+                      >
+                        {pendingEnrollmentCount > 99 ? '99+' : pendingEnrollmentCount}
+                      </span>
+                    )}
+                  </span>
+                }
                 compact
                 active={isEnrollGroupActive}
                 isOpen={Boolean(openDisclosures['nav-enroll'])}
@@ -498,6 +515,22 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
                       }),
                     activeRef,
                   )}
+                  {isAdmin &&
+                    renderTreeChild(
+                      'enroll-pending-approvals',
+                      pendingEnrollmentCount > 0
+                        ? `Pending Approvals (${pendingEnrollmentCount})`
+                        : 'Pending Approvals',
+                      <ClipboardCheck className="w-4 h-4" />,
+                      activeRoute === 'students' && activeTab === 'pending-approvals',
+                      () =>
+                        navigateAndScrollTo({
+                          route: 'students',
+                          tab: 'pending-approvals',
+                          disclosureIds: ['nav-enroll'],
+                        }),
+                      activeRef,
+                    )}
                   {isAdmin &&
                     renderTreeChild(
                       'enroll-teachers',
@@ -1041,8 +1074,57 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
               </span>
             </div>
 
-            {/* Right cluster — Cloud Upload + ID Scanner + compact responsive controls */}
+            {/* Right cluster — Admin Alerts Bell + Cloud Upload + ID Scanner + compact responsive controls */}
             <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    dismissEnrollmentAlert();
+                    navigateAndScrollTo({
+                      route: 'students',
+                      tab: 'pending-approvals',
+                      disclosureIds: ['nav-enroll'],
+                    });
+                  }}
+                  aria-label={
+                    pendingEnrollmentCount > 0
+                      ? `${pendingEnrollmentCount} pending online enrollment application(s)`
+                      : 'Online enrollment notifications'
+                  }
+                  title={
+                    pendingEnrollmentCount > 0
+                      ? `${pendingEnrollmentCount} pending online application(s)`
+                      : 'No pending online applications'
+                  }
+                  className="relative min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-xl border transition-colors shrink-0"
+                  style={{
+                    backgroundColor:
+                      pendingEnrollmentCount > 0
+                        ? 'var(--status-warning-bg)'
+                        : 'var(--surface-elevated)',
+                    borderColor:
+                      pendingEnrollmentCount > 0
+                        ? 'var(--status-warning-border)'
+                        : 'var(--border-subtle)',
+                    color:
+                      pendingEnrollmentCount > 0
+                        ? 'var(--status-warning-text)'
+                        : 'var(--brand-primary)',
+                  }}
+                >
+                  <Bell className="w-4 h-4 shrink-0" />
+                  {pendingEnrollmentCount > 0 && (
+                    <span
+                      className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full text-[10px] font-bold leading-none inline-flex items-center justify-center tabular-data"
+                      style={{backgroundColor: '#B91C1C', color: '#FFFFFF'}}
+                    >
+                      {pendingEnrollmentCount > 99 ? '99+' : pendingEnrollmentCount}
+                    </span>
+                  )}
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => void uploadAllLocalDataToCloud()}
@@ -1372,6 +1454,55 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
             </div>
           )}
         </div>
+
+        {/* Admin-only dismissible alert banner for new online applications (zero PII) */}
+        {isAdmin && enrollmentAlert && (
+          <div className="no-print px-4 sm:px-6 lg:px-8 pt-2">
+            <div
+              className="rounded-2xl border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2"
+              style={{
+                backgroundColor: 'var(--status-warning-bg)',
+                borderColor: 'var(--status-warning-border)',
+                color: 'var(--status-warning-text)',
+              }}
+              role="status"
+            >
+              <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold min-w-0">
+                <Bell className="w-4 h-4 shrink-0" />
+                <span className="truncate">
+                  {enrollmentAlert.addedCount === 1
+                    ? `1 new online application awaiting review${enrollmentAlert.latestCode ? ` (${enrollmentAlert.latestCode})` : ''}`
+                    : `${enrollmentAlert.addedCount} new online applications awaiting review`}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    dismissEnrollmentAlert();
+                    navigateAndScrollTo({
+                      route: 'students',
+                      tab: 'pending-approvals',
+                      disclosureIds: ['nav-enroll'],
+                    });
+                  }}
+                  className="min-h-[36px] px-3 rounded-xl text-xs font-bold text-white"
+                  style={{backgroundColor: '#0B2545'}}
+                >
+                  Review
+                </button>
+                <button
+                  type="button"
+                  onClick={dismissEnrollmentAlert}
+                  aria-label="Dismiss online enrollment alert"
+                  className="min-h-[36px] min-w-[36px] rounded-xl inline-flex items-center justify-center hover:bg-black/10"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Main View Area */}
         <main className="flex-1 px-4 sm:px-6 lg:px-8 pb-24 sm:pb-12 pt-2 min-w-0 bb-view-enter">
