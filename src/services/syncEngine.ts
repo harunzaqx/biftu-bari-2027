@@ -49,7 +49,51 @@ export interface DeviceHeartbeatResult {
 }
 
 const SYNC_BATCH_SIZE = 50;
+const WORKER_REQUEST_TIMEOUT_MS = 12_000;
 export const APP_VERSION = '2.0.0';
+
+async function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init: RequestInit = {},
+  timeoutMs = WORKER_REQUEST_TIMEOUT_MS,
+): Promise<Response> {
+  const controller = new AbortController();
+  const externalSignal = init.signal;
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, {once: true});
+    }
+  }
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(input, {
+      ...init,
+      signal: controller.signal,
+    });
+  } finally {
+    window.clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+}
+
+function formatSyncNetworkError(
+  err: unknown,
+  fallback: string,
+  timeoutSec = Math.round(WORKER_REQUEST_TIMEOUT_MS / 1000),
+): string {
+  if (err instanceof DOMException && err.name === 'AbortError') {
+    return `Cloud request timed out after ${timeoutSec}s — tap Retry to sync again.`;
+  }
+  if (err instanceof Error && err.name === 'AbortError') {
+    return `Cloud request timed out after ${timeoutSec}s — tap Retry to sync again.`;
+  }
+  return err instanceof Error && err.message ? err.message : fallback;
+}
 
 export function getDevicePlatformSummary(): string {
   if (typeof navigator === 'undefined') return 'Web Browser';
@@ -485,7 +529,7 @@ async function resolveImageBinary(
 
   if (source.startsWith('/') || source.startsWith('http://') || source.startsWith('https://')) {
     try {
-      const res = await fetch(source);
+      const res = await fetchWithTimeout(source);
       if (!res.ok) return null;
       const blob = await res.blob();
       const contentType = blob.type || 'image/jpeg';
@@ -511,7 +555,7 @@ async function uploadMediaAssetBinary(
     return {ok: true, uploaded: false};
   }
 
-  const res = await fetch(`${base}/media/${encodeURIComponent(assetKey)}`, {
+  const res = await fetchWithTimeout(`${base}/media/${encodeURIComponent(assetKey)}`, {
     method: 'PUT',
     headers: {
       ...buildRawAuthHeaders(config, deviceId),
@@ -599,7 +643,7 @@ export async function pushRemoteCredentials(
   try {
     const headers = buildAuthHeaders(config, deviceId);
     if (config.provider === 'cloudflare-worker') {
-      const res = await fetch(`${base}/credentials`, {
+      const res = await fetchWithTimeout(`${base}/credentials`, {
         method: 'POST',
         headers,
         body: JSON.stringify({credentials: safeCredentials}),
@@ -624,7 +668,7 @@ export async function pushRemoteCredentials(
     }
 
     if (config.provider === 'supabase') {
-      const res = await fetch(`${base}/rest/v1/school_credentials`, {
+      const res = await fetchWithTimeout(`${base}/rest/v1/school_credentials`, {
         method: 'POST',
         headers: {...headers, Prefer: 'resolution=merge-duplicates'},
         body: JSON.stringify(
@@ -664,7 +708,7 @@ export async function pushRemoteCredentials(
       : '';
     const keyed: Record<string, SchoolCredential> = {};
     for (const c of safeCredentials) keyed[c.accountId] = c;
-    const res = await fetch(`${base}/school_credentials.json${keyQuery}`, {
+    const res = await fetchWithTimeout(`${base}/school_credentials.json${keyQuery}`, {
       method: 'PUT',
       headers,
       body: JSON.stringify(keyed),
@@ -686,7 +730,7 @@ export async function pushRemoteCredentials(
     return {
       ok: false,
       pushedCount: 0,
-      message: err instanceof Error ? err.message : 'Network error uploading credentials.',
+      message: formatSyncNetworkError(err, 'Network error uploading credentials.'),
     };
   }
 }
@@ -718,7 +762,7 @@ export async function pullRemoteCredentials(
     } else if (config.provider === 'firebase') {
       url = `${base}/school_credentials.json${config.publicKey ? `?auth=${encodeURIComponent(config.publicKey)}` : ''}`;
     }
-    const res = await fetch(url, {method: 'GET', headers});
+    const res = await fetchWithTimeout(url, {method: 'GET', headers});
     if (!res.ok) {
       const detail = await readHttpErrorDetail(res);
       return {
@@ -747,7 +791,7 @@ export async function pullRemoteCredentials(
     return {
       ok: false,
       credentials: [],
-      message: err instanceof Error ? err.message : 'Network error pulling credentials.',
+      message: formatSyncNetworkError(err, 'Network error pulling credentials.'),
     };
   }
 }
@@ -1000,7 +1044,7 @@ async function fetchMediaAssetAsDataUrl(
   deviceId?: string,
 ): Promise<string | null> {
   try {
-    const res = await fetch(`${base}/media/${encodeURIComponent(assetKey)}`, {
+    const res = await fetchWithTimeout(`${base}/media/${encodeURIComponent(assetKey)}`, {
       method: 'GET',
       headers: buildRawAuthHeaders(config, deviceId),
     });
@@ -1170,7 +1214,7 @@ export async function pullInitialCloudDataForNewDevice(
       detail: 'Pulling school records from Cloud D1...',
     });
 
-    const syncRes = await fetch(`${base}/sync`, {method: 'GET', headers});
+    const syncRes = await fetchWithTimeout(`${base}/sync`, {method: 'GET', headers});
     if (!syncRes.ok) {
       const errInfo = await readHttpErrorInfo(syncRes);
       return {
@@ -1241,7 +1285,7 @@ export async function pullInitialCloudDataForNewDevice(
     return {
       ok: false,
       status: 'error',
-      message: err instanceof Error ? err.message : 'Network error pulling cloud data.',
+      message: formatSyncNetworkError(err, 'Network error pulling cloud data.'),
       pushedCount: 0,
       pulledCount: 0,
       newConflicts: [],
@@ -1324,7 +1368,7 @@ export async function runFullInitialCloudSync(
           detail: `Uploading records ${pushedCount + chunk.length} / ${allItems.length} (batch ${i + 1}/${chunks.length})...`,
         });
 
-        const res = await fetch(`${base}/sync`, {
+        const res = await fetchWithTimeout(`${base}/sync`, {
           method: 'POST',
           headers,
           body: JSON.stringify({
@@ -1497,7 +1541,7 @@ export async function runFullInitialCloudSync(
     return {
       ok: false,
       status: 'error',
-      message: err instanceof Error ? err.message : 'Unable to upload data to cloud.',
+      message: formatSyncNetworkError(err, 'Unable to upload data to cloud.'),
       pushedCount: 0,
       uploadedMediaCount: 0,
       credentialsPushedCount: 0,
@@ -1559,7 +1603,7 @@ export async function pushAndPullCloudSync(
       for (let i = 0; i < chunks.length; i++) {
         const chunk = chunks[i];
         const isLast = i === chunks.length - 1;
-        const res = await fetch(`${base}/sync`, {
+        const res = await fetchWithTimeout(`${base}/sync`, {
           method: 'POST',
           headers,
           body: JSON.stringify({
@@ -1655,7 +1699,7 @@ export async function pushAndPullCloudSync(
         }
       }
     } else if (config.provider === 'supabase') {
-      const res = await fetch(`${base}/rest/v1/school_sync_events`, {
+      const res = await fetchWithTimeout(`${base}/rest/v1/school_sync_events`, {
         method: 'POST',
         headers: {...headers, Prefer: 'resolution=merge-duplicates'},
         body: JSON.stringify(
@@ -1697,7 +1741,7 @@ export async function pushAndPullCloudSync(
       const keyQuery = config.publicKey
         ? `?auth=${encodeURIComponent(config.publicKey)}`
         : '';
-      const res = await fetch(`${base}/sync_batches/${Date.now()}.json${keyQuery}`, {
+      const res = await fetchWithTimeout(`${base}/sync_batches/${Date.now()}.json${keyQuery}`, {
         method: 'PUT',
         headers,
         body: JSON.stringify({
@@ -1745,7 +1789,7 @@ export async function pushAndPullCloudSync(
     return {
       ok: false,
       status: 'error',
-      message: err instanceof Error ? err.message : 'Unable to reach sync endpoint.',
+      message: formatSyncNetworkError(err, 'Unable to reach sync endpoint.'),
       pushedCount: 0,
       uploadedMediaCount: 0,
       pulledCount: 0,
@@ -1807,7 +1851,7 @@ export async function sendDeviceHeartbeat(
     return {ok: false, status: 'unconfigured'};
   }
   try {
-    const res = await fetch(`${base}/devices/heartbeat`, {
+    const res = await fetchWithTimeout(`${base}/devices/heartbeat`, {
       method: 'POST',
       headers: buildAuthHeaders(config, payload.deviceId),
       body: JSON.stringify({
@@ -1854,7 +1898,7 @@ export async function sendDeviceHeartbeat(
     return {
       ok: false,
       status: 'error',
-      message: err instanceof Error ? err.message : 'Unable to reach device heartbeat endpoint.',
+      message: formatSyncNetworkError(err, 'Unable to reach device heartbeat endpoint.'),
     };
   }
 }
@@ -1892,7 +1936,7 @@ export async function fetchConnectedDevices(
     };
   }
   try {
-    const res = await fetch(`${base}/devices`, {
+    const res = await fetchWithTimeout(`${base}/devices`, {
       method: 'GET',
       headers: buildAuthHeaders(config, deviceId),
     });
@@ -1922,7 +1966,7 @@ export async function fetchConnectedDevices(
       loggedOutCount: 0,
       bannedCount: 0,
       devices: [],
-      message: err instanceof Error ? err.message : 'Network error loading devices.',
+      message: formatSyncNetworkError(err, 'Network error loading devices.'),
     };
   }
 }
@@ -1950,7 +1994,7 @@ export async function manageConnectedDevice(
     return {ok: false, message: 'Cloudflare Worker sync is not configured.'};
   }
   try {
-    const res = await fetch(`${base}/devices/manage`, {
+    const res = await fetchWithTimeout(`${base}/devices/manage`, {
       method: 'POST',
       headers: buildAuthHeaders(config, actorDeviceId),
       body: JSON.stringify(payload),
@@ -1968,7 +2012,7 @@ export async function manageConnectedDevice(
   } catch (err) {
     return {
       ok: false,
-      message: err instanceof Error ? err.message : 'Network error updating device.',
+      message: formatSyncNetworkError(err, 'Network error updating device.'),
     };
   }
 }
@@ -2007,7 +2051,7 @@ export async function purgeCloudDemoData(
     };
   }
   try {
-    const res = await fetch(`${base}/admin/purge-demo`, {
+    const res = await fetchWithTimeout(`${base}/admin/purge-demo`, {
       method: 'POST',
       headers: buildAuthHeaders(config, deviceId),
       body: JSON.stringify({deviceId}),
@@ -2046,10 +2090,7 @@ export async function purgeCloudDemoData(
       purgedD1Rows: 0,
       purgedMediaKeys: 0,
       purgedAt: '',
-      message:
-        err instanceof Error
-          ? `Cloud purge error: ${err.message}`
-          : 'Network error purging cloud test data.',
+      message: formatSyncNetworkError(err, 'Network error purging cloud test data.'),
     };
   }
 }
@@ -2076,7 +2117,7 @@ export async function pushSanitizedSettingsRecord(
     },
   };
   try {
-    await fetch(`${base}/sync`, {
+    await fetchWithTimeout(`${base}/sync`, {
       method: 'POST',
       headers: buildAuthHeaders(config, snapshot.settings.deviceId),
       body: JSON.stringify({

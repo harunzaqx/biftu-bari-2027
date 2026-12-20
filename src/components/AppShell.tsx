@@ -7,6 +7,7 @@ import {
   Building2,
   CalendarClock,
   ClipboardCheck,
+  CloudUpload,
   CreditCard,
   Database,
   Eye,
@@ -15,6 +16,7 @@ import {
   GraduationCap,
   IdCard,
   LayoutDashboard,
+  Loader2,
   Lock,
   LogOut,
   Menu,
@@ -39,7 +41,7 @@ import {
 } from 'lucide-react';
 import {useSchool} from '../context/SchoolContext';
 import type {RouteId, ThemeMode} from '../types/school';
-import {formatDateByMode} from '../utils/ethiopianDate';
+import {formatDateByMode, formatShortTime} from '../utils/ethiopianDate';
 import {getEffectiveSchoolLogo} from '../utils/schoolLogo';
 import {PWAInstallButton} from './PWAInstallButton';
 import {QrScannerModal} from './QrScannerModal';
@@ -67,6 +69,7 @@ interface AppShellProps {
 
 export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
   const {
+    snapshot,
     settings,
     session,
     isAdmin,
@@ -92,12 +95,18 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
     lockSession,
     signOut,
     isSyncing,
+    isUploading,
     updateCheck,
+    uploadAllLocalDataToCloud,
     checkForUpdateAndSync,
     applyPendingUpdate,
     toastMessage,
     showToast,
   } = useSchool();
+
+  const pendingOutboxCount = snapshot.syncOutbox.length;
+  const lastCloudSyncIso = settings.cloudSync.lastCloudSyncAt || settings.cloudSync.lastSyncedAt;
+  const lastCloudSyncLabel = lastCloudSyncIso ? formatShortTime(lastCloudSyncIso) : 'Never synced';
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -815,13 +824,38 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
             <>
               <button
                 type="button"
-                onClick={() => checkForUpdateAndSync()}
+                onClick={() => void checkForUpdateAndSync()}
                 disabled={isSyncing}
                 className="bb-btn-secondary w-full min-h-[44px] flex items-center justify-center gap-2 text-xs px-2.5"
               >
                 <RefreshCw className={`w-4 h-4 shrink-0 ${isSyncing ? 'animate-spin' : ''}`} />
                 <span className="truncate">
                   {isSyncing ? 'Syncing...' : 'Check for Update & Sync'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void uploadAllLocalDataToCloud()}
+                disabled={isUploading}
+                className="bb-btn-secondary w-full min-h-[44px] flex items-center justify-between gap-2 text-xs px-2.5 py-1.5 text-left"
+              >
+                <span className="flex items-center gap-2 min-w-0">
+                  {isUploading ? (
+                    <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+                  ) : (
+                    <CloudUpload className="w-4 h-4 shrink-0" />
+                  )}
+                  <span className="min-w-0">
+                    <span className="block font-semibold truncate">
+                      {isUploading ? 'Uploading to Cloud...' : 'Upload All Local Data to Cloud'}
+                    </span>
+                    <span
+                      className="block text-[10px] truncate tabular-data"
+                      style={{color: 'var(--text-muted)'}}
+                    >
+                      {pendingOutboxCount} pending · Last: {lastCloudSyncLabel}
+                    </span>
+                  </span>
                 </span>
               </button>
               <div className="[@media(max-height:460px)]:hidden">
@@ -844,17 +878,45 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
               </div>
             </>
           ) : (
-            <button
-              type="button"
-              onClick={() => checkForUpdateAndSync()}
-              disabled={isSyncing}
-              title="Check for Update & Sync"
-              aria-label="Check for Update & Sync"
-              className="w-full min-h-[44px] flex items-center justify-center rounded-xl hover:bg-[var(--brand-soft)]"
-              style={{color: 'var(--text-secondary)'}}
-            >
-              <RefreshCw className={`w-4 h-4 ${isSyncing ? 'animate-spin' : ''}`} />
-            </button>
+            <div className="space-y-1">
+              <button
+                type="button"
+                onClick={() => void checkForUpdateAndSync()}
+                disabled={isSyncing}
+                title="Check for Update & Sync"
+                aria-label="Check for Update & Sync"
+                className="w-full min-h-[44px] flex items-center justify-center rounded-xl hover:bg-[var(--brand-soft)]"
+                style={{color: 'var(--text-secondary)'}}
+              >
+                <RefreshCw className={`w-4 h-4 ${isSyncing ? 'animate-spin' : ''}`} />
+              </button>
+              <button
+                type="button"
+                onClick={() => void uploadAllLocalDataToCloud()}
+                disabled={isUploading}
+                title={`Upload All Local Data to Cloud (${pendingOutboxCount} pending · Last: ${lastCloudSyncLabel})`}
+                aria-label="Upload All Local Data to Cloud"
+                className="relative w-full min-h-[44px] flex items-center justify-center rounded-xl hover:bg-[var(--brand-soft)]"
+                style={{color: 'var(--brand-primary)'}}
+              >
+                {isUploading ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <CloudUpload className="w-4 h-4" />
+                )}
+                {pendingOutboxCount > 0 && !isUploading && (
+                  <span
+                    className="absolute top-1.5 right-2 min-w-[16px] h-4 px-1 rounded-full text-[10px] font-bold flex items-center justify-center tabular-data"
+                    style={{
+                      backgroundColor: 'var(--brand-primary)',
+                      color: '#FFFFFF',
+                    }}
+                  >
+                    {pendingOutboxCount > 99 ? '99+' : pendingOutboxCount}
+                  </span>
+                )}
+              </button>
+            </div>
           )}
 
           <div className={`flex items-center gap-1 ${collapsed ? 'flex-col' : 'justify-between px-1'}`}>
@@ -979,8 +1041,42 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
               </span>
             </div>
 
-            {/* Right cluster — direct ID Scanner button + compact responsive controls */}
+            {/* Right cluster — Cloud Upload + ID Scanner + compact responsive controls */}
             <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => void uploadAllLocalDataToCloud()}
+                disabled={isUploading}
+                aria-label="Upload All Local Data to Cloud"
+                title={`Upload All Local Data to Cloud (${pendingOutboxCount} pending · Last: ${lastCloudSyncLabel})`}
+                className="relative min-h-[44px] min-w-[44px] xl:px-3 inline-flex items-center justify-center gap-1.5 rounded-xl text-xs font-semibold border transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
+                style={{
+                  backgroundColor: 'var(--surface-elevated)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--brand-primary)',
+                }}
+              >
+                {isUploading ? (
+                  <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+                ) : (
+                  <CloudUpload className="w-4 h-4 shrink-0" />
+                )}
+                <span className="hidden xl:inline">
+                  {isUploading ? 'Uploading...' : 'Upload to Cloud'}
+                </span>
+                {pendingOutboxCount > 0 && (
+                  <span
+                    className="px-1.5 py-0.5 rounded-full text-[10px] font-bold leading-none tabular-data"
+                    style={{
+                      backgroundColor: 'var(--brand-primary)',
+                      color: '#FFFFFF',
+                    }}
+                  >
+                    {pendingOutboxCount > 99 ? '99+' : pendingOutboxCount}
+                  </span>
+                )}
+              </button>
+
               <button
                 type="button"
                 onClick={() => setScannerOpen(true)}
@@ -1109,13 +1205,38 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
                       role="menuitem"
                       onClick={() => {
                         setOverflowOpen(false);
-                        checkForUpdateAndSync();
+                        void checkForUpdateAndSync();
                       }}
                       disabled={isSyncing}
                       className="w-full min-h-[44px] flex items-center gap-2.5 px-3 rounded-xl text-sm font-medium hover:bg-[var(--brand-soft)] text-left"
                     >
                       <RefreshCw className={`w-4 h-4 shrink-0 ${isSyncing ? 'animate-spin' : ''}`} />
-                      <span>Check for Update & Sync</span>
+                      <span>{isSyncing ? 'Syncing...' : 'Check for Update & Sync'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setOverflowOpen(false);
+                        void uploadAllLocalDataToCloud();
+                      }}
+                      disabled={isUploading}
+                      className="w-full min-h-[44px] flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl text-sm font-medium hover:bg-[var(--brand-soft)] text-left"
+                    >
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        {isUploading ? (
+                          <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+                        ) : (
+                          <CloudUpload className="w-4 h-4 shrink-0" />
+                        )}
+                        <span className="min-w-0">
+                          <span className="block truncate">Upload All Local Data to Cloud</span>
+                          <span className="block text-[11px] truncate tabular-data" style={{color: 'var(--text-muted)'}}>
+                            {pendingOutboxCount} pending · Last: {lastCloudSyncLabel}
+                          </span>
+                        </span>
+                      </span>
                     </button>
 
                     {undoStack.length > 0 && (
@@ -1226,6 +1347,29 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
             >
               New app version ready — Reload safely
             </button>
+          )}
+          {(updateCheck.status === 'error' || updateCheck.status === 'offline') && updateCheck.message && (
+            <div className="flex items-center gap-2 self-start sm:self-auto flex-wrap">
+              <span
+                className="text-xs font-medium"
+                style={{
+                  color:
+                    updateCheck.status === 'error'
+                      ? 'var(--status-danger-text)'
+                      : 'var(--status-warning-text)',
+                }}
+              >
+                {updateCheck.message}
+              </span>
+              <button
+                type="button"
+                onClick={() => void checkForUpdateAndSync()}
+                disabled={isSyncing}
+                className="bb-btn-secondary text-xs px-2.5 py-1 min-h-[36px] whitespace-nowrap"
+              >
+                Retry
+              </button>
+            </div>
           )}
         </div>
 

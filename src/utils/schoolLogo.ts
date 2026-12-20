@@ -84,8 +84,18 @@ export async function refreshPublicLogoFromWorker(
   const base = (endpointUrl || '').trim().replace(/\/+$/, '');
   if (!base) return {updated: false};
 
+  const fetchTimed = async (url: string) => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 12_000);
+    try {
+      return await fetch(url, {cache: 'no-store', signal: controller.signal});
+    } finally {
+      window.clearTimeout(timer);
+    }
+  };
+
   try {
-    const metaRes = await fetch(`${base}/public/logo-meta`, {cache: 'no-store'});
+    const metaRes = await fetchTimed(`${base}/public/logo-meta`);
     if (!metaRes.ok) return {updated: false};
     const meta = (await metaRes.json()) as {ok?: boolean; hasLogo?: boolean; logoUpdatedAt?: string};
     if (!meta.ok || !meta.hasLogo) return {updated: false};
@@ -99,7 +109,7 @@ export async function refreshPublicLogoFromWorker(
       return {updated: false};
     }
 
-    const imgRes = await fetch(`${base}/public/logo`, {cache: 'no-store'});
+    const imgRes = await fetchTimed(`${base}/public/logo`);
     if (!imgRes.ok) return {updated: false};
     const blob = await imgRes.blob();
     if (!blob || blob.size === 0) return {updated: false};

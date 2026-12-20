@@ -7,6 +7,7 @@ import {
   CloudUpload,
   GraduationCap,
   KeyRound,
+  Loader2,
   RefreshCw,
   Stethoscope,
   Trash2,
@@ -49,6 +50,7 @@ export const SettingsView: React.FC = () => {
     uploadAllLocalDataToCloud,
     checkForUpdateAndSync,
     isSyncing,
+    isUploading,
     syncProgress,
     lastSyncMessage,
     updateCheck,
@@ -939,13 +941,17 @@ export const SettingsView: React.FC = () => {
                   type="button"
                   onClick={() => {
                     syncFormDirtyRef.current = false;
-                    uploadAllLocalDataToCloud(buildCloudSyncFromForm());
+                    void uploadAllLocalDataToCloud(buildCloudSyncFromForm());
                   }}
-                  disabled={isSyncing}
-                  className="bb-btn-secondary w-full sm:w-auto inline-flex items-center justify-center gap-2 text-xs min-h-[44px] font-semibold"
+                  disabled={isUploading}
+                  className="bb-btn-secondary w-full sm:w-auto inline-flex items-center justify-center gap-2 text-xs min-h-[44px] font-semibold whitespace-nowrap"
                 >
-                  <CloudUpload className="w-4 h-4 shrink-0" />
-                  <span>Upload All Local Data to Cloud</span>
+                  {isUploading ? (
+                    <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+                  ) : (
+                    <CloudUpload className="w-4 h-4 shrink-0" />
+                  )}
+                  <span>{isUploading ? 'Uploading to Cloud...' : 'Upload All Local Data to Cloud'}</span>
                 </button>
               </div>
             </div>
@@ -975,19 +981,34 @@ export const SettingsView: React.FC = () => {
               </div>
             )}
             {(updateCheck.message || lastSyncMessage) && !syncProgress && (
-              <p
-                className="md:col-span-3 text-xs font-medium"
-                style={{
-                  color:
-                    updateCheck.status === 'error'
-                      ? 'var(--status-danger-text)'
-                      : updateCheck.status === 'up-to-date'
-                        ? 'var(--status-success-text)'
-                        : 'var(--text-muted)',
-                }}
-              >
-                {updateCheck.message || lastSyncMessage}
-              </p>
+              <div className="md:col-span-3 flex flex-wrap items-center justify-between gap-2">
+                <p
+                  className="text-xs font-medium"
+                  style={{
+                    color:
+                      updateCheck.status === 'error'
+                        ? 'var(--status-danger-text)'
+                        : updateCheck.status === 'offline'
+                          ? 'var(--status-warning-text)'
+                          : updateCheck.status === 'up-to-date'
+                            ? 'var(--status-success-text)'
+                            : 'var(--text-muted)',
+                  }}
+                >
+                  {updateCheck.message || lastSyncMessage}
+                </p>
+                {(updateCheck.status === 'error' || updateCheck.status === 'offline') && (
+                  <button
+                    type="button"
+                    onClick={() => void checkForUpdateAndSync()}
+                    disabled={isSyncing}
+                    className="bb-btn-secondary text-xs px-3 py-1.5 min-h-[36px] inline-flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${isSyncing && !isUploading ? 'animate-spin' : ''}`} />
+                    <span>Retry</span>
+                  </button>
+                )}
+              </div>
             )}
           </form>
 

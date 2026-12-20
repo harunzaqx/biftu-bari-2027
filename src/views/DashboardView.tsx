@@ -8,15 +8,18 @@ import {
   CalendarClock,
   CalendarDays,
   ClipboardCheck,
+  CloudUpload,
   GraduationCap,
+  Loader2,
   Plus,
   Printer,
+  RefreshCw,
   Users,
 } from 'lucide-react';
 import {DashboardHeroCarousel} from '../components/DashboardHeroCarousel';
 import {useSchool} from '../context/SchoolContext';
 import {subjectAppliesToFolder} from '../data/subjectPresets';
-import {formatDateByMode, todayISO} from '../utils/ethiopianDate';
+import {formatDateByMode, formatShortTime, todayISO} from '../utils/ethiopianDate';
 import {formatOrdinalRank} from '../utils/transcriptPdf';
 
 export const DashboardView: React.FC = () => {
@@ -26,8 +29,15 @@ export const DashboardView: React.FC = () => {
     visibleStudents,
     visibleFolders,
     isAdmin,
+    isOnline,
+    isSyncing,
+    isUploading,
+    syncProgress,
+    lastSyncMessage,
     navigateAndScrollTo,
     updateCheck,
+    uploadAllLocalDataToCloud,
+    checkForUpdateAndSync,
   } = useSchool();
 
   const stats = useMemo(() => {
@@ -154,23 +164,102 @@ export const DashboardView: React.FC = () => {
       });
   }, [snapshot.calendarEvents]);
 
+  const lastCloudSyncIso = settings.cloudSync.lastCloudSyncAt || settings.cloudSync.lastSyncedAt;
+  const lastCloudSyncLabel = lastCloudSyncIso ? formatShortTime(lastCloudSyncIso) : 'Never synced';
+  const syncStatusText =
+    updateCheck.message ||
+    lastSyncMessage ||
+    (!isOnline
+      ? 'Offline • Saved locally'
+      : lastCloudSyncIso
+        ? `Up to date • Synced ${lastCloudSyncLabel}`
+        : 'Ready to sync with Cloud');
+
   return (
     <div className="space-y-6 max-w-7xl mx-auto">
       <DashboardHeroCarousel />
 
-      {updateCheck.message && (
-        <div
-          className="px-4 py-2.5 rounded-xl border text-xs sm:text-sm flex items-center justify-between gap-2"
-          style={{
-            backgroundColor: 'var(--surface-elevated)',
-            borderColor: 'var(--border-subtle)',
-            color: 'var(--text-secondary)',
-          }}
-          role="status"
-        >
-          <span>{updateCheck.message}</span>
+      <section
+        className="bb-card px-4 py-3 rounded-2xl border space-y-2.5"
+        aria-label="Cloud Sync and Backup"
+        role="status"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div className="min-w-0 space-y-0.5">
+            <div
+              className="text-xs sm:text-sm font-medium truncate"
+              style={{
+                color:
+                  updateCheck.status === 'error'
+                    ? 'var(--status-danger-text)'
+                    : updateCheck.status === 'offline'
+                      ? 'var(--status-warning-text)'
+                      : updateCheck.status === 'up-to-date'
+                        ? 'var(--status-success-text)'
+                        : 'var(--text-primary)',
+              }}
+            >
+              {syncStatusText}
+            </div>
+            <div className="text-[11px] tabular-data" style={{color: 'var(--text-muted)'}}>
+              {stats.pendingOutbox} pending outbox · Last synced: {lastCloudSyncLabel}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {(updateCheck.status === 'error' || updateCheck.status === 'offline') && (
+              <button
+                type="button"
+                onClick={() => void checkForUpdateAndSync()}
+                disabled={isSyncing}
+                className="bb-btn-secondary inline-flex items-center justify-center gap-1.5 text-xs min-h-[44px] whitespace-nowrap"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${isSyncing && !isUploading ? 'animate-spin' : ''}`} />
+                <span>Retry</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void uploadAllLocalDataToCloud()}
+              disabled={isUploading}
+              className="bb-btn-secondary inline-flex items-center justify-center gap-2 text-xs min-h-[44px] font-semibold whitespace-nowrap"
+            >
+              {isUploading ? (
+                <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+              ) : (
+                <CloudUpload className="w-4 h-4 shrink-0" />
+              )}
+              <span>{isUploading ? 'Uploading to Cloud...' : 'Upload All Local Data to Cloud'}</span>
+            </button>
+          </div>
         </div>
-      )}
+
+        {syncProgress && (
+          <div className="space-y-1.5 pt-1 border-t" style={{borderColor: 'var(--border-subtle)'}}>
+            <div className="flex items-center justify-between gap-2 text-xs font-medium tabular-data">
+              <span className="truncate">{syncProgress.detail}</span>
+              <span className="shrink-0">
+                {syncProgress.total > 0
+                  ? `${Math.min(syncProgress.completed, syncProgress.total)} / ${syncProgress.total}`
+                  : ''}
+              </span>
+            </div>
+            <div className="w-full h-1.5 rounded-full overflow-hidden" style={{backgroundColor: 'var(--border-subtle)'}}>
+              <div
+                className="h-full transition-all"
+                style={{
+                  backgroundColor: 'var(--brand-primary)',
+                  width: `${
+                    syncProgress.total > 0
+                      ? Math.min(100, Math.round((syncProgress.completed / syncProgress.total) * 100))
+                      : 35
+                  }%`,
+                }}
+              />
+            </div>
+          </div>
+        )}
+      </section>
 
       {/* Key metrics strip */}
       <section className="grid grid-cols-2 lg:grid-cols-5 gap-3 sm:gap-4" aria-label="School summary">

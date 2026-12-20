@@ -1,15 +1,24 @@
 import React, {useEffect, useMemo, useRef, useState} from 'react';
-import {ArrowRight, X} from 'lucide-react';
+import {ArrowRight, CloudUpload, Loader2, X} from 'lucide-react';
 import {HighlightText, SearchBox} from './SearchBox';
 import {useSchool} from '../context/SchoolContext';
 import type {RouteId} from '../types/school';
+import {formatShortTime} from '../utils/ethiopianDate';
 
 interface Props {
   onClose: () => void;
 }
 
 export const GlobalSearchModal: React.FC<Props> = ({onClose}) => {
-  const {snapshot, visibleStudents, visibleFolders, isAdmin, navigateAndScrollTo} = useSchool();
+  const {
+    snapshot,
+    visibleStudents,
+    visibleFolders,
+    isAdmin,
+    isUploading,
+    uploadAllLocalDataToCloud,
+    navigateAndScrollTo,
+  } = useSchool();
   const [query, setQuery] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -46,6 +55,28 @@ export const GlobalSearchModal: React.FC<Props> = ({onClose}) => {
       {route: 'database', label: 'Database Explorer', adminOnly: true},
       {route: 'settings', label: 'Settings', adminOnly: true},
     ];
+
+    const pendingCount = snapshot.syncOutbox.length;
+    const lastSyncIso =
+      snapshot.settings.cloudSync.lastCloudSyncAt || snapshot.settings.cloudSync.lastSyncedAt;
+    const lastSyncText = lastSyncIso ? formatShortTime(lastSyncIso) : 'Never synced';
+
+    if (
+      !q ||
+      'upload all local data to cloud backup sync'.includes(q) ||
+      'cloud upload'.includes(q)
+    ) {
+      items.push({
+        id: 'action-upload-all-cloud',
+        group: 'Cloud Backup',
+        title: isUploading ? 'Uploading to Cloud...' : 'Upload All Local Data to Cloud',
+        subtitle: `${pendingCount} pending · Last synced: ${lastSyncText}`,
+        onSelect: () => {
+          void uploadAllLocalDataToCloud();
+          onClose();
+        },
+      });
+    }
 
     navItems
       .filter((n) => (!n.adminOnly || isAdmin) && (!q || n.label.toLowerCase().includes(q)))
@@ -154,7 +185,21 @@ export const GlobalSearchModal: React.FC<Props> = ({onClose}) => {
     }
 
     return items;
-  }, [query, visibleStudents, snapshot.teachers, snapshot.subjects, visibleFolders, isAdmin, navigateAndScrollTo, onClose]);
+  }, [
+    query,
+    visibleStudents,
+    snapshot.teachers,
+    snapshot.subjects,
+    snapshot.syncOutbox.length,
+    snapshot.settings.cloudSync.lastCloudSyncAt,
+    snapshot.settings.cloudSync.lastSyncedAt,
+    visibleFolders,
+    isAdmin,
+    isUploading,
+    uploadAllLocalDataToCloud,
+    navigateAndScrollTo,
+    onClose,
+  ]);
 
   return (
     <div
@@ -207,12 +252,20 @@ export const GlobalSearchModal: React.FC<Props> = ({onClose}) => {
                 onClick={item.onSelect}
                 className="w-full min-h-[48px] px-3 py-2 rounded-xl flex items-center justify-between gap-3 text-left hover:bg-[var(--brand-soft)] transition-colors"
               >
-                <div className="min-w-0">
-                  <div className="text-sm font-semibold truncate">
-                    <HighlightText text={item.title} query={query} />
-                  </div>
-                  <div className="text-xs truncate" style={{color: 'var(--text-muted)'}}>
-                    {item.group} · {item.subtitle}
+                <div className="min-w-0 flex items-center gap-2.5">
+                  {item.id === 'action-upload-all-cloud' &&
+                    (isUploading ? (
+                      <Loader2 className="w-4 h-4 shrink-0 animate-spin" style={{color: 'var(--brand-primary)'}} />
+                    ) : (
+                      <CloudUpload className="w-4 h-4 shrink-0" style={{color: 'var(--brand-primary)'}} />
+                    ))}
+                  <div className="min-w-0">
+                    <div className="text-sm font-semibold truncate">
+                      <HighlightText text={item.title} query={query} />
+                    </div>
+                    <div className="text-xs truncate" style={{color: 'var(--text-muted)'}}>
+                      {item.group} · {item.subtitle}
+                    </div>
                   </div>
                 </div>
                 <ArrowRight className="w-4 h-4 shrink-0" style={{color: 'var(--text-muted)'}} />

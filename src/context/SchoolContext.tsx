@@ -125,6 +125,23 @@ const SW_RELOAD_GUARD_KEY = 'bb_sw_reloaded_at';
 const MAX_UNDO_STEPS = 15;
 const AUTOSAVE_DEBOUNCE_MS = 300;
 const UNDO_TOAST_MS = 6000;
+const SW_UPDATE_TIMEOUT_MS = 5000;
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | null> {
+  let timerId: number | null = null;
+  try {
+    return await Promise.race<T | null>([
+      promise,
+      new Promise<null>((resolve) => {
+        timerId = window.setTimeout(() => resolve(null), timeoutMs);
+      }),
+    ]);
+  } catch {
+    return null;
+  } finally {
+    if (timerId !== null) window.clearTimeout(timerId);
+  }
+}
 
 function readLocalDeviceBan(): {banned: boolean; reason?: string} {
   try {
@@ -363,6 +380,7 @@ interface SchoolContextValue {
   performYearRollover: (nextAcademicYear: string) => Promise<void>;
   clearDemoDataAndStartFresh: (adminPassword: string) => Promise<{ok: boolean; message: string}>;
   isSyncing: boolean;
+  isUploading: boolean;
   syncProgress: SyncProgressInfo | null;
   lastSyncMessage: string;
   updateCheck: UpdateCheckState;
@@ -476,12 +494,17 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   const undoToastTimerRef = useRef<number | null>(null);
 
   const [isSyncing, setIsSyncing] = useState(false);
+  const [isUploading, setIsUploading] = useState(false);
   const [syncProgress, setSyncProgress] = useState<SyncProgressInfo | null>(null);
   const [lastSyncMessage, setLastSyncMessage] = useState('');
   const [updateCheck, setUpdateCheck] = useState<UpdateCheckState>({
     status: 'idle',
     message: '',
   });
+  const syncFlightRef = useRef<{
+    kind: 'sync' | 'upload' | 'creds';
+    promise: Promise<unknown>;
+  } | null>(null);
   const waitingWorkerRef = useRef<ServiceWorker | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -581,7 +604,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       const now = Date.now();
       if (now - lastCheckAt < 15000) return;
       lastCheckAt = now;
-      void registrationRef.update().catch(() => undefined);
+      void withTimeout(registrationRef.update(), SW_UPDATE_TIMEOUT_MS);
     };
 
     const onControllerChange = () => {
@@ -3316,10 +3339,56 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     [enforceDeviceBan, isAdmin, showToast],
   );
 
+  const runSyncWithSingleFlight = useCallback(
+    async <T,>(
+      kind: 'sync' | 'upload' | 'creds',
+      runner: () => Promise<T>,
+    ): Promise<T | undefined> => {
+      while (syncFlightRef.current) {
+        const current = syncFlightRef.current;
+        if (kind === 'sync' && (current.kind === 'sync' || current.kind === 'upload')) {
+          await current.promise.catch(() => undefined);
+          return undefined;
+        }
+        if (kind === 'upload' && current.kind === 'upload') {
+          await current.promise.catch(() => undefined);
+          return undefined;
+        }
+        if (kind === 'creds' && current.kind === 'creds') {
+          return (await current.promise) as T;
+        }
+        await current.promise.catch(() => undefined);
+      }
+
+      let flightPromise: Promise<T> | null = null;
+      flightPromise = (async () => {
+        setIsSyncing(true);
+        if (kind === 'upload') {
+          setIsUploading(true);
+        }
+        try {
+          return await runner();
+        } finally {
+          setIsSyncing(false);
+          if (kind === 'upload') {
+            setIsUploading(false);
+          }
+          setSyncProgress(null);
+          if (syncFlightRef.current?.promise === flightPromise) {
+            syncFlightRef.current = null;
+          }
+        }
+      })();
+
+      syncFlightRef.current = {kind, promise: flightPromise};
+      return await flightPromise;
+    },
+    [],
+  );
+
   const pullCredentialsNow = useCallback(
     async (configOverride?: CloudSyncConfig) => {
-      setIsSyncing(true);
-      try {
+      const res = await runSyncWithSingleFlight('creds', async () => {
         const effectiveCfg = configOverride ?? snapshotRef.current.settings.cloudSync;
         if (configOverride) {
           saveCloudSyncMirror(configOverride);
@@ -3355,62 +3424,217 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           count: pull.credentials.length,
           message: pull.message,
         };
-      } finally {
-        setIsSyncing(false);
-      }
+      });
+      return (
+        res ?? {
+          ok: false,
+          count: 0,
+          message: 'Another sync request is already running.',
+        }
+      );
     },
-    [flushSaveNow, showToast],
+    [flushSaveNow, runSyncWithSingleFlight, showToast],
   );
 
   const uploadAllLocalDataToCloud = useCallback(
     async (configOverride?: CloudSyncConfig) => {
-      setIsSyncing(true);
-      setSyncProgress({
-        phase: 'seeding',
-        completed: 0,
-        total: 1,
-        detail: 'Preparing local IndexedDB records & media...',
-      });
-      setUpdateCheck({
-        status: 'checking',
-        message: 'Uploading all local records, credentials & media to cloud...',
-      });
-
-      try {
-        await flushSaveNow();
-        const effectiveConfig = configOverride ?? snapshotRef.current.settings.cloudSync;
-        const normalizedEndpoint = normalizeEndpoint(effectiveConfig.endpointUrl);
-
-        if (configOverride) {
-          saveCloudSyncMirror(effectiveConfig);
-          setSnapshot((curr) => ({
-            ...curr,
-            settings: {
-              ...curr.settings,
-              cloudSync: effectiveConfig,
-            },
-          }));
-        }
-
-        const effectiveSnapshot = {
-          ...snapshotRef.current,
-          settings: {
-            ...snapshotRef.current.settings,
-            cloudSync: effectiveConfig,
-          },
-        };
-
-        const result = await runFullInitialCloudSync(effectiveSnapshot, {
-          configOverride: effectiveConfig,
-          onProgress: (p) => setSyncProgress(p),
+      await runSyncWithSingleFlight('upload', async () => {
+        setSyncProgress({
+          phase: 'seeding',
+          completed: 0,
+          total: 1,
+          detail: 'Preparing local IndexedDB records & media...',
+        });
+        setUpdateCheck({
+          status: 'checking',
+          message: 'Uploading all local records, credentials & media to cloud...',
         });
 
+        try {
+          await flushSaveNow();
+          const effectiveConfig = configOverride ?? snapshotRef.current.settings.cloudSync;
+          const normalizedEndpoint = normalizeEndpoint(effectiveConfig.endpointUrl);
+
+          if (configOverride) {
+            saveCloudSyncMirror(effectiveConfig);
+            setSnapshot((curr) => ({
+              ...curr,
+              settings: {
+                ...curr.settings,
+                cloudSync: effectiveConfig,
+              },
+            }));
+          }
+
+          if (!navigator.onLine) {
+            const offlineMsg = 'Offline • Saved locally';
+            setUpdateCheck({
+              status: 'offline',
+              message: offlineMsg,
+              checkedAt: new Date().toISOString(),
+            });
+            setLastSyncMessage(offlineMsg);
+            showToast(offlineMsg);
+            return;
+          }
+
+          const effectiveSnapshot = {
+            ...snapshotRef.current,
+            settings: {
+              ...snapshotRef.current.settings,
+              cloudSync: effectiveConfig,
+            },
+          };
+
+          const result = await runFullInitialCloudSync(effectiveSnapshot, {
+            configOverride: effectiveConfig,
+            onProgress: (p) => setSyncProgress(p),
+          });
+
+          if (result.banned) {
+            setUpdateCheck({
+              status: 'error',
+              message: 'Device access restricted by Admin.',
+              checkedAt: new Date().toISOString(),
+            });
+            await enforceDeviceBan(result.banReason);
+            return;
+          }
+          if (result.ok && result.status === 'synced') {
+            const syncedAt = result.syncedAt || new Date().toISOString();
+            setSnapshot((curr) => {
+              const patchedSettings = result.mergedSnapshotPatch?.settings;
+              const nextSettingsBase = patchedSettings
+                ? {...curr.settings, ...patchedSettings}
+                : curr.settings;
+              return {
+                ...curr,
+                ...(result.mergedSnapshotPatch || {}),
+                syncOutbox: [],
+                conflicts: [...curr.conflicts, ...result.newConflicts],
+                settings: {
+                  ...nextSettingsBase,
+                  isPureDemoSeed: false,
+                  cloudSync: {
+                    ...effectiveConfig,
+                    lastSyncedAt: syncedAt,
+                    lastCloudSyncAt: syncedAt,
+                    lastSyncedEndpoint: normalizedEndpoint,
+                  },
+                },
+              };
+            });
+            await flushSaveNow();
+            await verifyDeviceSessionWithCloud('sync');
+            setUpdateCheck({
+              status: 'up-to-date',
+              message: result.message,
+              checkedAt: syncedAt,
+            });
+            setLastSyncMessage(result.message);
+            showToast(result.message);
+          } else {
+            const status = result.status === 'offline' ? 'offline' : 'error';
+            const msg = status === 'offline' ? 'Offline • Saved locally' : result.message;
+            setUpdateCheck({
+              status,
+              message: msg,
+              checkedAt: new Date().toISOString(),
+            });
+            setLastSyncMessage(msg);
+            showToast(msg);
+          }
+        } catch (err) {
+          const msg =
+            err instanceof Error && err.message
+              ? err.message
+              : 'Cloud upload failed — tap Retry to try again.';
+          setUpdateCheck({
+            status: 'error',
+            message: msg,
+            checkedAt: new Date().toISOString(),
+          });
+          setLastSyncMessage(msg);
+          showToast(msg);
+        }
+      });
+    },
+    [
+      enforceDeviceBan,
+      flushSaveNow,
+      runSyncWithSingleFlight,
+      showToast,
+      verifyDeviceSessionWithCloud,
+    ],
+  );
+
+  const checkForUpdateAndSync = useCallback(async () => {
+    await runSyncWithSingleFlight('sync', async () => {
+      setUpdateCheck({status: 'checking', message: 'Saving & checking for updates...'});
+      try {
+        await flushSaveNow();
+        let foundUpdate = Boolean(waitingWorkerRef.current);
+        if ('serviceWorker' in navigator && navigator.onLine) {
+          const reg = await withTimeout(
+            navigator.serviceWorker.getRegistration(),
+            SW_UPDATE_TIMEOUT_MS,
+          );
+          if (reg) {
+            await withTimeout(reg.update(), SW_UPDATE_TIMEOUT_MS);
+            if (reg.waiting) {
+              waitingWorkerRef.current = reg.waiting;
+              foundUpdate = true;
+            }
+          }
+        }
+        if (!navigator.onLine) {
+          const msg = 'Offline • Saved locally';
+          setUpdateCheck({status: 'offline', message: msg, checkedAt: new Date().toISOString()});
+          setLastSyncMessage(msg);
+          showToast(msg);
+          return;
+        }
+
+        const heartbeatCheck = await verifyDeviceSessionWithCloud('sync');
+        if (!heartbeatCheck.allowed) {
+          const msg = heartbeatCheck.banned
+            ? 'Device access restricted by Admin.'
+            : 'Session signed out — sign in again to sync.';
+          setUpdateCheck({status: 'error', message: msg, checkedAt: new Date().toISOString()});
+          setLastSyncMessage(msg);
+          return;
+        }
+
+        const cloudCfg = snapshotRef.current.settings.cloudSync;
+        const currentEndpoint = normalizeEndpoint(cloudCfg.endpointUrl);
+        const isCloudConfigured =
+          cloudCfg.enabled && cloudCfg.provider !== 'none' && Boolean(currentEndpoint);
+        const needsInitialFullSync =
+          isCloudConfigured &&
+          (!cloudCfg.lastCloudSyncAt || cloudCfg.lastSyncedEndpoint !== currentEndpoint);
+
+        const result = needsInitialFullSync
+          ? await runFullInitialCloudSync(snapshotRef.current, {
+              onProgress: (p) => setSyncProgress(p),
+            })
+          : await pushAndPullCloudSync(
+              snapshotRef.current,
+              snapshotRef.current.syncOutbox,
+              true,
+            );
+
         if (result.banned) {
+          setUpdateCheck({
+            status: 'error',
+            message: 'Device access restricted by Admin.',
+            checkedAt: new Date().toISOString(),
+          });
           await enforceDeviceBan(result.banReason);
           return;
         }
-        if (result.ok && result.status === 'synced') {
-          const syncedAt = result.syncedAt || new Date().toISOString();
+
+        if (result.ok) {
+          const syncedAt = result.syncedAt || cloudCfg.lastSyncedAt;
           setSnapshot((curr) => {
             const patchedSettings = result.mergedSnapshotPatch?.settings;
             const nextSettingsBase = patchedSettings
@@ -3419,171 +3643,73 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
             return {
               ...curr,
               ...(result.mergedSnapshotPatch || {}),
-              syncOutbox: [],
+              syncOutbox: result.status === 'synced' ? [] : curr.syncOutbox,
               conflicts: [...curr.conflicts, ...result.newConflicts],
               settings: {
                 ...nextSettingsBase,
                 isPureDemoSeed: false,
                 cloudSync: {
-                  ...effectiveConfig,
+                  ...curr.settings.cloudSync,
                   lastSyncedAt: syncedAt,
-                  lastCloudSyncAt: syncedAt,
-                  lastSyncedEndpoint: normalizedEndpoint,
+                  lastCloudSyncAt:
+                    result.status === 'synced'
+                      ? syncedAt
+                      : curr.settings.cloudSync.lastCloudSyncAt,
+                  lastSyncedEndpoint:
+                    result.status === 'synced'
+                      ? currentEndpoint
+                      : curr.settings.cloudSync.lastSyncedEndpoint,
                 },
               },
             };
           });
           await flushSaveNow();
-          await verifyDeviceSessionWithCloud('sync');
-          setUpdateCheck({
-            status: 'up-to-date',
-            message: result.message,
-            checkedAt: syncedAt,
-          });
-          setLastSyncMessage(result.message);
-          showToast(result.message);
-        } else {
+          if (isAdmin) void refreshConnectedDevices();
+        }
+
+        if (!result.ok) {
           const status = result.status === 'offline' ? 'offline' : 'error';
+          const msg = status === 'offline' ? 'Offline • Saved locally' : result.message;
           setUpdateCheck({
             status,
-            message: result.message,
+            message: msg,
             checkedAt: new Date().toISOString(),
           });
-          setLastSyncMessage(result.message);
-          showToast(result.message);
+          setLastSyncMessage(msg);
+          showToast(msg);
+        } else if (foundUpdate) {
+          const msg = 'New app version ready — Reload safely';
+          setUpdateCheck({status: 'update-ready', message: msg, checkedAt: new Date().toISOString()});
+          setLastSyncMessage(msg);
+          showToast(msg);
+        } else {
+          const timeStr = new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
+          const msg =
+            result.status === 'synced'
+              ? needsInitialFullSync
+                ? result.message
+                : `Up to date • Synced ${timeStr}`
+              : `Up to date • Saved locally ${timeStr}`;
+          setUpdateCheck({status: 'up-to-date', message: msg, checkedAt: new Date().toISOString()});
+          setLastSyncMessage(msg);
+          showToast(msg);
         }
-      } finally {
-        setIsSyncing(false);
-        setSyncProgress(null);
-      }
-    },
-    [enforceDeviceBan, flushSaveNow, showToast, verifyDeviceSessionWithCloud],
-  );
-
-  const checkForUpdateAndSync = useCallback(async () => {
-    setIsSyncing(true);
-    setUpdateCheck({status: 'checking', message: 'Saving & checking for updates...'});
-    try {
-      await flushSaveNow();
-      let foundUpdate = Boolean(waitingWorkerRef.current);
-      if ('serviceWorker' in navigator && navigator.onLine) {
-        try {
-          const reg = await navigator.serviceWorker.getRegistration();
-          if (reg) {
-            await reg.update();
-            if (reg.waiting) {
-              waitingWorkerRef.current = reg.waiting;
-              foundUpdate = true;
-            }
-          }
-        } catch {
-          // ignore
-        }
-      }
-      if (!navigator.onLine) {
-        const msg = 'Offline — All changes saved locally';
-        setUpdateCheck({status: 'offline', message: msg, checkedAt: new Date().toISOString()});
-        setLastSyncMessage(msg);
-        showToast(msg);
-        return;
-      }
-
-      const heartbeatCheck = await verifyDeviceSessionWithCloud('sync');
-      if (!heartbeatCheck.allowed) {
-        return;
-      }
-
-      const cloudCfg = snapshotRef.current.settings.cloudSync;
-      const currentEndpoint = normalizeEndpoint(cloudCfg.endpointUrl);
-      const isCloudConfigured =
-        cloudCfg.enabled && cloudCfg.provider !== 'none' && Boolean(currentEndpoint);
-      const needsInitialFullSync =
-        isCloudConfigured &&
-        (!cloudCfg.lastCloudSyncAt || cloudCfg.lastSyncedEndpoint !== currentEndpoint);
-
-      const result = needsInitialFullSync
-        ? await runFullInitialCloudSync(snapshotRef.current, {
-            onProgress: (p) => setSyncProgress(p),
-          })
-        : await pushAndPullCloudSync(
-            snapshotRef.current,
-            snapshotRef.current.syncOutbox,
-            true,
-          );
-
-      if (result.banned) {
-        await enforceDeviceBan(result.banReason);
-        return;
-      }
-
-      if (result.ok) {
-        const syncedAt = result.syncedAt || cloudCfg.lastSyncedAt;
-        setSnapshot((curr) => {
-          const patchedSettings = result.mergedSnapshotPatch?.settings;
-          const nextSettingsBase = patchedSettings
-            ? {...curr.settings, ...patchedSettings}
-            : curr.settings;
-          return {
-            ...curr,
-            ...(result.mergedSnapshotPatch || {}),
-            syncOutbox: result.status === 'synced' ? [] : curr.syncOutbox,
-            conflicts: [...curr.conflicts, ...result.newConflicts],
-            settings: {
-              ...nextSettingsBase,
-              isPureDemoSeed: false,
-              cloudSync: {
-                ...curr.settings.cloudSync,
-                lastSyncedAt: syncedAt,
-                lastCloudSyncAt:
-                  result.status === 'synced'
-                    ? syncedAt
-                    : curr.settings.cloudSync.lastCloudSyncAt,
-                lastSyncedEndpoint:
-                  result.status === 'synced'
-                    ? currentEndpoint
-                    : curr.settings.cloudSync.lastSyncedEndpoint,
-              },
-            },
-          };
-        });
-        await flushSaveNow();
-        if (isAdmin) void refreshConnectedDevices();
-      }
-
-      if (!result.ok) {
-        setUpdateCheck({
-          status: result.status === 'offline' ? 'offline' : 'error',
-          message: result.message,
-          checkedAt: new Date().toISOString(),
-        });
-        setLastSyncMessage(result.message);
-        showToast(result.message);
-      } else if (foundUpdate) {
-        const msg = 'New app version ready — Reload safely';
-        setUpdateCheck({status: 'update-ready', message: msg, checkedAt: new Date().toISOString()});
-        setLastSyncMessage(msg);
-        showToast(msg);
-      } else {
-        const timeStr = new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
+      } catch (err) {
         const msg =
-          result.status === 'synced'
-            ? needsInitialFullSync
-              ? result.message
-              : `Up to date • Synced ${timeStr}`
-            : `Up to date • Saved locally ${timeStr}`;
-        setUpdateCheck({status: 'up-to-date', message: msg, checkedAt: new Date().toISOString()});
+          err instanceof Error && err.message
+            ? err.message
+            : 'Update & sync check failed — tap Retry to try again.';
+        setUpdateCheck({status: 'error', message: msg, checkedAt: new Date().toISOString()});
         setLastSyncMessage(msg);
         showToast(msg);
       }
-    } finally {
-      setIsSyncing(false);
-      setSyncProgress(null);
-    }
+    });
   }, [
     enforceDeviceBan,
     flushSaveNow,
     isAdmin,
     refreshConnectedDevices,
+    runSyncWithSingleFlight,
     showToast,
     verifyDeviceSessionWithCloud,
   ]);
@@ -3598,7 +3724,8 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
 
   useEffect(() => {
     if (!isHydrated || !session.isUnlocked || !isOnline) return;
-    const cloudCfg = snapshot.settings.cloudSync;
+    const snap = snapshotRef.current;
+    const cloudCfg = snap.settings.cloudSync;
     const currentEndpoint = normalizeEndpoint(cloudCfg.endpointUrl);
     if (
       !cloudCfg.enabled ||
@@ -3611,107 +3738,23 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     const needsFullHydration =
       !cloudCfg.lastCloudSyncAt ||
       cloudCfg.lastSyncedEndpoint !== currentEndpoint ||
-      Boolean(snapshot.settings.isPureDemoSeed) ||
-      (!snapshot.settings.demoDataPurgedAt &&
-        snapshot.students.length === 0 &&
-        snapshot.teachers.length === 0);
+      Boolean(snap.settings.isPureDemoSeed) ||
+      (!snap.settings.demoDataPurgedAt &&
+        snap.students.length === 0 &&
+        snap.teachers.length === 0);
 
     if (needsFullHydration) {
       if (initialCloudPullEndpointRef.current === currentEndpoint) return;
-      if (isSyncing) return;
-
       initialCloudPullEndpointRef.current = currentEndpoint;
       postUnlockSyncDoneRef.current = true;
       let cancelled = false;
 
-      void (async () => {
-        setIsSyncing(true);
-        try {
-          const result = await pullInitialCloudDataForNewDevice(
-            snapshotRef.current,
-            (p) => {
-              if (!cancelled) setSyncProgress(p);
-            },
-          );
-          if (cancelled) return;
-
-          if (result.banned) {
-            await enforceDeviceBan(result.banReason);
-            return;
-          }
-
-          if (result.ok) {
-            const syncedAt = result.syncedAt || new Date().toISOString();
-            const currSnap = snapshotRef.current;
-            const markCloudSynced =
-              result.pulledCount > 0 || !currSnap.settings.isPureDemoSeed;
-
-            const patchedSettings = result.mergedSnapshotPatch?.settings;
-            const baseSettings = patchedSettings
-              ? {...currSnap.settings, ...patchedSettings}
-              : currSnap.settings;
-
-            const nextSnap: SchoolDatabaseSnapshot = {
-              ...currSnap,
-              ...(result.mergedSnapshotPatch || {}),
-              conflicts: [...currSnap.conflicts, ...result.newConflicts],
-              settings: {
-                ...baseSettings,
-                isPureDemoSeed:
-                  result.pulledCount > 0 ? false : baseSettings.isPureDemoSeed,
-                cloudSync: {
-                  ...currSnap.settings.cloudSync,
-                  ...(markCloudSynced
-                    ? {
-                        lastSyncedAt: syncedAt,
-                        lastCloudSyncAt: syncedAt,
-                        lastSyncedEndpoint: currentEndpoint,
-                      }
-                    : {}),
-                },
-              },
-            };
-
-            snapshotRef.current = nextSnap;
-            setSnapshot(nextSnap);
-            const savedAt = await saveSnapshotToStorage(nextSnap);
-            setAutoSaveStatus(`Auto-Saved Offline • ${formatShortTime(savedAt)}`);
-
-            if (result.pulledCount > 0) {
-              setLastSyncMessage(result.message);
-              setUpdateCheck({
-                status: 'up-to-date',
-                message: result.message,
-                checkedAt: syncedAt,
-              });
-              showToast(result.message);
-            }
-            if (isAdmin) void refreshConnectedDevices();
-          }
-        } finally {
-          if (!cancelled) {
-            setIsSyncing(false);
-            setSyncProgress(null);
-          }
-        }
-      })();
-
-      return () => {
-        cancelled = true;
-      };
-    }
-
-    if (postUnlockSyncDoneRef.current || isSyncing) return;
-    postUnlockSyncDoneRef.current = true;
-    let cancelled = false;
-
-    void (async () => {
-      setIsSyncing(true);
-      try {
-        const result = await pushAndPullCloudSync(
+      void runSyncWithSingleFlight('sync', async () => {
+        const result = await pullInitialCloudDataForNewDevice(
           snapshotRef.current,
-          snapshotRef.current.syncOutbox,
-          true,
+          (p) => {
+            if (!cancelled) setSyncProgress(p);
+          },
         );
         if (cancelled) return;
 
@@ -3723,6 +3766,9 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         if (result.ok) {
           const syncedAt = result.syncedAt || new Date().toISOString();
           const currSnap = snapshotRef.current;
+          const markCloudSynced =
+            result.pulledCount > 0 || !currSnap.settings.isPureDemoSeed;
+
           const patchedSettings = result.mergedSnapshotPatch?.settings;
           const baseSettings = patchedSettings
             ? {...currSnap.settings, ...patchedSettings}
@@ -3731,22 +3777,20 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           const nextSnap: SchoolDatabaseSnapshot = {
             ...currSnap,
             ...(result.mergedSnapshotPatch || {}),
-            syncOutbox: result.status === 'synced' ? [] : currSnap.syncOutbox,
             conflicts: [...currSnap.conflicts, ...result.newConflicts],
             settings: {
               ...baseSettings,
-              isPureDemoSeed: false,
+              isPureDemoSeed:
+                result.pulledCount > 0 ? false : baseSettings.isPureDemoSeed,
               cloudSync: {
                 ...currSnap.settings.cloudSync,
-                lastSyncedAt: syncedAt,
-                lastCloudSyncAt:
-                  result.status === 'synced'
-                    ? syncedAt
-                    : currSnap.settings.cloudSync.lastCloudSyncAt,
-                lastSyncedEndpoint:
-                  result.status === 'synced'
-                    ? currentEndpoint
-                    : currSnap.settings.cloudSync.lastSyncedEndpoint,
+                ...(markCloudSynced
+                  ? {
+                      lastSyncedAt: syncedAt,
+                      lastCloudSyncAt: syncedAt,
+                      lastSyncedEndpoint: currentEndpoint,
+                    }
+                  : {}),
               },
             },
           };
@@ -3756,22 +3800,111 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           const savedAt = await saveSnapshotToStorage(nextSnap);
           setAutoSaveStatus(`Auto-Saved Offline • ${formatShortTime(savedAt)}`);
 
-          if (result.status === 'synced') {
+          if (result.pulledCount > 0) {
             setLastSyncMessage(result.message);
             setUpdateCheck({
               status: 'up-to-date',
               message: result.message,
               checkedAt: syncedAt,
             });
+            showToast(result.message);
           }
           if (isAdmin) void refreshConnectedDevices();
+        } else {
+          const status = result.status === 'offline' ? 'offline' : 'error';
+          const msg = status === 'offline' ? 'Offline • Saved locally' : result.message;
+          setLastSyncMessage(msg);
+          setUpdateCheck({
+            status,
+            message: msg,
+            checkedAt: new Date().toISOString(),
+          });
         }
-      } finally {
-        if (!cancelled) {
-          setIsSyncing(false);
-        }
+      });
+
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    if (postUnlockSyncDoneRef.current) return;
+    postUnlockSyncDoneRef.current = true;
+    let cancelled = false;
+
+    void runSyncWithSingleFlight('sync', async () => {
+      const result = await pushAndPullCloudSync(
+        snapshotRef.current,
+        snapshotRef.current.syncOutbox,
+        true,
+      );
+      if (cancelled) return;
+
+      if (result.banned) {
+        await enforceDeviceBan(result.banReason);
+        return;
       }
-    })();
+
+      if (result.ok) {
+        const syncedAt = result.syncedAt || new Date().toISOString();
+        const currSnap = snapshotRef.current;
+        const patchedSettings = result.mergedSnapshotPatch?.settings;
+        const baseSettings = patchedSettings
+          ? {...currSnap.settings, ...patchedSettings}
+          : currSnap.settings;
+
+        const nextSnap: SchoolDatabaseSnapshot = {
+          ...currSnap,
+          ...(result.mergedSnapshotPatch || {}),
+          syncOutbox: result.status === 'synced' ? [] : currSnap.syncOutbox,
+          conflicts: [...currSnap.conflicts, ...result.newConflicts],
+          settings: {
+            ...baseSettings,
+            isPureDemoSeed: false,
+            cloudSync: {
+              ...currSnap.settings.cloudSync,
+              lastSyncedAt: syncedAt,
+              lastCloudSyncAt:
+                result.status === 'synced'
+                  ? syncedAt
+                  : currSnap.settings.cloudSync.lastCloudSyncAt,
+              lastSyncedEndpoint:
+                result.status === 'synced'
+                  ? currentEndpoint
+                  : currSnap.settings.cloudSync.lastSyncedEndpoint,
+            },
+          },
+        };
+
+        snapshotRef.current = nextSnap;
+        setSnapshot(nextSnap);
+        const savedAt = await saveSnapshotToStorage(nextSnap);
+        setAutoSaveStatus(`Auto-Saved Offline • ${formatShortTime(savedAt)}`);
+
+        if (result.status === 'synced') {
+          const timeStr = new Date(syncedAt).toLocaleTimeString([], {
+            hour: '2-digit',
+            minute: '2-digit',
+          });
+          const msg = `Up to date • Synced ${timeStr}`;
+          setLastSyncMessage(msg);
+          setUpdateCheck({
+            status: 'up-to-date',
+            message: msg,
+            checkedAt: syncedAt,
+          });
+        }
+        if (isAdmin) void refreshConnectedDevices();
+      } else {
+        const status = result.status === 'offline' ? 'offline' : 'error';
+        const msg = status === 'offline' ? 'Offline • Saved locally' : result.message;
+        setLastSyncMessage(msg);
+        setUpdateCheck({
+          status,
+          message: msg,
+          checkedAt: new Date().toISOString(),
+        });
+      }
+    });
 
     return () => {
       cancelled = true;
@@ -3781,20 +3914,14 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     isAdmin,
     isHydrated,
     isOnline,
-    isSyncing,
     refreshConnectedDevices,
+    runSyncWithSingleFlight,
     session.isUnlocked,
     showToast,
     snapshot.settings.cloudSync.enabled,
     snapshot.settings.cloudSync.endpointUrl,
-    snapshot.settings.cloudSync.lastCloudSyncAt,
-    snapshot.settings.cloudSync.lastSyncedEndpoint,
     snapshot.settings.cloudSync.provider,
     snapshot.settings.cloudSync.publicKey,
-    snapshot.settings.demoDataPurgedAt,
-    snapshot.settings.isPureDemoSeed,
-    snapshot.students.length,
-    snapshot.teachers.length,
   ]);
 
   const applyPendingUpdate = useCallback(async () => {
@@ -3927,6 +4054,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     performYearRollover,
     clearDemoDataAndStartFresh,
     isSyncing,
+    isUploading,
     syncProgress,
     lastSyncMessage,
     updateCheck,
