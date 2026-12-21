@@ -28,6 +28,7 @@ import {
   checkPublicAdminBootstrapStatus,
   fetchConnectedDevices,
   fetchStudentTrackData,
+  isCloudSyncConfigured,
   manageConnectedDevice,
   mergeCredentials,
   normalizeEndpoint,
@@ -35,7 +36,6 @@ import {
   pullRemoteCredentials,
   purgeCloudDemoData,
   pushAndPullCloudSync,
-  pushMediaAssetImmediately,
   pushRemoteCredentials,
   pushSingleOutboxItem,
   pushSanitizedSettingsRecord,
@@ -70,6 +70,7 @@ import type {
   SchoolCredential,
   SchoolDatabaseSnapshot,
   SchoolSettings,
+  SchoolYearHistoryItem,
   SessionState,
   SortMode,
   StreamType,
@@ -151,8 +152,48 @@ const SESSION_EPOCH_LS_KEY = 'biftu_bari_session_epoch_v1';
 const SW_RELOAD_GUARD_KEY = 'bb_sw_reloaded_at';
 const MAX_UNDO_STEPS = 15;
 const AUTOSAVE_DEBOUNCE_MS = 300;
+const AUTO_UPLOAD_DEBOUNCE_MS = 2000;
+const BACKGROUND_SYNC_INTERVAL_MS = 60_000;
+const SYNC_BACKOFF_STEPS_MS = [15_000, 30_000, 60_000, 120_000] as const;
 const UNDO_TOAST_MS = 6000;
 const SW_UPDATE_TIMEOUT_MS = 5000;
+
+function isPublicSandboxUrl(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('verify') === '1' || params.get('enroll') === '1';
+  } catch {
+    return false;
+  }
+}
+
+function dedupeSyncOutbox(items: SyncOutboxItem[]): SyncOutboxItem[] {
+  const map = new Map<string, SyncOutboxItem>();
+  for (const item of items || []) {
+    if (!item?.collection || !item?.recordId) continue;
+    const key = `${item.collection}:${item.recordId}`;
+    const prev = map.get(key);
+    if (!prev || Date.parse(item.updatedAt || '0') >= Date.parse(prev.updatedAt || '0')) {
+      map.set(key, item);
+    }
+  }
+  return Array.from(map.values());
+}
+
+function removeFlushedOutboxItems(
+  currentOutbox: SyncOutboxItem[],
+  flushedVersions: Map<string, string>,
+): SyncOutboxItem[] {
+  if (flushedVersions.size === 0) return currentOutbox || [];
+  return (currentOutbox || []).filter((item) => {
+    const key = `${item.collection}:${item.recordId}`;
+    const pushedAt = flushedVersions.get(key);
+    if (!pushedAt) return true;
+    if (item.autoSyncPaused) return true;
+    return item.updatedAt !== pushedAt;
+  });
+}
 
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | null> {
   let timerId: number | null = null;
@@ -479,6 +520,8 @@ interface SchoolContextValue {
     results: Record<string, {key: string; ok: boolean; reason?: string}>;
   }>;
   discardOutboxItems: (excludedKeys: string[]) => Promise<void>;
+  setOutboxItemsAutoSyncPaused: (keys: string[], paused: boolean) => Promise<void>;
+  cloudSyncStatusLine: string;
   checkForUpdateAndSync: () => Promise<void>;
   applyPendingUpdate: () => Promise<void>;
   resolveConflict: (conflictId: string, winner: 'local' | 'remote') => void;
@@ -774,6 +817,11 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   const initialCloudPullEndpointRef = useRef<string | null>(null);
   const postUnlockSyncDoneRef = useRef<boolean>(false);
   const activeAccountEpochRef = useRef<number>(0);
+  const syncFailureCountRef = useRef<number>(0);
+  const nextRetryAllowedAtRef = useRef<number>(0);
+  const lastBackgroundPullAtRef = useRef<number>(0);
+  const autoUploadTimerRef = useRef<number | null>(null);
+  const backoffRetryTimerRef = useRef<number | null>(null);
   const [studentTrackData, setStudentTrackData] = useState<StudentTrackData | null>(null);
 
   const clearRemoteAuthNotice = useCallback(() => setRemoteAuthNotice(null), []);
@@ -826,7 +874,15 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   }, [snapshot.settings.theme]);
 
   useEffect(() => {
-    const onOnline = () => setIsOnline(true);
+    const onOnline = () => {
+      setIsOnline(true);
+      syncFailureCountRef.current = 0;
+      nextRetryAllowedAtRef.current = 0;
+      if (backoffRetryTimerRef.current !== null) {
+        window.clearTimeout(backoffRetryTimerRef.current);
+        backoffRetryTimerRef.current = null;
+      }
+    };
     const onOffline = () => setIsOnline(false);
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
@@ -1485,7 +1541,16 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     payload?: unknown,
   ): SyncOutboxItem[] => {
     const now = new Date().toISOString();
-    const filtered = prevOutbox.filter(
+    let safePayload = payload;
+    if (
+      collection === 'settings' &&
+      recordId === 'school-settings' &&
+      payload &&
+      typeof payload === 'object'
+    ) {
+      safePayload = stripInlineMediaFromSettings(payload).sanitizedPayload;
+    }
+    const filtered = (prevOutbox || []).filter(
       (i) => !(i.collection === collection && i.recordId === recordId),
     );
     return [
@@ -1495,10 +1560,11 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         collection,
         recordId,
         op,
-        payload,
+        payload: safePayload,
         updatedAt: now,
         deletedAt: op === 'delete' ? now : undefined,
         deviceId: deviceIdRef.current,
+        autoSyncPaused: false,
       },
     ];
   };
@@ -2045,16 +2111,56 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       return;
     }
     const prevSettings = snapshotRef.current.settings;
+    const nowIso = new Date().toISOString();
     let nextLogoUpdatedAt = patch.logoUpdatedAt ?? prevSettings.logoUpdatedAt;
-    const nextMedia = patch.media
-      ? {...prevSettings.media, ...patch.media}
-      : prevSettings.media;
+    let nextCampusUpdatedAt = patch.campusPhotoUpdatedAt ?? prevSettings.campusPhotoUpdatedAt;
 
     if (patch.media?.schoolLogo && patch.media.schoolLogo !== prevSettings.media.schoolLogo) {
-      nextLogoUpdatedAt = new Date().toISOString();
+      nextLogoUpdatedAt = nowIso;
       writeCachedSchoolLogo(patch.media.schoolLogo, nextLogoUpdatedAt);
       applyFaviconFromLogo(patch.media.schoolLogo, nextLogoUpdatedAt);
     }
+
+    if (patch.media && 'campusPhoto' in patch.media) {
+      const nextCampusVal = (patch.media.campusPhoto || '').trim();
+      const prevCampusVal = (prevSettings.media.campusPhoto || '').trim();
+      if (nextCampusVal !== prevCampusVal) {
+        nextCampusUpdatedAt = nextCampusVal ? nowIso : undefined;
+        writeCachedCampusPhoto(nextCampusVal || null, nextCampusUpdatedAt);
+        writeCampusPhotoMirror({campusPhotoUpdatedAt: nextCampusUpdatedAt || null});
+      }
+    }
+
+    const nextScrim =
+      patch.campusPhotoScrimOpacity !== undefined
+        ? clampScrimOpacity(patch.campusPhotoScrimOpacity)
+        : undefined;
+    if (
+      patch.campusPhotoOnMobile !== undefined ||
+      patch.campusPhotoScrimOpacity !== undefined
+    ) {
+      writeCampusPhotoMirror({
+        ...(patch.campusPhotoOnMobile !== undefined
+          ? {campusPhotoOnMobile: Boolean(patch.campusPhotoOnMobile)}
+          : {}),
+        ...(nextScrim !== undefined ? {campusPhotoScrimOpacity: nextScrim} : {}),
+      });
+    }
+
+    const patchKeys = Object.keys(patch) as Array<keyof SchoolSettings>;
+    const hasSyncedChange = patchKeys.some(
+      (k) => k !== 'theme' && k !== 'cloudSync',
+    );
+    const mediaKeysChanged = (
+      ['schoolLogo', 'schoolStamp', 'directorStamp', 'directorSignature', 'campusPhoto'] as const
+    ).filter(
+      (key) =>
+        Boolean(patch.media) &&
+        key in (patch.media || {}) &&
+        (patch.media?.[key] || '').trim() !== (prevSettings.media[key] || '').trim() &&
+        typeof patch.media?.[key] === 'string' &&
+        (patch.media?.[key] as string).trim().startsWith('data:image/'),
+    );
 
     setSnapshot((curr) => {
       let nextCloudSync = curr.settings.cloudSync;
@@ -2079,132 +2185,41 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       const nextSettings: SchoolSettings = {
         ...curr.settings,
         ...patch,
+        ...(nextScrim !== undefined ? {campusPhotoScrimOpacity: nextScrim} : {}),
         logoUpdatedAt: nextLogoUpdatedAt,
+        campusPhotoUpdatedAt: nextCampusUpdatedAt,
         cloudSync: nextCloudSync,
         media: patch.media ? {...curr.settings.media, ...patch.media} : curr.settings.media,
+        isPureDemoSeed: hasSyncedChange ? false : curr.settings.isPureDemoSeed,
       };
-      return {
-        ...curr,
-        settings: nextSettings,
-      };
-    });
-
-    const syncCfg = patch.cloudSync
-      ? {
-          ...prevSettings.cloudSync,
-          ...patch.cloudSync,
-          endpointUrl: stripTrailingSlash(
-            patch.cloudSync.endpointUrl || prevSettings.cloudSync.endpointUrl || '',
-          ),
-          publicKey: (patch.cloudSync.publicKey ?? prevSettings.cloudSync.publicKey ?? '').trim(),
-        }
-      : prevSettings.cloudSync;
-
-    if (patch.media?.schoolLogo && patch.media.schoolLogo !== prevSettings.media.schoolLogo) {
-      const updatedVersion = nextLogoUpdatedAt || new Date().toISOString();
-      void pushMediaAssetImmediately(
-        syncCfg,
-        'schoolLogo',
-        nextMedia.schoolLogo,
-        deviceIdRef.current,
-      ).then((res) => {
-        if (res.ok && res.uploaded) {
-          applyFaviconFromLogo(getPublicSchoolLogoUrl(syncCfg.endpointUrl), updatedVersion);
-        }
-      });
-    }
-    if (patch.media?.schoolStamp && patch.media.schoolStamp !== prevSettings.media.schoolStamp) {
-      void pushMediaAssetImmediately(syncCfg, 'schoolStamp', nextMedia.schoolStamp, deviceIdRef.current);
-    }
-    if (patch.media?.directorStamp && patch.media.directorStamp !== prevSettings.media.directorStamp) {
-      void pushMediaAssetImmediately(syncCfg, 'directorStamp', nextMedia.directorStamp, deviceIdRef.current);
-    }
-    if (
-      patch.media?.directorSignature &&
-      patch.media.directorSignature !== prevSettings.media.directorSignature
-    ) {
-      void pushMediaAssetImmediately(
-        syncCfg,
-        'directorSignature',
-        nextMedia.directorSignature,
-        deviceIdRef.current,
-      );
-    }
-
-    if (patch.media && 'campusPhoto' in patch.media) {
-      const nextCampusVal = (patch.media.campusPhoto || '').trim();
-      const prevCampusVal = (prevSettings.media.campusPhoto || '').trim();
-      if (nextCampusVal !== prevCampusVal) {
-        const nextCampusAt = nextCampusVal ? new Date().toISOString() : undefined;
-        patch = {
-          ...patch,
-          campusPhotoUpdatedAt: nextCampusAt,
-        };
-        writeCachedCampusPhoto(nextCampusVal || null, nextCampusAt);
-        writeCampusPhotoMirror({campusPhotoUpdatedAt: nextCampusAt || null});
-        if (nextCampusVal.startsWith('data:image/')) {
-          setSnapshot((curr) => ({
-            ...curr,
-            syncOutbox: enqueueOutbox(curr.syncOutbox, 'settings', 'campusPhoto', 'upsert', {
-              campusPhotoUpdatedAt: nextCampusAt,
-            }),
-          }));
-          void pushMediaAssetImmediately(
-            syncCfg,
-            'campusPhoto',
-            nextCampusVal,
-            deviceIdRef.current,
-          );
-        }
-      }
-    }
-    if (patch.campusPhotoOnMobile !== undefined || patch.campusPhotoScrimOpacity !== undefined) {
-      const nextScrim =
-        patch.campusPhotoScrimOpacity !== undefined
-          ? clampScrimOpacity(patch.campusPhotoScrimOpacity)
-          : undefined;
-      if (nextScrim !== undefined) {
-        patch = {...patch, campusPhotoScrimOpacity: nextScrim};
-      }
-      writeCampusPhotoMirror({
-        ...(patch.campusPhotoOnMobile !== undefined
-          ? {campusPhotoOnMobile: Boolean(patch.campusPhotoOnMobile)}
-          : {}),
-        ...(nextScrim !== undefined ? {campusPhotoScrimOpacity: nextScrim} : {}),
-      });
-    }
-
-    if (
-      patch.onlineEnrollment ||
-      patch.campusPhotoOnMobile !== undefined ||
-      patch.campusPhotoScrimOpacity !== undefined ||
-      patch.campusPhotoUpdatedAt !== undefined
-    ) {
-      const nextSettingsObj: SchoolSettings = {
-        ...prevSettings,
-        ...patch,
-        logoUpdatedAt: nextLogoUpdatedAt,
-        cloudSync: syncCfg,
-        media: nextMedia,
-      };
-      const {sanitizedPayload: sanitizedSettingsObj} = stripInlineMediaFromSettings(
-        nextSettingsObj,
-      );
-      setSnapshot((curr) => ({
-        ...curr,
-        syncOutbox: enqueueOutbox(
-          curr.syncOutbox,
+      let nextOutbox = curr.syncOutbox || [];
+      if (hasSyncedChange) {
+        const {sanitizedPayload} = stripInlineMediaFromSettings(nextSettings);
+        nextOutbox = enqueueOutbox(
+          nextOutbox,
           'settings',
           'school-settings',
           'upsert',
-          sanitizedSettingsObj,
-        ),
-      }));
-      void pushSanitizedSettingsRecord({
-        ...snapshotRef.current,
-        settings: nextSettingsObj,
-      });
-    }
+          sanitizedPayload,
+        );
+      }
+      for (const mKey of mediaKeysChanged) {
+        nextOutbox = enqueueOutbox(
+          nextOutbox.filter(
+            (item) => !(item.collection === 'settings' && item.recordId === mKey),
+          ),
+          'media',
+          mKey,
+          'upsert',
+          {assetKey: mKey, updatedAt: nowIso},
+        );
+      }
+      return {
+        ...curr,
+        settings: nextSettings,
+        syncOutbox: nextOutbox,
+      };
+    });
   }, [showToast]);
 
   // Shared classFolders live CRUD
@@ -2250,15 +2265,25 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       const prev = snapshotRef.current.classFolders;
       pushUndo(`Rename section`, {classFolders: prev});
       const now = new Date().toISOString();
-      setSnapshot((curr) => ({
-        ...curr,
-        classFolders: curr.classFolders.map((f) =>
-          f.id === folderId
-            ? {...f, label: clean, capacity: capacity ?? f.capacity, updatedAt: now}
-            : f,
-        ),
-        syncOutbox: enqueueOutbox(curr.syncOutbox, 'classFolders', folderId, 'upsert'),
-      }));
+      setSnapshot((curr) => {
+        let updatedFolder: ClassFolder | undefined;
+        const nextFolders = curr.classFolders.map((f) => {
+          if (f.id !== folderId) return f;
+          updatedFolder = {...f, label: clean, capacity: capacity ?? f.capacity, updatedAt: now};
+          return updatedFolder;
+        });
+        return {
+          ...curr,
+          classFolders: nextFolders,
+          syncOutbox: enqueueOutbox(
+            curr.syncOutbox,
+            'classFolders',
+            folderId,
+            'upsert',
+            updatedFolder,
+          ),
+        };
+      });
       showToast('Section updated live across all views');
     },
     [pushUndo, showToast],
@@ -2291,15 +2316,29 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   const setFolderMonitor = useCallback(
     (folderId: string, studentId: string | undefined) => {
       const now = new Date().toISOString();
-      setSnapshot((curr) => ({
-        ...curr,
-        classFolders: curr.classFolders.map((f) =>
-          f.id === folderId ? {...f, monitorStudentId: studentId, updatedAt: now} : f,
-        ),
-        students: curr.students.map((s) =>
-          s.folderId === folderId ? {...s, isMonitor: s.id === studentId} : s,
-        ),
-      }));
+      setSnapshot((curr) => {
+        let outbox = curr.syncOutbox || [];
+        const nextFolders = curr.classFolders.map((f) => {
+          if (f.id !== folderId) return f;
+          const updated = {...f, monitorStudentId: studentId, updatedAt: now};
+          outbox = enqueueOutbox(outbox, 'classFolders', f.id, 'upsert', updated);
+          return updated;
+        });
+        const nextStudents = curr.students.map((s) => {
+          if (s.folderId !== folderId) return s;
+          const shouldMonitor = s.id === studentId;
+          if (Boolean(s.isMonitor) === shouldMonitor) return s;
+          const updated = {...s, isMonitor: shouldMonitor, updatedAt: now};
+          outbox = enqueueOutbox(outbox, 'students', s.id, 'upsert', updated);
+          return updated;
+        });
+        return {
+          ...curr,
+          classFolders: nextFolders,
+          students: nextStudents,
+          syncOutbox: outbox,
+        };
+      });
       showToast(studentId ? 'Class monitor assigned' : 'Class monitor cleared');
     },
     [showToast],
@@ -2308,17 +2347,34 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   const setFolderHomeroom = useCallback(
     (folderId: string, teacherId: string | undefined) => {
       const now = new Date().toISOString();
-      setSnapshot((curr) => ({
-        ...curr,
-        classFolders: curr.classFolders.map((f) =>
-          f.id === folderId ? {...f, homeroomTeacherId: teacherId, updatedAt: now} : f,
-        ),
-        teachers: curr.teachers.map((t) => {
-          if (t.id === teacherId) return {...t, homeroomFolderId: folderId};
-          if (t.homeroomFolderId === folderId) return {...t, homeroomFolderId: undefined};
+      setSnapshot((curr) => {
+        let outbox = curr.syncOutbox || [];
+        const nextFolders = curr.classFolders.map((f) => {
+          if (f.id !== folderId) return f;
+          const updated = {...f, homeroomTeacherId: teacherId, updatedAt: now};
+          outbox = enqueueOutbox(outbox, 'classFolders', f.id, 'upsert', updated);
+          return updated;
+        });
+        const nextTeachers = curr.teachers.map((t) => {
+          if (t.id === teacherId) {
+            const updated = {...t, homeroomFolderId: folderId, updatedAt: now};
+            outbox = enqueueOutbox(outbox, 'teachers', t.id, 'upsert', updated);
+            return updated;
+          }
+          if (t.homeroomFolderId === folderId) {
+            const updated = {...t, homeroomFolderId: undefined, updatedAt: now};
+            outbox = enqueueOutbox(outbox, 'teachers', t.id, 'upsert', updated);
+            return updated;
+          }
           return t;
-        }),
-      }));
+        });
+        return {
+          ...curr,
+          classFolders: nextFolders,
+          teachers: nextTeachers,
+          syncOutbox: outbox,
+        };
+      });
       showToast(teacherId ? 'Homeroom teacher assigned' : 'Homeroom teacher cleared');
     },
     [showToast],
@@ -2451,14 +2507,22 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       });
 
       pushUndo(`Import ${added + updated} student(s)`, {students: prevStudents});
+      const affectedIdSet = new Set(affectedIds);
       setSnapshot((curr) => {
         const merged = {...curr, ...workingSnap, students: workingList};
+        let nextOutbox = curr.syncOutbox || [];
+        workingList.forEach((st) => {
+          if (affectedIdSet.has(st.id)) {
+            nextOutbox = enqueueOutbox(nextOutbox, 'students', st.id, 'upsert', st);
+          }
+        });
         const maxNum = workingList.reduce((m, s) => {
           const n = parseInt(s.id.split('-').pop() || '0', 10) || 0;
           return Math.max(m, n);
         }, curr.settings.nextStudentSeq - 1);
         return {
           ...merged,
+          syncOutbox: nextOutbox,
           settings: {...merged.settings, nextStudentSeq: maxNum + 1, isPureDemoSeed: false},
         };
       });
@@ -2564,6 +2628,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       let workingList = [...prevTeachers];
       let added = 0;
       let updated = 0;
+      const affectedTeacherIds = new Set<string>();
       rows.forEach((row) => {
         if (!row.fullName?.trim()) return;
         const res = deduplicatingUpsertTeacher(
@@ -2573,11 +2638,18 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           deviceIdRef.current,
         );
         workingList = res.list;
+        affectedTeacherIds.add(res.record.id);
         if (res.matched) updated++;
         else added++;
       });
       pushUndo(`Import ${added + updated} teacher(s)`, {teachers: prevTeachers});
       setSnapshot((curr) => {
+        let nextOutbox = curr.syncOutbox || [];
+        workingList.forEach((tc) => {
+          if (affectedTeacherIds.has(tc.id)) {
+            nextOutbox = enqueueOutbox(nextOutbox, 'teachers', tc.id, 'upsert', tc);
+          }
+        });
         const maxNum = workingList.reduce((m, t) => {
           const n = parseInt(t.id.split('-').pop() || '0', 10) || 0;
           return Math.max(m, n);
@@ -2585,6 +2657,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         return {
           ...curr,
           teachers: workingList,
+          syncOutbox: nextOutbox,
           settings: {...curr.settings, nextTeacherSeq: maxNum + 1, isPureDemoSeed: false},
         };
       });
@@ -3021,12 +3094,14 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       setSnapshot((curr) => {
         const map = new Map<string, Subject>();
         curr.subjects.forEach((s) => map.set(s.id, s));
+        let outbox = curr.syncOutbox || [];
         rows.forEach((r) => {
           if (map.has(r.id)) updated++;
           else added++;
           map.set(r.id, r);
+          outbox = enqueueOutbox(outbox, 'subjects', r.id, 'upsert', r);
         });
-        return {...curr, subjects: Array.from(map.values())};
+        return {...curr, subjects: Array.from(map.values()), syncOutbox: outbox};
       });
       showToast(`Subjects imported: ${added} added, ${updated} updated`);
       return {added, updated};
@@ -3061,13 +3136,24 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   const toggleSemesterLock = useCallback(
     (semesterKey: string, locked: boolean) => {
       if (!isAdmin) return;
-      setSnapshot((curr) => ({
-        ...curr,
-        settings: {
+      setSnapshot((curr) => {
+        const nextSettings: SchoolSettings = {
           ...curr.settings,
           lockedSemesters: {...curr.settings.lockedSemesters, [semesterKey]: locked},
-        },
-      }));
+        };
+        const {sanitizedPayload} = stripInlineMediaFromSettings(nextSettings);
+        return {
+          ...curr,
+          settings: nextSettings,
+          syncOutbox: enqueueOutbox(
+            curr.syncOutbox,
+            'settings',
+            'school-settings',
+            'upsert',
+            sanitizedPayload,
+          ),
+        };
+      });
       logAudit(locked ? 'Semester Locked' : 'Semester Unlocked', semesterKey);
       showToast(locked ? `Locked ${semesterKey}` : `Unlocked ${semesterKey}`);
     },
@@ -3115,10 +3201,24 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   );
 
   const saveTimetableConfig = useCallback((cfg: TimetableConfig) => {
-    setSnapshot((curr) => ({
-      ...curr,
-      settings: {...curr.settings, timetableConfig: cfg},
-    }));
+    setSnapshot((curr) => {
+      const nextSettings: SchoolSettings = {
+        ...curr.settings,
+        timetableConfig: cfg,
+      };
+      const {sanitizedPayload} = stripInlineMediaFromSettings(nextSettings);
+      return {
+        ...curr,
+        settings: nextSettings,
+        syncOutbox: enqueueOutbox(
+          curr.syncOutbox,
+          'settings',
+          'school-settings',
+          'upsert',
+          sanitizedPayload,
+        ),
+      };
+    });
   }, []);
 
   const saveTimetableSlot = useCallback(
@@ -3309,12 +3409,21 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   const updateDirectorLogStatus = useCallback(
     (logId: string, status: DirectorLog['status']) => {
       const now = new Date().toISOString();
-      setSnapshot((curr) => ({
-        ...curr,
-        directorLogs: curr.directorLogs.map((l) =>
-          l.id === logId ? {...l, status, updatedAt: now} : l,
-        ),
-      }));
+      setSnapshot((curr) => {
+        let updatedEntry: DirectorLog | undefined;
+        const nextLogs = curr.directorLogs.map((l) => {
+          if (l.id !== logId) return l;
+          updatedEntry = {...l, status, updatedAt: now};
+          return updatedEntry;
+        });
+        return {
+          ...curr,
+          directorLogs: nextLogs,
+          syncOutbox: updatedEntry
+            ? enqueueOutbox(curr.syncOutbox, 'directorLogs', logId, 'upsert', updatedEntry)
+            : curr.syncOutbox,
+        };
+      });
     },
     [],
   );
@@ -3720,6 +3829,39 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         studentSummaries,
       };
 
+      const historyEntry: SchoolYearHistoryItem = {
+        id: `YH-${Date.now()}`,
+        academicYear: cleanNext,
+        event: `Opened ${cleanNext} E.C. with ${letters.length} new Grade 9 intake section(s). Archived ${closingYear} E.C.`,
+        date: now.slice(0, 10),
+        actor: sessionRef.current.displayName || 'Admin',
+      };
+      const nextSettingsObj: SchoolSettings = {
+        ...curr.settings,
+        academicYear: cleanNext,
+        activeSemester: 'S1',
+        lockedSemesters: {},
+        isPureDemoSeed: false,
+      };
+      let nextOutbox = curr.syncOutbox || [];
+      nextOutbox = enqueueOutbox(
+        nextOutbox,
+        'settings',
+        'school-settings',
+        'upsert',
+        stripInlineMediaFromSettings(nextSettingsObj).sanitizedPayload,
+      );
+      nextOutbox = enqueueOutbox(nextOutbox, 'academicArchives', archive.id, 'upsert', archive);
+      nextOutbox = enqueueOutbox(nextOutbox, 'schoolYearHistory', historyEntry.id, 'upsert', historyEntry);
+      for (const f of newFolders) {
+        nextOutbox = enqueueOutbox(nextOutbox, 'classFolders', f.id, 'upsert', f);
+      }
+      for (const st of finalStudents) {
+        if (!st.deletedAt) {
+          nextOutbox = enqueueOutbox(nextOutbox, 'students', st.id, 'upsert', st);
+        }
+      }
+
       const nextState: SchoolDatabaseSnapshot = {
         ...curr,
         students: finalStudents,
@@ -3728,23 +3870,9 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         marks: [],
         attendance: [],
         academicArchives: [archive, ...curr.academicArchives],
-        schoolYearHistory: [
-          {
-            id: `YH-${Date.now()}`,
-            academicYear: cleanNext,
-            event: `Opened ${cleanNext} E.C. with ${letters.length} new Grade 9 intake section(s). Archived ${closingYear} E.C.`,
-            date: now.slice(0, 10),
-            actor: sessionRef.current.displayName || 'Admin',
-          },
-          ...curr.schoolYearHistory,
-        ],
-        settings: {
-          ...curr.settings,
-          academicYear: cleanNext,
-          activeSemester: 'S1',
-          lockedSemesters: {},
-          isPureDemoSeed: false,
-        },
+        schoolYearHistory: [historyEntry, ...curr.schoolYearHistory],
+        syncOutbox: nextOutbox,
+        settings: nextSettingsObj,
       };
 
       snapshotRef.current = nextState;
@@ -5190,27 +5318,69 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     [flushSaveNow, showToast],
   );
 
+  const setOutboxItemsAutoSyncPaused = useCallback(
+    async (keys: string[], paused: boolean) => {
+      if (keys.length === 0) return;
+      const keySet = new Set(keys);
+      setSnapshot((curr) => ({
+        ...curr,
+        syncOutbox: (curr.syncOutbox || []).map((item) =>
+          keySet.has(`${item.collection}:${item.recordId}`)
+            ? {...item, autoSyncPaused: paused}
+            : item,
+        ),
+      }));
+      await flushSaveNow();
+    },
+    [flushSaveNow],
+  );
+
+  const resetSyncBackoff = useCallback(() => {
+    syncFailureCountRef.current = 0;
+    nextRetryAllowedAtRef.current = 0;
+    if (backoffRetryTimerRef.current !== null) {
+      window.clearTimeout(backoffRetryTimerRef.current);
+      backoffRetryTimerRef.current = null;
+    }
+  }, []);
+
+  const checkServiceWorkerUpdateSafe = useCallback(async (): Promise<boolean> => {
+    let foundUpdate = Boolean(waitingWorkerRef.current);
+    if (
+      typeof navigator === 'undefined' ||
+      !('serviceWorker' in navigator) ||
+      !navigator.onLine ||
+      import.meta.env.DEV
+    ) {
+      return foundUpdate;
+    }
+    try {
+      const reg = await withTimeout(
+        navigator.serviceWorker.getRegistration(),
+        SW_UPDATE_TIMEOUT_MS,
+      );
+      if (reg) {
+        await withTimeout(reg.update(), SW_UPDATE_TIMEOUT_MS);
+        if (reg.waiting) {
+          waitingWorkerRef.current = reg.waiting;
+          foundUpdate = true;
+        }
+      }
+    } catch {
+      // silent SW check guard
+    }
+    return foundUpdate;
+  }, []);
+
   const checkForUpdateAndSync = useCallback(async () => {
+    resetSyncBackoff();
     await runSyncWithSingleFlight('sync', async () => {
       setUpdateCheck({status: 'checking', message: 'Saving & checking for updates...'});
       try {
         await flushSaveNow();
-        let foundUpdate = Boolean(waitingWorkerRef.current);
-        if ('serviceWorker' in navigator && navigator.onLine) {
-          const reg = await withTimeout(
-            navigator.serviceWorker.getRegistration(),
-            SW_UPDATE_TIMEOUT_MS,
-          );
-          if (reg) {
-            await withTimeout(reg.update(), SW_UPDATE_TIMEOUT_MS);
-            if (reg.waiting) {
-              waitingWorkerRef.current = reg.waiting;
-              foundUpdate = true;
-            }
-          }
-        }
+        const foundUpdate = await checkServiceWorkerUpdateSafe();
         if (!navigator.onLine) {
-          const msg = 'Offline • Saved locally';
+          const msg = 'Offline • queued locally';
           setUpdateCheck({status: 'offline', message: msg, checkedAt: new Date().toISOString()});
           setLastSyncMessage(msg);
           showToast(msg);
@@ -5231,9 +5401,22 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         const currentEndpoint = normalizeEndpoint(cloudCfg.endpointUrl);
         const isCloudConfigured =
           cloudCfg.enabled && cloudCfg.provider !== 'none' && Boolean(currentEndpoint);
+        const isAdminRole = sessionRef.current.role === 'Admin';
         const needsInitialFullSync =
+          isAdminRole &&
           isCloudConfigured &&
           (!cloudCfg.lastCloudSyncAt || cloudCfg.lastSyncedEndpoint !== currentEndpoint);
+
+        // Strict RBAC: non-Admin roles never push full Admin outbox collections
+        const activeOutbox = isAdminRole
+          ? dedupeSyncOutbox(snapshotRef.current.syncOutbox || []).filter(
+              (item) => !item.autoSyncPaused,
+            )
+          : [];
+        const pushedVersions = new Map<string, string>();
+        for (const item of activeOutbox) {
+          pushedVersions.set(`${item.collection}:${item.recordId}`, item.updatedAt);
+        }
 
         const result = needsInitialFullSync
           ? await runFullInitialCloudSync(snapshotRef.current, {
@@ -5241,7 +5424,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
             })
           : await pushAndPullCloudSync(
               snapshotRef.current,
-              snapshotRef.current.syncOutbox,
+              activeOutbox,
               true,
             );
 
@@ -5256,6 +5439,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         }
 
         if (result.ok) {
+          resetSyncBackoff();
           const syncedAt = result.syncedAt || cloudCfg.lastSyncedAt;
           setSnapshot((curr) => {
             const patchedSettings = result.mergedSnapshotPatch?.settings;
@@ -5265,7 +5449,12 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
             return {
               ...curr,
               ...(result.mergedSnapshotPatch || {}),
-              syncOutbox: result.status === 'synced' ? [] : curr.syncOutbox,
+              syncOutbox:
+                result.status === 'synced'
+                  ? needsInitialFullSync
+                    ? (curr.syncOutbox || []).filter((item) => item.autoSyncPaused)
+                    : removeFlushedOutboxItems(curr.syncOutbox || [], pushedVersions)
+                  : curr.syncOutbox,
               conflicts: [...curr.conflicts, ...result.newConflicts],
               settings: {
                 ...nextSettingsBase,
@@ -5294,7 +5483,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
 
         if (!result.ok) {
           const status = result.status === 'offline' ? 'offline' : 'error';
-          const msg = status === 'offline' ? 'Offline • Saved locally' : result.message;
+          const msg = status === 'offline' ? 'Offline • queued locally' : result.message;
           setUpdateCheck({
             status,
             message: msg,
@@ -5313,7 +5502,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
             result.status === 'synced'
               ? needsInitialFullSync
                 ? result.message
-                : `Up to date • Synced ${timeStr}`
+                : `Saved to cloud • ${timeStr}`
               : `Up to date • Saved locally ${timeStr}`;
           setUpdateCheck({status: 'up-to-date', message: msg, checkedAt: new Date().toISOString()});
           setLastSyncMessage(msg);
@@ -5330,17 +5519,342 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       }
     });
   }, [
+    checkServiceWorkerUpdateSafe,
     enforceDeviceBan,
     flushSaveNow,
     isAdmin,
     refreshConnectedDevices,
     refreshPendingEnrollmentSummary,
+    resetSyncBackoff,
     runSyncWithSingleFlight,
     showToast,
     verifyDeviceSessionWithCloud,
   ]);
 
-  // Post-unlock automatic cloud pull on new/reset devices and incremental catch-up sync
+  const executeAutoBackgroundSync = useCallback(
+    async (trigger: 'debounce' | 'online' | 'visible' | 'interval') => {
+      if (isPublicSandboxUrl() || !isHydrated) return;
+      const sess = sessionRef.current;
+      if (!sess.isUnlocked || sess.role === 'Student') return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+
+      const nowMs = Date.now();
+      if (trigger !== 'online' && nowMs < nextRetryAllowedAtRef.current) {
+        return;
+      }
+      if (
+        (trigger === 'visible' || trigger === 'interval') &&
+        nowMs - lastBackgroundPullAtRef.current < 5000
+      ) {
+        return;
+      }
+
+      const scheduleBackoffRetry = () => {
+        const idx = Math.min(syncFailureCountRef.current, SYNC_BACKOFF_STEPS_MS.length - 1);
+        const delayMs = SYNC_BACKOFF_STEPS_MS[idx];
+        syncFailureCountRef.current += 1;
+        nextRetryAllowedAtRef.current = Date.now() + delayMs;
+        if (backoffRetryTimerRef.current !== null) {
+          window.clearTimeout(backoffRetryTimerRef.current);
+          backoffRetryTimerRef.current = null;
+        }
+        const currSess = sessionRef.current;
+        const hasActiveAdminWork =
+          currSess.isUnlocked &&
+          currSess.role === 'Admin' &&
+          dedupeSyncOutbox(snapshotRef.current.syncOutbox || []).some((i) => !i.autoSyncPaused);
+        if (hasActiveAdminWork && typeof navigator !== 'undefined' && navigator.onLine !== false) {
+          backoffRetryTimerRef.current = window.setTimeout(() => {
+            backoffRetryTimerRef.current = null;
+            void executeAutoBackgroundSync('debounce');
+          }, delayMs);
+        }
+      };
+
+      const isAdminSession = sess.role === 'Admin';
+      const cloudReadyPre = isCloudSyncConfigured(snapshotRef.current.settings.cloudSync);
+      const preOutbox = isAdminSession
+        ? dedupeSyncOutbox(snapshotRef.current.syncOutbox || []).filter((i) => !i.autoSyncPaused)
+        : [];
+      if (trigger === 'debounce' && (!isAdminSession || !cloudReadyPre || preOutbox.length === 0)) {
+        return;
+      }
+
+      await runSyncWithSingleFlight('sync', async () => {
+        const liveSess = sessionRef.current;
+        if (!liveSess.isUnlocked || liveSess.role === 'Student') return;
+        const liveIsAdmin = liveSess.role === 'Admin';
+        if (trigger === 'debounce' && !liveIsAdmin) return;
+
+        try {
+          await flushSaveNow();
+
+          const foundSwUpdate =
+            trigger === 'debounce'
+              ? Boolean(waitingWorkerRef.current)
+              : await checkServiceWorkerUpdateSafe();
+
+          if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+            setUpdateCheck({
+              status: 'offline',
+              message: 'Offline • queued locally',
+              checkedAt: new Date().toISOString(),
+            });
+            return;
+          }
+
+          const currSnap = snapshotRef.current;
+          const currCfg = currSnap.settings.cloudSync;
+          if (!isCloudSyncConfigured(currCfg)) {
+            if (foundSwUpdate) {
+              const msg = 'New app version ready — Reload safely';
+              setUpdateCheck({status: 'update-ready', message: msg, checkedAt: new Date().toISOString()});
+              setLastSyncMessage(msg);
+            }
+            return;
+          }
+
+          const currentEndpoint = normalizeEndpoint(currCfg.endpointUrl);
+          const needsInitialHydration =
+            !currCfg.lastCloudSyncAt ||
+            currCfg.lastSyncedEndpoint !== currentEndpoint ||
+            Boolean(currSnap.settings.isPureDemoSeed);
+          if (needsInitialHydration && trigger !== 'debounce') {
+            return;
+          }
+
+          // Strict RBAC: only Admin pushes queued outbox collections; Teacher sessions pull-only
+          const flightOutbox = liveIsAdmin
+            ? dedupeSyncOutbox(currSnap.syncOutbox || []).filter((item) => !item.autoSyncPaused)
+            : [];
+          if (trigger === 'debounce' && flightOutbox.length === 0) return;
+
+          lastBackgroundPullAtRef.current = Date.now();
+          const pushedVersions = new Map<string, string>();
+          for (const item of flightOutbox) {
+            pushedVersions.set(`${item.collection}:${item.recordId}`, item.updatedAt);
+          }
+
+          const result = await pushAndPullCloudSync(
+            currSnap,
+            flightOutbox,
+            trigger !== 'debounce',
+          );
+
+          if (result.banned) {
+            setUpdateCheck({
+              status: 'error',
+              message: 'Device access restricted by Admin.',
+              checkedAt: new Date().toISOString(),
+            });
+            await enforceDeviceBan(result.banReason);
+            return;
+          }
+
+          if (result.ok) {
+            resetSyncBackoff();
+            const syncedAt = result.syncedAt || new Date().toISOString();
+            const latestSnap = snapshotRef.current;
+            const patchedSettings = result.mergedSnapshotPatch?.settings;
+            const baseSettings = patchedSettings
+              ? {...latestSnap.settings, ...patchedSettings}
+              : latestSnap.settings;
+            const nextSnap: SchoolDatabaseSnapshot = {
+              ...latestSnap,
+              ...(result.mergedSnapshotPatch || {}),
+              syncOutbox:
+                result.status === 'synced'
+                  ? removeFlushedOutboxItems(latestSnap.syncOutbox || [], pushedVersions)
+                  : latestSnap.syncOutbox,
+              conflicts: [...(latestSnap.conflicts || []), ...result.newConflicts],
+              settings: {
+                ...baseSettings,
+                isPureDemoSeed: false,
+                cloudSync: {
+                  ...latestSnap.settings.cloudSync,
+                  lastSyncedAt: syncedAt,
+                  lastCloudSyncAt:
+                    result.status === 'synced'
+                      ? syncedAt
+                      : latestSnap.settings.cloudSync.lastCloudSyncAt,
+                  lastSyncedEndpoint:
+                    result.status === 'synced'
+                      ? currentEndpoint
+                      : latestSnap.settings.cloudSync.lastSyncedEndpoint,
+                },
+              },
+            };
+            snapshotRef.current = nextSnap;
+            setSnapshot(nextSnap);
+            const savedAt = await saveSnapshotToStorage(nextSnap);
+            setAutoSaveStatus(`Auto-Saved Offline • ${formatShortTime(savedAt)}`);
+
+            if (foundSwUpdate) {
+              const msg = 'New app version ready — Reload safely';
+              setUpdateCheck({status: 'update-ready', message: msg, checkedAt: syncedAt});
+              setLastSyncMessage(msg);
+            } else if (result.status === 'synced') {
+              const msg = `Saved to cloud • ${formatShortTime(syncedAt)}`;
+              setUpdateCheck({status: 'up-to-date', message: msg, checkedAt: syncedAt});
+              setLastSyncMessage(msg);
+            }
+          } else if (result.status === 'offline') {
+            setUpdateCheck({
+              status: 'offline',
+              message: 'Offline • queued locally',
+              checkedAt: new Date().toISOString(),
+            });
+          } else {
+            scheduleBackoffRetry();
+            setUpdateCheck({
+              status: 'error',
+              message: result.message,
+              checkedAt: new Date().toISOString(),
+            });
+            setLastSyncMessage(result.message);
+          }
+        } catch (err) {
+          scheduleBackoffRetry();
+          const msg =
+            err instanceof Error && err.message
+              ? err.message
+              : 'Auto-sync paused briefly after network error.';
+          setUpdateCheck({
+            status: 'error',
+            message: msg,
+            checkedAt: new Date().toISOString(),
+          });
+          setLastSyncMessage(msg);
+        }
+      });
+    },
+    [
+      checkServiceWorkerUpdateSafe,
+      enforceDeviceBan,
+      flushSaveNow,
+      isHydrated,
+      resetSyncBackoff,
+      runSyncWithSingleFlight,
+    ],
+  );
+
+  // Automatic 2-second debounced upload flush whenever Admin modifies synced records or media
+  const activeAdminOutboxSignature = useMemo(() => {
+    if (!session.isUnlocked || session.role !== 'Admin') return '';
+    const active = dedupeSyncOutbox(snapshot.syncOutbox || []).filter(
+      (item) => !item.autoSyncPaused,
+    );
+    if (active.length === 0) return '';
+    return active
+      .map((item) => `${item.collection}:${item.recordId}:${item.updatedAt}`)
+      .sort()
+      .join('|');
+  }, [session.isUnlocked, session.role, snapshot.syncOutbox]);
+
+  useEffect(() => {
+    if (autoUploadTimerRef.current !== null) {
+      window.clearTimeout(autoUploadTimerRef.current);
+      autoUploadTimerRef.current = null;
+    }
+    if (isPublicSandboxUrl() || !isHydrated) return;
+    if (!session.isUnlocked || session.role !== 'Admin') return;
+    if (!isOnline || (typeof navigator !== 'undefined' && navigator.onLine === false)) return;
+    if (!activeAdminOutboxSignature) return;
+    if (!isCloudSyncConfigured(snapshot.settings.cloudSync)) return;
+
+    const backoffRemaining = Math.max(0, nextRetryAllowedAtRef.current - Date.now());
+    const delayMs = Math.max(AUTO_UPLOAD_DEBOUNCE_MS, backoffRemaining);
+
+    autoUploadTimerRef.current = window.setTimeout(() => {
+      autoUploadTimerRef.current = null;
+      void executeAutoBackgroundSync('debounce');
+    }, delayMs);
+
+    return () => {
+      if (autoUploadTimerRef.current !== null) {
+        window.clearTimeout(autoUploadTimerRef.current);
+        autoUploadTimerRef.current = null;
+      }
+    };
+  }, [
+    activeAdminOutboxSignature,
+    executeAutoBackgroundSync,
+    isHydrated,
+    isOnline,
+    session.isUnlocked,
+    session.role,
+    snapshot.settings.cloudSync,
+  ]);
+
+  // Automatic pull + SW update check on reconnect, visibility return, and every 60s while visible & online
+  useEffect(() => {
+    if (isPublicSandboxUrl() || !isHydrated || !session.isUnlocked || session.role === 'Student') {
+      return;
+    }
+
+    const onOnlineReconnect = () => {
+      resetSyncBackoff();
+      void executeAutoBackgroundSync('online');
+    };
+    const onVisibilityReturn = () => {
+      if (!document.hidden && navigator.onLine) {
+        void executeAutoBackgroundSync('visible');
+      }
+    };
+    const intervalId = window.setInterval(() => {
+      if (!document.hidden && navigator.onLine) {
+        void executeAutoBackgroundSync('interval');
+      }
+    }, BACKGROUND_SYNC_INTERVAL_MS);
+
+    window.addEventListener('online', onOnlineReconnect);
+    document.addEventListener('visibilitychange', onVisibilityReturn);
+
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('online', onOnlineReconnect);
+      document.removeEventListener('visibilitychange', onVisibilityReturn);
+      if (backoffRetryTimerRef.current !== null) {
+        window.clearTimeout(backoffRetryTimerRef.current);
+        backoffRetryTimerRef.current = null;
+      }
+    };
+  }, [
+    executeAutoBackgroundSync,
+    isHydrated,
+    resetSyncBackoff,
+    session.isUnlocked,
+    session.role,
+  ]);
+
+  const cloudSyncStatusLine = useMemo(() => {
+    if (isSyncing || isUploading) {
+      return 'Auto-syncing...';
+    }
+    if (!isOnline) {
+      return 'Offline • queued locally';
+    }
+    const lastSynced =
+      snapshot.settings.cloudSync.lastCloudSyncAt ||
+      snapshot.settings.cloudSync.lastSyncedAt;
+    if (lastSynced) {
+      return `Saved to cloud • ${formatShortTime(lastSynced)}`;
+    }
+    if ((snapshot.syncOutbox || []).some((i) => !i.autoSyncPaused)) {
+      return 'Offline • queued locally';
+    }
+    return isCloudSyncConfigured(snapshot.settings.cloudSync)
+      ? 'Connected • ready'
+      : 'Local-only mode';
+  }, [
+    isOnline,
+    isSyncing,
+    isUploading,
+    snapshot.settings.cloudSync,
+    snapshot.syncOutbox,
+  ]);
+
+  // Post-unlock automatic cloud pull on new/reset devices and incremental catch-up sync + SW check
   useEffect(() => {
     if (!session.isUnlocked) {
       initialCloudPullEndpointRef.current = null;
@@ -5349,7 +5863,16 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   }, [session.isUnlocked]);
 
   useEffect(() => {
-    if (!isHydrated || !session.isUnlocked || !isOnline || !navigator.onLine) return;
+    if (
+      isPublicSandboxUrl() ||
+      !isHydrated ||
+      !session.isUnlocked ||
+      session.role === 'Student' ||
+      !isOnline ||
+      !navigator.onLine
+    ) {
+      return;
+    }
     const snap = snapshotRef.current;
     const cloudCfg = snap.settings.cloudSync;
     const currentEndpoint = normalizeEndpoint(cloudCfg.endpointUrl);
@@ -5376,6 +5899,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       let cancelled = false;
 
       void runSyncWithSingleFlight('sync', async () => {
+        const foundSwUpdate = await checkServiceWorkerUpdateSafe();
         const result = await pullInitialCloudDataForNewDevice(
           snapshotRef.current,
           (p) => {
@@ -5390,6 +5914,8 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         }
 
         if (result.ok) {
+          resetSyncBackoff();
+          lastBackgroundPullAtRef.current = Date.now();
           const syncedAt = result.syncedAt || new Date().toISOString();
           const currSnap = snapshotRef.current;
           const markCloudSynced =
@@ -5426,7 +5952,11 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           const savedAt = await saveSnapshotToStorage(nextSnap);
           setAutoSaveStatus(`Auto-Saved Offline • ${formatShortTime(savedAt)}`);
 
-          if (result.pulledCount > 0) {
+          if (foundSwUpdate) {
+            const msg = 'New app version ready — Reload safely';
+            setLastSyncMessage(msg);
+            setUpdateCheck({status: 'update-ready', message: msg, checkedAt: syncedAt});
+          } else if (result.pulledCount > 0) {
             setLastSyncMessage(result.message);
             setUpdateCheck({
               status: 'up-to-date',
@@ -5438,7 +5968,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           if (isAdmin) void refreshConnectedDevices();
         } else {
           const status = result.status === 'offline' ? 'offline' : 'error';
-          const msg = status === 'offline' ? 'Offline • Saved locally' : result.message;
+          const msg = status === 'offline' ? 'Offline • queued locally' : result.message;
           setLastSyncMessage(msg);
           setUpdateCheck({
             status,
@@ -5458,9 +5988,19 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     let cancelled = false;
 
     void runSyncWithSingleFlight('sync', async () => {
+      const foundSwUpdate = await checkServiceWorkerUpdateSafe();
+      const isAdminRole = sessionRef.current.role === 'Admin';
+      const activeOutbox = isAdminRole
+        ? dedupeSyncOutbox(snapshotRef.current.syncOutbox || []).filter((i) => !i.autoSyncPaused)
+        : [];
+      const pushedVersions = new Map<string, string>();
+      for (const item of activeOutbox) {
+        pushedVersions.set(`${item.collection}:${item.recordId}`, item.updatedAt);
+      }
+
       const result = await pushAndPullCloudSync(
         snapshotRef.current,
-        snapshotRef.current.syncOutbox,
+        activeOutbox,
         true,
       );
       if (cancelled) return;
@@ -5471,6 +6011,8 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       }
 
       if (result.ok) {
+        resetSyncBackoff();
+        lastBackgroundPullAtRef.current = Date.now();
         const syncedAt = result.syncedAt || new Date().toISOString();
         const currSnap = snapshotRef.current;
         const patchedSettings = result.mergedSnapshotPatch?.settings;
@@ -5481,7 +6023,10 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         const nextSnap: SchoolDatabaseSnapshot = {
           ...currSnap,
           ...(result.mergedSnapshotPatch || {}),
-          syncOutbox: result.status === 'synced' ? [] : currSnap.syncOutbox,
+          syncOutbox:
+            result.status === 'synced'
+              ? removeFlushedOutboxItems(currSnap.syncOutbox || [], pushedVersions)
+              : currSnap.syncOutbox,
           conflicts: [...currSnap.conflicts, ...result.newConflicts],
           settings: {
             ...baseSettings,
@@ -5506,12 +6051,12 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         const savedAt = await saveSnapshotToStorage(nextSnap);
         setAutoSaveStatus(`Auto-Saved Offline • ${formatShortTime(savedAt)}`);
 
-        if (result.status === 'synced') {
-          const timeStr = new Date(syncedAt).toLocaleTimeString([], {
-            hour: '2-digit',
-            minute: '2-digit',
-          });
-          const msg = `Up to date • Synced ${timeStr}`;
+        if (foundSwUpdate) {
+          const msg = 'New app version ready — Reload safely';
+          setLastSyncMessage(msg);
+          setUpdateCheck({status: 'update-ready', message: msg, checkedAt: syncedAt});
+        } else if (result.status === 'synced') {
+          const msg = `Saved to cloud • ${formatShortTime(syncedAt)}`;
           setLastSyncMessage(msg);
           setUpdateCheck({
             status: 'up-to-date',
@@ -5522,7 +6067,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         if (isAdmin) void refreshConnectedDevices();
       } else {
         const status = result.status === 'offline' ? 'offline' : 'error';
-        const msg = status === 'offline' ? 'Offline • Saved locally' : result.message;
+        const msg = status === 'offline' ? 'Offline • queued locally' : result.message;
         setLastSyncMessage(msg);
         setUpdateCheck({
           status,
@@ -5536,13 +6081,16 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       cancelled = true;
     };
   }, [
+    checkServiceWorkerUpdateSafe,
     enforceDeviceBan,
     isAdmin,
     isHydrated,
     isOnline,
     refreshConnectedDevices,
+    resetSyncBackoff,
     runSyncWithSingleFlight,
     session.isUnlocked,
+    session.role,
     showToast,
     snapshot.settings.cloudSync.enabled,
     snapshot.settings.cloudSync.endpointUrl,
@@ -5708,6 +6256,8 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     uploadAllLocalDataToCloud,
     uploadSelectedOutboxItems,
     discardOutboxItems,
+    setOutboxItemsAutoSyncPaused,
+    cloudSyncStatusLine,
     checkForUpdateAndSync,
     applyPendingUpdate,
     resolveConflict,

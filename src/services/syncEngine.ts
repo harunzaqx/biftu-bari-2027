@@ -245,6 +245,13 @@ export function normalizeEndpoint(url: string): string {
   return url.trim().replace(/\/+$/, '');
 }
 
+export function isCloudSyncConfigured(config?: CloudSyncConfig | null): boolean {
+  if (!config || !config.enabled || config.provider !== 'cloudflare-worker') {
+    return false;
+  }
+  return Boolean(normalizeEndpoint(config.endpointUrl) && config.publicKey?.trim());
+}
+
 /**
  * Merges incoming remote person record with local record using updatedAt + field diff.
  * Returns either a cleanly merged record or a conflict pair for side-by-side resolution.
@@ -1462,7 +1469,7 @@ function mergeRemoteCollections(
     pulledCount += merged.pulled;
   }
 
-  if (remoteSettingsObj) {
+  if (remoteSettingsObj && !isPending('settings', 'school-settings')) {
     const {
       deviceId: _ignoredDeviceId,
       cloudSync: _ignoredCloudSync,
@@ -1472,6 +1479,10 @@ function mergeRemoteCollections(
     const mergedMediaRecord: Record<string, unknown> = {...snapshot.settings.media};
     if (safeRemoteSettings.media && typeof safeRemoteSettings.media === 'object') {
       for (const [k, v] of Object.entries(safeRemoteSettings.media)) {
+        // Keep local unuploaded media untouched until outbox flushes
+        if (isPending('media', k) || (k === 'campusPhoto' && isPending('settings', 'campusPhoto'))) {
+          continue;
+        }
         // Never overwrite valid local base64 media with empty strings stripped for D1 storage
         if (typeof v === 'string' && v.trim() === '') continue;
         if (v !== undefined) {
@@ -1489,7 +1500,7 @@ function mergeRemoteCollections(
       isPureDemoSeed: false,
     };
     pulledCount++;
-  } else if (adoptRemoteCleanly) {
+  } else if (adoptRemoteCleanly && !isPending('settings', 'school-settings')) {
     patch.settings = {
       ...snapshot.settings,
       isPureDemoSeed: false,
@@ -1557,7 +1568,26 @@ async function hydrateRemoteMediaFromR2(
   const remoteCampusNewer =
     !Number.isNaN(remoteCampusAt) && (Number.isNaN(localCampusAt) || remoteCampusAt > localCampusAt);
 
+  const pendingMediaKeys = new Set<string>();
+  const pendingStudentIds = new Set<string>();
+  const pendingTeacherIds = new Set<string>();
+  for (const outItem of snapshot.syncOutbox || []) {
+    if (!outItem?.recordId) continue;
+    if (outItem.collection === 'media') {
+      pendingMediaKeys.add(outItem.recordId);
+    } else if (outItem.collection === 'settings' && outItem.recordId === 'campusPhoto') {
+      pendingMediaKeys.add('campusPhoto');
+    } else if (outItem.collection === 'students') {
+      pendingStudentIds.add(outItem.recordId);
+    } else if (outItem.collection === 'teachers') {
+      pendingTeacherIds.add(outItem.recordId);
+    }
+  }
+
   for (const key of mediaKeys) {
+    if (pendingMediaKeys.has(key) || pendingMediaKeys.has(`settings:${key}`)) {
+      continue;
+    }
     const existing = nextMedia[key];
     const shouldFetch =
       !existing ||
@@ -1581,7 +1611,12 @@ async function hydrateRemoteMediaFromR2(
 
   for (let i = 0; i < students.length; i++) {
     const st = students[i];
-    if (!st.deletedAt && (!st.identityPhotoRaw || !st.identityPhotoRaw.startsWith('data:image/'))) {
+    if (
+      !st.deletedAt &&
+      !pendingStudentIds.has(st.id) &&
+      !pendingMediaKeys.has(`identityPhotoRaw_${st.id}`) &&
+      (!st.identityPhotoRaw || !st.identityPhotoRaw.startsWith('data:image/'))
+    ) {
       const idx = i;
       tasks.push(async () => {
         const dataUrl = await fetchMediaAssetAsDataUrl(
@@ -1600,7 +1635,12 @@ async function hydrateRemoteMediaFromR2(
 
   for (let i = 0; i < teachers.length; i++) {
     const tc = teachers[i];
-    if (!tc.deletedAt && (!tc.identityPhotoRaw || !tc.identityPhotoRaw.startsWith('data:image/'))) {
+    if (
+      !tc.deletedAt &&
+      !pendingTeacherIds.has(tc.id) &&
+      !pendingMediaKeys.has(`identityPhotoRaw_${tc.id}`) &&
+      (!tc.identityPhotoRaw || !tc.identityPhotoRaw.startsWith('data:image/'))
+    ) {
       const idx = i;
       tasks.push(async () => {
         const dataUrl = await fetchMediaAssetAsDataUrl(
@@ -2064,7 +2104,53 @@ export async function pushAndPullCloudSync(
   try {
     if (config.provider === 'cloudflare-worker') {
       const queuedCredItems = outbox.filter((item) => item.collection === 'credentials');
-      const syncRecordOutbox = outbox.filter((item) => item.collection !== 'credentials');
+      const queuedMediaItems = outbox.filter(
+        (item) =>
+          item.collection === 'media' ||
+          (item.collection === 'settings' && item.recordId === 'campusPhoto'),
+      );
+      const syncRecordOutbox = outbox.filter(
+        (item) =>
+          item.collection !== 'credentials' &&
+          item.collection !== 'media' &&
+          !(item.collection === 'settings' && item.recordId === 'campusPhoto'),
+      );
+
+      // Upload queued R2 binary media assets BEFORE syncing lightweight metadata to D1
+      const uploadedMediaKeysThisFlight = new Set<string>();
+      if (queuedMediaItems.length > 0) {
+        const availableAssets = collectMediaAssets(snapshot);
+        for (const mItem of queuedMediaItems) {
+          const assetKey = mItem.recordId;
+          if (!assetKey || uploadedMediaKeysThisFlight.has(assetKey)) continue;
+          const match = availableAssets.find((a) => a.assetKey === assetKey);
+          if (!match) continue;
+          const mediaRes = await uploadMediaAssetBinary(
+            base,
+            config,
+            match.assetKey,
+            match.source,
+            deviceId,
+            WORKER_REQUEST_TIMEOUT_MS,
+          );
+          if (!mediaRes.ok) {
+            return {
+              ok: false,
+              status: mediaRes.banned ? 'banned' : 'error',
+              message: mediaRes.error || `Media upload failed (${assetKey}).`,
+              pushedCount,
+              uploadedMediaCount,
+              pulledCount,
+              newConflicts,
+              banned: mediaRes.banned,
+              banReason: mediaRes.banReason,
+            };
+          }
+          uploadedMediaKeysThisFlight.add(assetKey);
+          if (mediaRes.uploaded) uploadedMediaCount++;
+          pushedCount++;
+        }
+      }
 
       const chunks: SyncOutboxItem[][] = [];
       for (let i = 0; i < syncRecordOutbox.length; i += SYNC_BATCH_SIZE) {
@@ -2086,14 +2172,30 @@ export async function pushAndPullCloudSync(
           return cItem;
         });
         for (const asset of extractedSettingsAssets.splice(0, extractedSettingsAssets.length)) {
+          if (uploadedMediaKeysThisFlight.has(asset.assetKey)) continue;
           const mediaRes = await uploadMediaAssetBinary(
             base,
             config,
             asset.assetKey,
             asset.dataUrl,
             deviceId,
+            WORKER_REQUEST_TIMEOUT_MS,
           );
-          if (mediaRes.ok && mediaRes.uploaded) uploadedMediaCount++;
+          if (!mediaRes.ok) {
+            return {
+              ok: false,
+              status: mediaRes.banned ? 'banned' : 'error',
+              message: mediaRes.error || `Failed uploading ${asset.assetKey} to R2 media storage.`,
+              pushedCount,
+              uploadedMediaCount,
+              pulledCount,
+              newConflicts,
+              banned: mediaRes.banned,
+              banReason: mediaRes.banReason,
+            };
+          }
+          uploadedMediaKeysThisFlight.add(asset.assetKey);
+          if (mediaRes.uploaded) uploadedMediaCount++;
         }
         const isLast = i === chunks.length - 1;
         const res = await fetchWithTimeout(`${base}/sync`, {
@@ -2141,35 +2243,6 @@ export async function pushAndPullCloudSync(
       );
       patch = mediaPull.patch;
       pulledCount += mediaPull.downloadedCount;
-
-      // Upload changed media assets when outbox contains media or settings media changed
-      const hasMediaOutbox = outbox.some((item) => item.collection === 'media');
-      if (hasMediaOutbox) {
-        const mediaAssets = collectMediaAssets(snapshot);
-        for (const asset of mediaAssets) {
-          const mediaRes = await uploadMediaAssetBinary(
-            base,
-            config,
-            asset.assetKey,
-            asset.source,
-            deviceId,
-          );
-          if (!mediaRes.ok) {
-            return {
-              ok: false,
-              status: mediaRes.banned ? 'banned' : 'error',
-              message: mediaRes.error || `Media upload failed (${asset.assetKey}).`,
-              pushedCount,
-              uploadedMediaCount,
-              pulledCount,
-              newConflicts,
-              banned: mediaRes.banned,
-              banReason: mediaRes.banReason,
-            };
-          }
-          if (mediaRes.uploaded) uploadedMediaCount++;
-        }
-      }
 
       if (queuedCredItems.length > 0) {
         const credsToPush: SchoolCredential[] = [];

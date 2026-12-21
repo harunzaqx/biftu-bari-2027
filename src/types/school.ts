@@ -451,6 +451,7 @@ export interface SyncOutboxItem {
   updatedAt: string;
   deletedAt?: string;
   deviceId: string;
+  autoSyncPaused?: boolean;
 }
 
 export type SyncCollectionName =

@@ -440,9 +440,9 @@ export const SettingsView: React.FC = () => {
     setCampusSizeNote('');
     setCampusUploadError('');
     try {
-      // 'receipt' bounds longest edge to 1600px and target < 4.5 MB
+      // 'campusPhoto' scales longest edge to max 1400px, targeting <= 250 KB WebP
       const result = await compressImageForUpload(file, {
-        kind: 'receipt',
+        kind: 'campusPhoto',
         preserveAlpha: false,
       });
       updateSettings({
@@ -584,6 +584,16 @@ export const SettingsView: React.FC = () => {
                     className="w-20 h-20 rounded-full object-cover bg-white border"
                     style={{borderColor: 'var(--border-subtle)'}}
                   />
+                  {logoSizeNote && (
+                    <span className="text-[11px] font-semibold text-emerald-700 text-center break-all">
+                      {logoSizeNote}
+                    </span>
+                  )}
+                  {logoUploadError && (
+                    <span className="text-[11px] font-semibold text-red-600 text-center">
+                      {logoUploadError}
+                    </span>
+                  )}
                   <label className="bb-btn-secondary w-full max-w-[180px] justify-center inline-flex items-center gap-1.5 text-xs cursor-pointer">
                     <Upload className="w-3.5 h-3.5" />
                     <span>Upload Logo</span>
@@ -606,16 +616,6 @@ export const SettingsView: React.FC = () => {
                     <RotateCcw className="w-3 h-3" />
                     <span>Reset to Default App Crest</span>
                   </button>
-                  {logoSizeNote && (
-                    <span className="text-[11px] font-semibold text-emerald-700 text-center">
-                      {logoSizeNote}
-                    </span>
-                  )}
-                  {logoUploadError && (
-                    <span className="text-[11px] font-semibold text-red-600 text-center">
-                      {logoUploadError}
-                    </span>
-                  )}
                 </div>
                 <div className="md:col-span-9 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                   <label className="space-y-1">
@@ -714,7 +714,7 @@ export const SettingsView: React.FC = () => {
                         <span>Campus Photo (Sign-In Background)</span>
                       </h4>
                       <p className="text-xs mt-0.5" style={{color: 'var(--text-muted)'}}>
-                        Displayed behind the Sign-In card on tablets & desktops (optional on phones). Compressed automatically up to 1600px (&lt; 4.5 MB).
+                        Displayed behind the Sign-In card on tablets & desktops (optional on phones). Compressed automatically to WebP up to 1400px (≤ 250 KB target).
                       </p>
                     </div>
                   </div>
@@ -740,6 +740,12 @@ export const SettingsView: React.FC = () => {
                           Dim {currentScrimOpacity}%
                         </span>
                       </div>
+                      {campusSizeNote && (
+                        <p className="text-[11px] font-semibold text-emerald-700 break-all">{campusSizeNote}</p>
+                      )}
+                      {campusUploadError && (
+                        <p className="text-[11px] font-semibold text-red-600">{campusUploadError}</p>
+                      )}
                       <div className="flex flex-wrap gap-2">
                         <label className="bb-btn-secondary flex-1 min-w-[140px] justify-center inline-flex items-center gap-1.5 text-xs cursor-pointer">
                           <Upload className="w-3.5 h-3.5" />
@@ -760,12 +766,6 @@ export const SettingsView: React.FC = () => {
                           <span>Reset to Default</span>
                         </button>
                       </div>
-                      {campusSizeNote && (
-                        <p className="text-[11px] font-semibold text-emerald-700">{campusSizeNote}</p>
-                      )}
-                      {campusUploadError && (
-                        <p className="text-[11px] font-semibold text-red-600">{campusUploadError}</p>
-                      )}
                     </div>
 
                     <div className="md:col-span-7 space-y-3 text-xs">

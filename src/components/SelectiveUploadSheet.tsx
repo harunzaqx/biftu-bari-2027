@@ -31,6 +31,7 @@ interface SelectiveUploadSheetProps {
     onItemProgress?: (key: string, state: 'uploading' | 'uploaded' | 'failed', reason?: string) => void,
   ) => Promise<SelectiveUploadBatchOutcome>;
   onDiscardExcluded: (excludedKeys: string[]) => Promise<void>;
+  onSetAutoSyncPaused?: (keys: string[], paused: boolean) => void | Promise<void>;
 }
 
 const COLLECTION_LABELS: Record<SyncCollectionName, string> = {
@@ -73,6 +74,14 @@ function buildSafeItemLabel(item: SyncOutboxItem): string {
       ? (item.payload as Record<string, unknown>)
       : null;
 
+  if (item.collection === 'media') {
+    if (item.recordId === 'schoolLogo') return 'School Crest Logo';
+    if (item.recordId === 'schoolStamp') return 'Official School Seal / Stamp';
+    if (item.recordId === 'directorStamp') return 'Director Approval Stamp';
+    if (item.recordId === 'directorSignature') return 'Director Signature';
+    if (item.recordId === 'campusPhoto') return 'Campus Photo (Sign-In Background)';
+    return `Media Asset (${item.recordId})`;
+  }
   if (item.collection === 'settings') {
     if (item.recordId === 'campusPhoto') return 'Campus Photo (Sign-In Background)';
     if (item.recordId === 'schoolLogo') return 'School Crest Logo';
@@ -108,6 +117,7 @@ export const SelectiveUploadSheet: React.FC<SelectiveUploadSheetProps> = ({
   onClose,
   onUploadSelected,
   onDiscardExcluded,
+  onSetAutoSyncPaused,
 }) => {
   const liveDeduped = useMemo(() => deduplicateOutboxItems(outbox), [outbox]);
 
@@ -152,11 +162,11 @@ export const SelectiveUploadSheet: React.FC<SelectiveUploadSheetProps> = ({
   // Reset UI cleanly whenever the sheet opens or closes
   useEffect(() => {
     if (open) {
-      const freshKeys = deduplicateOutboxItems(outbox).map(
-        (i) => `${i.collection}:${i.recordId}`,
-      );
+      const freshActiveKeys = deduplicateOutboxItems(outbox)
+        .filter((i) => !i.autoSyncPaused)
+        .map((i) => `${i.collection}:${i.recordId}`);
       setSessionItems(null);
-      setSelectedSet(new Set(freshKeys));
+      setSelectedSet(new Set(freshActiveKeys));
       setExpandedGroups({});
       setConfirmDiscardOpen(false);
       setRowStatus({});
@@ -198,12 +208,14 @@ export const SelectiveUploadSheet: React.FC<SelectiveUploadSheetProps> = ({
 
   const toggleItem = (key: string) => {
     if (busy || !pendingKeySet.has(key)) return;
+    const willSelect = !selectedSet.has(key);
     setSelectedSet((prev) => {
       const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
+      if (willSelect) next.add(key);
+      else next.delete(key);
       return next;
     });
+    void onSetAutoSyncPaused?.([key], !willSelect);
   };
 
   const toggleGroup = (items: SyncOutboxItem[]) => {
@@ -221,6 +233,7 @@ export const SelectiveUploadSheet: React.FC<SelectiveUploadSheetProps> = ({
       }
       return next;
     });
+    void onSetAutoSyncPaused?.(keys, allChecked);
   };
 
   const runUploadKeys = async (keysToUpload: string[]) => {
@@ -349,7 +362,10 @@ export const SelectiveUploadSheet: React.FC<SelectiveUploadSheetProps> = ({
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => setSelectedSet(new Set(selectablePendingKeys))}
+                onClick={() => {
+                  setSelectedSet(new Set(selectablePendingKeys));
+                  void onSetAutoSyncPaused?.(selectablePendingKeys, false);
+                }}
                 className="min-h-[36px] px-3 rounded-lg text-xs font-semibold border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-50"
               >
                 Select All
@@ -357,7 +373,10 @@ export const SelectiveUploadSheet: React.FC<SelectiveUploadSheetProps> = ({
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => setSelectedSet(new Set())}
+                onClick={() => {
+                  setSelectedSet(new Set());
+                  void onSetAutoSyncPaused?.(selectablePendingKeys, true);
+                }}
                 className="min-h-[36px] px-3 rounded-lg text-xs font-semibold border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-50"
               >
                 Deselect All
@@ -461,6 +480,11 @@ export const SelectiveUploadSheet: React.FC<SelectiveUploadSheetProps> = ({
                                 </div>
                                 <div className="text-[10px] text-slate-500 uppercase tracking-wide tabular-data">
                                   {item.op === 'delete' ? 'Soft Delete' : 'Update / Create'}
+                                  {isPending && (item.autoSyncPaused || !checked) && !status?.state && (
+                                    <span className="ml-1.5 font-semibold text-amber-700 normal-case">
+                                      · Auto-sync paused
+                                    </span>
+                                  )}
                                 </div>
                               </div>
                               {status?.state === 'uploading' && (

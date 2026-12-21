@@ -174,11 +174,32 @@ export async function fetchPublicEnrollmentConfig(
   }
 }
 
+function dataUrlToBlobFallback(dataUrl: string): Blob | null {
+  const match = /^data:([^;]+);base64,(.+)$/.exec(dataUrl.trim());
+  if (!match) return null;
+  try {
+    const binary = atob(match[2]);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new Blob([bytes], {type: match[1]});
+  } catch {
+    return null;
+  }
+}
+
 export type SubmitPublicEnrollmentPayload =
   | (OnlineEnrollmentApplicantProfile & {
       studentType: 'New';
-      receiptDataUrl: string;
-      transcriptDataUrl: string;
+      receiptBlob?: Blob;
+      receiptFileName?: string;
+      receiptDataUrl?: string;
+      transcriptBlob?: Blob;
+      transcriptFileName?: string;
+      transcriptDataUrl?: string;
+      portraitBlob?: Blob;
+      portraitFileName?: string;
       portraitDataUrl?: string;
       paymentTxRef?: string;
       portalCredential?: {
@@ -191,13 +212,15 @@ export type SubmitPublicEnrollmentPayload =
       enrollmentNumber: string;
       paymentReference?: string;
       paymentTxRef?: string;
-      receiptDataUrl: string;
+      receiptBlob?: Blob;
+      receiptFileName?: string;
+      receiptDataUrl?: string;
     };
 
 export async function submitPublicEnrollment(
   payload: SubmitPublicEnrollmentPayload,
   baseUrl = DEFAULT_ENROLLMENT_WORKER_URL,
-  timeoutMs = 20000,
+  timeoutMs = 30000,
 ): Promise<{
   ok: boolean;
   applicationCode?: string;
@@ -214,12 +237,59 @@ export async function submitPublicEnrollment(
     return {ok: false, error: 'Could not reach school server. Please check connection and tap Submit again.'};
   }
   try {
+    const formData = new FormData();
+    if (payload.studentType === 'New') {
+      const {
+        receiptBlob,
+        receiptFileName,
+        receiptDataUrl,
+        transcriptBlob,
+        transcriptFileName,
+        transcriptDataUrl,
+        portraitBlob,
+        portraitFileName,
+        portraitDataUrl,
+        ...metadata
+      } = payload;
+      formData.append('metadata', JSON.stringify(metadata));
+
+      const finalReceipt =
+        receiptBlob || (receiptDataUrl ? dataUrlToBlobFallback(receiptDataUrl) : null);
+      if (finalReceipt) {
+        formData.append('receipt', finalReceipt, receiptFileName || 'receipt.webp');
+      }
+
+      const finalTranscript =
+        transcriptBlob || (transcriptDataUrl ? dataUrlToBlobFallback(transcriptDataUrl) : null);
+      if (finalTranscript) {
+        formData.append(
+          'transcript',
+          finalTranscript,
+          transcriptFileName ||
+            (finalTranscript.type === 'application/pdf' ? 'transcript.pdf' : 'transcript.webp'),
+        );
+      }
+
+      const finalPortrait =
+        portraitBlob || (portraitDataUrl ? dataUrlToBlobFallback(portraitDataUrl) : null);
+      if (finalPortrait) {
+        formData.append('portrait', finalPortrait, portraitFileName || 'portrait.webp');
+      }
+    } else {
+      const {receiptBlob, receiptFileName, receiptDataUrl, ...metadata} = payload;
+      formData.append('metadata', JSON.stringify(metadata));
+      const finalReceipt =
+        receiptBlob || (receiptDataUrl ? dataUrlToBlobFallback(receiptDataUrl) : null);
+      if (finalReceipt) {
+        formData.append('receipt', finalReceipt, receiptFileName || 'receipt.webp');
+      }
+    }
+
     const res = await fetchWithTimeout(
       `${baseUrl.replace(/\/+$/, '')}/public/enroll`,
       {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify(payload),
+        body: formData,
       },
       timeoutMs,
     );
@@ -245,9 +315,9 @@ export async function submitPublicEnrollment(
     };
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') {
-      return {ok: false, error: 'Upload timed out. Check your connection or try a smaller receipt image.'};
+      return {ok: false, error: 'Upload timed out after 30s. Tap Submit again to retry immediately.'};
     }
-    return {ok: false, error: 'Network error while submitting your application.'};
+    return {ok: false, error: 'Network error while submitting your application. Your form and files are kept — tap Submit to retry.'};
   }
 }
 

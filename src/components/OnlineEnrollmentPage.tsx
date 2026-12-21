@@ -12,6 +12,7 @@ import {
   Eye,
   EyeOff,
   FileImage,
+  FileText,
   Loader2,
   MapPin,
   QrCode,
@@ -57,7 +58,10 @@ import {
   normalizePhone,
   parsePastedAddress,
 } from '../utils/identity';
-import {compressImageForUpload} from '../utils/imageCompression';
+import {
+  compressImageForUpload,
+  prepareTranscriptPdfForUpload,
+} from '../utils/imageCompression';
 import {
   applyFaviconFromLogo,
   readCachedSchoolLogo,
@@ -435,6 +439,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
   const [studentType, setStudentType] = useState<StudentAdmissionType>('New');
   const [paymentReference, setPaymentReference] = useState('');
   const [receiptDataUrl, setReceiptDataUrl] = useState('');
+  const [receiptBlob, setReceiptBlob] = useState<Blob | null>(null);
   const [receiptFileName, setReceiptFileName] = useState('');
   const [receiptSizeNote, setReceiptSizeNote] = useState('');
   const [receiptBusy, setReceiptBusy] = useState(false);
@@ -473,8 +478,10 @@ export const OnlineEnrollmentPage: React.FC = () => {
   const [emergencyContactName, setEmergencyContactName] = useState('');
   const [emergencyContactNumber, setEmergencyContactNumber] = useState('');
 
-  // Required Previous Transcript upload (New students only: image compressed <=1600px <4.5MB or PDF <5MB)
+  // Required Previous Transcript upload (New students only: image <= 450 KB or PDF <= 2.5 MB)
   const [transcriptDataUrl, setTranscriptDataUrl] = useState('');
+  const [transcriptBlob, setTranscriptBlob] = useState<Blob | null>(null);
+  const [transcriptMimeType, setTranscriptMimeType] = useState('');
   const [transcriptFileName, setTranscriptFileName] = useState('');
   const [transcriptSizeNote, setTranscriptSizeNote] = useState('');
   const [transcriptBusy, setTranscriptBusy] = useState(false);
@@ -485,6 +492,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
 
   // Portrait upload (New students only)
   const [portraitDataUrl, setPortraitDataUrl] = useState('');
+  const [portraitBlob, setPortraitBlob] = useState<Blob | null>(null);
   const [portraitFileName, setPortraitFileName] = useState('');
   const [portraitSizeNote, setPortraitSizeNote] = useState('');
   const [portraitBusy, setPortraitBusy] = useState(false);
@@ -772,13 +780,15 @@ export const OnlineEnrollmentPage: React.FC = () => {
       });
       if (!isMountedRef.current) return;
       if (kind === 'receipt') {
+        setReceiptBlob(result.blob);
         setReceiptDataUrl(result.dataUrl);
-        setReceiptFileName(file.name);
-        setReceiptSizeNote(result.summary);
+        setReceiptFileName(result.fileName);
+        setReceiptSizeNote(result.sizeDeltaLabel);
       } else {
+        setPortraitBlob(result.blob);
         setPortraitDataUrl(result.dataUrl);
-        setPortraitFileName(file.name);
-        setPortraitSizeNote(result.summary);
+        setPortraitFileName(result.fileName);
+        setPortraitSizeNote(result.sizeDeltaLabel);
       }
     } catch (err) {
       if (isMountedRef.current) {
@@ -801,33 +811,24 @@ export const OnlineEnrollmentPage: React.FC = () => {
     try {
       const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
       if (isPdf) {
-        if (file.size > 5 * 1024 * 1024) {
-          setSubmitError('Transcript PDF must be smaller than 5 MB.');
-          return;
-        }
-        const dataUrl = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(String(reader.result || ''));
-          reader.onerror = () => reject(new Error('Failed to read PDF transcript.'));
-          reader.readAsDataURL(file);
-        });
+        const prepared = prepareTranscriptPdfForUpload(file);
         if (!isMountedRef.current) return;
-        setTranscriptDataUrl(dataUrl);
-        setTranscriptFileName(file.name);
-        setTranscriptSizeNote(`PDF • ${(file.size / (1024 * 1024)).toFixed(2)} MB`);
+        setTranscriptBlob(prepared.blob);
+        setTranscriptDataUrl('');
+        setTranscriptMimeType(prepared.mimeType);
+        setTranscriptFileName(prepared.fileName);
+        setTranscriptSizeNote(prepared.sizeDeltaLabel);
       } else {
         const result = await compressImageForUpload(file, {
-          kind: 'receipt',
+          kind: 'transcript',
           preserveAlpha: false,
         });
         if (!isMountedRef.current) return;
-        if (result.outputBytes > 4.5 * 1024 * 1024) {
-          setSubmitError('Compressed transcript image still exceeds 4.5 MB. Try a clearer photo.');
-          return;
-        }
+        setTranscriptBlob(result.blob);
         setTranscriptDataUrl(result.dataUrl);
-        setTranscriptFileName(file.name);
-        setTranscriptSizeNote(result.summary);
+        setTranscriptMimeType(result.mimeType);
+        setTranscriptFileName(result.fileName);
+        setTranscriptSizeNote(result.sizeDeltaLabel);
       }
     } catch (err) {
       if (isMountedRef.current) {
@@ -858,8 +859,8 @@ export const OnlineEnrollmentPage: React.FC = () => {
         return false;
       }
     }
-    if (stepIdx === 1 && !transcriptDataUrl) {
-      setSubmitError('Please upload your Previous Transcript (PNG, JPEG, WebP, or PDF).');
+    if (stepIdx === 1 && !transcriptBlob && !transcriptDataUrl) {
+      setSubmitError('Please upload your Previous Transcript (PNG, JPEG, WebP, or PDF up to 2.5 MB).');
       return false;
     }
     return true;
@@ -882,7 +883,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
         setSubmitError('Please verify your existing Enrollment Number first.');
         return;
       }
-      if (!receiptDataUrl) {
+      if (!receiptBlob && !receiptDataUrl) {
         setSubmitError('Please upload a payment screenshot or bank receipt image.');
         return;
       }
@@ -893,7 +894,9 @@ export const OnlineEnrollmentPage: React.FC = () => {
           enrollmentNumber: verifiedMatch.id,
           paymentReference: cleanTxRef,
           paymentTxRef: cleanTxRef,
-          receiptDataUrl,
+          receiptBlob: receiptBlob || undefined,
+          receiptFileName: receiptFileName || undefined,
+          ...(receiptBlob ? {} : {receiptDataUrl}),
         });
         if (!isMountedRef.current) return;
         if (!res.ok || !res.applicationCode) {
@@ -923,12 +926,12 @@ export const OnlineEnrollmentPage: React.FC = () => {
       setNewStep(0);
       return;
     }
-    if (!transcriptDataUrl) {
+    if (!transcriptBlob && !transcriptDataUrl) {
       setNewStep(1);
-      setSubmitError('Please upload your Previous Transcript (PNG, JPEG, WebP, or PDF).');
+      setSubmitError('Please upload your Previous Transcript (PNG, JPEG, WebP, or PDF up to 2.5 MB).');
       return;
     }
-    if (!receiptDataUrl) {
+    if (!receiptBlob && !receiptDataUrl) {
       setSubmitError('Please upload a payment screenshot or bank receipt image.');
       return;
     }
@@ -938,7 +941,6 @@ export const OnlineEnrollmentPage: React.FC = () => {
       return;
     }
 
-    setPortalPassword('');
     setSubmitting(true);
     try {
       let portalCredential: {passwordSalt: string; passwordHash: string} | undefined;
@@ -971,9 +973,17 @@ export const OnlineEnrollmentPage: React.FC = () => {
         addressParts,
         paymentReference: cleanTxRef,
         paymentTxRef: cleanTxRef,
-        receiptDataUrl,
-        transcriptDataUrl,
-        ...(portraitDataUrl ? {portraitDataUrl} : {}),
+        receiptBlob: receiptBlob || undefined,
+        receiptFileName: receiptFileName || undefined,
+        ...(receiptBlob ? {} : {receiptDataUrl}),
+        transcriptBlob: transcriptBlob || undefined,
+        transcriptFileName: transcriptFileName || undefined,
+        ...(transcriptBlob ? {} : {transcriptDataUrl}),
+        ...(portraitBlob
+          ? {portraitBlob, portraitFileName: portraitFileName || undefined}
+          : portraitDataUrl
+            ? {portraitDataUrl}
+            : {}),
         ...(portalCredential ? {portalCredential} : {}),
       });
 
@@ -985,6 +995,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
         );
         return;
       }
+      setPortalPassword('');
       setReceiptResult({
         applicationCode: res.applicationCode,
         studentType: 'New',
@@ -1132,7 +1143,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
         className="rounded-xl p-3.5 border space-y-2.5"
         style={{
           backgroundColor: 'var(--surface-elevated)',
-          borderColor: receiptDataUrl ? 'var(--status-success-border)' : 'var(--border-strong)',
+          borderColor: receiptBlob || receiptDataUrl ? 'var(--status-success-border)' : 'var(--border-strong)',
         }}
       >
         <div className="flex items-center gap-2">
@@ -1151,8 +1162,8 @@ export const OnlineEnrollmentPage: React.FC = () => {
             />
             <div className="flex items-center justify-between gap-2 text-[11px]">
               <div className="min-w-0">
-                <span className="block truncate" style={{color: 'var(--text-muted)'}}>
-                  {receiptFileName || 'Receipt uploaded'}
+                <span className="block font-medium truncate" style={{color: 'var(--text-primary)'}}>
+                  {receiptFileName || 'receipt.webp'}
                 </span>
                 {receiptSizeNote && (
                   <span className="block font-semibold text-emerald-700">
@@ -1163,6 +1174,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
               <button
                 type="button"
                 onClick={() => {
+                  setReceiptBlob(null);
                   setReceiptDataUrl('');
                   setReceiptFileName('');
                   setReceiptSizeNote('');
@@ -1184,10 +1196,10 @@ export const OnlineEnrollmentPage: React.FC = () => {
               <Upload className="w-5 h-5" style={{color: 'var(--brand-accent)'}} />
             )}
             <span className="text-xs font-semibold">
-              {receiptBusy ? 'Compressing...' : 'Tap to upload payment receipt'}
+              {receiptBusy ? 'Compressing to WebP...' : 'Tap to upload payment receipt'}
             </span>
             <span className="text-[11px]" style={{color: 'var(--text-muted)'}}>
-              PNG, JPEG, or WebP (auto-compressed under 5 MB, private review only)
+              PNG, JPEG, or WebP (auto-compressed to WebP ≤ 350 KB, private review only)
             </span>
             <input
               type="file"
@@ -1380,9 +1392,19 @@ export const OnlineEnrollmentPage: React.FC = () => {
                   onClick={() => {
                     setReceiptResult(null);
                     setPaymentReference('');
+                    setReceiptBlob(null);
                     setReceiptDataUrl('');
                     setReceiptFileName('');
                     setReceiptSizeNote('');
+                    setTranscriptBlob(null);
+                    setTranscriptDataUrl('');
+                    setTranscriptMimeType('');
+                    setTranscriptFileName('');
+                    setTranscriptSizeNote('');
+                    setPortraitBlob(null);
+                    setPortraitDataUrl('');
+                    setPortraitFileName('');
+                    setPortraitSizeNote('');
                     setVerifiedMatch(null);
                     setEnrInput('');
                     setNewStep(0);
@@ -1717,37 +1739,49 @@ export const OnlineEnrollmentPage: React.FC = () => {
                       <div className="rounded-xl p-3.5 border space-y-2.5" style={{backgroundColor: 'var(--surface-elevated)', borderColor: 'var(--border-subtle)'}}>
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-xs font-bold">Student Portrait (optional)</span>
-                          {portraitSizeNote && (
-                            <span className="text-[11px] font-semibold text-emerald-700">{portraitSizeNote}</span>
-                          )}
                         </div>
                         {portraitDataUrl ? (
-                          <div className="flex items-center gap-3">
-                            <img
-                              src={portraitDataUrl}
-                              alt="Student portrait preview"
-                              className="w-16 h-20 object-cover rounded-lg border bg-white"
-                              style={{borderColor: 'var(--border-subtle)'}}
-                            />
-                            <div className="min-w-0 flex-1 text-xs">
-                              <div className="truncate font-medium">{portraitFileName || 'Portrait attached'}</div>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setPortraitDataUrl('');
-                                  setPortraitFileName('');
-                                  setPortraitSizeNote('');
-                                }}
-                                className="mt-1 text-red-600 font-semibold"
-                              >
-                                Remove photo
-                              </button>
+                          <div className="space-y-2">
+                            <div className="flex items-center gap-3">
+                              <img
+                                src={portraitDataUrl}
+                                alt="Student portrait preview"
+                                className="w-16 h-20 object-cover rounded-lg border bg-white shrink-0"
+                                style={{borderColor: 'var(--border-subtle)'}}
+                              />
+                              <div className="min-w-0 flex-1 text-xs space-y-0.5">
+                                <div className="truncate font-medium" style={{color: 'var(--text-primary)'}}>
+                                  {portraitFileName || 'portrait.webp'}
+                                </div>
+                                {portraitSizeNote && (
+                                  <div className="text-[11px] font-semibold text-emerald-700">
+                                    {portraitSizeNote}
+                                  </div>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setPortraitBlob(null);
+                                    setPortraitDataUrl('');
+                                    setPortraitFileName('');
+                                    setPortraitSizeNote('');
+                                  }}
+                                  className="mt-1 text-red-600 font-semibold"
+                                >
+                                  Remove photo
+                                </button>
+                              </div>
                             </div>
                           </div>
                         ) : (
-                          <label className="min-h-[68px] rounded-xl border-2 border-dashed flex items-center justify-center gap-2 p-3 cursor-pointer text-xs font-semibold hover:bg-black/5" style={{borderColor: 'var(--border-strong)'}}>
-                            {portraitBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" style={{color: 'var(--brand-accent)'}} />}
-                            <span>{portraitBusy ? 'Compressing photo...' : 'Upload Student Portrait (PNG/JPEG/WebP)'}</span>
+                          <label className="min-h-[68px] rounded-xl border-2 border-dashed flex flex-col items-center justify-center gap-1 p-3 cursor-pointer text-xs font-semibold hover:bg-black/5" style={{borderColor: 'var(--border-strong)'}}>
+                            <div className="flex items-center gap-2">
+                              {portraitBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" style={{color: 'var(--brand-accent)'}} />}
+                              <span>{portraitBusy ? 'Compressing portrait...' : 'Upload Student Portrait (PNG/JPEG/WebP)'}</span>
+                            </div>
+                            <span className="text-[11px] font-normal" style={{color: 'var(--text-muted)'}}>
+                              Auto-compressed to compact WebP (≤ 640px, target ≤ 70 KB)
+                            </span>
                             <input
                               type="file"
                               accept="image/png,image/jpeg,image/webp"
@@ -1950,7 +1984,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
                           className="sm:col-span-2 rounded-xl p-3.5 border space-y-2.5"
                           style={{
                             backgroundColor: 'var(--surface-elevated)',
-                            borderColor: transcriptDataUrl
+                            borderColor: transcriptBlob || transcriptDataUrl
                               ? 'var(--status-success-border)'
                               : 'var(--border-strong)',
                           }}
@@ -1959,33 +1993,50 @@ export const OnlineEnrollmentPage: React.FC = () => {
                             <span className="text-xs font-bold">
                               Previous Transcript <span className="text-red-600">*</span>
                             </span>
-                            {transcriptSizeNote && (
-                              <span className="text-[11px] font-semibold text-emerald-700">
-                                {transcriptSizeNote}
-                              </span>
-                            )}
                           </div>
-                          {transcriptDataUrl ? (
-                            <div className="flex items-center justify-between gap-3 text-xs">
-                              <div className="min-w-0">
-                                <span className="block font-semibold truncate">
-                                  {transcriptFileName || 'Transcript attached'}
-                                </span>
-                                <span className="text-[11px]" style={{color: 'var(--text-muted)'}}>
-                                  Stored privately for Admin review only
-                                </span>
+                          {transcriptBlob || transcriptDataUrl ? (
+                            <div className="space-y-2">
+                              {transcriptDataUrl && transcriptMimeType !== 'application/pdf' ? (
+                                <img
+                                  src={transcriptDataUrl}
+                                  alt="Previous transcript preview"
+                                  className="w-full h-36 object-contain rounded-lg bg-black/5 border"
+                                  style={{borderColor: 'var(--border-subtle)'}}
+                                />
+                              ) : (
+                                <div
+                                  className="rounded-lg border p-3 flex items-center gap-2.5 bg-white/70"
+                                  style={{borderColor: 'var(--border-subtle)'}}
+                                >
+                                  <FileText className="w-5 h-5 shrink-0" style={{color: 'var(--brand-primary)'}} />
+                                  <span className="text-xs font-semibold">PDF Document Ready for Upload</span>
+                                </div>
+                              )}
+                              <div className="flex items-center justify-between gap-3 text-[11px]">
+                                <div className="min-w-0">
+                                  <span className="block font-medium truncate" style={{color: 'var(--text-primary)'}}>
+                                    {transcriptFileName || 'transcript.webp'}
+                                  </span>
+                                  {transcriptSizeNote && (
+                                    <span className="block font-semibold text-emerald-700">
+                                      {transcriptSizeNote}
+                                    </span>
+                                  )}
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setTranscriptBlob(null);
+                                    setTranscriptDataUrl('');
+                                    setTranscriptMimeType('');
+                                    setTranscriptFileName('');
+                                    setTranscriptSizeNote('');
+                                  }}
+                                  className="min-h-[36px] px-2 font-semibold text-red-600 shrink-0"
+                                >
+                                  Remove
+                                </button>
                               </div>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setTranscriptDataUrl('');
-                                  setTranscriptFileName('');
-                                  setTranscriptSizeNote('');
-                                }}
-                                className="min-h-[36px] px-2 font-semibold text-red-600 shrink-0"
-                              >
-                                Remove
-                              </button>
                             </div>
                           ) : (
                             <label
@@ -2003,7 +2054,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
                                   : 'Upload Previous Transcript (Required for New Students)'}
                               </span>
                               <span className="text-[11px]" style={{color: 'var(--text-muted)'}}>
-                                PNG, JPEG, WebP (compressed under 4.5 MB) or PDF (under 5 MB)
+                                PNG, JPEG, WebP (auto-compressed under 450 KB) or PDF (up to 2.5 MB)
                               </span>
                               <input
                                 type="file"

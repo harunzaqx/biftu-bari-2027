@@ -437,6 +437,16 @@ export const StampStudio: React.FC = () => {
                 </span>
               )}
             </div>
+            {stampSizeNote && (
+              <p className="text-[11px] font-semibold text-emerald-700 break-all">
+                {stampSizeNote}
+              </p>
+            )}
+            {stampUploadError && (
+              <p className="text-[11px] font-semibold text-red-600">
+                {stampUploadError}
+              </p>
+            )}
 
             <div className="flex flex-wrap gap-2">
               <label className="bb-btn-primary inline-flex items-center gap-1.5 text-xs cursor-pointer">
@@ -449,16 +459,6 @@ export const StampStudio: React.FC = () => {
                   className="hidden"
                 />
               </label>
-              {stampSizeNote && (
-                <span className="self-center text-[11px] font-semibold text-emerald-700">
-                  {stampSizeNote}
-                </span>
-              )}
-              {stampUploadError && (
-                <span className="self-center text-[11px] font-semibold text-red-600">
-                  {stampUploadError}
-                </span>
-              )}
               <button
                 type="button"
                 onClick={applyPresetStamp}
@@ -623,6 +623,16 @@ export const StampStudio: React.FC = () => {
                     <span className="text-xs text-slate-400">No signature saved yet</span>
                   )}
                 </div>
+                {sigSizeNote && (
+                  <p className="text-[11px] font-semibold text-emerald-700 break-all">
+                    {sigSizeNote}
+                  </p>
+                )}
+                {sigUploadError && (
+                  <p className="text-[11px] font-semibold text-red-600">
+                    {sigUploadError}
+                  </p>
+                )}
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                   <button
                     type="button"
@@ -645,16 +655,6 @@ export const StampStudio: React.FC = () => {
                       className="hidden"
                     />
                   </label>
-                  {sigSizeNote && (
-                    <span className="text-[11px] font-semibold text-emerald-700">
-                      {sigSizeNote}
-                    </span>
-                  )}
-                  {sigUploadError && (
-                    <span className="text-[11px] font-semibold text-red-600">
-                      {sigUploadError}
-                    </span>
-                  )}
                   {settings.media.directorSignature && (
                     <button
                       type="button"

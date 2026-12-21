@@ -261,10 +261,18 @@ export function generateDefaultSchoolStamp(inkColor = '#0B3B8C'): string {
   return canvas.toDataURL('image/png');
 }
 
+function encodeCanvasWebpOrJpeg(canvas: HTMLCanvasElement, quality = 0.82): string {
+  const webp = canvas.toDataURL('image/webp', quality);
+  if (webp.startsWith('data:image/webp')) {
+    return webp;
+  }
+  return canvas.toDataURL('image/jpeg', quality);
+}
+
 /**
  * Automatic Identity Photo Pipeline:
  * Crops to 304×368px (19:23 aspect, 0.35 upper-center bias), applies brightness(1.04) contrast(1.06),
- * returns JPEG quality 0.82 data URL.
+ * returns compact WebP (JPEG fallback) data URL.
  */
 export async function cropIdentityPhoto(src: string): Promise<string> {
   const img = await loadImage(src);
@@ -298,7 +306,7 @@ export async function cropIdentityPhoto(src: string): Promise<string> {
   ctx.fillRect(0, 0, targetW, targetH);
   ctx.filter = 'brightness(1.04) contrast(1.06)';
   ctx.drawImage(img, sx, sy, sw, sh, 0, 0, targetW, targetH);
-  return canvas.toDataURL('image/jpeg', 0.82);
+  return encodeCanvasWebpOrJpeg(canvas, 0.82);
 }
 
 /**
@@ -334,7 +342,7 @@ export async function buildStampedIdentityPhoto(
     ctx.drawImage(stampImg, -size / 2, -size / 2, size, size);
     ctx.restore();
 
-    return canvas.toDataURL('image/jpeg', 0.82);
+    return encodeCanvasWebpOrJpeg(canvas, 0.82);
   } catch {
     return rawPhoto;
   }

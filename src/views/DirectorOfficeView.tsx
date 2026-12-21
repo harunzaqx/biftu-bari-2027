@@ -248,6 +248,9 @@ export const DirectorOfficeView: React.FC = () => {
   const [evTitle, setEvTitle] = useState('');
   const [evDate, setEvDate] = useState(todayISO());
   const [evCat, setEvCat] = useState<AcademicCalendarEvent['category']>('Exam');
+  const [assetSizeNotes, setAssetSizeNotes] = useState<
+    Partial<Record<'schoolLogo' | 'schoolStamp' | 'directorStamp' | 'directorSignature', string>>
+  >({});
 
   const readinessMatrix = useMemo(() => {
     const activeSubjects = snapshot.subjects.filter((s) => s.status !== 'archived');
@@ -317,6 +320,7 @@ export const DirectorOfficeView: React.FC = () => {
       updateSettings({
         media: {...settings.media, [key]: result.dataUrl},
       });
+      setAssetSizeNotes((prev) => ({...prev, [key]: result.summary}));
       showToast(`Updated ${key} (${result.summary})`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : `Could not process ${key} image.`;
@@ -490,6 +494,11 @@ export const DirectorOfficeView: React.FC = () => {
                       <span className="text-[11px] text-slate-400">Not uploaded</span>
                     )}
                   </div>
+                  {assetSizeNotes[item.key] && (
+                    <span className="text-[11px] font-semibold text-emerald-700 break-all">
+                      {assetSizeNotes[item.key]}
+                    </span>
+                  )}
                   <div className="text-xs font-semibold">{item.label}</div>
                   <label className="bb-btn-secondary w-full inline-flex items-center justify-center gap-1.5 text-xs cursor-pointer">
                     <Upload className="w-3.5 h-3.5" />

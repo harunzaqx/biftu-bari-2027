@@ -2739,6 +2739,76 @@ async function generateNextApplicationCode(db: D1Database): Promise<string> {
   return `${prefix}${String(nextNum).padStart(4, '0')}`;
 }
 
+const MAX_PUBLIC_PDF_BYTES = Math.round(2.5 * 1024 * 1024);
+
+function sniffBinaryMediaType(bytes: Uint8Array, allowed: Set<string>): string | null {
+  let detected: string | null = null;
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    detected = 'image/png';
+  } else if (
+    bytes.length >= 3 &&
+    bytes[0] === 0xff &&
+    bytes[1] === 0xd8 &&
+    bytes[2] === 0xff
+  ) {
+    detected = 'image/jpeg';
+  } else if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    detected = 'image/webp';
+  } else if (
+    bytes.length >= 5 &&
+    bytes[0] === 0x25 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x44 &&
+    bytes[3] === 0x46 &&
+    bytes[4] === 0x2d
+  ) {
+    detected = 'application/pdf';
+  }
+  return detected && allowed.has(detected) ? detected : null;
+}
+
+async function parseMultipartBinaryUpload(
+  part: FormDataEntryValue | null,
+  allowed: Set<string>,
+): Promise<{contentType: string; bytes: Uint8Array} | null> {
+  if (!part || typeof part !== 'object' || !('arrayBuffer' in part)) {
+    return null;
+  }
+  if (typeof part.size === 'number' && (part.size <= 0 || part.size > MAX_MEDIA_BYTES)) {
+    return null;
+  }
+  try {
+    const bytes = new Uint8Array(await part.arrayBuffer());
+    const contentType = sniffBinaryMediaType(bytes, allowed);
+    if (!contentType) return null;
+    const limit = contentType === 'application/pdf' ? MAX_PUBLIC_PDF_BYTES : MAX_MEDIA_BYTES;
+    if (bytes.byteLength === 0 || bytes.byteLength > limit) return null;
+    return {contentType, bytes};
+  } catch {
+    return null;
+  }
+}
+
 function parsePublicTranscriptUpload(
   dataUrl: unknown,
 ): {contentType: string; bytes: Uint8Array} | null {
@@ -2751,7 +2821,8 @@ function parsePublicTranscriptUpload(
   if (!PUBLIC_TRANSCRIPT_TYPES.has(contentType)) return null;
   try {
     const bytes = decodeBase64ToBytes(match[2]);
-    if (bytes.byteLength === 0 || bytes.byteLength > MAX_MEDIA_BYTES) return null;
+    const limit = contentType === 'application/pdf' ? MAX_PUBLIC_PDF_BYTES : MAX_MEDIA_BYTES;
+    if (bytes.byteLength === 0 || bytes.byteLength > limit) return null;
     return {contentType, bytes};
   } catch {
     return null;
@@ -2764,15 +2835,47 @@ async function handlePostPublicEnroll(
 ): Promise<Response> {
   await ensureSchemaUpgrades(env.DB);
   const publicCors = buildPublicVerifyCorsHeaders();
+  const contentTypeHeader = (request.headers.get('content-type') || '').toLowerCase();
+  const isMultipart = contentTypeHeader.includes('multipart/form-data');
+
   let body: Record<string, unknown>;
-  try {
-    const raw = (await request.json()) as unknown;
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-      return jsonResponse({ok: false, error: 'Invalid application payload.'}, 400, publicCors);
+  let multipartReceiptPart: FormDataEntryValue | null = null;
+  let multipartTranscriptPart: FormDataEntryValue | null = null;
+  let multipartPortraitPart: FormDataEntryValue | null = null;
+
+  if (isMultipart) {
+    let formData: FormData;
+    try {
+      formData = await request.formData();
+    } catch {
+      return jsonResponse({ok: false, error: 'Invalid multipart upload body.'}, 400, publicCors);
     }
-    body = raw as Record<string, unknown>;
-  } catch {
-    return jsonResponse({ok: false, error: 'Invalid JSON request body.'}, 400, publicCors);
+    const metadataRaw = formData.get('metadata');
+    if (typeof metadataRaw !== 'string' || !metadataRaw.trim()) {
+      return jsonResponse({ok: false, error: 'Missing application metadata.'}, 400, publicCors);
+    }
+    try {
+      const raw = JSON.parse(metadataRaw) as unknown;
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return jsonResponse({ok: false, error: 'Invalid application payload.'}, 400, publicCors);
+      }
+      body = raw as Record<string, unknown>;
+    } catch {
+      return jsonResponse({ok: false, error: 'Invalid application metadata JSON.'}, 400, publicCors);
+    }
+    multipartReceiptPart = formData.get('receipt');
+    multipartTranscriptPart = formData.get('transcript');
+    multipartPortraitPart = formData.get('portrait');
+  } else {
+    try {
+      const raw = (await request.json()) as unknown;
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return jsonResponse({ok: false, error: 'Invalid application payload.'}, 400, publicCors);
+      }
+      body = raw as Record<string, unknown>;
+    } catch {
+      return jsonResponse({ok: false, error: 'Invalid JSON request body.'}, 400, publicCors);
+    }
   }
 
   if (hasForbiddenPlaintextKey(body)) {
@@ -2800,12 +2903,15 @@ async function handlePostPublicEnroll(
 
   const paymentTxRef = normalizePaymentTxRef(body.paymentTxRef || body.paymentReference);
 
-  const receipt = parsePublicImageUpload(body.receiptDataUrl);
+  const receipt = isMultipart
+    ? (await parseMultipartBinaryUpload(multipartReceiptPart, PUBLIC_UPLOAD_IMAGE_TYPES)) ??
+      parsePublicImageUpload(body.receiptDataUrl)
+    : parsePublicImageUpload(body.receiptDataUrl);
   if (!receipt) {
     return jsonResponse(
       {
         ok: false,
-        error: 'A valid payment screenshot/receipt image (PNG, JPEG, or WebP, max 5 MB) is required.',
+        error: 'A valid payment screenshot/receipt image (PNG, JPEG, or WebP) is required.',
       },
       400,
       publicCors,
@@ -2910,13 +3016,16 @@ async function handlePostPublicEnroll(
       return jsonResponse({ok: false, error: 'Grade must be between 9 and 12.'}, 400, publicCors);
     }
 
-    transcript = parsePublicTranscriptUpload(body.transcriptDataUrl);
+    transcript = isMultipart
+      ? (await parseMultipartBinaryUpload(multipartTranscriptPart, PUBLIC_TRANSCRIPT_TYPES)) ??
+        parsePublicTranscriptUpload(body.transcriptDataUrl)
+      : parsePublicTranscriptUpload(body.transcriptDataUrl);
     if (!transcript) {
       return jsonResponse(
         {
           ok: false,
           error:
-            'A valid Previous Transcript upload (PNG, JPEG, WebP, or PDF under 5 MB) is required for New students.',
+            'A valid Previous Transcript upload (PNG, JPEG, WebP, or PDF up to 2.5 MB) is required for New students.',
         },
         400,
         publicCors,
@@ -2930,11 +3039,25 @@ async function handlePostPublicEnroll(
           ? 'Social Science'
           : 'Natural Science';
 
-    if (body.portraitDataUrl !== undefined && body.portraitDataUrl !== null && body.portraitDataUrl !== '') {
+    const hasMultipartPortrait =
+      multipartPortraitPart !== null &&
+      typeof multipartPortraitPart === 'object' &&
+      'arrayBuffer' in multipartPortraitPart &&
+      multipartPortraitPart.size > 0;
+    if (hasMultipartPortrait) {
+      portrait = await parseMultipartBinaryUpload(multipartPortraitPart, PUBLIC_UPLOAD_IMAGE_TYPES);
+      if (!portrait) {
+        return jsonResponse(
+          {ok: false, error: 'Portrait photo must be PNG, JPEG, or WebP.'},
+          400,
+          publicCors,
+        );
+      }
+    } else if (body.portraitDataUrl !== undefined && body.portraitDataUrl !== null && body.portraitDataUrl !== '') {
       portrait = parsePublicImageUpload(body.portraitDataUrl);
       if (!portrait) {
         return jsonResponse(
-          {ok: false, error: 'Portrait photo must be PNG, JPEG, or WebP under 5 MB.'},
+          {ok: false, error: 'Portrait photo must be PNG, JPEG, or WebP.'},
           400,
           publicCors,
         );

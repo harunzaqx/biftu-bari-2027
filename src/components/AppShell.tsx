@@ -117,6 +117,8 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
     updateCheck,
     uploadSelectedOutboxItems,
     discardOutboxItems,
+    setOutboxItemsAutoSyncPaused,
+    cloudSyncStatusLine,
     checkForUpdateAndSync,
     applyPendingUpdate,
     toastMessage,
@@ -1030,15 +1032,18 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
                 }}
               >
                 <div className="flex items-center justify-between gap-2 px-1 text-[11px]">
-                  <span className="inline-flex items-center gap-1.5 font-semibold" style={{color: isOnline ? 'var(--status-success-text)' : 'var(--status-warning-text)'}}>
+                  <span className="inline-flex items-center gap-1.5 font-semibold shrink-0" style={{color: isOnline ? 'var(--status-success-text)' : 'var(--status-warning-text)'}}>
                     <span
                       className="w-2 h-2 rounded-full shrink-0"
                       style={{backgroundColor: isOnline ? '#16A34A' : '#D97706'}}
                     />
                     {isOnline ? 'Online' : 'Offline'}
                   </span>
-                  <span className="truncate tabular-data" style={{color: 'var(--text-muted)'}}>
-                    Last: {lastCloudSyncLabel}
+                  <span
+                    className="truncate tabular-data font-medium"
+                    style={{color: isSyncing || isUploading ? '#0B2545' : 'var(--text-muted)'}}
+                  >
+                    {cloudSyncStatusLine}
                   </span>
                 </div>
                 <button
@@ -1878,6 +1883,9 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
           }
           onDiscardExcluded={async (keys) => {
             await discardOutboxItems(keys);
+          }}
+          onSetAutoSyncPaused={async (keys, paused) => {
+            await setOutboxItemsAutoSyncPaused(keys, paused);
           }}
         />
       )}

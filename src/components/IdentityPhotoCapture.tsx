@@ -104,7 +104,34 @@ export const IdentityPhotoCapture: React.FC<Props> = ({
     const ctx = canvas.getContext('2d');
     if (ctx) {
       ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-      applyImageSrc(canvas.toDataURL('image/jpeg', 0.92));
+      setUploadError('');
+      setSizeNote('');
+      setProcessing(true);
+      canvas.toBlob(
+        async (rawBlob) => {
+          try {
+            if (!rawBlob) {
+              await applyImageSrc(canvas.toDataURL('image/jpeg', 0.92));
+              return;
+            }
+            const selfieFile = new File([rawBlob], 'selfie_portrait.png', {
+              type: rawBlob.type || 'image/png',
+            });
+            const result = await compressImageForUpload(selfieFile, {
+              kind: 'portrait',
+              preserveAlpha: false,
+            });
+            await applyImageSrc(result.dataUrl);
+            setSizeNote(result.summary);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Could not process captured selfie.';
+            setUploadError(msg);
+            showToast(msg);
+            setProcessing(false);
+          }
+        },
+        'image/png',
+      );
     }
     stopCamera();
   };
