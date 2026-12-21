@@ -166,7 +166,7 @@ function buildCorsHeaders(request: Request, env: Env): Record<string, string> {
   const headers: Record<string, string> = {
     Vary: 'Origin',
     'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, X-School-Sync-Key, X-School-Device-Id',
+    'Access-Control-Allow-Headers': 'Content-Type, X-School-Sync-Key, X-School-Device-Id, Cache-Control',
     'Access-Control-Max-Age': '86400',
   };
   if (origin && (allowed.has(origin) || allowed.has('*'))) {
@@ -1412,6 +1412,45 @@ async function handlePutMedia(
     binaryBytes = parsed.bytes;
     storedContentType = parsed.contentType;
     updatedAt = normalizeIsoTimestamp(body.updatedAt, updatedAt);
+  } else if (rawType === 'multipart/form-data') {
+    let formData: FormData;
+    try {
+      formData = await request.formData();
+    } catch {
+      return jsonResponse({error: 'Invalid multipart media payload'}, 400, corsHeaders);
+    }
+    const entry = formData.get('file') ?? formData.get('media') ?? formData.get('image');
+    if (!entry || typeof entry === 'string') {
+      return jsonResponse({error: 'Missing binary media file'}, 400, corsHeaders);
+    }
+    const fileLike = entry as unknown as {
+      type?: string;
+      arrayBuffer?: () => Promise<ArrayBuffer>;
+    };
+    if (typeof fileLike.arrayBuffer !== 'function') {
+      return jsonResponse({error: 'Invalid media file entry'}, 400, corsHeaders);
+    }
+    const buf = await fileLike.arrayBuffer();
+    if (buf.byteLength === 0) {
+      return jsonResponse({error: 'Empty image payload'}, 400, corsHeaders);
+    }
+    if (buf.byteLength > MAX_MEDIA_BYTES) {
+      return jsonResponse({error: 'Image exceeds 5 MB limit'}, 413, corsHeaders);
+    }
+    const inferredType = (fileLike.type || '').split(';')[0].trim().toLowerCase();
+    if (
+      inferredType &&
+      inferredType !== 'application/octet-stream' &&
+      !ALLOWED_IMAGE_TYPES.has(inferredType)
+    ) {
+      return jsonResponse({error: 'Unsupported image Content-Type'}, 415, corsHeaders);
+    }
+    binaryBytes = buf;
+    storedContentType = ALLOWED_IMAGE_TYPES.has(inferredType) ? inferredType : 'image/webp';
+    const rawUpdatedAt = formData.get('updatedAt');
+    if (typeof rawUpdatedAt === 'string' && rawUpdatedAt.trim()) {
+      updatedAt = normalizeIsoTimestamp(rawUpdatedAt, updatedAt);
+    }
   } else {
     if (!ALLOWED_IMAGE_TYPES.has(rawType) && rawType !== 'application/octet-stream') {
       return jsonResponse(
@@ -4873,7 +4912,7 @@ export default {
         if (!assetKey) {
           return jsonResponse({error: 'Invalid media asset key'}, 400, corsHeaders);
         }
-        if (request.method === 'PUT') {
+        if (request.method === 'PUT' || request.method === 'POST') {
           return await handlePutMedia(request, env, assetKey, corsHeaders);
         }
         if (request.method === 'GET') {

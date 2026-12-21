@@ -195,6 +195,23 @@ function removeFlushedOutboxItems(
   });
 }
 
+function buildFlushedVersionMap(
+  flushedItems:
+    | Array<{collection: SyncOutboxItem['collection']; recordId: string; updatedAt: string}>
+    | undefined,
+  fallbackMap: Map<string, string>,
+  isFullSuccess: boolean,
+): Map<string, string> {
+  if (Array.isArray(flushedItems) && flushedItems.length > 0) {
+    const next = new Map<string, string>();
+    for (const item of flushedItems) {
+      next.set(`${item.collection}:${item.recordId}`, item.updatedAt);
+    }
+    return next;
+  }
+  return isFullSuccess ? fallbackMap : new Map<string, string>();
+}
+
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | null> {
   let timerId: number | null = null;
   try {
@@ -485,6 +502,9 @@ interface SchoolContextValue {
   clearDemoDataAndStartFresh: (adminPassword: string) => Promise<{ok: boolean; message: string}>;
   isSyncing: boolean;
   isUploading: boolean;
+  isAutoSyncRunning: boolean;
+  autoSyncEnabled: boolean;
+  setAutoSyncEnabled: (enabled: boolean) => void;
   syncProgress: SyncProgressInfo | null;
   lastSyncMessage: string;
   updateCheck: UpdateCheckState;
@@ -749,6 +769,8 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
 
   const [isSyncing, setIsSyncing] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
+  const [isAutoSyncRunning, setIsAutoSyncRunning] = useState(false);
+  const isAutoSyncRunningRef = useRef(false);
   const [syncProgress, setSyncProgress] = useState<SyncProgressInfo | null>(null);
   const [lastSyncMessage, setLastSyncMessage] = useState('');
   const [updateCheck, setUpdateCheck] = useState<UpdateCheckState>({
@@ -3924,7 +3946,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     const res = await fetchAdminEnrollmentSummary(
       currSettings.cloudSync,
       deviceIdRef.current,
-      4000,
+      15_000,
     );
     if (!res.ok || !res.summary) return;
     if (!sessionRef.current.isUnlocked || sessionRef.current.role !== 'Admin') return;
@@ -3984,12 +4006,6 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
 
     void refreshPendingEnrollmentSummary();
 
-    const intervalId = window.setInterval(() => {
-      if (document.hidden) return;
-      if (!sessionRef.current.isUnlocked || sessionRef.current.role !== 'Admin') return;
-      void refreshPendingEnrollmentSummary();
-    }, 30000);
-
     const handleEnrollmentFocus = () => {
       if (document.hidden) return;
       if (!sessionRef.current.isUnlocked || sessionRef.current.role !== 'Admin') return;
@@ -3999,7 +4015,6 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     document.addEventListener('visibilitychange', handleEnrollmentFocus);
     window.addEventListener('focus', handleEnrollmentFocus);
     return () => {
-      window.clearInterval(intervalId);
       document.removeEventListener('visibilitychange', handleEnrollmentFocus);
       window.removeEventListener('focus', handleEnrollmentFocus);
     };
@@ -5372,10 +5387,26 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     return foundUpdate;
   }, []);
 
+  const autoSyncEnabled = snapshot.settings.cloudSync.autoSyncEnabled !== false;
+  const autoSyncEnabledRef = useRef<boolean>(autoSyncEnabled);
+  autoSyncEnabledRef.current = autoSyncEnabled;
+
+  const setAutoSyncEnabled = useCallback(
+    (enabled: boolean) => {
+      updateSettings({
+        cloudSync: {
+          ...snapshotRef.current.settings.cloudSync,
+          autoSyncEnabled: enabled,
+        },
+      });
+    },
+    [updateSettings],
+  );
+
   const checkForUpdateAndSync = useCallback(async () => {
     resetSyncBackoff();
     await runSyncWithSingleFlight('sync', async () => {
-      setUpdateCheck({status: 'checking', message: 'Saving & checking for updates...'});
+      setUpdateCheck({status: 'checking', message: 'Checking & uploading...'});
       try {
         await flushSaveNow();
         const foundUpdate = await checkServiceWorkerUpdateSafe();
@@ -5438,6 +5469,12 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           return;
         }
 
+        const confirmedFlushed = buildFlushedVersionMap(
+          result.flushedItems,
+          pushedVersions,
+          result.ok && result.status === 'synced',
+        );
+
         if (result.ok) {
           resetSyncBackoff();
           const syncedAt = result.syncedAt || cloudCfg.lastSyncedAt;
@@ -5453,7 +5490,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
                 result.status === 'synced'
                   ? needsInitialFullSync
                     ? (curr.syncOutbox || []).filter((item) => item.autoSyncPaused)
-                    : removeFlushedOutboxItems(curr.syncOutbox || [], pushedVersions)
+                    : removeFlushedOutboxItems(curr.syncOutbox || [], confirmedFlushed)
                   : curr.syncOutbox,
               conflicts: [...curr.conflicts, ...result.newConflicts],
               settings: {
@@ -5477,8 +5514,14 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           await flushSaveNow();
           if (isAdmin) {
             void refreshConnectedDevices();
-            void refreshPendingEnrollmentSummary();
+            await refreshPendingEnrollmentSummary();
           }
+        } else if (confirmedFlushed.size > 0) {
+          setSnapshot((curr) => ({
+            ...curr,
+            syncOutbox: removeFlushedOutboxItems(curr.syncOutbox || [], confirmedFlushed),
+          }));
+          await flushSaveNow();
         }
 
         if (!result.ok) {
@@ -5502,7 +5545,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
             result.status === 'synced'
               ? needsInitialFullSync
                 ? result.message
-                : `Saved to cloud • ${timeStr}`
+                : `Synced • ${timeStr}`
               : `Up to date • Saved locally ${timeStr}`;
           setUpdateCheck({status: 'up-to-date', message: msg, checkedAt: new Date().toISOString()});
           setLastSyncMessage(msg);
@@ -5532,24 +5575,48 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   ]);
 
   const executeAutoBackgroundSync = useCallback(
-    async (trigger: 'debounce' | 'online' | 'visible' | 'interval') => {
+    async (trigger: 'signin' | 'debounce' | 'online' | 'visible' | 'interval') => {
       if (isPublicSandboxUrl() || !isHydrated) return;
+      if (!autoSyncEnabledRef.current) return;
       const sess = sessionRef.current;
       if (!sess.isUnlocked || sess.role === 'Student') return;
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
 
-      const nowMs = Date.now();
-      if (trigger !== 'online' && nowMs < nextRetryAllowedAtRef.current) {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setUpdateCheck({
+          status: 'offline',
+          message: 'Offline • queued locally',
+          checkedAt: new Date().toISOString(),
+        });
         return;
       }
+
+      // Single-flight lock: overlapping 1-minute ticks or rapid focus events never stack duplicate requests
       if (
-        (trigger === 'visible' || trigger === 'interval') &&
-        nowMs - lastBackgroundPullAtRef.current < 5000
+        isAutoSyncRunningRef.current ||
+        syncFlightRef.current?.kind === 'sync' ||
+        syncFlightRef.current?.kind === 'upload'
       ) {
         return;
       }
 
-      const scheduleBackoffRetry = () => {
+      const nowMs = Date.now();
+      if (trigger === 'debounce' && nowMs < nextRetryAllowedAtRef.current) {
+        return;
+      }
+      if (trigger === 'visible' && nowMs - lastBackgroundPullAtRef.current < 3000) {
+        return;
+      }
+
+      const isAdminSession = sess.role === 'Admin';
+      const cloudReadyPre = isCloudSyncConfigured(snapshotRef.current.settings.cloudSync);
+      const preOutbox = isAdminSession
+        ? dedupeSyncOutbox(snapshotRef.current.syncOutbox || []).filter((i) => !i.autoSyncPaused)
+        : [];
+      if (trigger === 'debounce' && (!isAdminSession || !cloudReadyPre || preOutbox.length === 0)) {
+        return;
+      }
+
+      const scheduleDebounceBackoffRetry = () => {
         const idx = Math.min(syncFailureCountRef.current, SYNC_BACKOFF_STEPS_MS.length - 1);
         const delayMs = SYNC_BACKOFF_STEPS_MS[idx];
         syncFailureCountRef.current += 1;
@@ -5562,6 +5629,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         const hasActiveAdminWork =
           currSess.isUnlocked &&
           currSess.role === 'Admin' &&
+          autoSyncEnabledRef.current &&
           dedupeSyncOutbox(snapshotRef.current.syncOutbox || []).some((i) => !i.autoSyncPaused);
         if (hasActiveAdminWork && typeof navigator !== 'undefined' && navigator.onLine !== false) {
           backoffRetryTimerRef.current = window.setTimeout(() => {
@@ -5571,176 +5639,201 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         }
       };
 
-      const isAdminSession = sess.role === 'Admin';
-      const cloudReadyPre = isCloudSyncConfigured(snapshotRef.current.settings.cloudSync);
-      const preOutbox = isAdminSession
-        ? dedupeSyncOutbox(snapshotRef.current.syncOutbox || []).filter((i) => !i.autoSyncPaused)
-        : [];
-      if (trigger === 'debounce' && (!isAdminSession || !cloudReadyPre || preOutbox.length === 0)) {
-        return;
-      }
+      isAutoSyncRunningRef.current = true;
+      setIsAutoSyncRunning(true);
+      try {
+        await runSyncWithSingleFlight('sync', async () => {
+          const liveSess = sessionRef.current;
+          if (!liveSess.isUnlocked || liveSess.role === 'Student') return;
+          const liveIsAdmin = liveSess.role === 'Admin';
+          if (trigger === 'debounce' && !liveIsAdmin) return;
 
-      await runSyncWithSingleFlight('sync', async () => {
-        const liveSess = sessionRef.current;
-        if (!liveSess.isUnlocked || liveSess.role === 'Student') return;
-        const liveIsAdmin = liveSess.role === 'Admin';
-        if (trigger === 'debounce' && !liveIsAdmin) return;
+          try {
+            await flushSaveNow();
 
-        try {
-          await flushSaveNow();
-
-          const foundSwUpdate =
-            trigger === 'debounce'
-              ? Boolean(waitingWorkerRef.current)
-              : await checkServiceWorkerUpdateSafe();
-
-          if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-            setUpdateCheck({
-              status: 'offline',
-              message: 'Offline • queued locally',
-              checkedAt: new Date().toISOString(),
-            });
-            return;
-          }
-
-          const currSnap = snapshotRef.current;
-          const currCfg = currSnap.settings.cloudSync;
-          if (!isCloudSyncConfigured(currCfg)) {
-            if (foundSwUpdate) {
-              const msg = 'New app version ready — Reload safely';
-              setUpdateCheck({status: 'update-ready', message: msg, checkedAt: new Date().toISOString()});
-              setLastSyncMessage(msg);
+            if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+              setUpdateCheck({
+                status: 'offline',
+                message: 'Offline • queued locally',
+                checkedAt: new Date().toISOString(),
+              });
+              return;
             }
-            return;
-          }
 
-          const currentEndpoint = normalizeEndpoint(currCfg.endpointUrl);
-          const needsInitialHydration =
-            !currCfg.lastCloudSyncAt ||
-            currCfg.lastSyncedEndpoint !== currentEndpoint ||
-            Boolean(currSnap.settings.isPureDemoSeed);
-          if (needsInitialHydration && trigger !== 'debounce') {
-            return;
-          }
+            const foundSwUpdate =
+              trigger === 'debounce'
+                ? Boolean(waitingWorkerRef.current)
+                : await checkServiceWorkerUpdateSafe();
 
-          // Strict RBAC: only Admin pushes queued outbox collections; Teacher sessions pull-only
-          const flightOutbox = liveIsAdmin
-            ? dedupeSyncOutbox(currSnap.syncOutbox || []).filter((item) => !item.autoSyncPaused)
-            : [];
-          if (trigger === 'debounce' && flightOutbox.length === 0) return;
+            const currSnap = snapshotRef.current;
+            const currCfg = currSnap.settings.cloudSync;
+            if (!isCloudSyncConfigured(currCfg)) {
+              if (foundSwUpdate) {
+                const msg = 'New app version ready — Reload safely';
+                setUpdateCheck({status: 'update-ready', message: msg, checkedAt: new Date().toISOString()});
+                setLastSyncMessage(msg);
+              }
+              return;
+            }
 
-          lastBackgroundPullAtRef.current = Date.now();
-          const pushedVersions = new Map<string, string>();
-          for (const item of flightOutbox) {
-            pushedVersions.set(`${item.collection}:${item.recordId}`, item.updatedAt);
-          }
+            const heartbeatCheck = await verifyDeviceSessionWithCloud('sync');
+            if (!heartbeatCheck.allowed) {
+              return;
+            }
 
-          const result = await pushAndPullCloudSync(
-            currSnap,
-            flightOutbox,
-            trigger !== 'debounce',
-          );
+            const currentEndpoint = normalizeEndpoint(currCfg.endpointUrl);
+            // Strict RBAC: Teacher, Student, and public URLs never push Admin outbox collections
+            const flightOutbox = liveIsAdmin
+              ? dedupeSyncOutbox(currSnap.syncOutbox || []).filter((item) => !item.autoSyncPaused)
+              : [];
+            if (trigger === 'debounce' && flightOutbox.length === 0) return;
 
-          if (result.banned) {
-            setUpdateCheck({
-              status: 'error',
-              message: 'Device access restricted by Admin.',
-              checkedAt: new Date().toISOString(),
-            });
-            await enforceDeviceBan(result.banReason);
-            return;
-          }
+            lastBackgroundPullAtRef.current = Date.now();
+            const pushedVersions = new Map<string, string>();
+            for (const item of flightOutbox) {
+              pushedVersions.set(`${item.collection}:${item.recordId}`, item.updatedAt);
+            }
 
-          if (result.ok) {
-            resetSyncBackoff();
-            const syncedAt = result.syncedAt || new Date().toISOString();
-            const latestSnap = snapshotRef.current;
-            const patchedSettings = result.mergedSnapshotPatch?.settings;
-            const baseSettings = patchedSettings
-              ? {...latestSnap.settings, ...patchedSettings}
-              : latestSnap.settings;
-            const nextSnap: SchoolDatabaseSnapshot = {
-              ...latestSnap,
-              ...(result.mergedSnapshotPatch || {}),
-              syncOutbox:
-                result.status === 'synced'
-                  ? removeFlushedOutboxItems(latestSnap.syncOutbox || [], pushedVersions)
-                  : latestSnap.syncOutbox,
-              conflicts: [...(latestSnap.conflicts || []), ...result.newConflicts],
-              settings: {
-                ...baseSettings,
-                isPureDemoSeed: false,
-                cloudSync: {
-                  ...latestSnap.settings.cloudSync,
-                  lastSyncedAt: syncedAt,
-                  lastCloudSyncAt:
-                    result.status === 'synced'
-                      ? syncedAt
-                      : latestSnap.settings.cloudSync.lastCloudSyncAt,
-                  lastSyncedEndpoint:
-                    result.status === 'synced'
-                      ? currentEndpoint
-                      : latestSnap.settings.cloudSync.lastSyncedEndpoint,
+            const useInitialPull =
+              trigger !== 'debounce' &&
+              flightOutbox.length === 0 &&
+              Boolean(currSnap.settings.isPureDemoSeed);
+
+            const result = useInitialPull
+              ? await pullInitialCloudDataForNewDevice(currSnap)
+              : await pushAndPullCloudSync(
+                  currSnap,
+                  flightOutbox,
+                  trigger !== 'debounce',
+                );
+
+            if (result.banned) {
+              setUpdateCheck({
+                status: 'error',
+                message: 'Device access restricted by Admin.',
+                checkedAt: new Date().toISOString(),
+              });
+              await enforceDeviceBan(result.banReason);
+              return;
+            }
+
+            const confirmedFlushed = buildFlushedVersionMap(
+              result.flushedItems,
+              pushedVersions,
+              result.ok && result.status === 'synced',
+            );
+
+            if (result.ok) {
+              resetSyncBackoff();
+              const syncedAt = result.syncedAt || new Date().toISOString();
+              const latestSnap = snapshotRef.current;
+              const patchedSettings = result.mergedSnapshotPatch?.settings;
+              const baseSettings = patchedSettings
+                ? {...latestSnap.settings, ...patchedSettings}
+                : latestSnap.settings;
+              const nextSnap: SchoolDatabaseSnapshot = {
+                ...latestSnap,
+                ...(result.mergedSnapshotPatch || {}),
+                syncOutbox:
+                  result.status === 'synced'
+                    ? removeFlushedOutboxItems(latestSnap.syncOutbox || [], confirmedFlushed)
+                    : latestSnap.syncOutbox,
+                conflicts: [...(latestSnap.conflicts || []), ...result.newConflicts],
+                settings: {
+                  ...baseSettings,
+                  isPureDemoSeed: useInitialPull
+                    ? result.pulledCount > 0
+                      ? false
+                      : baseSettings.isPureDemoSeed
+                    : false,
+                  cloudSync: {
+                    ...latestSnap.settings.cloudSync,
+                    lastSyncedAt: syncedAt,
+                    lastCloudSyncAt:
+                      result.status === 'synced'
+                        ? syncedAt
+                        : latestSnap.settings.cloudSync.lastCloudSyncAt,
+                    lastSyncedEndpoint:
+                      result.status === 'synced'
+                        ? currentEndpoint
+                        : latestSnap.settings.cloudSync.lastSyncedEndpoint,
+                  },
                 },
-              },
-            };
-            snapshotRef.current = nextSnap;
-            setSnapshot(nextSnap);
-            const savedAt = await saveSnapshotToStorage(nextSnap);
-            setAutoSaveStatus(`Auto-Saved Offline • ${formatShortTime(savedAt)}`);
+              };
+              snapshotRef.current = nextSnap;
+              setSnapshot(nextSnap);
+              const savedAt = await saveSnapshotToStorage(nextSnap);
+              setAutoSaveStatus(`Auto-Saved Offline • ${formatShortTime(savedAt)}`);
 
-            if (foundSwUpdate) {
-              const msg = 'New app version ready — Reload safely';
-              setUpdateCheck({status: 'update-ready', message: msg, checkedAt: syncedAt});
-              setLastSyncMessage(msg);
-            } else if (result.status === 'synced') {
-              const msg = `Saved to cloud • ${formatShortTime(syncedAt)}`;
-              setUpdateCheck({status: 'up-to-date', message: msg, checkedAt: syncedAt});
-              setLastSyncMessage(msg);
+              if (trigger !== 'debounce' && liveIsAdmin) {
+                await refreshPendingEnrollmentSummary();
+              }
+
+              if (foundSwUpdate) {
+                const msg = 'New app version ready — Reload safely';
+                setUpdateCheck({status: 'update-ready', message: msg, checkedAt: syncedAt});
+                setLastSyncMessage(msg);
+              } else if (result.status === 'synced') {
+                const msg = `Synced • ${formatShortTime(syncedAt)}`;
+                setUpdateCheck({status: 'up-to-date', message: msg, checkedAt: syncedAt});
+                setLastSyncMessage(msg);
+              }
+            } else if (result.status === 'offline') {
+              setUpdateCheck({
+                status: 'offline',
+                message: 'Offline • queued locally',
+                checkedAt: new Date().toISOString(),
+              });
+            } else {
+              if (confirmedFlushed.size > 0) {
+                setSnapshot((curr) => ({
+                  ...curr,
+                  syncOutbox: removeFlushedOutboxItems(curr.syncOutbox || [], confirmedFlushed),
+                }));
+                await flushSaveNow();
+              }
+              scheduleDebounceBackoffRetry();
+              setUpdateCheck({
+                status: 'error',
+                message: result.message,
+                checkedAt: new Date().toISOString(),
+              });
+              setLastSyncMessage(result.message);
             }
-          } else if (result.status === 'offline') {
-            setUpdateCheck({
-              status: 'offline',
-              message: 'Offline • queued locally',
-              checkedAt: new Date().toISOString(),
-            });
-          } else {
-            scheduleBackoffRetry();
+          } catch (err) {
+            scheduleDebounceBackoffRetry();
+            const msg =
+              err instanceof Error && err.message
+                ? err.message
+                : 'Auto-sync paused briefly after network error.';
             setUpdateCheck({
               status: 'error',
-              message: result.message,
+              message: msg,
               checkedAt: new Date().toISOString(),
             });
-            setLastSyncMessage(result.message);
+            setLastSyncMessage(msg);
           }
-        } catch (err) {
-          scheduleBackoffRetry();
-          const msg =
-            err instanceof Error && err.message
-              ? err.message
-              : 'Auto-sync paused briefly after network error.';
-          setUpdateCheck({
-            status: 'error',
-            message: msg,
-            checkedAt: new Date().toISOString(),
-          });
-          setLastSyncMessage(msg);
-        }
-      });
+        });
+      } finally {
+        isAutoSyncRunningRef.current = false;
+        setIsAutoSyncRunning(false);
+      }
     },
     [
       checkServiceWorkerUpdateSafe,
       enforceDeviceBan,
       flushSaveNow,
       isHydrated,
+      refreshPendingEnrollmentSummary,
       resetSyncBackoff,
       runSyncWithSingleFlight,
+      verifyDeviceSessionWithCloud,
     ],
   );
 
   // Automatic 2-second debounced upload flush whenever Admin modifies synced records or media
   const activeAdminOutboxSignature = useMemo(() => {
-    if (!session.isUnlocked || session.role !== 'Admin') return '';
+    if (!session.isUnlocked || session.role !== 'Admin' || !autoSyncEnabled) return '';
     const active = dedupeSyncOutbox(snapshot.syncOutbox || []).filter(
       (item) => !item.autoSyncPaused,
     );
@@ -5749,14 +5842,14 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       .map((item) => `${item.collection}:${item.recordId}:${item.updatedAt}`)
       .sort()
       .join('|');
-  }, [session.isUnlocked, session.role, snapshot.syncOutbox]);
+  }, [autoSyncEnabled, session.isUnlocked, session.role, snapshot.syncOutbox]);
 
   useEffect(() => {
     if (autoUploadTimerRef.current !== null) {
       window.clearTimeout(autoUploadTimerRef.current);
       autoUploadTimerRef.current = null;
     }
-    if (isPublicSandboxUrl() || !isHydrated) return;
+    if (isPublicSandboxUrl() || !isHydrated || !autoSyncEnabled) return;
     if (!session.isUnlocked || session.role !== 'Admin') return;
     if (!isOnline || (typeof navigator !== 'undefined' && navigator.onLine === false)) return;
     if (!activeAdminOutboxSignature) return;
@@ -5778,6 +5871,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     };
   }, [
     activeAdminOutboxSignature,
+    autoSyncEnabled,
     executeAutoBackgroundSync,
     isHydrated,
     isOnline,
@@ -5786,9 +5880,15 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     snapshot.settings.cloudSync,
   ]);
 
-  // Automatic pull + SW update check on reconnect, visibility return, and every 60s while visible & online
+  // Fixed 1-minute (60,000 ms) check-and-upload loop + reconnect / focus triggers while signed in & online
   useEffect(() => {
-    if (isPublicSandboxUrl() || !isHydrated || !session.isUnlocked || session.role === 'Student') {
+    if (
+      isPublicSandboxUrl() ||
+      !isHydrated ||
+      !session.isUnlocked ||
+      session.role === 'Student' ||
+      !autoSyncEnabled
+    ) {
       return;
     }
 
@@ -5796,23 +5896,39 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       resetSyncBackoff();
       void executeAutoBackgroundSync('online');
     };
+    const onOfflinePause = () => {
+      setUpdateCheck({
+        status: 'offline',
+        message: 'Offline • queued locally',
+        checkedAt: new Date().toISOString(),
+      });
+    };
     const onVisibilityReturn = () => {
-      if (!document.hidden && navigator.onLine) {
+      if (!document.hidden && navigator.onLine !== false) {
+        void executeAutoBackgroundSync('visible');
+      }
+    };
+    const onWindowFocus = () => {
+      if (!document.hidden && navigator.onLine !== false) {
         void executeAutoBackgroundSync('visible');
       }
     };
     const intervalId = window.setInterval(() => {
-      if (!document.hidden && navigator.onLine) {
+      if (typeof navigator === 'undefined' || navigator.onLine !== false) {
         void executeAutoBackgroundSync('interval');
       }
     }, BACKGROUND_SYNC_INTERVAL_MS);
 
     window.addEventListener('online', onOnlineReconnect);
+    window.addEventListener('offline', onOfflinePause);
+    window.addEventListener('focus', onWindowFocus);
     document.addEventListener('visibilitychange', onVisibilityReturn);
 
     return () => {
       window.clearInterval(intervalId);
       window.removeEventListener('online', onOnlineReconnect);
+      window.removeEventListener('offline', onOfflinePause);
+      window.removeEventListener('focus', onWindowFocus);
       document.removeEventListener('visibilitychange', onVisibilityReturn);
       if (backoffRetryTimerRef.current !== null) {
         window.clearTimeout(backoffRetryTimerRef.current);
@@ -5820,6 +5936,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       }
     };
   }, [
+    autoSyncEnabled,
     executeAutoBackgroundSync,
     isHydrated,
     resetSyncBackoff,
@@ -5828,17 +5945,17 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   ]);
 
   const cloudSyncStatusLine = useMemo(() => {
-    if (isSyncing || isUploading) {
-      return 'Auto-syncing...';
-    }
     if (!isOnline) {
       return 'Offline • queued locally';
+    }
+    if (isAutoSyncRunning || isSyncing || isUploading) {
+      return 'Checking & uploading...';
     }
     const lastSynced =
       snapshot.settings.cloudSync.lastCloudSyncAt ||
       snapshot.settings.cloudSync.lastSyncedAt;
     if (lastSynced) {
-      return `Saved to cloud • ${formatShortTime(lastSynced)}`;
+      return `Synced • ${formatShortTime(lastSynced)}`;
     }
     if ((snapshot.syncOutbox || []).some((i) => !i.autoSyncPaused)) {
       return 'Offline • queued locally';
@@ -5847,6 +5964,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       ? 'Connected • ready'
       : 'Local-only mode';
   }, [
+    isAutoSyncRunning,
     isOnline,
     isSyncing,
     isUploading,
@@ -5854,7 +5972,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     snapshot.syncOutbox,
   ]);
 
-  // Post-unlock automatic cloud pull on new/reset devices and incremental catch-up sync + SW check
+  // Immediate check-and-upload pass on sign-in / startup unlock (with fresh-device hydration when empty/new)
   useEffect(() => {
     if (!session.isUnlocked) {
       initialCloudPullEndpointRef.current = null;
@@ -5868,6 +5986,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       !isHydrated ||
       !session.isUnlocked ||
       session.role === 'Student' ||
+      !autoSyncEnabled ||
       !isOnline ||
       !navigator.onLine
     ) {
@@ -5892,89 +6011,94 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         snap.students.length === 0 &&
         snap.teachers.length === 0);
 
-    if (needsFullHydration) {
-      if (initialCloudPullEndpointRef.current === currentEndpoint) return;
+    if (needsFullHydration && initialCloudPullEndpointRef.current !== currentEndpoint) {
       initialCloudPullEndpointRef.current = currentEndpoint;
       postUnlockSyncDoneRef.current = true;
       let cancelled = false;
 
+      isAutoSyncRunningRef.current = true;
+      setIsAutoSyncRunning(true);
       void runSyncWithSingleFlight('sync', async () => {
-        const foundSwUpdate = await checkServiceWorkerUpdateSafe();
-        const result = await pullInitialCloudDataForNewDevice(
-          snapshotRef.current,
-          (p) => {
-            if (!cancelled) setSyncProgress(p);
-          },
-        );
-        if (cancelled) return;
-
-        if (result.banned) {
-          await enforceDeviceBan(result.banReason);
-          return;
-        }
-
-        if (result.ok) {
-          resetSyncBackoff();
-          lastBackgroundPullAtRef.current = Date.now();
-          const syncedAt = result.syncedAt || new Date().toISOString();
-          const currSnap = snapshotRef.current;
-          const markCloudSynced =
-            result.pulledCount > 0 || !currSnap.settings.isPureDemoSeed;
-
-          const patchedSettings = result.mergedSnapshotPatch?.settings;
-          const baseSettings = patchedSettings
-            ? {...currSnap.settings, ...patchedSettings}
-            : currSnap.settings;
-
-          const nextSnap: SchoolDatabaseSnapshot = {
-            ...currSnap,
-            ...(result.mergedSnapshotPatch || {}),
-            conflicts: [...currSnap.conflicts, ...result.newConflicts],
-            settings: {
-              ...baseSettings,
-              isPureDemoSeed:
-                result.pulledCount > 0 ? false : baseSettings.isPureDemoSeed,
-              cloudSync: {
-                ...currSnap.settings.cloudSync,
-                ...(markCloudSynced
-                  ? {
-                      lastSyncedAt: syncedAt,
-                      lastCloudSyncAt: syncedAt,
-                      lastSyncedEndpoint: currentEndpoint,
-                    }
-                  : {}),
-              },
+        try {
+          const foundSwUpdate = await checkServiceWorkerUpdateSafe();
+          const result = await pullInitialCloudDataForNewDevice(
+            snapshotRef.current,
+            (p) => {
+              if (!cancelled) setSyncProgress(p);
             },
-          };
+          );
+          if (cancelled) return;
 
-          snapshotRef.current = nextSnap;
-          setSnapshot(nextSnap);
-          const savedAt = await saveSnapshotToStorage(nextSnap);
-          setAutoSaveStatus(`Auto-Saved Offline • ${formatShortTime(savedAt)}`);
-
-          if (foundSwUpdate) {
-            const msg = 'New app version ready — Reload safely';
-            setLastSyncMessage(msg);
-            setUpdateCheck({status: 'update-ready', message: msg, checkedAt: syncedAt});
-          } else if (result.pulledCount > 0) {
-            setLastSyncMessage(result.message);
-            setUpdateCheck({
-              status: 'up-to-date',
-              message: result.message,
-              checkedAt: syncedAt,
-            });
-            showToast(result.message);
+          if (result.banned) {
+            await enforceDeviceBan(result.banReason);
+            return;
           }
-          if (isAdmin) void refreshConnectedDevices();
-        } else {
-          const status = result.status === 'offline' ? 'offline' : 'error';
-          const msg = status === 'offline' ? 'Offline • queued locally' : result.message;
-          setLastSyncMessage(msg);
-          setUpdateCheck({
-            status,
-            message: msg,
-            checkedAt: new Date().toISOString(),
-          });
+
+          if (result.ok) {
+            resetSyncBackoff();
+            lastBackgroundPullAtRef.current = Date.now();
+            const syncedAt = result.syncedAt || new Date().toISOString();
+            const currSnap = snapshotRef.current;
+            const patchedSettings = result.mergedSnapshotPatch?.settings;
+            const baseSettings = patchedSettings
+              ? {...currSnap.settings, ...patchedSettings}
+              : currSnap.settings;
+
+            const nextSnap: SchoolDatabaseSnapshot = {
+              ...currSnap,
+              ...(result.mergedSnapshotPatch || {}),
+              conflicts: [...currSnap.conflicts, ...result.newConflicts],
+              settings: {
+                ...baseSettings,
+                isPureDemoSeed:
+                  result.pulledCount > 0 ? false : baseSettings.isPureDemoSeed,
+                cloudSync: {
+                  ...currSnap.settings.cloudSync,
+                  lastSyncedAt: syncedAt,
+                  lastCloudSyncAt: syncedAt,
+                  lastSyncedEndpoint: currentEndpoint,
+                },
+              },
+            };
+
+            snapshotRef.current = nextSnap;
+            setSnapshot(nextSnap);
+            const savedAt = await saveSnapshotToStorage(nextSnap);
+            setAutoSaveStatus(`Auto-Saved Offline • ${formatShortTime(savedAt)}`);
+
+            if (foundSwUpdate) {
+              const msg = 'New app version ready — Reload safely';
+              setLastSyncMessage(msg);
+              setUpdateCheck({status: 'update-ready', message: msg, checkedAt: syncedAt});
+            } else {
+              const msg = `Synced • ${formatShortTime(syncedAt)}`;
+              setLastSyncMessage(msg);
+              setUpdateCheck({
+                status: 'up-to-date',
+                message: msg,
+                checkedAt: syncedAt,
+              });
+              if (result.pulledCount > 0) {
+                showToast(result.message);
+              }
+            }
+            if (isAdmin) {
+              void refreshConnectedDevices();
+              await refreshPendingEnrollmentSummary();
+            }
+          } else {
+            const status = result.status === 'offline' ? 'offline' : 'error';
+            const msg = status === 'offline' ? 'Offline • queued locally' : result.message;
+            setLastSyncMessage(msg);
+            setUpdateCheck({
+              status,
+              message: msg,
+              checkedAt: new Date().toISOString(),
+            });
+          }
+        } finally {
+          isAutoSyncRunningRef.current = false;
+          setIsAutoSyncRunning(false);
         }
       });
 
@@ -5985,108 +6109,20 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
 
     if (postUnlockSyncDoneRef.current) return;
     postUnlockSyncDoneRef.current = true;
-    let cancelled = false;
-
-    void runSyncWithSingleFlight('sync', async () => {
-      const foundSwUpdate = await checkServiceWorkerUpdateSafe();
-      const isAdminRole = sessionRef.current.role === 'Admin';
-      const activeOutbox = isAdminRole
-        ? dedupeSyncOutbox(snapshotRef.current.syncOutbox || []).filter((i) => !i.autoSyncPaused)
-        : [];
-      const pushedVersions = new Map<string, string>();
-      for (const item of activeOutbox) {
-        pushedVersions.set(`${item.collection}:${item.recordId}`, item.updatedAt);
-      }
-
-      const result = await pushAndPullCloudSync(
-        snapshotRef.current,
-        activeOutbox,
-        true,
-      );
-      if (cancelled) return;
-
-      if (result.banned) {
-        await enforceDeviceBan(result.banReason);
-        return;
-      }
-
-      if (result.ok) {
-        resetSyncBackoff();
-        lastBackgroundPullAtRef.current = Date.now();
-        const syncedAt = result.syncedAt || new Date().toISOString();
-        const currSnap = snapshotRef.current;
-        const patchedSettings = result.mergedSnapshotPatch?.settings;
-        const baseSettings = patchedSettings
-          ? {...currSnap.settings, ...patchedSettings}
-          : currSnap.settings;
-
-        const nextSnap: SchoolDatabaseSnapshot = {
-          ...currSnap,
-          ...(result.mergedSnapshotPatch || {}),
-          syncOutbox:
-            result.status === 'synced'
-              ? removeFlushedOutboxItems(currSnap.syncOutbox || [], pushedVersions)
-              : currSnap.syncOutbox,
-          conflicts: [...currSnap.conflicts, ...result.newConflicts],
-          settings: {
-            ...baseSettings,
-            isPureDemoSeed: false,
-            cloudSync: {
-              ...currSnap.settings.cloudSync,
-              lastSyncedAt: syncedAt,
-              lastCloudSyncAt:
-                result.status === 'synced'
-                  ? syncedAt
-                  : currSnap.settings.cloudSync.lastCloudSyncAt,
-              lastSyncedEndpoint:
-                result.status === 'synced'
-                  ? currentEndpoint
-                  : currSnap.settings.cloudSync.lastSyncedEndpoint,
-            },
-          },
-        };
-
-        snapshotRef.current = nextSnap;
-        setSnapshot(nextSnap);
-        const savedAt = await saveSnapshotToStorage(nextSnap);
-        setAutoSaveStatus(`Auto-Saved Offline • ${formatShortTime(savedAt)}`);
-
-        if (foundSwUpdate) {
-          const msg = 'New app version ready — Reload safely';
-          setLastSyncMessage(msg);
-          setUpdateCheck({status: 'update-ready', message: msg, checkedAt: syncedAt});
-        } else if (result.status === 'synced') {
-          const msg = `Saved to cloud • ${formatShortTime(syncedAt)}`;
-          setLastSyncMessage(msg);
-          setUpdateCheck({
-            status: 'up-to-date',
-            message: msg,
-            checkedAt: syncedAt,
-          });
-        }
-        if (isAdmin) void refreshConnectedDevices();
-      } else {
-        const status = result.status === 'offline' ? 'offline' : 'error';
-        const msg = status === 'offline' ? 'Offline • queued locally' : result.message;
-        setLastSyncMessage(msg);
-        setUpdateCheck({
-          status,
-          message: msg,
-          checkedAt: new Date().toISOString(),
-        });
-      }
-    });
-
-    return () => {
-      cancelled = true;
-    };
+    void executeAutoBackgroundSync('signin');
+    if (isAdmin) {
+      void refreshConnectedDevices();
+    }
   }, [
+    autoSyncEnabled,
     checkServiceWorkerUpdateSafe,
     enforceDeviceBan,
+    executeAutoBackgroundSync,
     isAdmin,
     isHydrated,
     isOnline,
     refreshConnectedDevices,
+    refreshPendingEnrollmentSummary,
     resetSyncBackoff,
     runSyncWithSingleFlight,
     session.isUnlocked,
@@ -6247,6 +6283,9 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     clearDemoDataAndStartFresh,
     isSyncing,
     isUploading,
+    isAutoSyncRunning,
+    autoSyncEnabled,
+    setAutoSyncEnabled,
     syncProgress,
     lastSyncMessage,
     updateCheck,

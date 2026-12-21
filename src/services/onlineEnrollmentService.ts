@@ -358,7 +358,7 @@ export async function fetchPublicEnrollmentStatus(
 export async function fetchAdminEnrollmentSummary(
   cloudSync: CloudSyncConfig,
   deviceId: string,
-  timeoutMs = 4000,
+  timeoutMs = 15_000,
 ): Promise<{ok: boolean; summary?: OnlineEnrollmentSummary; error?: string}> {
   if (
     typeof navigator !== 'undefined' &&
@@ -375,7 +375,10 @@ export async function fetchAdminEnrollmentSummary(
       `${baseUrl}/admin/enrollments?summary=1`,
       {
         method: 'GET',
-        headers: buildAdminHeaders(cloudSync, deviceId),
+        headers: {
+          ...buildAdminHeaders(cloudSync, deviceId),
+          'Cache-Control': 'no-store',
+        },
         cache: 'no-store',
       },
       timeoutMs,

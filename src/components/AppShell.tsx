@@ -114,6 +114,7 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
     signOut,
     isSyncing,
     isUploading,
+    isAutoSyncRunning,
     updateCheck,
     uploadSelectedOutboxItems,
     discardOutboxItems,
@@ -1040,8 +1041,8 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
                     {isOnline ? 'Online' : 'Offline'}
                   </span>
                   <span
-                    className="truncate tabular-data font-medium"
-                    style={{color: isSyncing || isUploading ? '#0B2545' : 'var(--text-muted)'}}
+                    className="truncate tabular-data tabular-nums font-medium"
+                    style={{color: isAutoSyncRunning || isSyncing || isUploading ? '#0B2545' : 'var(--text-muted)'}}
                   >
                     {cloudSyncStatusLine}
                   </span>

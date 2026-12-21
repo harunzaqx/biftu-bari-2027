@@ -486,6 +486,7 @@ export interface CloudSyncConfig {
   publicKey: string;
   firebaseProjectId?: string;
   enabled: boolean;
+  autoSyncEnabled?: boolean;
   configuredByUser?: boolean;
   lastSyncedAt?: string;
   lastCloudSyncAt?: string;

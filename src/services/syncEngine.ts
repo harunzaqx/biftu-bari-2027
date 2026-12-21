@@ -20,6 +20,12 @@ import {
   applyFaviconFromLogo,
   writeCachedSchoolLogo,
 } from '../utils/schoolLogo';
+import {
+  ACCEPTED_IMAGE_MIME_TYPES,
+  compressImageForUpload,
+  deriveCompressedFileName,
+  type UploadImageKind,
+} from '../utils/imageCompression';
 
 export interface SyncProgressInfo {
   phase: 'seeding' | 'records' | 'credentials' | 'media' | 'pull';
@@ -41,6 +47,11 @@ export interface SyncResult {
   syncedAt?: string;
   banned?: boolean;
   banReason?: string | null;
+  flushedItems?: Array<{
+    collection: SyncOutboxItem['collection'];
+    recordId: string;
+    updatedAt: string;
+  }>;
 }
 
 export interface DeviceHeartbeatResult {
@@ -52,7 +63,7 @@ export interface DeviceHeartbeatResult {
 }
 
 const SYNC_BATCH_SIZE = 50;
-const WORKER_REQUEST_TIMEOUT_MS = 12_000;
+const WORKER_REQUEST_TIMEOUT_MS = 15_000;
 export const APP_VERSION = '2.0.0';
 
 async function fetchWithTimeout(
@@ -659,6 +670,25 @@ async function resolveImageBinary(
   return null;
 }
 
+function resolveMediaCompressionProfile(assetKey: string): {
+  kind: UploadImageKind;
+  preserveAlpha: boolean;
+} {
+  if (assetKey.startsWith('identityPhotoRaw_')) {
+    return {kind: 'portrait', preserveAlpha: false};
+  }
+  if (assetKey === 'campusPhoto') {
+    return {kind: 'campusPhoto', preserveAlpha: false};
+  }
+  if (/receipt/i.test(assetKey)) {
+    return {kind: 'receipt', preserveAlpha: false};
+  }
+  if (/transcript/i.test(assetKey)) {
+    return {kind: 'transcript', preserveAlpha: false};
+  }
+  return {kind: 'media', preserveAlpha: true};
+}
+
 async function uploadMediaAssetBinary(
   base: string,
   config: CloudSyncConfig,
@@ -672,15 +702,36 @@ async function uploadMediaAssetBinary(
     return {ok: true, uploaded: false};
   }
 
+  let uploadBlob: Blob = resolved.blob;
+  let uploadMime = resolved.contentType;
+  let uploadFileName = deriveCompressedFileName(assetKey, uploadMime);
+
+  if (ACCEPTED_IMAGE_MIME_TYPES.has(resolved.contentType)) {
+    try {
+      const sourceFile = new File([resolved.blob], uploadFileName, {
+        type: resolved.contentType,
+      });
+      const profile = resolveMediaCompressionProfile(assetKey);
+      const compressed = await compressImageForUpload(sourceFile, profile);
+      uploadBlob = compressed.blob;
+      uploadMime = compressed.mimeType;
+      uploadFileName = deriveCompressedFileName(assetKey, uploadMime);
+    } catch {
+      // Fall back safely to the resolved binary blob if compression cannot decode edge assets
+    }
+  }
+
+  const formData = new FormData();
+  formData.append('file', uploadBlob, uploadFileName);
+  formData.append('assetKey', assetKey);
+  formData.append('updatedAt', new Date().toISOString());
+
   const res = await fetchWithTimeout(
     `${base}/media/${encodeURIComponent(assetKey)}`,
     {
       method: 'PUT',
-      headers: {
-        ...buildRawAuthHeaders(config, deviceId),
-        'Content-Type': resolved.contentType,
-      },
-      body: resolved.blob,
+      headers: buildRawAuthHeaders(config, deviceId),
+      body: formData,
     },
     timeoutMs,
   );
@@ -1722,7 +1773,18 @@ export async function pullInitialCloudDataForNewDevice(
       detail: 'Pulling school records from Cloud D1...',
     });
 
-    const syncRes = await fetchWithTimeout(`${base}/sync`, {method: 'GET', headers});
+    const syncRes = await fetchWithTimeout(
+      `${base}/sync`,
+      {
+        method: 'GET',
+        headers: {
+          ...headers,
+          'Cache-Control': 'no-store',
+        },
+        cache: 'no-store',
+      },
+      WORKER_REQUEST_TIMEOUT_MS,
+    );
     if (!syncRes.ok) {
       const errInfo = await readHttpErrorInfo(syncRes);
       return {
@@ -2101,6 +2163,12 @@ export async function pushAndPullCloudSync(
   const newConflicts: SyncConflict[] = [];
   let patch: Partial<SchoolDatabaseSnapshot> = {};
 
+  let flushedItems: Array<{
+    collection: SyncOutboxItem['collection'];
+    recordId: string;
+    updatedAt: string;
+  }> = [];
+
   try {
     if (config.provider === 'cloudflare-worker') {
       const queuedCredItems = outbox.filter((item) => item.collection === 'credentials');
@@ -2116,15 +2184,29 @@ export async function pushAndPullCloudSync(
           !(item.collection === 'settings' && item.recordId === 'campusPhoto'),
       );
 
-      // Upload queued R2 binary media assets BEFORE syncing lightweight metadata to D1
+      // Phase 1A: Upload queued R2 binary media assets (compressed multipart/form-data) BEFORE D1 metadata
       const uploadedMediaKeysThisFlight = new Set<string>();
       if (queuedMediaItems.length > 0) {
         const availableAssets = collectMediaAssets(snapshot);
         for (const mItem of queuedMediaItems) {
           const assetKey = mItem.recordId;
-          if (!assetKey || uploadedMediaKeysThisFlight.has(assetKey)) continue;
+          if (!assetKey || uploadedMediaKeysThisFlight.has(assetKey)) {
+            flushedItems.push({
+              collection: mItem.collection,
+              recordId: mItem.recordId,
+              updatedAt: mItem.updatedAt,
+            });
+            continue;
+          }
           const match = availableAssets.find((a) => a.assetKey === assetKey);
-          if (!match) continue;
+          if (!match) {
+            flushedItems.push({
+              collection: mItem.collection,
+              recordId: mItem.recordId,
+              updatedAt: mItem.updatedAt,
+            });
+            continue;
+          }
           const mediaRes = await uploadMediaAssetBinary(
             base,
             config,
@@ -2144,118 +2226,128 @@ export async function pushAndPullCloudSync(
               newConflicts,
               banned: mediaRes.banned,
               banReason: mediaRes.banReason,
+              flushedItems,
             };
           }
           uploadedMediaKeysThisFlight.add(assetKey);
+          flushedItems.push({
+            collection: mItem.collection,
+            recordId: mItem.recordId,
+            updatedAt: mItem.updatedAt,
+          });
           if (mediaRes.uploaded) uploadedMediaCount++;
           pushedCount++;
         }
       }
 
-      const chunks: SyncOutboxItem[][] = [];
-      for (let i = 0; i < syncRecordOutbox.length; i += SYNC_BATCH_SIZE) {
-        chunks.push(syncRecordOutbox.slice(i, i + SYNC_BATCH_SIZE));
-      }
-      if (chunks.length === 0) chunks.push([]);
+      // Phase 1B: Flush queued record outbox batches via POST /sync (stripping inline base64 media)
+      if (syncRecordOutbox.length > 0) {
+        const chunks: SyncOutboxItem[][] = [];
+        for (let i = 0; i < syncRecordOutbox.length; i += SYNC_BATCH_SIZE) {
+          chunks.push(syncRecordOutbox.slice(i, i + SYNC_BATCH_SIZE));
+        }
 
-      let remote: Partial<SchoolDatabaseSnapshot> = {};
-      const extractedSettingsAssets: Array<{assetKey: SettingsMediaKey; dataUrl: string}> = [];
-      for (let i = 0; i < chunks.length; i++) {
-        const chunk = chunks[i].map((cItem) => {
-          if (cItem.collection === 'settings' && cItem.recordId === 'school-settings') {
-            const {sanitizedPayload, inlineAssets} = stripInlineMediaFromSettings(
-              cItem.payload || snapshot.settings,
+        const extractedSettingsAssets: Array<{assetKey: SettingsMediaKey; dataUrl: string}> = [];
+        for (let i = 0; i < chunks.length; i++) {
+          const rawChunk = chunks[i];
+          const chunk = rawChunk.map((cItem) => {
+            if (cItem.collection === 'settings' && cItem.recordId === 'school-settings') {
+              const {sanitizedPayload, inlineAssets} = stripInlineMediaFromSettings(
+                cItem.payload || snapshot.settings,
+              );
+              extractedSettingsAssets.push(...inlineAssets);
+              return {...cItem, payload: sanitizedPayload};
+            }
+            return cItem;
+          });
+          for (const asset of extractedSettingsAssets.splice(0, extractedSettingsAssets.length)) {
+            if (uploadedMediaKeysThisFlight.has(asset.assetKey)) continue;
+            const mediaRes = await uploadMediaAssetBinary(
+              base,
+              config,
+              asset.assetKey,
+              asset.dataUrl,
+              deviceId,
+              WORKER_REQUEST_TIMEOUT_MS,
             );
-            extractedSettingsAssets.push(...inlineAssets);
-            return {...cItem, payload: sanitizedPayload};
+            if (!mediaRes.ok) {
+              return {
+                ok: false,
+                status: mediaRes.banned ? 'banned' : 'error',
+                message: mediaRes.error || `Failed uploading ${asset.assetKey} to R2 media storage.`,
+                pushedCount,
+                uploadedMediaCount,
+                pulledCount,
+                newConflicts,
+                banned: mediaRes.banned,
+                banReason: mediaRes.banReason,
+                flushedItems,
+              };
+            }
+            uploadedMediaKeysThisFlight.add(asset.assetKey);
+            if (mediaRes.uploaded) uploadedMediaCount++;
           }
-          return cItem;
-        });
-        for (const asset of extractedSettingsAssets.splice(0, extractedSettingsAssets.length)) {
-          if (uploadedMediaKeysThisFlight.has(asset.assetKey)) continue;
-          const mediaRes = await uploadMediaAssetBinary(
-            base,
-            config,
-            asset.assetKey,
-            asset.dataUrl,
-            deviceId,
+          const res = await fetchWithTimeout(
+            `${base}/sync`,
+            {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({
+                deviceId: snapshot.settings.deviceId,
+                since: now,
+                outbox: chunk,
+              }),
+            },
             WORKER_REQUEST_TIMEOUT_MS,
           );
-          if (!mediaRes.ok) {
+          if (!res.ok) {
+            const errInfo = await readHttpErrorInfo(res);
             return {
               ok: false,
-              status: mediaRes.banned ? 'banned' : 'error',
-              message: mediaRes.error || `Failed uploading ${asset.assetKey} to R2 media storage.`,
+              status: errInfo.banned ? 'banned' : 'error',
+              message: errInfo.banned
+                ? 'This device has been banned by the school Admin.'
+                : `Sync server failed (${errInfo.detail}).`,
               pushedCount,
               uploadedMediaCount,
-              pulledCount,
-              newConflicts,
-              banned: mediaRes.banned,
-              banReason: mediaRes.banReason,
+              pulledCount: 0,
+              newConflicts: [],
+              banned: errInfo.banned,
+              banReason: errInfo.banReason,
+              flushedItems,
             };
           }
-          uploadedMediaKeysThisFlight.add(asset.assetKey);
-          if (mediaRes.uploaded) uploadedMediaCount++;
+          for (const flushed of rawChunk) {
+            flushedItems.push({
+              collection: flushed.collection,
+              recordId: flushed.recordId,
+              updatedAt: flushed.updatedAt,
+            });
+          }
+          pushedCount += chunk.length;
         }
-        const isLast = i === chunks.length - 1;
-        const res = await fetchWithTimeout(`${base}/sync`, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            deviceId: snapshot.settings.deviceId,
-            since: isLast ? config.lastSyncedAt || null : now,
-            outbox: chunk,
-          }),
-        });
-        if (!res.ok) {
-          const errInfo = await readHttpErrorInfo(res);
-          return {
-            ok: false,
-            status: errInfo.banned ? 'banned' : 'error',
-            message: errInfo.banned
-              ? 'This device has been banned by the school Admin.'
-              : `Sync server failed (${errInfo.detail}).`,
-            pushedCount,
-            uploadedMediaCount: 0,
-            pulledCount: 0,
-            newConflicts: [],
-            banned: errInfo.banned,
-            banReason: errInfo.banReason,
-          };
-        }
-        const json = (await res.json()) as Partial<SchoolDatabaseSnapshot>;
-        if (isLast) remote = json;
-        pushedCount += chunk.length;
       }
 
-      const merged = mergeRemoteCollections(snapshot, remote);
-      patch = merged.patch;
-      pulledCount = merged.pulledCount;
-      newConflicts.push(...merged.newConflicts);
-
-      // Hydrate any missing R2 media assets (school seals + student/teacher portraits)
-      const mediaPull = await hydrateRemoteMediaFromR2(
-        base,
-        config,
-        snapshot,
-        patch,
-        deviceId,
-      );
-      patch = mediaPull.patch;
-      pulledCount += mediaPull.downloadedCount;
-
+      // Phase 1C: Flush queued salted login credentials via POST /credentials
       if (queuedCredItems.length > 0) {
         const credsToPush: SchoolCredential[] = [];
+        const pushedCredMeta: SyncOutboxItem[] = [];
         for (const qItem of queuedCredItems) {
           if (qItem.payload && typeof qItem.payload === 'object') {
             credsToPush.push(qItem.payload as SchoolCredential);
+            pushedCredMeta.push(qItem);
           } else {
             const match = snapshot.credentials.find((c) => c.accountId === qItem.recordId);
-            if (match) credsToPush.push(match);
+            if (match) {
+              credsToPush.push(match);
+              pushedCredMeta.push(qItem);
+            }
           }
         }
         if (credsToPush.length > 0) {
-          const credPush = await pushRemoteCredentials(config, credsToPush, deviceId);
+          const credPush = await pushRemoteCredentials(config, credsToPush, deviceId, {
+            timeoutMs: WORKER_REQUEST_TIMEOUT_MS,
+          });
           if (!credPush.ok) {
             return {
               ok: false,
@@ -2267,14 +2359,98 @@ export async function pushAndPullCloudSync(
               newConflicts,
               banned: credPush.banned,
               banReason: credPush.banReason,
+              flushedItems,
             };
+          }
+          for (const qItem of pushedCredMeta) {
+            flushedItems.push({
+              collection: qItem.collection,
+              recordId: qItem.recordId,
+              updatedAt: qItem.updatedAt,
+            });
           }
           pushedCount += credPush.pushedCount;
         }
       }
 
+      // Phase 2: Pull updated records via GET /sync without overwriting any remaining pending/paused syncOutbox rows
+      const pullSince =
+        !snapshot.settings.isPureDemoSeed && config.lastSyncedAt
+          ? `?since=${encodeURIComponent(config.lastSyncedAt)}`
+          : '';
+      const pullRes = await fetchWithTimeout(
+        `${base}/sync${pullSince}`,
+        {
+          method: 'GET',
+          headers: {
+            ...headers,
+            'Cache-Control': 'no-store',
+          },
+          cache: 'no-store',
+        },
+        WORKER_REQUEST_TIMEOUT_MS,
+      );
+      if (!pullRes.ok) {
+        const errInfo = await readHttpErrorInfo(pullRes);
+        return {
+          ok: false,
+          status: errInfo.banned ? 'banned' : 'error',
+          message: errInfo.banned
+            ? 'This device has been banned by the school Admin.'
+            : `Cloud pull failed (${errInfo.detail}).`,
+          pushedCount,
+          uploadedMediaCount,
+          pulledCount: 0,
+          newConflicts: [],
+          banned: errInfo.banned,
+          banReason: errInfo.banReason,
+          flushedItems,
+        };
+      }
+      const remote = (await pullRes.json()) as Partial<SchoolDatabaseSnapshot> & {
+        syncedAt?: string;
+      };
+
+      const flushedVersionMap = new Map<string, string>();
+      for (const fItem of flushedItems) {
+        flushedVersionMap.set(`${fItem.collection}:${fItem.recordId}`, fItem.updatedAt);
+      }
+      const remainingOutbox = (snapshot.syncOutbox || []).filter((item) => {
+        const key = `${item.collection}:${item.recordId}`;
+        const flushedAt = flushedVersionMap.get(key);
+        if (!flushedAt) return true;
+        if (item.autoSyncPaused) return true;
+        return item.updatedAt !== flushedAt;
+      });
+      const snapshotForMerge: SchoolDatabaseSnapshot = {
+        ...snapshot,
+        syncOutbox: remainingOutbox,
+      };
+
+      const merged = mergeRemoteCollections(snapshotForMerge, remote, {
+        adoptRemoteIfPureDemo: Boolean(snapshotForMerge.settings.isPureDemoSeed),
+      });
+      patch = merged.patch;
+      pulledCount = merged.pulledCount;
+      newConflicts.push(...merged.newConflicts);
+
+      // Hydrate any missing R2 media assets (school seals + student/teacher portraits)
+      const mediaPull = await hydrateRemoteMediaFromR2(
+        base,
+        config,
+        snapshotForMerge,
+        patch,
+        deviceId,
+      );
+      patch = mediaPull.patch;
+      pulledCount += mediaPull.downloadedCount;
+
       if (includeCredentials) {
-        const credPull = await pullRemoteCredentials(config, deviceId);
+        const credPull = await pullRemoteCredentials(
+          config,
+          deviceId,
+          WORKER_REQUEST_TIMEOUT_MS,
+        );
         if (!credPull.ok) {
           return {
             ok: false,
@@ -2284,6 +2460,8 @@ export async function pushAndPullCloudSync(
             uploadedMediaCount,
             pulledCount,
             newConflicts,
+            mergedSnapshotPatch: patch,
+            flushedItems,
           };
         }
         if (credPull.credentials.length > 0) {
@@ -2372,13 +2550,14 @@ export async function pushAndPullCloudSync(
     return {
       ok: true,
       status: 'synced',
-      message: `Up to date • Synced ${new Date(now).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'})}`,
+      message: `Synced ${new Date(now).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'})}`,
       pushedCount,
       uploadedMediaCount,
       pulledCount,
       newConflicts,
       mergedSnapshotPatch: patch,
       syncedAt: now,
+      flushedItems,
     };
   } catch (err) {
     return {
@@ -2389,6 +2568,7 @@ export async function pushAndPullCloudSync(
       uploadedMediaCount: 0,
       pulledCount: 0,
       newConflicts: [],
+      flushedItems,
     };
   }
 }

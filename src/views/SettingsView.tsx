@@ -148,6 +148,7 @@ export const SettingsView: React.FC = () => {
           provider !== 'none' &&
           (provider !== 'cloudflare-worker' || cleanKey),
       ),
+      autoSyncEnabled: settings.cloudSync.autoSyncEnabled !== false,
       ...(endpointChanged
         ? {
             lastSyncedAt: undefined,
@@ -1272,6 +1273,37 @@ export const SettingsView: React.FC = () => {
                   </div>
                 </div>
               )}
+            <div className="md:col-span-3">
+              <label
+                className="flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer text-xs"
+                style={{
+                  backgroundColor: 'var(--surface-elevated)',
+                  borderColor: 'var(--border-subtle)',
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={settings.cloudSync.autoSyncEnabled !== false}
+                  onChange={(e) => {
+                    updateSettings({
+                      cloudSync: {
+                        ...settings.cloudSync,
+                        autoSyncEnabled: e.target.checked,
+                      },
+                    });
+                  }}
+                  className="mt-0.5 rounded"
+                />
+                <span>
+                  <span className="font-semibold block">
+                    Automatic 1-minute background check &amp; upload
+                  </span>
+                  <span style={{color: 'var(--text-muted)'}}>
+                    Enabled by default. Automatically uploads queued changes and checks for cloud updates every 60 seconds while online.
+                  </span>
+                </span>
+              </label>
+            </div>
             <div className="md:col-span-3 space-y-2.5">
               <div className="flex flex-wrap gap-2">
                 <button type="submit" className="bb-btn-secondary text-xs min-h-[44px]">

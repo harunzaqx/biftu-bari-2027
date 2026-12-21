@@ -9,6 +9,7 @@ interface CloudSyncMirrorPayload {
   provider: SyncProvider;
   endpointUrl: string;
   publicKey: string;
+  autoSyncEnabled?: boolean;
   configuredByUser?: boolean;
 }
 
@@ -78,6 +79,7 @@ export function readCloudSyncMirror(): Partial<CloudSyncMirrorPayload> | null {
           ? stripTrailingSlash(parsed.endpointUrl)
           : undefined,
       publicKey: typeof parsed.publicKey === 'string' ? parsed.publicKey.trim() : '',
+      autoSyncEnabled: parsed.autoSyncEnabled !== false,
       configuredByUser: Boolean(parsed.configuredByUser),
     };
   } catch {
@@ -92,6 +94,7 @@ export function saveCloudSyncMirror(config: CloudSyncConfig): void {
       provider: config.provider,
       endpointUrl: stripTrailingSlash(config.endpointUrl || DEFAULT_CLOUDFLARE_SYNC_URL),
       publicKey: (config.publicKey || '').trim(),
+      autoSyncEnabled: config.autoSyncEnabled !== false,
       configuredByUser: Boolean(config.configuredByUser),
     };
     localStorage.setItem(CLOUD_SYNC_MIRROR_LS_KEY, JSON.stringify(payload));
@@ -136,6 +139,7 @@ export function getDefaultCloudSyncConfig(): CloudSyncConfig {
     endpointUrl: effectiveEndpoint,
     publicKey: finalKey,
     enabled,
+    autoSyncEnabled: mirror?.autoSyncEnabled ?? true,
     configuredByUser: Boolean(mirror?.configuredByUser),
   };
 }
@@ -180,6 +184,7 @@ export function resolveEffectiveCloudSyncConfig(
       publicKey: (saved.publicKey || mirror?.publicKey || '').trim(),
       firebaseProjectId: saved.firebaseProjectId,
       enabled: false,
+      autoSyncEnabled: saved.autoSyncEnabled ?? mirror?.autoSyncEnabled ?? true,
       configuredByUser: true,
       lastSyncedAt: saved.lastSyncedAt,
       lastCloudSyncAt: saved.lastCloudSyncAt,
@@ -195,6 +200,7 @@ export function resolveEffectiveCloudSyncConfig(
       endpointUrl: stripTrailingSlash(mirror.endpointUrl || envUrl),
       publicKey: (mirror.publicKey || '').trim(),
       enabled: false,
+      autoSyncEnabled: mirror.autoSyncEnabled ?? true,
       configuredByUser: true,
     };
   }
@@ -236,6 +242,7 @@ export function resolveEffectiveCloudSyncConfig(
     publicKey,
     firebaseProjectId: saved?.firebaseProjectId,
     enabled,
+    autoSyncEnabled: saved?.autoSyncEnabled ?? mirror?.autoSyncEnabled ?? true,
     configuredByUser: Boolean(saved?.configuredByUser || mirror?.configuredByUser),
     lastSyncedAt: saved?.lastSyncedAt,
     lastCloudSyncAt: saved?.lastCloudSyncAt,
