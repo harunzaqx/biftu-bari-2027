@@ -116,9 +116,10 @@ export const SignInPage: React.FC = () => {
   const [bootstrapSyncKey, setBootstrapSyncKey] = useState('');
   const [showBootstrapSyncKey, setShowBootstrapSyncKey] = useState(false);
 
-  const showBootstrapAdminCard = Boolean(
-    isHydrated && !hasLocalAdmin && isOnline && remoteNeedsBootstrap === true,
+    const showBootstrapAdminCard = Boolean(
+    isOnline && remoteNeedsBootstrap === true,
   );
+
 
   // Reconcile local cached Admin credentials against D1 on mount (even if stale local Admin exists)
   useEffect(() => {
