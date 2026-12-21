@@ -1,8 +1,9 @@
-import React, {Suspense, lazy, useEffect, useState} from 'react';
+import React, {Suspense, lazy, useCallback, useEffect, useMemo, useState} from 'react';
 import {AppShell} from './components/AppShell';
 import {GlobalSearchModal} from './components/GlobalSearchModal';
 import {SignInPage} from './components/SignInPage';
 import {StudentTrackView} from './components/StudentTrackView';
+import {WelcomeBanner} from './components/WelcomeBanner';
 import {SchoolProvider, useSchool} from './context/SchoolContext';
 import {getEffectiveSchoolLogo} from './utils/schoolLogo';
 import {AttendanceView} from './views/AttendanceView';
@@ -30,9 +31,14 @@ const ViewFallback: React.FC = () => (
 const WorkspaceRouter: React.FC = () => {
   const {
     session,
+    isHydrated,
     isAdmin,
     isStudent,
+    isHomeroomTeacher,
     isSubjectOnlyTeacher,
+    currentTeacher,
+    visibleFolders,
+    visibleSubjects,
     studentTrackData,
     signOut,
     activeRoute,
@@ -41,9 +47,22 @@ const WorkspaceRouter: React.FC = () => {
     settings,
   } = useSchool();
   const [searchOpen, setSearchOpen] = useState(false);
+  // Show WelcomeBanner only after an interactive Sign-In transition (never on initial session restore).
+  // Primed to false while on the hydrated Sign-In screen so zero workspace frame flashes before the banner.
+  const [welcomeCompleted, setWelcomeCompleted] = useState(true);
   // Pure visual crest fade capped strictly at 250ms — never tied to async promises
   const [crestVisible, setCrestVisible] = useState(true);
   const [crestMounted, setCrestMounted] = useState(true);
+
+  useEffect(() => {
+    if (isHydrated && !session.isUnlocked) {
+      setWelcomeCompleted(false);
+    }
+  }, [isHydrated, session.isUnlocked]);
+
+  const handleFinishWelcome = useCallback(() => {
+    setWelcomeCompleted(true);
+  }, []);
 
   useEffect(() => {
     const fadeTimer = window.setTimeout(() => setCrestVisible(false), 120);
@@ -81,9 +100,73 @@ const WorkspaceRouter: React.FC = () => {
 
   const effectiveLogo = getEffectiveSchoolLogo(settings);
 
+  // Strictly non-sensitive, role-scoped single line built from in-memory session data only
+  const welcomeRoleLine = useMemo(() => {
+    if (!session.isUnlocked) return '';
+    if (session.role === 'Admin') {
+      return 'School Administrator';
+    }
+    if (session.role === 'Student') {
+      const id = studentTrackData?.id || session.studentId || '';
+      const gradeSec =
+        studentTrackData?.grade && studentTrackData?.section
+          ? `Grade ${studentTrackData.grade} — Section ${studentTrackData.section}`
+          : studentTrackData?.folderLabel || '';
+      return [id, gradeSec].filter(Boolean).join(' • ') || 'Student Portal';
+    }
+    const roleLabel = isHomeroomTeacher ? 'Homeroom Teacher' : 'Subject Teacher';
+    if (isHomeroomTeacher && currentTeacher?.homeroomFolderId) {
+      const homeroomFolder = visibleFolders.find(
+        (f) => f.id === currentTeacher.homeroomFolderId,
+      );
+      if (homeroomFolder) {
+        return `${roleLabel} • Grade ${homeroomFolder.grade} — Section ${homeroomFolder.section}`;
+      }
+    }
+    const subjectNames = visibleSubjects
+      .map((s) => s.name)
+      .filter((name): name is string => Boolean(name));
+    if (subjectNames.length > 0) {
+      const shown = subjectNames.slice(0, 2).join(', ');
+      const extra = subjectNames.length > 2 ? ` +${subjectNames.length - 2}` : '';
+      return `${roleLabel} • ${shown}${extra}`;
+    }
+    if (visibleFolders.length > 0) {
+      const first = visibleFolders[0];
+      const extra = visibleFolders.length > 1 ? ` +${visibleFolders.length - 1}` : '';
+      return `${roleLabel} • Grade ${first.grade} — Section ${first.section}${extra}`;
+    }
+    return roleLabel;
+  }, [
+    session.isUnlocked,
+    session.role,
+    session.studentId,
+    studentTrackData,
+    isHomeroomTeacher,
+    currentTeacher,
+    visibleFolders,
+    visibleSubjects,
+  ]);
+
   const renderPrimaryScreen = () => {
     if (!session.isUnlocked) {
       return <SignInPage />;
+    }
+
+    if (isStudent && !studentTrackData) {
+      return <SignInPage />;
+    }
+
+    if (!welcomeCompleted) {
+      return (
+        <WelcomeBanner
+          logoSrc={effectiveLogo}
+          uiLang={settings.uiLanguage || 'en'}
+          displayName={session.displayName || 'Account'}
+          roleLine={welcomeRoleLine}
+          onFinish={handleFinishWelcome}
+        />
+      );
     }
 
     if (isStudent && studentTrackData) {
@@ -94,10 +177,6 @@ const WorkspaceRouter: React.FC = () => {
           exitLabel="Sign Out"
         />
       );
-    }
-
-    if (isStudent) {
-      return <SignInPage />;
     }
 
     const renderView = () => {

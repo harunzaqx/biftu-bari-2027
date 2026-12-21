@@ -1,4 +1,4 @@
-import React, {useMemo} from 'react';
+import React, {useEffect, useMemo, useState} from 'react';
 import {
   ArrowRight,
   Award,
@@ -7,9 +7,12 @@ import {
   BookOpenCheck,
   CalendarClock,
   CalendarDays,
+  ChevronRight,
   ClipboardCheck,
   CloudUpload,
+  FolderOpen,
   GraduationCap,
+  Layers,
   Loader2,
   Plus,
   Printer,
@@ -19,7 +22,9 @@ import {
 import {DashboardHeroCarousel} from '../components/DashboardHeroCarousel';
 import {useSchool} from '../context/SchoolContext';
 import {subjectAppliesToFolder} from '../data/subjectPresets';
+import type {ClassFolder} from '../types/school';
 import {formatDateByMode, formatShortTime, todayISO} from '../utils/ethiopianDate';
+import {buildClassFolderHierarchy} from '../utils/folderHierarchy';
 import {formatOrdinalRank} from '../utils/transcriptPdf';
 
 export const DashboardView: React.FC = () => {
@@ -35,12 +40,37 @@ export const DashboardView: React.FC = () => {
     isUploading,
     syncProgress,
     lastSyncMessage,
+    activeRoute,
     navigateAndScrollTo,
     updateCheck,
     pendingEnrollmentCount,
     uploadAllLocalDataToCloud,
     checkForUpdateAndSync,
   } = useSchool();
+
+  // Shared non-persisted exclusive accordion state (starts collapsed & resets on leave)
+  const [expandedGrade, setExpandedGrade] = useState<number | null>(null);
+  const [expandedStream, setExpandedStream] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (activeRoute !== 'dashboard') {
+      setExpandedGrade(null);
+      setExpandedStream(null);
+    }
+    return () => {
+      setExpandedGrade(null);
+      setExpandedStream(null);
+    };
+  }, [activeRoute]);
+
+  const toggleGrade = (grade: number) => {
+    setExpandedGrade((prev) => (prev === grade ? null : grade));
+    setExpandedStream(null);
+  };
+
+  const toggleStream = (streamKey: string) => {
+    setExpandedStream((prev) => (prev === streamKey ? null : streamKey));
+  };
 
   const stats = useMemo(() => {
     const activeStudents = visibleStudents.filter(
@@ -92,13 +122,73 @@ export const DashboardView: React.FC = () => {
     settings.activeSemester,
   ]);
 
+  const folderHierarchy = useMemo(
+    () => buildClassFolderHierarchy(visibleFolders),
+    [visibleFolders],
+  );
+
   const folderCounts = useMemo(() => {
     const map = new Map<string, number>();
     visibleStudents.forEach((s) => {
+      if (s.registrationStatus !== 'Active') return;
       map.set(s.folderId, (map.get(s.folderId) || 0) + 1);
     });
     return map;
   }, [visibleStudents]);
+
+  const renderSectionTiles = (folders: ClassFolder[]) => (
+    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5 sm:gap-3">
+      {folders.map((folder) => {
+        const count = folderCounts.get(folder.id) || 0;
+        const hasStudents = count > 0;
+        return (
+          <button
+            key={folder.id}
+            type="button"
+            onClick={() =>
+              navigateAndScrollTo({
+                route: 'students',
+                folderId: folder.id,
+                disclosureIds: ['nav-folders'],
+                targetId: 'students-list-section',
+              })
+            }
+            aria-label={`${folder.label}, ${count} active ${count === 1 ? 'student' : 'students'}, capacity ${folder.capacity}`}
+            className="rounded-2xl p-3 sm:p-4 border text-left flex flex-col justify-between gap-2 min-h-[76px] transition-all active:scale-[0.985] hover:bg-[var(--brand-soft)] hover:border-[#0B2545]/40"
+            style={{
+              backgroundColor: 'var(--surface-elevated)',
+              borderColor: 'var(--border-subtle)',
+            }}
+          >
+            <div className="flex items-start justify-between gap-1.5 min-w-0">
+              <span
+                className="text-xs sm:text-sm font-bold leading-snug truncate min-w-0"
+                style={{color: 'var(--text-primary)'}}
+              >
+                Section {folder.section}
+              </span>
+              <span
+                className="px-2 py-0.5 rounded-full text-[11px] font-bold tabular-data shrink-0"
+                style={
+                  hasStudents
+                    ? {backgroundColor: '#D99B26', color: '#0B2545'}
+                    : {backgroundColor: 'var(--brand-soft)', color: 'var(--text-muted)'}
+                }
+              >
+                {count}
+              </span>
+            </div>
+            <div
+              className="text-[11px] leading-snug tabular-data truncate"
+              style={{color: 'var(--text-muted)'}}
+            >
+              Capacity {folder.capacity}
+            </div>
+          </button>
+        );
+      })}
+    </div>
+  );
 
   const subjectSummary = useMemo(() => {
     const activeSubjects = snapshot.subjects.filter((s) => s.status !== 'archived');
@@ -364,57 +454,205 @@ export const DashboardView: React.FC = () => {
       {/* Two-column workspace shortcuts + class folders */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {!isSubjectOnlyTeacher && (
-        <section className="lg:col-span-12 bb-card rounded-2xl p-5 sm:p-6 space-y-4">
+        <section className="lg:col-span-12 bb-card rounded-2xl p-4 sm:p-6 space-y-4">
           <div className="flex items-center justify-between gap-2">
-            <h3 className="text-base font-bold">Class Folders</h3>
+            <h3 className="text-base font-bold inline-flex items-center gap-2">
+              <FolderOpen className="w-4 h-4 shrink-0" style={{color: '#D99B26'}} />
+              <span>Class Folders</span>
+            </h3>
             <button
               type="button"
               onClick={() => navigateAndScrollTo({route: 'students'})}
-              className="min-h-[44px] px-2 text-xs font-semibold inline-flex items-center gap-1 hover:underline"
+              className="min-h-[44px] px-2 text-xs font-semibold inline-flex items-center gap-1 hover:underline shrink-0"
               style={{color: 'var(--brand-accent)'}}
             >
               <span>All Students</span>
-              <ArrowRight className="w-3.5 h-3.5" />
+              <ArrowRight className="w-3.5 h-3.5 shrink-0" />
             </button>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            {visibleFolders.map((folder) => {
-              const count = folderCounts.get(folder.id) || 0;
-              return (
-                <button
-                  key={folder.id}
-                  type="button"
-                  onClick={() =>
-                    navigateAndScrollTo({
-                      route: 'students',
-                      folderId: folder.id,
-                      disclosureIds: ['nav-folders'],
-                      targetId: 'students-list-section',
-                    })
-                  }
-                  className="text-left p-4 rounded-xl border transition-colors hover:bg-[var(--brand-soft)] flex items-center justify-between gap-3"
-                  style={{
-                    backgroundColor: 'var(--surface-elevated)',
-                    borderColor: 'var(--border-subtle)',
-                  }}
-                >
-                  <div className="min-w-0">
-                    <div className="text-sm font-semibold truncate">{folder.label}</div>
-                    <div className="text-xs mt-0.5" style={{color: 'var(--text-muted)'}}>
-                      Capacity {folder.capacity}
-                    </div>
-                  </div>
-                  <span
-                    className="text-base font-bold tabular-data shrink-0"
-                    style={{color: 'var(--brand-primary)'}}
+          {folderHierarchy.length === 0 ? (
+            <p className="text-xs py-2" style={{color: 'var(--text-muted)'}}>
+              No class sections are assigned to this account yet.
+            </p>
+          ) : (
+            <div className="space-y-2.5">
+              {folderHierarchy.map((gradeNode) => {
+                const gradeOpen = expandedGrade === gradeNode.grade;
+                const gradeActiveCount = gradeNode.folders.reduce(
+                  (sum, f) => sum + (folderCounts.get(f.id) || 0),
+                  0,
+                );
+                const hasStreams = Boolean(gradeNode.streams && gradeNode.streams.length > 0);
+                const gradeMeta = hasStreams
+                  ? `${gradeNode.streams!.length} ${gradeNode.streams!.length === 1 ? 'stream' : 'streams'}`
+                  : `${gradeNode.folders.length} ${gradeNode.folders.length === 1 ? 'section' : 'sections'}`;
+
+                return (
+                  <div
+                    key={gradeNode.key}
+                    className="rounded-2xl border overflow-hidden transition-colors"
+                    style={{
+                      backgroundColor: 'var(--surface-elevated)',
+                      borderColor: gradeOpen ? '#0B2545' : 'var(--border-subtle)',
+                    }}
                   >
-                    {count}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
+                    <button
+                      type="button"
+                      onClick={() => toggleGrade(gradeNode.grade)}
+                      aria-expanded={gradeOpen}
+                      className={`w-full min-h-[52px] px-3.5 sm:px-4 py-2.5 flex items-center justify-between gap-2.5 text-left transition-colors ${
+                        gradeOpen
+                          ? 'bg-[#0B2545] text-white hover:bg-[#0F315B]'
+                          : 'hover:bg-[var(--brand-soft)]'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <ChevronRight
+                          className={`w-4 h-4 shrink-0 transition-transform duration-200 motion-reduce:transition-none ${
+                            gradeOpen ? 'rotate-90 text-[#F6C453]' : ''
+                          }`}
+                          style={gradeOpen ? undefined : {color: 'var(--text-muted)'}}
+                          aria-hidden="true"
+                        />
+                        <span
+                          className="w-8 h-8 rounded-xl flex items-center justify-center shrink-0"
+                          style={
+                            gradeOpen
+                              ? {backgroundColor: 'rgba(217, 155, 38, 0.2)', color: '#F6C453'}
+                              : {backgroundColor: 'var(--brand-soft)', color: 'var(--brand-primary)'}
+                          }
+                        >
+                          <GraduationCap className="w-4 h-4" />
+                        </span>
+                        <span className="min-w-0">
+                          <span className="block text-sm font-bold leading-tight truncate">
+                            {gradeNode.label}
+                          </span>
+                          <span
+                            className="block text-[11px] leading-tight mt-0.5 tabular-data truncate"
+                            style={{color: gradeOpen ? 'rgba(255,255,255,0.75)' : 'var(--text-muted)'}}
+                          >
+                            {gradeMeta}
+                          </span>
+                        </span>
+                      </span>
+
+                      {isAdmin && (
+                        <span
+                          className="px-2.5 py-0.5 rounded-full text-xs font-bold tabular-data shrink-0"
+                          style={
+                            gradeActiveCount > 0
+                              ? {backgroundColor: '#D99B26', color: '#0B2545'}
+                              : gradeOpen
+                                ? {backgroundColor: 'rgba(255,255,255,0.16)', color: 'rgba(255,255,255,0.85)'}
+                                : {backgroundColor: 'var(--brand-soft)', color: 'var(--text-muted)'}
+                          }
+                          aria-label={`${gradeActiveCount} active students in ${gradeNode.label}`}
+                        >
+                          {gradeActiveCount}
+                        </span>
+                      )}
+                    </button>
+
+                    {gradeOpen && (
+                      <div
+                        className="p-3 sm:p-4 border-t"
+                        style={{borderColor: 'var(--border-subtle)'}}
+                      >
+                        {hasStreams ? (
+                          <div className="space-y-2">
+                            {gradeNode.streams!.map((streamNode) => {
+                              const sKey = `${gradeNode.grade}:${streamNode.stream}`;
+                              const streamOpen = expandedStream === sKey;
+                              const streamActiveCount = streamNode.folders.reduce(
+                                (sum, f) => sum + (folderCounts.get(f.id) || 0),
+                                0,
+                              );
+                              return (
+                                <div
+                                  key={streamNode.key}
+                                  className="rounded-xl border overflow-hidden transition-colors"
+                                  style={{
+                                    borderColor: streamOpen ? '#0F315B' : 'var(--border-subtle)',
+                                    backgroundColor: 'var(--surface-card)',
+                                  }}
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleStream(sKey)}
+                                    aria-expanded={streamOpen}
+                                    className={`w-full min-h-[44px] px-3 sm:px-3.5 py-2 flex items-center justify-between gap-2 text-left transition-colors ${
+                                      streamOpen
+                                        ? 'bg-[#0F315B] text-white hover:bg-[#0B2545]'
+                                        : 'hover:bg-[var(--brand-soft)]'
+                                    }`}
+                                  >
+                                    <span className="flex items-center gap-2 min-w-0">
+                                      <ChevronRight
+                                        className={`w-4 h-4 shrink-0 transition-transform duration-200 motion-reduce:transition-none ${
+                                          streamOpen ? 'rotate-90 text-[#F6C453]' : ''
+                                        }`}
+                                        style={streamOpen ? undefined : {color: 'var(--text-muted)'}}
+                                        aria-hidden="true"
+                                      />
+                                      <Layers
+                                        className="w-3.5 h-3.5 shrink-0"
+                                        style={{color: streamOpen ? '#F6C453' : '#D99B26'}}
+                                        aria-hidden="true"
+                                      />
+                                      <span className="min-w-0">
+                                        <span className="block text-xs sm:text-sm font-semibold leading-tight truncate">
+                                          {streamNode.label}
+                                        </span>
+                                        <span
+                                          className="block text-[11px] leading-tight mt-0.5 tabular-data truncate"
+                                          style={{color: streamOpen ? 'rgba(255,255,255,0.75)' : 'var(--text-muted)'}}
+                                        >
+                                          {streamNode.folders.length} {streamNode.folders.length === 1 ? 'section' : 'sections'}
+                                        </span>
+                                      </span>
+                                    </span>
+
+                                    {isAdmin && (
+                                      <span
+                                        className="px-2 py-0.5 rounded-full text-[11px] font-bold tabular-data shrink-0"
+                                        style={
+                                          streamActiveCount > 0
+                                            ? {backgroundColor: '#D99B26', color: '#0B2545'}
+                                            : streamOpen
+                                              ? {backgroundColor: 'rgba(255,255,255,0.16)', color: 'rgba(255,255,255,0.85)'}
+                                              : {backgroundColor: 'var(--brand-soft)', color: 'var(--text-muted)'}
+                                        }
+                                        aria-label={`${streamActiveCount} active students in ${gradeNode.label} ${streamNode.label}`}
+                                      >
+                                        {streamActiveCount}
+                                      </span>
+                                    )}
+                                  </button>
+
+                                  {streamOpen && (
+                                    <div
+                                      className="p-2.5 sm:p-3 border-t"
+                                      style={{borderColor: 'var(--border-subtle)'}}
+                                    >
+                                      {renderSectionTiles(streamNode.folders)}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          renderSectionTiles(gradeNode.folders)
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </section>
         )}
 
