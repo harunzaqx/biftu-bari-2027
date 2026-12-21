@@ -37,6 +37,7 @@ import {
   pushAndPullCloudSync,
   pushMediaAssetImmediately,
   pushRemoteCredentials,
+  pushSingleOutboxItem,
   pushSanitizedSettingsRecord,
   runFullInitialCloudSync,
   sendDeviceHeartbeat,
@@ -462,7 +463,20 @@ interface SchoolContextValue {
     cloudUrlOverride?: string;
   }) => Promise<{ok: boolean; alreadyExists?: boolean; message: string}>;
   uploadAllLocalDataToCloud: (configOverride?: CloudSyncConfig) => Promise<void>;
-  uploadSelectedOutboxItems: (selectedKeys: string[]) => Promise<{ok: boolean; message: string}>;
+  uploadSelectedOutboxItems: (
+    selectedKeys: string[],
+    onItemProgress?: (
+      key: string,
+      state: 'uploading' | 'uploaded' | 'failed',
+      reason?: string,
+    ) => void,
+  ) => Promise<{
+    ok: boolean;
+    message: string;
+    succeededCount: number;
+    failedCount: number;
+    results: Record<string, {key: string; ok: boolean; reason?: string}>;
+  }>;
   discardOutboxItems: (excludedKeys: string[]) => Promise<void>;
   checkForUpdateAndSync: () => Promise<void>;
   applyPendingUpdate: () => Promise<void>;
@@ -4975,11 +4989,24 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   );
 
   const uploadSelectedOutboxItems = useCallback(
-    async (selectedKeys: string[]): Promise<{ok: boolean; message: string}> => {
+    async (
+      selectedKeys: string[],
+      onItemProgress?: (
+        key: string,
+        state: 'uploading' | 'uploaded' | 'failed',
+        reason?: string,
+      ) => void,
+    ): Promise<{
+      ok: boolean;
+      message: string;
+      succeededCount: number;
+      failedCount: number;
+      results: Record<string, {key: string; ok: boolean; reason?: string}>;
+    }> => {
       if (!navigator.onLine) {
         const msg = 'Offline — saved locally until connection returns.';
         showToast(msg);
-        return {ok: false, message: msg};
+        return {ok: false, message: msg, succeededCount: 0, failedCount: selectedKeys.length, results: {}};
       }
       const keySet = new Set(selectedKeys);
       const currOutbox = snapshotRef.current.syncOutbox || [];
@@ -4993,99 +5020,156 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       }
       if (dedupedMap.size === 0 && keySet.size === 0) {
         await uploadAllLocalDataToCloud();
-        return {ok: true, message: 'Full cloud upload finished.'};
+        return {
+          ok: true,
+          message: 'Full cloud upload finished.',
+          succeededCount: 0,
+          failedCount: 0,
+          results: {},
+        };
       }
       const selectedItems = Array.from(dedupedMap.entries())
         .filter(([k]) => keySet.has(k))
         .map(([, item]) => item);
       if (selectedItems.length === 0) {
-        return {ok: false, message: 'Select at least one change to upload.'};
+        return {
+          ok: false,
+          message: 'Select at least one change to upload.',
+          succeededCount: 0,
+          failedCount: 0,
+          results: {},
+        };
       }
 
-      let outcome: {ok: boolean; message: string} = {ok: false, message: 'Upload cancelled.'};
+      const results: Record<string, {key: string; ok: boolean; reason?: string}> = {};
+      let succeededCount = 0;
+      let failedCount = 0;
+      let latestSyncedAt: string | undefined;
+      let outcome: {
+        ok: boolean;
+        message: string;
+        succeededCount: number;
+        failedCount: number;
+        results: Record<string, {key: string; ok: boolean; reason?: string}>;
+      } = {
+        ok: false,
+        message: 'Upload cancelled.',
+        succeededCount: 0,
+        failedCount: 0,
+        results,
+      };
+
       await runSyncWithSingleFlight('upload', async () => {
         try {
           await flushSaveNow();
           const snap = snapshotRef.current;
           const cfg = snap.settings.cloudSync;
-          const mediaItems = selectedItems.filter(
-            (i) => i.collection === 'settings' && i.recordId === 'campusPhoto',
-          );
-          const recordItems = selectedItems.filter(
-            (i) => !(i.collection === 'settings' && i.recordId === 'campusPhoto'),
-          );
 
-          for (const _mi of mediaItems) {
-            const photoVal = (snap.settings.media.campusPhoto || '').trim();
-            if (photoVal.startsWith('data:image/')) {
-              const mediaRes = await pushMediaAssetImmediately(
+          for (const item of selectedItems) {
+            const itemKey = `${item.collection}:${item.recordId}`;
+            onItemProgress?.(itemKey, 'uploading');
+
+            let itemRes: {
+              ok: boolean;
+              banned?: boolean;
+              banReason?: string | null;
+              reason?: string;
+              syncedAt?: string;
+            };
+            try {
+              itemRes = await pushSingleOutboxItem(
                 cfg,
-                'campusPhoto',
-                photoVal,
+                snapshotRef.current,
+                item,
                 deviceIdRef.current,
+                15_000,
               );
-              if (!mediaRes.ok) {
-                outcome = {ok: false, message: 'Campus photo upload failed — please retry.'};
-                showToast(outcome.message);
-                return;
-              }
+            } catch (err) {
+              itemRes = {
+                ok: false,
+                reason:
+                  err instanceof Error && err.message
+                    ? err.message
+                    : 'Upload failed — please retry.',
+              };
+            }
+
+            if (itemRes.banned) {
+              await enforceDeviceBan(itemRes.banReason);
+              const reason = 'Device access restricted by Admin.';
+              results[itemKey] = {key: itemKey, ok: false, reason};
+              failedCount += 1;
+              onItemProgress?.(itemKey, 'failed', reason);
+              break;
+            }
+
+            if (itemRes.ok) {
+              succeededCount += 1;
+              latestSyncedAt = itemRes.syncedAt || new Date().toISOString();
+              results[itemKey] = {key: itemKey, ok: true};
+              onItemProgress?.(itemKey, 'uploaded');
+
+              // Immediately remove this exact succeeded item from syncOutbox even if others fail
+              setSnapshot((curr) => ({
+                ...curr,
+                syncOutbox: (curr.syncOutbox || []).filter(
+                  (entry) => !(entry.collection === item.collection && entry.recordId === item.recordId),
+                ),
+                settings: {
+                  ...curr.settings,
+                  cloudSync: {
+                    ...curr.settings.cloudSync,
+                    lastSyncedAt: latestSyncedAt,
+                    lastCloudSyncAt: latestSyncedAt,
+                  },
+                },
+              }));
+            } else {
+              const reason = itemRes.reason || 'Upload failed — please retry.';
+              failedCount += 1;
+              results[itemKey] = {key: itemKey, ok: false, reason};
+              onItemProgress?.(itemKey, 'failed', reason);
             }
           }
 
-          if (recordItems.length > 0) {
-            const res = await pushAndPullCloudSync(snap, recordItems, true);
-            if (res.banned) {
-              await enforceDeviceBan(res.banReason);
-              outcome = {ok: false, message: 'Device access restricted by Admin.'};
-              return;
-            }
-            if (!res.ok) {
-              outcome = {ok: false, message: res.message || 'Selected upload failed.'};
-              showToast(outcome.message);
-              return;
-            }
-            const syncedAt = res.syncedAt || new Date().toISOString();
-            setSnapshot((curr) => ({
-              ...curr,
-              ...(res.mergedSnapshotPatch || {}),
-              syncOutbox: (curr.syncOutbox || []).filter(
-                (item) => !keySet.has(`${item.collection}:${item.recordId}`),
-              ),
-              conflicts: [...curr.conflicts, ...res.newConflicts],
-              settings: {
-                ...(res.mergedSnapshotPatch?.settings
-                  ? {...curr.settings, ...res.mergedSnapshotPatch.settings}
-                  : curr.settings),
-                cloudSync: {
-                  ...curr.settings.cloudSync,
-                  lastSyncedAt: syncedAt,
-                  lastCloudSyncAt: syncedAt,
-                },
-              },
-            }));
-          } else {
-            setSnapshot((curr) => ({
-              ...curr,
-              syncOutbox: (curr.syncOutbox || []).filter(
-                (item) => !keySet.has(`${item.collection}:${item.recordId}`),
-              ),
-            }));
-          }
           await flushSaveNow();
-          const msg = `Uploaded ${selectedItems.length} selected change(s) to cloud.`;
+
+          const msg =
+            failedCount === 0
+              ? `Uploaded ${succeededCount} selected change(s) to cloud.`
+              : succeededCount > 0
+                ? `Uploaded ${succeededCount} change(s); ${failedCount} failed (kept in queue).`
+                : `${failedCount} selected change(s) failed to upload.`;
           setLastSyncMessage(msg);
-          setUpdateCheck({status: 'up-to-date', message: msg, checkedAt: new Date().toISOString()});
+          setUpdateCheck({
+            status: failedCount === 0 ? 'up-to-date' : 'error',
+            message: msg,
+            checkedAt: new Date().toISOString(),
+          });
           showToast(msg);
-          outcome = {ok: true, message: msg};
+          outcome = {
+            ok: failedCount === 0,
+            message: msg,
+            succeededCount,
+            failedCount,
+            results,
+          };
         } catch (err) {
           const msg =
             err instanceof Error && err.message
               ? err.message
               : 'Selected upload failed — please retry.';
           showToast(msg);
-          outcome = {ok: false, message: msg};
+          outcome = {
+            ok: false,
+            message: msg,
+            succeededCount,
+            failedCount: Math.max(failedCount, selectedItems.length - succeededCount),
+            results,
+          };
         }
       });
+
       return outcome;
     },
     [enforceDeviceBan, flushSaveNow, runSyncWithSingleFlight, showToast, uploadAllLocalDataToCloud],

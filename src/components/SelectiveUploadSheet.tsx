@@ -1,5 +1,7 @@
 import React, {useEffect, useMemo, useState} from 'react';
 import {
+  AlertCircle,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   CloudUpload,
@@ -9,12 +11,25 @@ import {
 } from 'lucide-react';
 import type {SyncCollectionName, SyncOutboxItem} from '../types/school';
 
+export type RowUploadState = 'idle' | 'uploading' | 'uploaded' | 'failed';
+
+export interface SelectiveUploadBatchOutcome {
+  ok: boolean;
+  message: string;
+  succeededCount: number;
+  failedCount: number;
+  results: Record<string, {key: string; ok: boolean; reason?: string}>;
+}
+
 interface SelectiveUploadSheetProps {
   open: boolean;
   outbox: SyncOutboxItem[];
   isUploading: boolean;
   onClose: () => void;
-  onUploadSelected: (selectedKeys: string[]) => Promise<void>;
+  onUploadSelected: (
+    selectedKeys: string[],
+    onItemProgress?: (key: string, state: 'uploading' | 'uploaded' | 'failed', reason?: string) => void,
+  ) => Promise<SelectiveUploadBatchOutcome>;
   onDiscardExcluded: (excludedKeys: string[]) => Promise<void>;
 }
 
@@ -94,31 +109,74 @@ export const SelectiveUploadSheet: React.FC<SelectiveUploadSheetProps> = ({
   onUploadSelected,
   onDiscardExcluded,
 }) => {
-  const deduped = useMemo(() => deduplicateOutboxItems(outbox), [outbox]);
-  const allKeys = useMemo(
-    () => deduped.map((i) => `${i.collection}:${i.recordId}`),
-    [deduped],
-  );
+  const liveDeduped = useMemo(() => deduplicateOutboxItems(outbox), [outbox]);
 
-  const [selectedSet, setSelectedSet] = useState<Set<string>>(() => new Set(allKeys));
+  // Snapshot display items during an active/completed run so succeeded rows remain visible with "Uploaded" badge
+  const [sessionItems, setSessionItems] = useState<SyncOutboxItem[] | null>(null);
+  const [selectedSet, setSelectedSet] = useState<Set<string>>(() => new Set());
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
+  const [localBusy, setLocalBusy] = useState(false);
+  const [rowStatus, setRowStatus] = useState<
+    Record<string, {state: RowUploadState; reason?: string}>
+  >({});
+  const [batchSummary, setBatchSummary] = useState<{
+    ok: boolean;
+    message: string;
+    succeededCount: number;
+    failedCount: number;
+  } | null>(null);
 
-  // Reset selections & collapse all groups whenever sheet opens or closes
+  const displayItems = useMemo(() => {
+    if (!sessionItems) return liveDeduped;
+    const merged = new Map<string, SyncOutboxItem>();
+    for (const item of sessionItems) {
+      merged.set(`${item.collection}:${item.recordId}`, item);
+    }
+    for (const item of liveDeduped) {
+      const k = `${item.collection}:${item.recordId}`;
+      if (!merged.has(k)) merged.set(k, item);
+    }
+    return Array.from(merged.values());
+  }, [sessionItems, liveDeduped]);
+
+  const allKeys = useMemo(
+    () => displayItems.map((i) => `${i.collection}:${i.recordId}`),
+    [displayItems],
+  );
+  const pendingKeySet = useMemo(
+    () => new Set(liveDeduped.map((i) => `${i.collection}:${i.recordId}`)),
+    [liveDeduped],
+  );
+
+  // Reset UI cleanly whenever the sheet opens or closes
   useEffect(() => {
     if (open) {
-      setSelectedSet(new Set(allKeys));
+      const freshKeys = deduplicateOutboxItems(outbox).map(
+        (i) => `${i.collection}:${i.recordId}`,
+      );
+      setSessionItems(null);
+      setSelectedSet(new Set(freshKeys));
       setExpandedGroups({});
       setConfirmDiscardOpen(false);
+      setRowStatus({});
+      setBatchSummary(null);
+      setLocalBusy(false);
     } else {
+      setSessionItems(null);
       setExpandedGroups({});
       setConfirmDiscardOpen(false);
+      setRowStatus({});
+      setBatchSummary(null);
+      setLocalBusy(false);
     }
-  }, [open, allKeys]);
+    // Intentionally reset only on open toggle so immediate outbox removals don't wipe status badges
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
 
   const grouped = useMemo(() => {
     const map = new Map<SyncCollectionName, SyncOutboxItem[]>();
-    for (const item of deduped) {
+    for (const item of displayItems) {
       const list = map.get(item.collection) || [];
       list.push(item);
       map.set(item.collection, list);
@@ -126,14 +184,20 @@ export const SelectiveUploadSheet: React.FC<SelectiveUploadSheetProps> = ({
     return Array.from(map.entries()).sort((a, b) =>
       (COLLECTION_LABELS[a[0]] || a[0]).localeCompare(COLLECTION_LABELS[b[0]] || b[0]),
     );
-  }, [deduped]);
+  }, [displayItems]);
 
   if (!open) return null;
 
-  const selectedCount = allKeys.filter((k) => selectedSet.has(k)).length;
-  const excludedKeys = allKeys.filter((k) => !selectedSet.has(k));
+  const busy = isUploading || localBusy;
+  const selectablePendingKeys = allKeys.filter((k) => pendingKeySet.has(k));
+  const selectedCount = selectablePendingKeys.filter((k) => selectedSet.has(k)).length;
+  const excludedKeys = selectablePendingKeys.filter((k) => !selectedSet.has(k));
+  const failedKeys = selectablePendingKeys.filter(
+    (k) => rowStatus[k]?.state === 'failed',
+  );
 
   const toggleItem = (key: string) => {
+    if (busy || !pendingKeySet.has(key)) return;
     setSelectedSet((prev) => {
       const next = new Set(prev);
       if (next.has(key)) next.delete(key);
@@ -143,7 +207,11 @@ export const SelectiveUploadSheet: React.FC<SelectiveUploadSheetProps> = ({
   };
 
   const toggleGroup = (items: SyncOutboxItem[]) => {
-    const keys = items.map((i) => `${i.collection}:${i.recordId}`);
+    if (busy) return;
+    const keys = items
+      .map((i) => `${i.collection}:${i.recordId}`)
+      .filter((k) => pendingKeySet.has(k));
+    if (keys.length === 0) return;
     const allChecked = keys.every((k) => selectedSet.has(k));
     setSelectedSet((prev) => {
       const next = new Set(prev);
@@ -155,13 +223,78 @@ export const SelectiveUploadSheet: React.FC<SelectiveUploadSheetProps> = ({
     });
   };
 
+  const runUploadKeys = async (keysToUpload: string[]) => {
+    if (busy) return;
+    if (displayItems.length > 0 && keysToUpload.length === 0) return;
+
+    // Keep current items visible during & after the run so Uploaded badges stay legible
+    setSessionItems((prev) => prev || displayItems);
+    setBatchSummary(null);
+    setConfirmDiscardOpen(false);
+    setLocalBusy(true);
+
+    try {
+      const outcome = await onUploadSelected(keysToUpload, (key, state, reason) => {
+        setRowStatus((prev) => ({
+          ...prev,
+          [key]: {state, reason},
+        }));
+        if (state === 'failed') {
+          const collection = key.split(':')[0];
+          if (collection) {
+            setExpandedGroups((prev) => ({...prev, [collection]: true}));
+          }
+        }
+        if (state === 'uploaded') {
+          setSelectedSet((prev) => {
+            const next = new Set(prev);
+            next.delete(key);
+            return next;
+          });
+        }
+      });
+
+      setBatchSummary({
+        ok: outcome.ok,
+        message: outcome.message,
+        succeededCount: outcome.succeededCount,
+        failedCount: outcome.failedCount,
+      });
+
+      // Ensure failed groups are expanded so reasons are immediately visible
+      const expandPatch: Record<string, boolean> = {};
+      for (const [key, res] of Object.entries(outcome.results || {})) {
+        if (!res.ok) {
+          const col = key.split(':')[0];
+          if (col) expandPatch[col] = true;
+        }
+      }
+      if (Object.keys(expandPatch).length > 0) {
+        setExpandedGroups((prev) => ({...prev, ...expandPatch}));
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Upload stalled — please retry failed items.';
+      setBatchSummary({
+        ok: false,
+        message: msg,
+        succeededCount: 0,
+        failedCount: keysToUpload.length,
+      });
+    } finally {
+      setLocalBusy(false);
+    }
+  };
+
   return (
     <div
       className="fixed inset-0 z-[80] bg-black/55 backdrop-blur-[1px] flex items-end sm:items-center justify-center p-0 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-label="Selective Cloud Upload Preview"
-      onClick={onClose}
+      onClick={busy ? undefined : onClose}
     >
       <div
         className="w-full sm:max-w-xl rounded-t-3xl sm:rounded-2xl overflow-hidden shadow-2xl flex flex-col max-h-[85dvh] bg-white text-slate-900"
@@ -177,45 +310,67 @@ export const SelectiveUploadSheet: React.FC<SelectiveUploadSheetProps> = ({
               <span className="truncate">Selective Cloud Upload</span>
             </h2>
             <p className="text-[11px] text-slate-200 tabular-data">
-              {deduped.length} deduplicated pending change(s) ready to review
+              {liveDeduped.length} pending change(s) remaining in outbox
             </p>
           </div>
           <button
             type="button"
+            disabled={busy}
             onClick={onClose}
             aria-label="Close upload preview"
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-white/10 text-white shrink-0"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-white/10 text-white shrink-0 disabled:opacity-40"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        {deduped.length > 0 && (
+        {batchSummary && (
+          <div
+            role="status"
+            className="px-4 py-2.5 border-b text-xs font-semibold flex items-center gap-2 shrink-0"
+            style={
+              batchSummary.ok
+                ? {backgroundColor: '#ECFDF5', color: '#065F46', borderColor: '#A7F3D0'}
+                : {backgroundColor: '#FEF2F2', color: '#991B1B', borderColor: '#FECACA'}
+            }
+          >
+            {batchSummary.ok ? (
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+            ) : (
+              <AlertCircle className="w-4 h-4 shrink-0" />
+            )}
+            <span className="min-w-0 break-words">{batchSummary.message}</span>
+          </div>
+        )}
+
+        {selectablePendingKeys.length > 0 && (
           <div className="px-4 py-2.5 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 shrink-0">
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => setSelectedSet(new Set(allKeys))}
-                className="min-h-[36px] px-3 rounded-lg text-xs font-semibold border border-slate-300 bg-white hover:bg-slate-100"
+                disabled={busy}
+                onClick={() => setSelectedSet(new Set(selectablePendingKeys))}
+                className="min-h-[36px] px-3 rounded-lg text-xs font-semibold border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-50"
               >
                 Select All
               </button>
               <button
                 type="button"
+                disabled={busy}
                 onClick={() => setSelectedSet(new Set())}
-                className="min-h-[36px] px-3 rounded-lg text-xs font-semibold border border-slate-300 bg-white hover:bg-slate-100"
+                className="min-h-[36px] px-3 rounded-lg text-xs font-semibold border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-50"
               >
                 Deselect All
               </button>
             </div>
             <span className="text-xs font-bold tabular-data" style={{color: '#0B2545'}}>
-              {selectedCount} of {deduped.length} selected
+              {selectedCount} of {selectablePendingKeys.length} selected
             </span>
           </div>
         )}
 
         <div className="flex-1 overflow-y-auto p-3 space-y-2">
-          {deduped.length === 0 ? (
+          {displayItems.length === 0 ? (
             <div className="p-8 text-center space-y-2">
               <p className="text-sm font-semibold text-slate-700">No pending local changes</p>
               <p className="text-xs text-slate-500">
@@ -226,7 +381,10 @@ export const SelectiveUploadSheet: React.FC<SelectiveUploadSheetProps> = ({
             grouped.map(([collection, items]) => {
               const isOpen = Boolean(expandedGroups[collection]);
               const keys = items.map((i) => `${i.collection}:${i.recordId}`);
-              const checkedCount = keys.filter((k) => selectedSet.has(k)).length;
+              const pendingKeysInGroup = keys.filter((k) => pendingKeySet.has(k));
+              const checkedCount = pendingKeysInGroup.filter((k) => selectedSet.has(k)).length;
+              const uploadedCount = keys.filter((k) => rowStatus[k]?.state === 'uploaded').length;
+              const failedCount = keys.filter((k) => rowStatus[k]?.state === 'failed').length;
               return (
                 <div
                   key={collection}
@@ -241,7 +399,7 @@ export const SelectiveUploadSheet: React.FC<SelectiveUploadSheetProps> = ({
                           [collection]: !prev[collection],
                         }))
                       }
-                      className="flex-1 min-h-[40px] flex items-center gap-2 text-left text-xs font-bold text-slate-800"
+                      className="flex-1 min-h-[40px] flex items-center gap-2 text-left text-xs font-bold text-slate-800 min-w-0"
                     >
                       {isOpen ? (
                         <ChevronDown className="w-4 h-4 shrink-0" style={{color: '#0B2545'}} />
@@ -253,42 +411,83 @@ export const SelectiveUploadSheet: React.FC<SelectiveUploadSheetProps> = ({
                         className="px-1.5 py-0.5 rounded-full text-[10px] font-bold tabular-data shrink-0"
                         style={{backgroundColor: '#FEF3C7', color: '#92400E'}}
                       >
-                        {checkedCount}/{items.length}
+                        {checkedCount}/{pendingKeysInGroup.length}
                       </span>
+                      {uploadedCount > 0 && (
+                        <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold tabular-data bg-emerald-100 text-emerald-800 shrink-0">
+                          {uploadedCount} ok
+                        </span>
+                      )}
+                      {failedCount > 0 && (
+                        <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold tabular-data bg-red-100 text-red-800 shrink-0">
+                          {failedCount} failed
+                        </span>
+                      )}
                     </button>
-                    <input
-                      type="checkbox"
-                      checked={checkedCount === items.length}
-                      onChange={() => toggleGroup(items)}
-                      aria-label={`Select all in ${COLLECTION_LABELS[collection] || collection}`}
-                      className="w-5 h-5 accent-[#0B2545] cursor-pointer"
-                    />
+                    {pendingKeysInGroup.length > 0 && (
+                      <input
+                        type="checkbox"
+                        disabled={busy}
+                        checked={checkedCount === pendingKeysInGroup.length}
+                        onChange={() => toggleGroup(items)}
+                        aria-label={`Select all in ${COLLECTION_LABELS[collection] || collection}`}
+                        className="w-5 h-5 accent-[#0B2545] cursor-pointer disabled:opacity-50"
+                      />
+                    )}
                   </div>
                   {isOpen && (
                     <div className="divide-y divide-slate-100">
                       {items.map((item) => {
                         const key = `${item.collection}:${item.recordId}`;
-                        const checked = selectedSet.has(key);
+                        const status = rowStatus[key];
+                        const isPending = pendingKeySet.has(key);
+                        const checked = isPending && selectedSet.has(key);
                         return (
-                          <label
+                          <div
                             key={key}
-                            className="flex items-center gap-3 px-3 py-2.5 min-h-[44px] hover:bg-slate-50 cursor-pointer"
+                            className="px-3 py-2.5 min-h-[44px] hover:bg-slate-50 space-y-1"
                           >
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={() => toggleItem(key)}
-                              className="w-4 h-4 accent-[#0B2545] shrink-0"
-                            />
-                            <div className="min-w-0 flex-1">
-                              <div className="text-xs font-semibold text-slate-800 truncate">
-                                {buildSafeItemLabel(item)}
+                            <label className="flex items-center gap-3 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                disabled={busy || !isPending}
+                                checked={checked}
+                                onChange={() => toggleItem(key)}
+                                className="w-4 h-4 accent-[#0B2545] shrink-0 disabled:opacity-40"
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div className="text-xs font-semibold text-slate-800 truncate">
+                                  {buildSafeItemLabel(item)}
+                                </div>
+                                <div className="text-[10px] text-slate-500 uppercase tracking-wide tabular-data">
+                                  {item.op === 'delete' ? 'Soft Delete' : 'Update / Create'}
+                                </div>
                               </div>
-                              <div className="text-[10px] text-slate-500 uppercase tracking-wide tabular-data">
-                                {item.op === 'delete' ? 'Soft Delete' : 'Update / Create'}
-                              </div>
-                            </div>
-                          </label>
+                              {status?.state === 'uploading' && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-[#0B2545] shrink-0">
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                  <span>Uploading...</span>
+                                </span>
+                              )}
+                              {status?.state === 'uploaded' && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 shrink-0">
+                                  <CheckCircle2 className="w-3 h-3" />
+                                  <span>Uploaded</span>
+                                </span>
+                              )}
+                              {status?.state === 'failed' && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-red-100 text-red-800 shrink-0">
+                                  <AlertCircle className="w-3 h-3" />
+                                  <span>Failed</span>
+                                </span>
+                              )}
+                            </label>
+                            {status?.state === 'failed' && status.reason && (
+                              <p className="pl-7 text-[11px] font-medium text-red-700 leading-snug break-words">
+                                {status.reason}
+                              </p>
+                            )}
+                          </div>
                         );
                       })}
                     </div>
@@ -330,7 +529,7 @@ export const SelectiveUploadSheet: React.FC<SelectiveUploadSheetProps> = ({
           {excludedKeys.length > 0 ? (
             <button
               type="button"
-              disabled={isUploading}
+              disabled={busy}
               onClick={() => setConfirmDiscardOpen(true)}
               className="min-h-[44px] px-3 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 border border-red-200 text-red-700 bg-white hover:bg-red-50 disabled:opacity-50"
             >
@@ -340,35 +539,53 @@ export const SelectiveUploadSheet: React.FC<SelectiveUploadSheetProps> = ({
           ) : (
             <button
               type="button"
+              disabled={busy}
               onClick={onClose}
-              className="min-h-[44px] px-3 rounded-xl text-xs font-semibold text-slate-600"
+              className="min-h-[44px] px-3 rounded-xl text-xs font-semibold text-slate-700 disabled:opacity-50"
             >
-              Close
+              {batchSummary ? 'Done' : 'Close'}
             </button>
           )}
-          <button
-            type="button"
-            disabled={isUploading || (deduped.length > 0 && selectedCount === 0)}
-            onClick={async () => {
-              await onUploadSelected(allKeys.filter((k) => selectedSet.has(k)));
-              onClose();
-            }}
-            className="min-h-[44px] px-4 rounded-xl text-xs font-bold inline-flex items-center gap-2 text-white disabled:opacity-50"
-            style={{backgroundColor: '#0B2545'}}
-          >
-            {isUploading ? (
-              <Loader2 className="w-4 h-4 animate-spin" />
-            ) : (
-              <CloudUpload className="w-4 h-4" style={{color: '#D99B26'}} />
+
+          <div className="flex items-center gap-2">
+            {failedKeys.length > 0 && !busy && (
+              <button
+                type="button"
+                onClick={() => void runUploadKeys(failedKeys)}
+                className="min-h-[44px] px-3 rounded-xl text-xs font-bold border border-red-300 text-red-800 bg-red-50 hover:bg-red-100"
+              >
+                Retry Failed ({failedKeys.length})
+              </button>
             )}
-            <span>
-              {isUploading
-                ? 'Uploading...'
-                : deduped.length === 0
-                  ? 'Upload All Local Data'
-                  : `Upload Selected (${selectedCount} of ${deduped.length})`}
-            </span>
-          </button>
+            <button
+              type="button"
+              disabled={busy || (displayItems.length > 0 && selectedCount === 0)}
+              onClick={() =>
+                void runUploadKeys(
+                  displayItems.length === 0
+                    ? []
+                    : selectablePendingKeys.filter((k) => selectedSet.has(k)),
+                )
+              }
+              className="min-h-[44px] px-4 rounded-xl text-xs font-bold inline-flex items-center gap-2 text-white disabled:opacity-50"
+              style={{backgroundColor: '#0B2545'}}
+            >
+              {busy ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <CloudUpload className="w-4 h-4" style={{color: '#D99B26'}} />
+              )}
+              <span>
+                {busy
+                  ? 'Uploading...'
+                  : displayItems.length === 0
+                    ? 'Upload All Local Data'
+                    : selectablePendingKeys.length === 0 && batchSummary?.ok
+                      ? 'All Uploaded'
+                      : `Upload Selected (${selectedCount} of ${selectablePendingKeys.length})`}
+              </span>
+            </button>
+          </div>
         </div>
       </div>
     </div>

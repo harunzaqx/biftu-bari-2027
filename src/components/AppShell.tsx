@@ -1873,9 +1873,9 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
           outbox={snapshot.syncOutbox || []}
           isUploading={isUploading}
           onClose={() => setUploadSheetOpen(false)}
-          onUploadSelected={async (keys) => {
-            await uploadSelectedOutboxItems(keys);
-          }}
+          onUploadSelected={(keys, onItemProgress) =>
+            uploadSelectedOutboxItems(keys, onItemProgress)
+          }
           onDiscardExcluded={async (keys) => {
             await discardOutboxItems(keys);
           }}

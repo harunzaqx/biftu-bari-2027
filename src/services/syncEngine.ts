@@ -551,20 +551,25 @@ async function uploadMediaAssetBinary(
   assetKey: string,
   source: string,
   deviceId?: string,
+  timeoutMs = WORKER_REQUEST_TIMEOUT_MS,
 ): Promise<{ok: boolean; uploaded: boolean; banned?: boolean; banReason?: string | null; error?: string}> {
   const resolved = await resolveImageBinary(source);
   if (!resolved) {
     return {ok: true, uploaded: false};
   }
 
-  const res = await fetchWithTimeout(`${base}/media/${encodeURIComponent(assetKey)}`, {
-    method: 'PUT',
-    headers: {
-      ...buildRawAuthHeaders(config, deviceId),
-      'Content-Type': resolved.contentType,
+  const res = await fetchWithTimeout(
+    `${base}/media/${encodeURIComponent(assetKey)}`,
+    {
+      method: 'PUT',
+      headers: {
+        ...buildRawAuthHeaders(config, deviceId),
+        'Content-Type': resolved.contentType,
+      },
+      body: resolved.blob,
     },
-    body: resolved.blob,
-  });
+    timeoutMs,
+  );
 
   if (!res.ok) {
     const errInfo = await readHttpErrorInfo(res);
@@ -587,19 +592,24 @@ export async function pushMediaAssetImmediately(
   assetKey: 'schoolLogo' | 'schoolStamp' | 'directorStamp' | 'directorSignature' | string,
   source: string,
   deviceId?: string,
-): Promise<{ok: boolean; uploaded: boolean}> {
+  timeoutMs = WORKER_REQUEST_TIMEOUT_MS,
+): Promise<{ok: boolean; uploaded: boolean; error?: string}> {
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
-    return {ok: false, uploaded: false};
+    return {ok: false, uploaded: false, error: 'Offline'};
   }
   const base = normalizeEndpoint(config.endpointUrl);
   if (!config.enabled || config.provider !== 'cloudflare-worker' || !base || !source?.trim()) {
-    return {ok: false, uploaded: false};
+    return {ok: false, uploaded: false, error: 'Cloud media sync unavailable'};
   }
   try {
-    const res = await uploadMediaAssetBinary(base, config, assetKey, source, deviceId);
-    return {ok: res.ok, uploaded: res.uploaded};
-  } catch {
-    return {ok: false, uploaded: false};
+    const res = await uploadMediaAssetBinary(base, config, assetKey, source, deviceId, timeoutMs);
+    return {ok: res.ok, uploaded: res.uploaded, error: res.error};
+  } catch (err) {
+    return {
+      ok: false,
+      uploaded: false,
+      error: formatSyncNetworkError(err, 'Media upload failed', Math.round(timeoutMs / 1000)),
+    };
   }
 }
 
@@ -647,7 +657,7 @@ export async function pushRemoteCredentials(
   config: CloudSyncConfig,
   credentials: SchoolCredential[],
   deviceId?: string,
-  options?: {bootstrap?: boolean},
+  options?: {bootstrap?: boolean; timeoutMs?: number},
 ): Promise<{
   ok: boolean;
   pushedCount: number;
@@ -656,6 +666,7 @@ export async function pushRemoteCredentials(
   banReason?: string | null;
   message: string;
 }> {
+  const timeoutMs = options?.timeoutMs ?? WORKER_REQUEST_TIMEOUT_MS;
   if (!navigator.onLine) {
     return {ok: false, pushedCount: 0, message: 'Offline — cannot upload credentials.'};
   }
@@ -711,11 +722,15 @@ export async function pushRemoteCredentials(
       const payload = options?.bootstrap
         ? {credentials: safeCredentials, bootstrap: true}
         : {credentials: safeCredentials};
-      const res = await fetchWithTimeout(`${base}/credentials`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(payload),
-      });
+      const res = await fetchWithTimeout(
+        `${base}/credentials`,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload),
+        },
+        timeoutMs,
+      );
       if (!res.ok) {
         const errInfo = await readHttpErrorInfo(res);
         return {
@@ -803,7 +818,191 @@ export async function pushRemoteCredentials(
     return {
       ok: false,
       pushedCount: 0,
-      message: formatSyncNetworkError(err, 'Network error uploading credentials.'),
+      message: formatSyncNetworkError(
+        err,
+        'Network error uploading credentials.',
+        Math.round(timeoutMs / 1000),
+      ),
+    };
+  }
+}
+
+export interface SingleOutboxUploadResult {
+  ok: boolean;
+  banned?: boolean;
+  banReason?: string | null;
+  reason?: string;
+  syncedAt?: string;
+}
+
+/**
+ * Pushes a single (collection, recordId) outbox item independently with a strict
+ * AbortController timeout (default 15s) so one failing or slow item never stalls
+ * or rolls back sibling items during Selective Cloud Upload.
+ */
+export async function pushSingleOutboxItem(
+  config: CloudSyncConfig,
+  snapshot: SchoolDatabaseSnapshot,
+  item: SyncOutboxItem,
+  deviceId: string,
+  timeoutMs = 15_000,
+): Promise<SingleOutboxUploadResult> {
+  const timeoutSec = Math.round(timeoutMs / 1000);
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return {ok: false, reason: 'Offline — check internet connection.'};
+  }
+  const base = normalizeEndpoint(config.endpointUrl);
+  if (!config.enabled || config.provider === 'none' || !base) {
+    return {ok: false, reason: 'Cloud sync is not configured.'};
+  }
+
+  try {
+    if (config.provider === 'cloudflare-worker') {
+      // Handle Campus Photo media asset independently
+      if (item.collection === 'settings' && item.recordId === 'campusPhoto') {
+        const photoVal = (snapshot.settings.media.campusPhoto || '').trim();
+        if (photoVal.startsWith('data:image/')) {
+          const mediaRes = await uploadMediaAssetBinary(
+            base,
+            config,
+            'campusPhoto',
+            photoVal,
+            deviceId,
+            timeoutMs,
+          );
+          if (!mediaRes.ok) {
+            return {
+              ok: false,
+              banned: mediaRes.banned,
+              banReason: mediaRes.banReason,
+              reason: mediaRes.error || 'Campus photo upload failed.',
+            };
+          }
+        }
+        return {ok: true, syncedAt: new Date().toISOString()};
+      }
+
+      // Handle Account Credentials independently via POST /credentials
+      if (item.collection === 'credentials') {
+        const credPayload =
+          item.payload && typeof item.payload === 'object'
+            ? (item.payload as SchoolCredential)
+            : snapshot.credentials.find((c) => c.accountId === item.recordId);
+        if (!credPayload) {
+          return {ok: false, reason: 'Local credential record not found.'};
+        }
+        const credRes = await pushRemoteCredentials(config, [credPayload], deviceId, {
+          timeoutMs,
+        });
+        if (!credRes.ok) {
+          return {
+            ok: false,
+            banned: credRes.banned,
+            banReason: credRes.banReason,
+            reason: credRes.status
+              ? `HTTP ${credRes.status} — ${credRes.message.replace(/^Credential upload failed\s*\(/i, '').replace(/\)\.$/, '')}`
+              : credRes.message,
+          };
+        }
+        return {ok: true, syncedAt: new Date().toISOString()};
+      }
+
+      // Handle Media collection asset if source exists locally
+      if (item.collection === 'media') {
+        const mediaAssets = collectMediaAssets(snapshot);
+        const match = mediaAssets.find((a) => a.assetKey === item.recordId);
+        if (match) {
+          const mediaRes = await uploadMediaAssetBinary(
+            base,
+            config,
+            match.assetKey,
+            match.source,
+            deviceId,
+            timeoutMs,
+          );
+          if (!mediaRes.ok) {
+            return {
+              ok: false,
+              banned: mediaRes.banned,
+              banReason: mediaRes.banReason,
+              reason: mediaRes.error || 'Media upload failed.',
+            };
+          }
+          return {ok: true, syncedAt: new Date().toISOString()};
+        }
+      }
+
+      // Standard single record sync via POST /sync
+      const headers = buildAuthHeaders(config, deviceId);
+      const res = await fetchWithTimeout(
+        `${base}/sync`,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            deviceId: snapshot.settings.deviceId,
+            since: null,
+            outbox: [item],
+          }),
+        },
+        timeoutMs,
+      );
+      if (!res.ok) {
+        const errInfo = await readHttpErrorInfo(res);
+        return {
+          ok: false,
+          banned: errInfo.banned,
+          banReason: errInfo.banReason,
+          reason: errInfo.banned
+            ? 'Device access restricted by Admin.'
+            : `HTTP ${res.status} — ${errInfo.detail}`,
+        };
+      }
+      return {ok: true, syncedAt: new Date().toISOString()};
+    }
+
+    // Fallback for non-Worker providers (Supabase/Firebase)
+    const snapshotWithConfig: SchoolDatabaseSnapshot = {
+      ...snapshot,
+      settings: {
+        ...snapshot.settings,
+        cloudSync: config,
+      },
+    };
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    const fallbackRes = await Promise.race([
+      pushAndPullCloudSync(
+        snapshotWithConfig,
+        [item],
+        item.collection === 'credentials',
+      ),
+      new Promise<never>((_, reject) => {
+        timeoutHandle = setTimeout(() => {
+          const abortErr = new Error(`Timed out after ${timeoutSec}s`);
+          abortErr.name = 'AbortError';
+          reject(abortErr);
+        }, timeoutMs);
+      }),
+    ]).finally(() => {
+      if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+    });
+    if (!fallbackRes.ok) {
+      return {
+        ok: false,
+        banned: fallbackRes.banned,
+        banReason: fallbackRes.banReason,
+        reason: fallbackRes.message || 'Upload failed.',
+      };
+    }
+    return {ok: true, syncedAt: fallbackRes.syncedAt || new Date().toISOString()};
+  } catch (err) {
+    return {
+      ok: false,
+      reason: formatSyncNetworkError(
+        err,
+        'Network error uploading item.',
+        timeoutSec,
+      ),
     };
   }
 }

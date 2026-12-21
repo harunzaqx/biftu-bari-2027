@@ -330,11 +330,24 @@ const FORBIDDEN_PLAINTEXT_KEYS = [
 
 let schemaUpgradesApplied = false;
 
-async function tableHasColumn(db: D1Database, table: string, column: string): Promise<boolean> {
+async function getTableColumns(db: D1Database, table: string): Promise<Set<string>> {
   const allowedTables = new Set(['sync_records', 'school_credentials', 'online_enrollments']);
-  if (!allowedTables.has(table)) return false;
-  const info = await db.prepare(`PRAGMA table_info('${table}')`).all<{name: string}>();
-  return (info.results || []).some((row) => row.name === column);
+  if (!allowedTables.has(table)) return new Set();
+  try {
+    const info = await db.prepare(`PRAGMA table_info('${table}')`).all<{name: string}>();
+    return new Set(
+      (info.results || [])
+        .map((row) => (typeof row?.name === 'string' ? row.name : ''))
+        .filter(Boolean),
+    );
+  } catch {
+    return new Set();
+  }
+}
+
+async function tableHasColumn(db: D1Database, table: string, column: string): Promise<boolean> {
+  const cols = await getTableColumns(db, table);
+  return cols.has(column);
 }
 
 async function ensureSchemaUpgrades(db: D1Database): Promise<void> {
@@ -1098,164 +1111,219 @@ async function handlePostCredentials(
     return jsonResponse({error: 'No credential records supplied'}, 400, corsHeaders);
   }
 
-  if (isBootstrapRequest) {
-    if (rawList.length !== 1) {
+  try {
+    // Attempt idempotent schema upgrades, then inspect the live table columns directly
+    await ensureSchemaUpgrades(env.DB).catch(() => {});
+    const liveCols = await getTableColumns(env.DB, 'school_credentials');
+    const requiredCols = ['account_id', 'username', 'role', 'password_salt', 'password_hash'];
+    if (liveCols.size === 0 || requiredCols.some((c) => !liveCols.has(c))) {
       return jsonResponse(
-        {ok: false, error: 'Bootstrap setup accepts exactly one Admin account.'},
-        400,
-        corsHeaders,
-      );
-    }
-    const validated = validateCredentialRecord(rawList[0]);
-    if (!validated) {
-      return jsonResponse(
-        {
-          ok: false,
-          error:
-            'Invalid credential payload. Only salted PBKDF2 verifier fields are accepted; plaintext passwords are prohibited.',
-        },
-        400,
-        corsHeaders,
-      );
-    }
-    if (validated.role !== 'Admin' || validated.disabled || validated.deletedAt) {
-      return jsonResponse(
-        {ok: false, error: 'One-time bootstrap must create an active Admin account.'},
-        400,
-        corsHeaders,
-      );
-    }
-    if (
-      !isValidBase64Range(validated.passwordSalt, 20, 36) ||
-      !isValidBase64Range(validated.passwordHash, 40, 64)
-    ) {
-      return jsonResponse(
-        {ok: false, error: 'Invalid salted PBKDF2 verifier encoding.'},
-        400,
+        {ok: false, error: 'Credential storage schema is unavailable.'},
+        500,
         corsHeaders,
       );
     }
 
-    // Atomic conditional insert: strictly refuses if ANY active Admin row already exists
-    const result = await env.DB.prepare(
-      `INSERT INTO school_credentials (
-         account_id, username, display_name, role, teacher_id, student_id,
-         password_salt, password_hash, recovery_pin_hash,
-         disabled, session_epoch,
-         password_updated_at, device_id, updated_at, deleted_at
-       )
-       SELECT ?, ?, ?, 'Admin', NULL, NULL, ?, ?, 'NONE', 0, 1, ?, ?, ?, NULL
-       WHERE NOT EXISTS (
-         SELECT 1
-         FROM school_credentials
-         WHERE role = 'Admin'
-           AND (deleted_at IS NULL OR deleted_at = '')
-           AND disabled = 0
-       )`,
-    )
-      .bind(
-        validated.accountId,
-        validated.username,
-        validated.displayName,
-        validated.passwordSalt,
-        validated.passwordHash,
-        validated.passwordUpdatedAt,
-        validated.deviceId,
-        validated.updatedAt,
+    if (isBootstrapRequest) {
+      if (rawList.length !== 1) {
+        return jsonResponse(
+          {ok: false, error: 'Bootstrap setup accepts exactly one Admin account.'},
+          400,
+          corsHeaders,
+        );
+      }
+      const validated = validateCredentialRecord(rawList[0]);
+      if (!validated) {
+        return jsonResponse(
+          {
+            ok: false,
+            error:
+              'Invalid credential payload. Only salted PBKDF2 verifier fields are accepted; plaintext passwords are prohibited.',
+          },
+          400,
+          corsHeaders,
+        );
+      }
+      if (validated.role !== 'Admin' || validated.disabled || validated.deletedAt) {
+        return jsonResponse(
+          {ok: false, error: 'One-time bootstrap must create an active Admin account.'},
+          400,
+          corsHeaders,
+        );
+      }
+      if (
+        !isValidBase64Range(validated.passwordSalt, 20, 36) ||
+        !isValidBase64Range(validated.passwordHash, 40, 64)
+      ) {
+        return jsonResponse(
+          {ok: false, error: 'Invalid salted PBKDF2 verifier encoding.'},
+          400,
+          corsHeaders,
+        );
+      }
+
+      const bootstrapEntries: Array<[string, unknown]> = [
+        ['account_id', validated.accountId],
+        ['username', validated.username],
+        ['role', 'Admin'],
+        ['password_salt', validated.passwordSalt],
+        ['password_hash', validated.passwordHash],
+      ];
+      if (liveCols.has('display_name')) bootstrapEntries.push(['display_name', validated.displayName]);
+      if (liveCols.has('teacher_id')) bootstrapEntries.push(['teacher_id', null]);
+      if (liveCols.has('student_id')) bootstrapEntries.push(['student_id', null]);
+      if (liveCols.has('recovery_pin_hash')) bootstrapEntries.push(['recovery_pin_hash', 'NONE']);
+      if (liveCols.has('disabled')) bootstrapEntries.push(['disabled', 0]);
+      if (liveCols.has('can_enroll_students')) bootstrapEntries.push(['can_enroll_students', 0]);
+      if (liveCols.has('session_epoch')) bootstrapEntries.push(['session_epoch', 1]);
+      if (liveCols.has('password_updated_at')) bootstrapEntries.push(['password_updated_at', validated.passwordUpdatedAt]);
+      if (liveCols.has('device_id')) bootstrapEntries.push(['device_id', validated.deviceId]);
+      if (liveCols.has('updated_at')) bootstrapEntries.push(['updated_at', validated.updatedAt]);
+      if (liveCols.has('deleted_at')) bootstrapEntries.push(['deleted_at', null]);
+
+      const colNames = bootstrapEntries.map(([c]) => c).join(', ');
+      const placeholders = bootstrapEntries.map(() => '?').join(', ');
+      const notExistsClauses = ["role = 'Admin'"];
+      if (liveCols.has('deleted_at')) {
+        notExistsClauses.push("(deleted_at IS NULL OR deleted_at = '')");
+      }
+      if (liveCols.has('disabled')) {
+        notExistsClauses.push('disabled = 0');
+      }
+
+      // Atomic conditional insert: strictly refuses if ANY active Admin row already exists
+      const result = await env.DB.prepare(
+        `INSERT INTO school_credentials (${colNames})
+         SELECT ${placeholders}
+         WHERE NOT EXISTS (
+           SELECT 1
+           FROM school_credentials
+           WHERE ${notExistsClauses.join(' AND ')}
+         )`,
       )
-      .run();
+        .bind(...bootstrapEntries.map(([, v]) => v))
+        .run();
 
-    if (!result.meta?.changes || result.meta.changes < 1) {
+      if (!result.meta?.changes || result.meta.changes < 1) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: 'An Admin account already exists. One-time setup is permanently disabled.',
+          },
+          409,
+          corsHeaders,
+        );
+      }
+
+      return jsonResponse({ok: true, savedCount: 1, bootstrapped: true}, 201, corsHeaders);
+    }
+
+    const hasCanEnroll = liveCols.has('can_enroll_students');
+    const hasSessionEpoch = liveCols.has('session_epoch');
+    const hasPwdUpdatedAt = liveCols.has('password_updated_at');
+    const hasUpdatedAt = liveCols.has('updated_at');
+
+    const statements: D1PreparedStatement[] = [];
+    for (const item of rawList) {
+      const validated = validateCredentialRecord(item);
+      if (!validated) {
+        return jsonResponse(
+          {
+            ok: false,
+            error:
+              'Invalid credential payload. Only salted PBKDF2 verifier fields are accepted; plaintext passwords are prohibited.',
+          },
+          400,
+          corsHeaders,
+        );
+      }
+
+      let prevCanEnroll = false;
+      let prevEpoch = 1;
+      if (hasCanEnroll || hasSessionEpoch) {
+        const selectParts: string[] = [];
+        if (hasCanEnroll) selectParts.push('can_enroll_students');
+        if (hasSessionEpoch) selectParts.push('session_epoch');
+        const existingRow = await env.DB.prepare(
+          `SELECT ${selectParts.join(', ')} FROM school_credentials WHERE account_id = ? LIMIT 1`,
+        )
+          .bind(validated.accountId)
+          .first<{can_enroll_students?: number | null; session_epoch?: number | null}>();
+        if (hasCanEnroll) prevCanEnroll = Number(existingRow?.can_enroll_students || 0) === 1;
+        if (hasSessionEpoch) prevEpoch = Number(existingRow?.session_epoch || 1);
+      }
+
+      const nextCanEnroll = validated.role === 'Teacher' && Boolean(validated.canEnrollStudents);
+      const revokedEnroll = prevCanEnroll && !nextCanEnroll;
+      const nextEpoch = revokedEnroll
+        ? Math.max(Number(validated.sessionEpoch || 1), prevEpoch + 1)
+        : Math.max(Number(validated.sessionEpoch || 1), prevEpoch);
+
+      const entries: Array<[string, unknown]> = [
+        ['account_id', validated.accountId],
+        ['username', validated.username],
+        ['role', validated.role],
+        ['password_salt', validated.passwordSalt],
+        ['password_hash', validated.passwordHash],
+      ];
+      if (liveCols.has('display_name')) entries.push(['display_name', validated.displayName]);
+      if (liveCols.has('teacher_id')) entries.push(['teacher_id', validated.teacherId ?? null]);
+      if (liveCols.has('student_id')) entries.push(['student_id', validated.studentId ?? null]);
+      if (liveCols.has('recovery_pin_hash')) entries.push(['recovery_pin_hash', validated.recoveryPinHash]);
+      if (liveCols.has('disabled')) entries.push(['disabled', validated.disabled ? 1 : 0]);
+      if (hasCanEnroll) entries.push(['can_enroll_students', nextCanEnroll ? 1 : 0]);
+      if (hasSessionEpoch) entries.push(['session_epoch', nextEpoch]);
+      if (hasPwdUpdatedAt) entries.push(['password_updated_at', validated.passwordUpdatedAt]);
+      if (liveCols.has('device_id')) entries.push(['device_id', validated.deviceId]);
+      if (hasUpdatedAt) entries.push(['updated_at', validated.updatedAt]);
+      if (liveCols.has('deleted_at')) entries.push(['deleted_at', validated.deletedAt ?? null]);
+
+      const colNames = entries.map(([c]) => c).join(', ');
+      const placeholders = entries.map(() => '?').join(', ');
+      const updateAssignments = entries
+        .filter(([c]) => c !== 'account_id')
+        .map(([c]) => `${c} = excluded.${c}`)
+        .join(', ');
+
+      const freshnessConds: string[] = [];
+      if (hasPwdUpdatedAt) {
+        freshnessConds.push(
+          'excluded.password_updated_at >= school_credentials.password_updated_at',
+        );
+      }
+      if (hasUpdatedAt) {
+        freshnessConds.push('excluded.updated_at >= school_credentials.updated_at');
+      }
+      const whereClause =
+        freshnessConds.length > 0 ? `WHERE ${freshnessConds.join(' OR ')}` : '';
+
+      statements.push(
+        env.DB.prepare(
+          `INSERT INTO school_credentials (${colNames})
+           VALUES (${placeholders})
+           ON CONFLICT (account_id) DO UPDATE SET ${updateAssignments}
+           ${whereClause}`,
+        ).bind(...entries.map(([, v]) => v)),
+      );
+    }
+
+    await runBatchChunked(env.DB, statements);
+    return jsonResponse({ok: true, savedCount: statements.length}, 200, corsHeaders);
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : '';
+    if (/UNIQUE constraint failed/i.test(rawMsg)) {
       return jsonResponse(
-        {
-          ok: false,
-          error: 'An Admin account already exists. One-time setup is permanently disabled.',
-        },
+        {ok: false, error: 'Username is already assigned to another account.'},
         409,
         corsHeaders,
       );
     }
-
-    return jsonResponse({ok: true, savedCount: 1, bootstrapped: true}, 201, corsHeaders);
-  }
-
-  await ensureSchemaUpgrades(env.DB);
-  const statements: D1PreparedStatement[] = [];
-  for (const item of rawList) {
-    const validated = validateCredentialRecord(item);
-    if (!validated) {
-      return jsonResponse(
-        {
-          error:
-            'Invalid credential payload. Only salted PBKDF2 verifier fields are accepted; plaintext passwords are prohibited.',
-        },
-        400,
-        corsHeaders,
-      );
-    }
-
-    const existingRow = await env.DB.prepare(
-      `SELECT can_enroll_students, session_epoch FROM school_credentials WHERE account_id = ? LIMIT 1`,
-    )
-      .bind(validated.accountId)
-      .first<{can_enroll_students: number | null; session_epoch: number | null}>();
-
-    const prevCanEnroll = Number(existingRow?.can_enroll_students || 0) === 1;
-    const nextCanEnroll = validated.role === 'Teacher' && Boolean(validated.canEnrollStudents);
-    const revokedEnroll = prevCanEnroll && !nextCanEnroll;
-    const nextEpoch = revokedEnroll
-      ? Math.max(Number(validated.sessionEpoch || 1), Number(existingRow?.session_epoch || 1) + 1)
-      : Math.max(Number(validated.sessionEpoch || 1), Number(existingRow?.session_epoch || 1));
-
-    statements.push(
-      env.DB.prepare(
-        `INSERT INTO school_credentials (
-           account_id, username, display_name, role, teacher_id, student_id,
-           password_salt, password_hash, recovery_pin_hash,
-           disabled, can_enroll_students, session_epoch,
-           password_updated_at, device_id, updated_at, deleted_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT (account_id) DO UPDATE SET
-           username = excluded.username,
-           display_name = excluded.display_name,
-           role = excluded.role,
-           teacher_id = excluded.teacher_id,
-           student_id = excluded.student_id,
-           password_salt = excluded.password_salt,
-           password_hash = excluded.password_hash,
-           recovery_pin_hash = excluded.recovery_pin_hash,
-           disabled = excluded.disabled,
-           can_enroll_students = excluded.can_enroll_students,
-           session_epoch = excluded.session_epoch,
-           password_updated_at = excluded.password_updated_at,
-           device_id = excluded.device_id,
-           updated_at = excluded.updated_at,
-           deleted_at = excluded.deleted_at
-         WHERE excluded.password_updated_at >= school_credentials.password_updated_at
-            OR excluded.updated_at >= school_credentials.updated_at`,
-      ).bind(
-        validated.accountId,
-        validated.username,
-        validated.displayName,
-        validated.role,
-        validated.teacherId ?? null,
-        validated.studentId ?? null,
-        validated.passwordSalt,
-        validated.passwordHash,
-        validated.recoveryPinHash,
-        validated.disabled ? 1 : 0,
-        nextCanEnroll ? 1 : 0,
-        nextEpoch,
-        validated.passwordUpdatedAt,
-        validated.deviceId,
-        validated.updatedAt,
-        validated.deletedAt ?? null,
-      ),
+    return jsonResponse(
+      {ok: false, error: 'Could not save credentials right now.'},
+      500,
+      corsHeaders,
     );
   }
-
-  await runBatchChunked(env.DB, statements);
-  return jsonResponse({ok: true, savedCount: statements.length}, 200, corsHeaders);
 }
 
 async function handlePutMedia(
