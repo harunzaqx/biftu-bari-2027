@@ -480,8 +480,8 @@ function collectMediaAssets(
   const uploads: PendingMediaUpload[] = [];
   const mediaKeys: Array<keyof Pick<
     SchoolDatabaseSnapshot['settings']['media'],
-    'schoolLogo' | 'schoolStamp' | 'directorStamp' | 'directorSignature'
-  >> = ['schoolLogo', 'schoolStamp', 'directorStamp', 'directorSignature'];
+    'schoolLogo' | 'schoolStamp' | 'directorStamp' | 'directorSignature' | 'campusPhoto'
+  >> = ['schoolLogo', 'schoolStamp', 'directorStamp', 'directorSignature', 'campusPhoto'];
 
   for (const key of mediaKeys) {
     const val = snapshot.settings.media[key];
@@ -682,6 +682,9 @@ export async function pushRemoteCredentials(
       passwordHash: c.passwordHash,
       recoveryPinHash: c.recoveryPinHash || 'NONE',
       disabled: Boolean(c.disabled),
+      ...(c.role === 'Teacher'
+        ? {canEnrollStudents: Boolean(c.canEnrollStudents)}
+        : {}),
       sessionEpoch: Math.max(1, Number(c.sessionEpoch || 1)),
       passwordUpdatedAt: c.passwordUpdatedAt,
       deviceId: c.deviceId,
@@ -852,7 +855,18 @@ export async function pullRemoteCredentials(
           : [];
     const valid = list
       .filter((c) => c && c.accountId && c.username && c.passwordSalt && c.passwordHash)
-      .map((c) => ({...c, username: c.username.trim()}));
+      .map((c) => ({
+        ...c,
+        username: c.username.trim(),
+        ...(c.role === 'Teacher'
+          ? {
+              canEnrollStudents: Boolean(
+                c.canEnrollStudents ??
+                  (c as unknown as {can_enroll_students?: number | boolean}).can_enroll_students,
+              ),
+            }
+          : {}),
+      }));
     return {
       ok: true,
       credentials: valid,
@@ -953,22 +967,47 @@ function mergeRemoteCollections(
     });
   };
 
-  const remoteStudents = filterSincePurge(remote.students);
-  const remoteTeachers = filterSincePurge(remote.teachers);
-  const remoteMarks = filterSincePurge(remote.marks);
-  const remoteAttendance = filterSincePurge(remote.attendance);
-  const remoteTimetable = filterSincePurge(remote.timetable);
-  const remoteArchives = filterSincePurge(remote.academicArchives);
-  const remoteHistory = filterSincePurge(remote.schoolYearHistory);
+  const pendingByCol = new Map<string, Set<string>>();
+  for (const item of snapshot.syncOutbox || []) {
+    if (!item?.collection || !item?.recordId) continue;
+    if (!pendingByCol.has(item.collection)) {
+      pendingByCol.set(item.collection, new Set<string>());
+    }
+    pendingByCol.get(item.collection)!.add(item.recordId);
+  }
+  const isPending = (collection: string, id?: string) =>
+    Boolean(id && pendingByCol.get(collection)?.has(id));
+
+  const remoteStudents = filterSincePurge(remote.students).filter(
+    (r) => !isPending('students', r?.id),
+  );
+  const remoteTeachers = filterSincePurge(remote.teachers).filter(
+    (r) => !isPending('teachers', r?.id),
+  );
+  const remoteMarks = filterSincePurge(remote.marks).filter(
+    (r) => !isPending('marks', r?.id),
+  );
+  const remoteAttendance = filterSincePurge(remote.attendance).filter(
+    (r) => !isPending('attendance', r?.id),
+  );
+  const remoteTimetable = filterSincePurge(remote.timetable).filter(
+    (r) => !isPending('timetable', r?.id),
+  );
+  const remoteArchives = filterSincePurge(remote.academicArchives).filter(
+    (r) => !isPending('academicArchives', r?.id),
+  );
+  const remoteHistory = filterSincePurge(remote.schoolYearHistory).filter(
+    (r) => !isPending('schoolYearHistory', r?.id),
+  );
   const remoteTranscripts = filterSincePurge(
     remote.previousTranscripts as Array<
       SchoolDatabaseSnapshot['previousTranscripts'][number] & {updatedAt?: string}
     >,
-  );
+  ).filter((r) => !isPending('previousTranscripts', r?.id));
   const incomingDirector = filterSincePurge([
     ...(Array.isArray(remote.directorLogs) ? remote.directorLogs : []),
     ...(Array.isArray(remote.directorOffice) ? remote.directorOffice : []),
-  ]);
+  ]).filter((r) => !isPending('directorLogs', r?.id));
 
   const remoteHasSchoolData =
     remoteStudents.length > 0 ||
@@ -1005,7 +1044,7 @@ function mergeRemoteCollections(
   if (Array.isArray(remote.classFolders) && remote.classFolders.length > 0) {
     const merged = mergeGenericRecordsById(
       adoptRemoteCleanly ? [] : snapshot.classFolders,
-      remote.classFolders,
+      remote.classFolders.filter((r) => !isPending('classFolders', r?.id)),
     );
     if (merged.pulled > 0) patch.classFolders = merged.nextList;
     pulledCount += merged.pulled;
@@ -1013,7 +1052,7 @@ function mergeRemoteCollections(
   if (Array.isArray(remote.subjects) && remote.subjects.length > 0) {
     const merged = mergeGenericRecordsById(
       adoptRemoteCleanly ? [] : snapshot.subjects,
-      remote.subjects,
+      remote.subjects.filter((r) => !isPending('subjects', r?.id)),
     );
     if (merged.pulled > 0) patch.subjects = merged.nextList;
     pulledCount += merged.pulled;
@@ -1144,11 +1183,12 @@ async function hydrateRemoteMediaFromR2(
   let downloadedCount = 0;
   const currentSettings = patch.settings || snapshot.settings;
   const nextMedia = {...currentSettings.media};
-  const mediaKeys: Array<'schoolLogo' | 'schoolStamp' | 'directorStamp' | 'directorSignature'> = [
+  const mediaKeys: Array<'schoolLogo' | 'schoolStamp' | 'directorStamp' | 'directorSignature' | 'campusPhoto'> = [
     'schoolLogo',
     'schoolStamp',
     'directorStamp',
     'directorSignature',
+    'campusPhoto',
   ];
 
   const students = [...(patch.students || snapshot.students)];
@@ -1160,13 +1200,18 @@ async function hydrateRemoteMediaFromR2(
   const remoteLogoAt = Date.parse(patch.settings?.logoUpdatedAt || '');
   const remoteLogoNewer =
     !Number.isNaN(remoteLogoAt) && (Number.isNaN(localLogoAt) || remoteLogoAt > localLogoAt);
+  const localCampusAt = Date.parse(snapshot.settings?.campusPhotoUpdatedAt || '');
+  const remoteCampusAt = Date.parse(patch.settings?.campusPhotoUpdatedAt || '');
+  const remoteCampusNewer =
+    !Number.isNaN(remoteCampusAt) && (Number.isNaN(localCampusAt) || remoteCampusAt > localCampusAt);
 
   for (const key of mediaKeys) {
     const existing = nextMedia[key];
     const shouldFetch =
       !existing ||
       !existing.startsWith('data:image/') ||
-      (key === 'schoolLogo' && remoteLogoNewer);
+      (key === 'schoolLogo' && remoteLogoNewer) ||
+      (key === 'campusPhoto' && remoteCampusNewer);
     if (shouldFetch) {
       tasks.push(async () => {
         const dataUrl = await fetchMediaAssetAsDataUrl(base, config, key, deviceId);
@@ -1941,7 +1986,18 @@ export function mergeCredentials(
       if (matchedId && matchedId !== r.accountId) {
         map.delete(matchedId);
       }
-      register({...r, username: r.username.trim().toLowerCase()});
+      register({
+        ...r,
+        username: r.username.trim().toLowerCase(),
+        ...(r.role === 'Teacher'
+          ? {
+              canEnrollStudents: Boolean(
+                r.canEnrollStudents ??
+                  (r as unknown as {can_enroll_students?: number | boolean}).can_enroll_students,
+              ),
+            }
+          : {}),
+      });
     }
   }
   return Array.from(map.values());

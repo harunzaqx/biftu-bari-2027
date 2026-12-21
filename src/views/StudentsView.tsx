@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import {EnrollmentModal} from '../components/EnrollmentWorkspace';
+import {OnlineEnrolledTab} from '../components/OnlineEnrolledTab';
 import {PendingApprovalsPanel} from '../components/PendingApprovalsPanel';
 import {StudentProfileDrawer} from '../components/PersonProfileDrawer';
 import {QrScannerModal} from '../components/QrScannerModal';
@@ -47,6 +48,7 @@ export const StudentsView: React.FC = () => {
     activeTab,
     navigate,
     isAdmin,
+    canEnrollStudents,
     settings,
     setStudentSortMode,
     bulkUpsertStudents,
@@ -55,6 +57,8 @@ export const StudentsView: React.FC = () => {
     toggleDisclosureExclusive,
     pendingDrawerRestore,
     clearPendingDrawerRestore,
+    deepLinkStudentId,
+    clearDeepLinkStudentId,
     pendingEnrollmentCount,
     showToast,
   } = useSchool();
@@ -69,10 +73,10 @@ export const StudentsView: React.FC = () => {
   const [missingReport, setMissingReport] = useState<Array<{id: string; name: string; missing: string[]}>>([]);
 
   useEffect(() => {
-    if (activeTab === 'enroll') {
+    if (activeTab === 'enroll' && (isAdmin || canEnrollStudents)) {
       setEditing('new');
     }
-  }, [activeTab]);
+  }, [activeTab, isAdmin, canEnrollStudents]);
 
   useEffect(() => {
     if (pendingDrawerRestore?.kind === 'Student') {
@@ -85,6 +89,20 @@ export const StudentsView: React.FC = () => {
       clearPendingDrawerRestore();
     }
   }, [pendingDrawerRestore, snapshot.students, clearPendingDrawerRestore]);
+
+  useEffect(() => {
+    if (!deepLinkStudentId) return;
+    const normalized = deepLinkStudentId.trim().toUpperCase();
+    const target = visibleStudents.find(
+      (s) => !s.deletedAt && s.id.toUpperCase() === normalized,
+    );
+    if (target) {
+      setProfileStudent(target);
+      clearDeepLinkStudentId();
+    } else if (snapshot.students.length > 0) {
+      clearDeepLinkStudentId();
+    }
+  }, [deepLinkStudentId, visibleStudents, snapshot.students.length, clearDeepLinkStudentId]);
 
   // Compute current semester averages & official section ranks BEFORE display sorting
   const studentAcademicMeta = useMemo(() => {
@@ -213,9 +231,9 @@ export const StudentsView: React.FC = () => {
               stream,
               folderId: targetFolderId,
               motherName: pickColumn(row, ['mother', 'mother name']),
-              guardianName: pickColumn(row, ['guardian', 'parent']) || '',
+              emergencyContactName: pickColumn(row, ['emergency contact name', 'emergency contact', 'emergency name', 'contact name', 'guardian', 'parent']) || '',
               phone: pickColumn(row, ['phone', 'tel', 'mobile']),
-              emergencyPhone: pickColumn(row, ['emergency phone', 'emergency']),
+              emergencyContactNumber: pickColumn(row, ['emergency contact number', 'emergency phone', 'emergency number', 'emergency']),
               fin: pickColumn(row, ['fin']),
               fan: pickColumn(row, ['fan']),
               address: addrStr,
@@ -244,12 +262,13 @@ export const StudentsView: React.FC = () => {
   };
 
   const isPendingTab = isAdmin && activeTab === 'pending-approvals';
+  const isOnlineEnrolledTab = isAdmin && activeTab === 'online-enrolled';
 
   return (
     <div id="students-list-section" className="scroll-target space-y-5 max-w-7xl mx-auto">
       {isAdmin && (
         <div
-          className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl border max-w-md"
+          className="grid grid-cols-3 gap-1.5 p-1 rounded-2xl border max-w-xl"
           style={{
             backgroundColor: 'var(--surface-card)',
             borderColor: 'var(--border-subtle)',
@@ -257,27 +276,39 @@ export const StudentsView: React.FC = () => {
         >
           <button
             type="button"
-            onClick={() => navigate('students', {folderId: activeFolderId || null})}
-            className="min-h-[44px] px-3 rounded-xl text-xs sm:text-sm font-semibold transition-colors"
+            onClick={() => navigate('students', {folderId: activeFolderId || null, tab: null})}
+            className="min-h-[44px] px-2.5 sm:px-3 rounded-xl text-[11px] sm:text-sm font-semibold transition-colors"
             style={
-              !isPendingTab
+              !isPendingTab && !isOnlineEnrolledTab
                 ? {backgroundColor: '#0B2545', color: '#FFFFFF'}
                 : {color: 'var(--text-secondary)'}
             }
           >
-            Enrolled Students
+            <span className="truncate">Enrolled</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => navigate('students', {tab: 'online-enrolled'})}
+            className="min-h-[44px] px-2.5 sm:px-3 rounded-xl text-[11px] sm:text-sm font-semibold transition-colors"
+            style={
+              isOnlineEnrolledTab
+                ? {backgroundColor: '#0B2545', color: '#FFFFFF'}
+                : {color: 'var(--text-secondary)'}
+            }
+          >
+            <span className="truncate">Online Enrolled</span>
           </button>
           <button
             type="button"
             onClick={() => navigate('students', {tab: 'pending-approvals'})}
-            className="min-h-[44px] px-3 rounded-xl text-xs sm:text-sm font-semibold transition-colors inline-flex items-center justify-center gap-1.5"
+            className="min-h-[44px] px-2.5 sm:px-3 rounded-xl text-[11px] sm:text-sm font-semibold transition-colors inline-flex items-center justify-center gap-1.5"
             style={
               isPendingTab
                 ? {backgroundColor: '#0B2545', color: '#FFFFFF'}
                 : {color: 'var(--text-secondary)'}
             }
           >
-            <span className="truncate">Pending Approvals</span>
+            <span className="truncate">Pending</span>
             {pendingEnrollmentCount > 0 && (
               <span
                 className="px-1.5 py-0.5 rounded-full text-[10px] font-bold leading-none tabular-data shrink-0"
@@ -295,6 +326,12 @@ export const StudentsView: React.FC = () => {
 
       {isPendingTab ? (
         <PendingApprovalsPanel />
+      ) : isOnlineEnrolledTab ? (
+        <OnlineEnrolledTab
+          onSelectStudent={(st) => {
+            setProfileStudent(st);
+          }}
+        />
       ) : (
         <>
       {/* Executive Filter & Unified Action Panel */}
@@ -353,7 +390,7 @@ export const StudentsView: React.FC = () => {
             {filteredAndSorted.length} student record(s) · Ranks computed before sorting
           </div>
           <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2">
-            {isAdmin && (
+            {(isAdmin || canEnrollStudents) && (
               <button
                 type="button"
                 onClick={() => setEditing('new')}
@@ -634,14 +671,22 @@ export const StudentsView: React.FC = () => {
             setQrStudent(profileStudent);
             setProfileStudent(null);
           }}
-          onEdit={() => {
-            setEditing(profileStudent);
-            setProfileStudent(null);
-          }}
-          onDelete={() => {
-            deleteStudent(profileStudent.id);
-            setProfileStudent(null);
-          }}
+          onEdit={
+            isAdmin || canEnrollStudents
+              ? () => {
+                  setEditing(profileStudent);
+                  setProfileStudent(null);
+                }
+              : undefined
+          }
+          onDelete={
+            isAdmin
+              ? () => {
+                  deleteStudent(profileStudent.id);
+                  setProfileStudent(null);
+                }
+              : undefined
+          }
         />
       )}
 
@@ -722,6 +767,36 @@ export const StudentsView: React.FC = () => {
 
       {scannerOpen && <QrScannerModal onClose={() => setScannerOpen(false)} />}
         </>
+      )}
+
+      {/* Keep Profile Drawer available when opened from Online Enrolled tab */}
+      {isOnlineEnrolledTab && profileStudent && (
+        <StudentProfileDrawer
+          student={
+            snapshot.students.find((x) => x.id === profileStudent.id) || profileStudent
+          }
+          onClose={() => setProfileStudent(null)}
+          onShowQr={() => {
+            setQrStudent(profileStudent);
+            setProfileStudent(null);
+          }}
+          onEdit={
+            isAdmin || canEnrollStudents
+              ? () => {
+                  setEditing(profileStudent);
+                  setProfileStudent(null);
+                }
+              : undefined
+          }
+          onDelete={
+            isAdmin
+              ? () => {
+                  deleteStudent(profileStudent.id);
+                  setProfileStudent(null);
+                }
+              : undefined
+          }
+        />
       )}
     </div>
   );

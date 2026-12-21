@@ -17,6 +17,7 @@ import {TeachersView} from './views/TeachersView';
 const DirectorOfficeView = lazy(() => import('./views/DirectorOfficeView'));
 const PrintCenterView = lazy(() => import('./views/PrintCenterView'));
 const DatabaseView = lazy(() => import('./views/DatabaseView'));
+const RecycleBinView = lazy(() => import('./views/RecycleBinView'));
 const AnalyticsView = lazy(() => import('./views/AnalyticsView'));
 const TimetableView = lazy(() => import('./views/TimetableView'));
 
@@ -27,7 +28,18 @@ const ViewFallback: React.FC = () => (
 );
 
 const WorkspaceRouter: React.FC = () => {
-  const {session, isAdmin, isStudent, studentTrackData, signOut, activeRoute, settings} = useSchool();
+  const {
+    session,
+    isAdmin,
+    isStudent,
+    isSubjectOnlyTeacher,
+    studentTrackData,
+    signOut,
+    activeRoute,
+    navigate,
+    deepLinkStudentId,
+    settings,
+  } = useSchool();
   const [searchOpen, setSearchOpen] = useState(false);
   // Pure visual crest fade capped strictly at 250ms — never tied to async promises
   const [crestVisible, setCrestVisible] = useState(true);
@@ -55,6 +67,18 @@ const WorkspaceRouter: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [session.isUnlocked, isStudent]);
 
+  useEffect(() => {
+    if (
+      session.isUnlocked &&
+      !isStudent &&
+      !isSubjectOnlyTeacher &&
+      deepLinkStudentId &&
+      activeRoute !== 'students'
+    ) {
+      navigate('students', {tab: null});
+    }
+  }, [session.isUnlocked, isStudent, isSubjectOnlyTeacher, deepLinkStudentId, activeRoute, navigate]);
+
   const effectiveLogo = getEffectiveSchoolLogo(settings);
 
   const renderPrimaryScreen = () => {
@@ -81,11 +105,11 @@ const WorkspaceRouter: React.FC = () => {
         case 'dashboard':
           return <DashboardView />;
         case 'students':
-          return <StudentsView />;
+          return isSubjectOnlyTeacher ? <DashboardView /> : <StudentsView />;
         case 'teachers':
-          return <TeachersView />;
+          return isAdmin ? <TeachersView /> : <DashboardView />;
         case 'subjects':
-          return <SubjectsView />;
+          return isAdmin ? <SubjectsView /> : <DashboardView />;
         case 'attendance':
           return <AttendanceView />;
         case 'marks':
@@ -99,10 +123,12 @@ const WorkspaceRouter: React.FC = () => {
             </Suspense>
           );
         case 'analytics':
-          return (
+          return isAdmin ? (
             <Suspense fallback={<ViewFallback />}>
               <AnalyticsView />
             </Suspense>
+          ) : (
+            <DashboardView />
           );
         case 'director':
           return isAdmin ? (
@@ -113,15 +139,25 @@ const WorkspaceRouter: React.FC = () => {
             <DashboardView />
           );
         case 'print':
-          return (
+          return isAdmin ? (
             <Suspense fallback={<ViewFallback />}>
               <PrintCenterView />
             </Suspense>
+          ) : (
+            <DashboardView />
           );
         case 'database':
           return isAdmin ? (
             <Suspense fallback={<ViewFallback />}>
               <DatabaseView />
+            </Suspense>
+          ) : (
+            <DashboardView />
+          );
+        case 'recycle-bin':
+          return isAdmin ? (
+            <Suspense fallback={<ViewFallback />}>
+              <RecycleBinView />
             </Suspense>
           ) : (
             <DashboardView />

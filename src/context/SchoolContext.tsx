@@ -18,6 +18,10 @@ import {
   readSnapshotMirrorSync,
   saveSnapshotToStorage,
 } from '../services/indexedDb';
+import {
+  purgeRemoteRecycleBinItem,
+  restoreRemoteRecycleBinItem,
+} from '../services/adminToolsService';
 import {fetchAdminEnrollmentSummary} from '../services/onlineEnrollmentService';
 import {
   buildLocalStudentTrackData,
@@ -121,11 +125,19 @@ import {
 import {
   applyFaviconFromLogo,
   getEffectiveSchoolLogo,
-  PUBLIC_SCHOOL_LOGO_URL,
+  getPublicSchoolLogoUrl,
   readCachedSchoolLogo,
   refreshPublicLogoFromWorker,
   writeCachedSchoolLogo,
 } from '../utils/schoolLogo';
+import {
+  clampScrimOpacity,
+  readCachedCampusPhoto,
+  readCampusPhotoMirror,
+  refreshPublicCampusPhotoFromWorker,
+  writeCachedCampusPhoto,
+  writeCampusPhotoMirror,
+} from '../utils/campusPhoto';
 import {
   solveTimetable,
   type TimetableSolveOutput,
@@ -273,6 +285,11 @@ interface SchoolContextValue {
   deviceBanReason: string;
   isAdmin: boolean;
   isStudent: boolean;
+  canEnrollStudents: boolean;
+  isHomeroomTeacher: boolean;
+  isSubjectOnlyTeacher: boolean;
+  deepLinkStudentId: string | null;
+  clearDeepLinkStudentId: () => void;
   studentTrackData: StudentTrackData | null;
   currentTeacher: TeacherRecord | null;
   hasTeacherAssignments: boolean;
@@ -309,6 +326,15 @@ interface SchoolContextValue {
     rows: Array<Partial<TeacherRecord> & {fullName: string}>,
   ) => {added: number; updated: number};
   deleteTeacher: (teacherId: string) => void;
+  applyApprovedStudentFromCloud: (student: StudentRecord) => void;
+  restoreFromRecycleBin: (
+    collection: 'students' | 'teachers',
+    recordId: string,
+  ) => Promise<{ok: boolean; message: string}>;
+  permanentlyDeleteFromRecycleBin: (
+    collection: 'students' | 'teachers',
+    recordId: string,
+  ) => Promise<{ok: boolean; message: string}>;
   // Academics
   upsertSubject: (sub: Omit<Subject, 'updatedAt'> & {id?: string}) => Subject;
   archiveSubject: (subjectId: string, archived: boolean) => void;
@@ -341,6 +367,7 @@ interface SchoolContextValue {
   deleteCalendarEvent: (id: string) => void;
   addDirectorLog: (log: Omit<DirectorLog, 'id' | 'updatedAt' | 'deviceId' | 'createdBy'>) => void;
   updateDirectorLogStatus: (logId: string, status: DirectorLog['status']) => void;
+  deleteDirectorLog: (logId: string) => void;
   // Historical archive import & academic year rollover
   importHistoricalRecords: (params: {
     entries: Array<{
@@ -367,6 +394,7 @@ interface SchoolContextValue {
     studentId?: string;
     password: string;
     recoveryPin?: string;
+    canEnrollStudents?: boolean;
   }) => Promise<{ok: boolean; message: string; synced?: boolean}>;
   upsertStudentPortalCredential: (
     studentId: string,
@@ -376,6 +404,10 @@ interface SchoolContextValue {
   toggleAccountDisabled: (
     accountId: string,
     disabled: boolean,
+  ) => Promise<{ok: boolean; message: string}>;
+  toggleTeacherCanEnrollStudents: (
+    accountId: string,
+    allow: boolean,
   ) => Promise<{ok: boolean; message: string}>;
   importCredentialsList: (creds: SchoolCredential[]) => Promise<void>;
   changeCurrentPassword: (
@@ -430,11 +462,14 @@ interface SchoolContextValue {
     cloudUrlOverride?: string;
   }) => Promise<{ok: boolean; alreadyExists?: boolean; message: string}>;
   uploadAllLocalDataToCloud: (configOverride?: CloudSyncConfig) => Promise<void>;
+  uploadSelectedOutboxItems: (selectedKeys: string[]) => Promise<{ok: boolean; message: string}>;
+  discardOutboxItems: (excludedKeys: string[]) => Promise<void>;
   checkForUpdateAndSync: () => Promise<void>;
   applyPendingUpdate: () => Promise<void>;
   resolveConflict: (conflictId: string, winner: 'local' | 'remote') => void;
   pendingEnrollmentCount: number;
   latestPendingEnrollmentCode: string | null;
+  latestPendingEnrollmentAt: string | null;
   enrollmentAlert: {
     addedCount: number;
     pendingCount: number;
@@ -529,12 +564,19 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     const defaults = buildDefaultSettings(deviceId);
     const mirror = initialMirrorRef.current;
     const cachedLogo = readCachedSchoolLogo();
+    const cachedCampus = readCachedCampusPhoto();
+    const campusMirror = readCampusPhotoMirror();
     const resolvedCloudSync = resolveEffectiveCloudSyncConfig(mirror?.settings?.cloudSync || null);
     const logoMedia =
       mirror?.settings?.media?.schoolLogo ||
       (cachedLogo?.logo && cachedLogo.logo.startsWith('data:image/')
         ? cachedLogo.logo
         : defaults.media.schoolLogo);
+    const campusMedia =
+      mirror?.settings?.media?.campusPhoto ||
+      (cachedCampus?.dataUrl && cachedCampus.dataUrl.startsWith('data:image/')
+        ? cachedCampus.dataUrl
+        : defaults.media.campusPhoto);
 
     if (mirror && mirror.settings) {
       return {
@@ -549,10 +591,20 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           teacherSortMode: mirror.settings?.teacherSortMode || 'az',
           theme: mirror.settings?.theme || 'blue-white',
           logoUpdatedAt: mirror.settings?.logoUpdatedAt || cachedLogo?.updatedAt,
+          campusPhotoUpdatedAt:
+            mirror.settings?.campusPhotoUpdatedAt ||
+            campusMirror.campusPhotoUpdatedAt ||
+            cachedCampus?.updatedAt,
+          campusPhotoOnMobile:
+            mirror.settings?.campusPhotoOnMobile ?? campusMirror.campusPhotoOnMobile,
+          campusPhotoScrimOpacity: clampScrimOpacity(
+            mirror.settings?.campusPhotoScrimOpacity ?? campusMirror.campusPhotoScrimOpacity,
+          ),
           media: {
             ...defaults.media,
             ...(mirror.settings?.media || {}),
             schoolLogo: logoMedia,
+            campusPhoto: campusMedia,
           },
           cloudSync: resolvedCloudSync,
         },
@@ -564,9 +616,13 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       settings: {
         ...defaults,
         logoUpdatedAt: cachedLogo?.updatedAt,
+        campusPhotoUpdatedAt: campusMirror.campusPhotoUpdatedAt || cachedCampus?.updatedAt,
+        campusPhotoOnMobile: campusMirror.campusPhotoOnMobile,
+        campusPhotoScrimOpacity: campusMirror.campusPhotoScrimOpacity,
         media: {
           ...defaults.media,
           schoolLogo: logoMedia,
+          campusPhoto: campusMedia,
         },
         cloudSync: resolvedCloudSync,
       },
@@ -670,6 +726,28 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   const [devicesError, setDevicesError] = useState('');
   const [pendingEnrollmentCount, setPendingEnrollmentCount] = useState(0);
   const [latestPendingEnrollmentCode, setLatestPendingEnrollmentCode] = useState<string | null>(null);
+  const [latestPendingEnrollmentAt, setLatestPendingEnrollmentAt] = useState<string | null>(null);
+  const [deepLinkStudentId, setDeepLinkStudentId] = useState<string | null>(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const raw = params.get('student')?.trim() || '';
+      return raw ? raw.toUpperCase() : null;
+    } catch {
+      return null;
+    }
+  });
+  const clearDeepLinkStudentId = useCallback(() => {
+    setDeepLinkStudentId(null);
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.has('student')) {
+        url.searchParams.delete('student');
+        window.history.replaceState({}, '', url.toString());
+      }
+    } catch {
+      // ignore URL cleanup failures
+    }
+  }, []);
   const [enrollmentAlert, setEnrollmentAlert] = useState<{
     addedCount: number;
     pendingCount: number;
@@ -1087,7 +1165,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     };
   }, [persistSessionMeta]);
 
-  // Pre-sign-in public Cloudflare R2 school logo sync (skips offline; 2.5s timeout inside helper)
+  // Pre-sign-in public Cloudflare R2 school logo & campus photo sync (skips offline)
   const publicLogoCheckedRef = useRef(false);
   useEffect(() => {
     if (!isOnline || !navigator.onLine || publicLogoCheckedRef.current) return;
@@ -1111,6 +1189,30 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         }
       },
     );
+    void refreshPublicCampusPhotoFromWorker(
+      endpoint,
+      snapshotRef.current.settings.campusPhotoUpdatedAt,
+    ).then((res) => {
+      if (
+        res.updated ||
+        res.campusPhotoOnMobile !== undefined ||
+        res.campusPhotoScrimOpacity !== undefined
+      ) {
+        setSnapshot((curr) => ({
+          ...curr,
+          settings: {
+            ...curr.settings,
+            campusPhotoUpdatedAt: res.campusPhotoUpdatedAt ?? curr.settings.campusPhotoUpdatedAt,
+            campusPhotoOnMobile: res.campusPhotoOnMobile ?? curr.settings.campusPhotoOnMobile,
+            campusPhotoScrimOpacity:
+              res.campusPhotoScrimOpacity ?? curr.settings.campusPhotoScrimOpacity,
+            media: res.updated && res.dataUrl
+              ? {...curr.settings.media, campusPhoto: res.dataUrl}
+              : curr.settings.media,
+          },
+        }));
+      }
+    });
   }, [isOnline]);
 
   const initialMountRef = useRef(true);
@@ -1651,6 +1753,9 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           displayName: cred.displayName,
           role: cred.role,
           teacherId: cred.teacherId,
+          ...(cred.role === 'Teacher'
+            ? {canEnrollStudents: Boolean(cred.canEnrollStudents)}
+            : {}),
           sessionEpoch: nextEpoch,
           lastActiveAt: Date.now(),
           backgroundedAt: null,
@@ -1798,10 +1903,30 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
 
   const isAdmin = session.role === 'Admin';
   const isStudent = session.role === 'Student';
+  const currentCredential = useMemo(() => {
+    if (!session.accountId) return null;
+    return (
+      snapshot.credentials.find(
+        (c) => c.accountId === session.accountId && !c.deletedAt,
+      ) || null
+    );
+  }, [session.accountId, snapshot.credentials]);
+  const canEnrollStudents =
+    isAdmin ||
+    (session.role === 'Teacher' &&
+      Boolean(
+        currentCredential
+          ? currentCredential.canEnrollStudents
+          : session.canEnrollStudents,
+      ));
   const currentTeacher = useMemo(() => {
     if (session.role !== 'Teacher' || !session.teacherId) return null;
     return snapshot.teachers.find((t) => t.id === session.teacherId && !t.deletedAt) || null;
   }, [session.role, session.teacherId, snapshot.teachers]);
+  const isHomeroomTeacher =
+    session.role === 'Teacher' && Boolean(currentTeacher?.homeroomFolderId);
+  const isSubjectOnlyTeacher =
+    session.role === 'Teacher' && !currentTeacher?.homeroomFolderId;
 
   const teacherScope = useMemo(() => {
     if (session.role !== 'Teacher') return null;
@@ -1969,7 +2094,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         deviceIdRef.current,
       ).then((res) => {
         if (res.ok && res.uploaded) {
-          applyFaviconFromLogo(PUBLIC_SCHOOL_LOGO_URL, updatedVersion);
+          applyFaviconFromLogo(getPublicSchoolLogoUrl(syncCfg.endpointUrl), updatedVersion);
         }
       });
     }
@@ -1991,7 +2116,55 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       );
     }
 
-    if (patch.onlineEnrollment) {
+    if (patch.media && 'campusPhoto' in patch.media) {
+      const nextCampusVal = (patch.media.campusPhoto || '').trim();
+      const prevCampusVal = (prevSettings.media.campusPhoto || '').trim();
+      if (nextCampusVal !== prevCampusVal) {
+        const nextCampusAt = nextCampusVal ? new Date().toISOString() : undefined;
+        patch = {
+          ...patch,
+          campusPhotoUpdatedAt: nextCampusAt,
+        };
+        writeCachedCampusPhoto(nextCampusVal || null, nextCampusAt);
+        writeCampusPhotoMirror({campusPhotoUpdatedAt: nextCampusAt || null});
+        if (nextCampusVal.startsWith('data:image/')) {
+          setSnapshot((curr) => ({
+            ...curr,
+            syncOutbox: enqueueOutbox(curr.syncOutbox, 'settings', 'campusPhoto', 'upsert', {
+              campusPhotoUpdatedAt: nextCampusAt,
+            }),
+          }));
+          void pushMediaAssetImmediately(
+            syncCfg,
+            'campusPhoto',
+            nextCampusVal,
+            deviceIdRef.current,
+          );
+        }
+      }
+    }
+    if (patch.campusPhotoOnMobile !== undefined || patch.campusPhotoScrimOpacity !== undefined) {
+      const nextScrim =
+        patch.campusPhotoScrimOpacity !== undefined
+          ? clampScrimOpacity(patch.campusPhotoScrimOpacity)
+          : undefined;
+      if (nextScrim !== undefined) {
+        patch = {...patch, campusPhotoScrimOpacity: nextScrim};
+      }
+      writeCampusPhotoMirror({
+        ...(patch.campusPhotoOnMobile !== undefined
+          ? {campusPhotoOnMobile: Boolean(patch.campusPhotoOnMobile)}
+          : {}),
+        ...(nextScrim !== undefined ? {campusPhotoScrimOpacity: nextScrim} : {}),
+      });
+    }
+
+    if (
+      patch.onlineEnrollment ||
+      patch.campusPhotoOnMobile !== undefined ||
+      patch.campusPhotoScrimOpacity !== undefined ||
+      patch.campusPhotoUpdatedAt !== undefined
+    ) {
       const nextSettingsObj: SchoolSettings = {
         ...prevSettings,
         ...patch,
@@ -2002,6 +2175,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       const sanitizedSettingsObj: SchoolSettings = {
         ...nextSettingsObj,
         cloudSync: {...nextSettingsObj.cloudSync, publicKey: ''},
+        media: {...nextSettingsObj.media, campusPhoto: ''},
       };
       setSnapshot((curr) => ({
         ...curr,
@@ -2142,6 +2316,12 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     (
       input: Omit<StudentRecord, 'id' | 'updatedAt' | 'deviceId'> & {id?: string},
     ): StudentRecord => {
+      if (!isAdmin && !canEnrollStudents) {
+        const msg =
+          'Permission required: ask an Administrator to enable student enrollment on your account.';
+        showToast(msg);
+        throw new Error(msg);
+      }
       const currSnap = snapshotRef.current;
       const now = new Date().toISOString();
       const prevStudents = currSnap.students;
@@ -2163,19 +2343,31 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         input.cardVersion ?? (reissueBumped ? prevVersion + 1 : prevVersion),
       );
 
+      const cleanEmergencyName = (
+        input.emergencyContactName ||
+        input.guardianName ||
+        ''
+      ).trim();
+      const cleanEmergencyNumber = normalizePhone(
+        input.emergencyContactNumber || input.emergencyPhone || '',
+      );
+
       const saved: StudentRecord = {
         ...input,
         id: finalId,
         cardStatus: nextCardStatus,
         cardVersion: nextCardVersion,
         phone: normalizePhone(input.phone),
-        emergencyPhone: normalizePhone(input.emergencyPhone),
+        emergencyContactName: cleanEmergencyName,
+        emergencyContactNumber: cleanEmergencyNumber,
+        emergencyPhone: cleanEmergencyNumber,
         fin: normalizeFin(input.fin),
         fan: normalizeFan(input.fan),
         createdAt: input.createdAt || now,
         updatedAt: now,
         deviceId: deviceIdRef.current,
       };
+      delete (saved as {guardianName?: string}).guardianName;
 
       pushUndo(
         input.id ? `Update student ${saved.fullName}` : `Enroll student ${saved.fullName}`,
@@ -2200,11 +2392,17 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       });
       return saved;
     },
-    [pushUndo],
+    [canEnrollStudents, isAdmin, pushUndo, showToast],
   );
 
   const bulkUpsertStudents = useCallback(
     (rows: Array<Partial<StudentRecord> & {fullName: string}>, defaultFolderId: string) => {
+      if (!isAdmin && !canEnrollStudents) {
+        showToast(
+          'Permission required: ask an Administrator to enable student enrollment on your account.',
+        );
+        return {added: 0, updated: 0, affectedIds: []};
+      }
       const prevStudents = snapshotRef.current.students;
       let workingSnap = snapshotRef.current;
       let workingList = [...workingSnap.students];
@@ -2254,7 +2452,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       showToast(`Imported: ${added} added, ${updated} merged/updated`);
       return {added, updated, affectedIds};
     },
-    [pushUndo, showToast],
+    [canEnrollStudents, isAdmin, pushUndo, showToast],
   );
 
   const deleteStudent = useCallback(
@@ -2267,14 +2465,22 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       const target = prevStudents.find((s) => s.id === studentId);
       if (!target) return;
       pushUndo(`Delete ${target.fullName}`, {students: prevStudents});
-      const now = new Date().toISOString();
+      const nowMs = Date.now();
+      const now = new Date(nowMs).toISOString();
+      const purgeAt = new Date(nowMs + 7 * 24 * 60 * 60 * 1000).toISOString();
+      const deletedRecord: StudentRecord = {
+        ...target,
+        deletedAt: now,
+        purgeAt,
+        updatedAt: now,
+        deviceId: deviceIdRef.current,
+      };
       setSnapshot((curr) => ({
         ...curr,
-        students: curr.students.map((s) =>
-          s.id === studentId ? {...s, deletedAt: now, updatedAt: now} : s,
-        ),
-        syncOutbox: enqueueOutbox(curr.syncOutbox, 'students', studentId, 'delete'),
+        students: curr.students.map((s) => (s.id === studentId ? deletedRecord : s)),
+        syncOutbox: enqueueOutbox(curr.syncOutbox, 'students', studentId, 'delete', deletedRecord),
       }));
+      showToast(`Moved ${target.fullName} to Recycle Bin (7 days)`);
     },
     [isAdmin, pushUndo, showToast],
   );
@@ -2382,16 +2588,161 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       const target = prev.find((t) => t.id === teacherId);
       if (!target) return;
       pushUndo(`Remove teacher ${target.fullName}`, {teachers: prev});
-      const now = new Date().toISOString();
+      const nowMs = Date.now();
+      const now = new Date(nowMs).toISOString();
+      const purgeAt = new Date(nowMs + 7 * 24 * 60 * 60 * 1000).toISOString();
+      const deletedRecord: TeacherRecord = {
+        ...target,
+        deletedAt: now,
+        purgeAt,
+        updatedAt: now,
+        deviceId: deviceIdRef.current,
+      };
       setSnapshot((curr) => ({
         ...curr,
-        teachers: curr.teachers.map((t) =>
-          t.id === teacherId ? {...t, deletedAt: now, updatedAt: now} : t,
-        ),
-        syncOutbox: enqueueOutbox(curr.syncOutbox, 'teachers', teacherId, 'delete'),
+        teachers: curr.teachers.map((t) => (t.id === teacherId ? deletedRecord : t)),
+        syncOutbox: enqueueOutbox(curr.syncOutbox, 'teachers', teacherId, 'delete', deletedRecord),
       }));
+      showToast(`Moved ${target.fullName} to Recycle Bin (7 days)`);
     },
-    [isAdmin, pushUndo],
+    [isAdmin, pushUndo, showToast],
+  );
+
+  const applyApprovedStudentFromCloud = useCallback((student: StudentRecord) => {
+    if (!student?.id) return;
+    setSnapshot((curr) => {
+      const exists = curr.students.some((s) => s.id === student.id);
+      const students = exists
+        ? curr.students.map((s) => (s.id === student.id ? {...s, ...student, deletedAt: undefined, purgeAt: undefined} : s))
+        : [...curr.students, {...student, deletedAt: undefined, purgeAt: undefined}];
+      const maxNum = Math.max(
+        curr.settings.nextStudentSeq,
+        (parseInt(student.id.split('-').pop() || '0', 10) || 0) + 1,
+      );
+      return {
+        ...curr,
+        students,
+        syncOutbox: curr.syncOutbox.filter(
+          (i) => !(i.collection === 'students' && i.recordId === student.id),
+        ),
+        settings: {...curr.settings, nextStudentSeq: maxNum, isPureDemoSeed: false},
+      };
+    });
+  }, []);
+
+  const restoreFromRecycleBin = useCallback(
+    async (
+      collection: 'students' | 'teachers',
+      recordId: string,
+    ): Promise<{ok: boolean; message: string}> => {
+      if (!isAdmin) {
+        return {ok: false, message: 'Only Admin accounts can restore Recycle Bin items.'};
+      }
+      const now = new Date().toISOString();
+      let remoteSynced = false;
+      const cloudCfg = snapshotRef.current.settings.cloudSync;
+      if (navigator.onLine && cloudCfg.enabled && normalizeEndpoint(cloudCfg.endpointUrl)) {
+        const remote = await restoreRemoteRecycleBinItem(
+          cloudCfg,
+          deviceIdRef.current,
+          collection,
+          recordId,
+        );
+        if (remote.ok) {
+          remoteSynced = true;
+        }
+      }
+
+      setSnapshot((curr) => {
+        if (collection === 'students') {
+          const target = curr.students.find((s) => s.id === recordId);
+          const restored = target
+            ? {...target, deletedAt: undefined, purgeAt: undefined, updatedAt: now, deviceId: deviceIdRef.current}
+            : null;
+          return {
+            ...curr,
+            students: restored
+              ? curr.students.map((s) => (s.id === recordId ? restored : s))
+              : curr.students,
+            syncOutbox:
+              !remoteSynced && restored
+                ? enqueueOutbox(curr.syncOutbox, 'students', recordId, 'upsert', restored)
+                : curr.syncOutbox.filter(
+                    (i) => !(i.collection === 'students' && i.recordId === recordId),
+                  ),
+          };
+        }
+        const target = curr.teachers.find((t) => t.id === recordId);
+        const restored = target
+          ? {...target, deletedAt: undefined, purgeAt: undefined, updatedAt: now, deviceId: deviceIdRef.current}
+          : null;
+        return {
+          ...curr,
+          teachers: restored
+            ? curr.teachers.map((t) => (t.id === recordId ? restored : t))
+            : curr.teachers,
+          syncOutbox:
+            !remoteSynced && restored
+              ? enqueueOutbox(curr.syncOutbox, 'teachers', recordId, 'upsert', restored)
+              : curr.syncOutbox.filter(
+                  (i) => !(i.collection === 'teachers' && i.recordId === recordId),
+                ),
+        };
+      });
+      await flushSaveNow();
+      const msg = remoteSynced
+        ? 'Restored locally and in cloud.'
+        : 'Restored locally (queued for sync).';
+      showToast(msg);
+      return {ok: true, message: msg};
+    },
+    [flushSaveNow, isAdmin, showToast],
+  );
+
+  const permanentlyDeleteFromRecycleBin = useCallback(
+    async (
+      collection: 'students' | 'teachers',
+      recordId: string,
+    ): Promise<{ok: boolean; message: string}> => {
+      if (!isAdmin) {
+        return {ok: false, message: 'Only Admin accounts can permanently delete records.'};
+      }
+      const cloudCfg = snapshotRef.current.settings.cloudSync;
+      if (navigator.onLine && cloudCfg.enabled && normalizeEndpoint(cloudCfg.endpointUrl)) {
+        const res = await purgeRemoteRecycleBinItem(
+          cloudCfg,
+          deviceIdRef.current,
+          collection,
+          recordId,
+        );
+        if (!res.ok) {
+          return {ok: false, message: res.error || 'Cloud permanent delete failed.'};
+        }
+      }
+      setSnapshot((curr) => ({
+        ...curr,
+        students:
+          collection === 'students'
+            ? curr.students.filter((s) => s.id !== recordId)
+            : curr.students,
+        teachers:
+          collection === 'teachers'
+            ? curr.teachers.filter((t) => t.id !== recordId)
+            : curr.teachers,
+        credentials: curr.credentials.filter((c) =>
+          collection === 'students'
+            ? c.studentId !== recordId
+            : c.teacherId !== recordId,
+        ),
+        syncOutbox: curr.syncOutbox.filter(
+          (i) => !(i.collection === collection && i.recordId === recordId),
+        ),
+      }));
+      await flushSaveNow();
+      showToast('Permanently deleted record and linked credentials.');
+      return {ok: true, message: 'Permanently deleted record.'};
+    },
+    [flushSaveNow, isAdmin, showToast],
   );
 
   const logAudit = useCallback((action: string, detail: string) => {
@@ -2955,6 +3306,36 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     [],
   );
 
+  const deleteDirectorLog = useCallback(
+    (logId: string) => {
+      const now = new Date().toISOString();
+      const purgeAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+      let deletedEntry: DirectorLog | undefined;
+      setSnapshot((curr) => {
+        const nextLogs = curr.directorLogs.map((l) => {
+          if (l.id !== logId) return l;
+          const updated: DirectorLog = {
+            ...l,
+            deletedAt: now,
+            purgeAt,
+            updatedAt: now,
+          };
+          deletedEntry = updated;
+          return updated;
+        });
+        return {
+          ...curr,
+          directorLogs: nextLogs,
+          syncOutbox: deletedEntry
+            ? enqueueOutbox(curr.syncOutbox, 'directorLogs', logId, 'delete', deletedEntry)
+            : curr.syncOutbox,
+        };
+      });
+      showToast('Moved to Recycle Bin (kept 7 days)');
+    },
+    [showToast],
+  );
+
   // Bulk Historical Years & Transcripts Import (isLegacyArchive: true)
   const importHistoricalRecords = useCallback(
     async ({entries}: {entries: Array<{
@@ -3374,9 +3755,11 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   const applyEnrollmentSummary = useCallback((summary: OnlineEnrollmentSummary) => {
     const nextCount = Math.max(0, Number(summary.pendingCount || 0));
     const latestCode = summary.latestApplicationCode || null;
+    const latestAt = summary.latestPendingAt || null;
     prevPendingEnrollmentCountRef.current = nextCount;
     setPendingEnrollmentCount(nextCount);
     setLatestPendingEnrollmentCode(latestCode);
+    setLatestPendingEnrollmentAt(latestAt);
     if (nextCount === 0) {
       setEnrollmentAlert(null);
     }
@@ -3407,10 +3790,12 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
 
     const nextCount = Math.max(0, Number(res.summary.pendingCount || 0));
     const latestCode = res.summary.latestApplicationCode || null;
+    const latestAt = res.summary.latestPendingAt || null;
     const prevCount = prevPendingEnrollmentCountRef.current;
 
     setPendingEnrollmentCount(nextCount);
     setLatestPendingEnrollmentCode(latestCode);
+    setLatestPendingEnrollmentAt(latestAt);
     prevPendingEnrollmentCountRef.current = nextCount;
 
     if (prevCount !== null && nextCount > prevCount) {
@@ -3450,6 +3835,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       prevPendingEnrollmentCountRef.current = null;
       setPendingEnrollmentCount(0);
       setLatestPendingEnrollmentCode(null);
+      setLatestPendingEnrollmentAt(null);
       setEnrollmentAlert(null);
       return;
     }
@@ -3457,15 +3843,22 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
 
     void refreshPendingEnrollmentSummary();
 
+    const intervalId = window.setInterval(() => {
+      if (document.hidden) return;
+      if (!sessionRef.current.isUnlocked || sessionRef.current.role !== 'Admin') return;
+      void refreshPendingEnrollmentSummary();
+    }, 30000);
+
     const handleEnrollmentFocus = () => {
       if (document.hidden) return;
       if (!sessionRef.current.isUnlocked || sessionRef.current.role !== 'Admin') return;
-      if (Date.now() - lastEnrollmentPollAtRef.current < 20000) return;
+      if (Date.now() - lastEnrollmentPollAtRef.current < 15000) return;
       void refreshPendingEnrollmentSummary();
     };
     document.addEventListener('visibilitychange', handleEnrollmentFocus);
     window.addEventListener('focus', handleEnrollmentFocus);
     return () => {
+      window.clearInterval(intervalId);
       document.removeEventListener('visibilitychange', handleEnrollmentFocus);
       window.removeEventListener('focus', handleEnrollmentFocus);
     };
@@ -3572,6 +3965,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       studentId?: string;
       password: string;
       recoveryPin?: string;
+      canEnrollStudents?: boolean;
     }): Promise<{ok: boolean; message: string; synced?: boolean}> => {
       if (!isAdmin) {
         return {ok: false, message: 'Only Admin accounts can manage user accounts.'};
@@ -3608,6 +4002,10 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         password: params.password,
         recoveryPin: params.recoveryPin?.trim() || undefined,
         disabled: existingById?.disabled ?? false,
+        canEnrollStudents:
+          params.role === 'Teacher'
+            ? (params.canEnrollStudents ?? existingById?.canEnrollStudents ?? false)
+            : false,
         sessionEpoch: existingById ? Math.max(1, Number(existingById.sessionEpoch || 1)) + 1 : 1,
         deviceId: deviceIdRef.current,
       });
@@ -3761,6 +4159,76 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       const msg = disabled
         ? 'Account disabled • Saved offline'
         : 'Account enabled • Saved offline';
+      showToast(msg);
+      return {ok: true, message: msg};
+    },
+    [enforceDeviceBan, flushSaveNow, isAdmin, showToast],
+  );
+
+  const toggleTeacherCanEnrollStudents = useCallback(
+    async (
+      accountId: string,
+      allow: boolean,
+    ): Promise<{ok: boolean; message: string}> => {
+      if (!isAdmin) {
+        return {ok: false, message: 'Only Admin accounts can change teacher permissions.'};
+      }
+      const target = snapshotRef.current.credentials.find(
+        (c) => c.accountId === accountId && c.role === 'Teacher' && !c.deletedAt,
+      );
+      if (!target) {
+        return {ok: false, message: 'Teacher account not found.'};
+      }
+      const now = new Date().toISOString();
+      const updated: SchoolCredential = {
+        ...target,
+        canEnrollStudents: Boolean(allow),
+        sessionEpoch: !allow
+          ? Math.max(1, Number(target.sessionEpoch || 1)) + 1
+          : Math.max(1, Number(target.sessionEpoch || 1)),
+        updatedAt: now,
+        deviceId: deviceIdRef.current,
+      };
+      snapshotRef.current = {
+        ...snapshotRef.current,
+        credentials: snapshotRef.current.credentials.map((c) =>
+          c.accountId === updated.accountId ? updated : c,
+        ),
+        syncOutbox: enqueueOutbox(
+          snapshotRef.current.syncOutbox,
+          'credentials',
+          updated.accountId,
+          'upsert',
+          updated,
+        ),
+      };
+      setSnapshot(snapshotRef.current);
+      await flushSaveNow();
+
+      const cloudCfg = snapshotRef.current.settings.cloudSync;
+      if (navigator.onLine && cloudCfg.enabled && normalizeEndpoint(cloudCfg.endpointUrl)) {
+        const pushRes = await pushRemoteCredentials(cloudCfg, [updated], deviceIdRef.current);
+        if (pushRes.banned) {
+          await enforceDeviceBan(pushRes.banReason);
+          return {ok: false, message: 'This device has been banned by the school Admin.'};
+        }
+        if (pushRes.ok) {
+          setSnapshot((curr) => ({
+            ...curr,
+            syncOutbox: curr.syncOutbox.filter(
+              (item) => !(item.collection === 'credentials' && item.recordId === updated.accountId),
+            ),
+          }));
+          const msg = allow
+            ? 'Student enrollment enabled for teacher.'
+            : 'Student enrollment revoked; teacher session refreshed.';
+          showToast(msg);
+          return {ok: true, message: msg};
+        }
+      }
+      const msg = allow
+        ? 'Student enrollment enabled offline.'
+        : 'Student enrollment revoked offline.';
       showToast(msg);
       return {ok: true, message: msg};
     },
@@ -4506,6 +4974,139 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     ],
   );
 
+  const uploadSelectedOutboxItems = useCallback(
+    async (selectedKeys: string[]): Promise<{ok: boolean; message: string}> => {
+      if (!navigator.onLine) {
+        const msg = 'Offline — saved locally until connection returns.';
+        showToast(msg);
+        return {ok: false, message: msg};
+      }
+      const keySet = new Set(selectedKeys);
+      const currOutbox = snapshotRef.current.syncOutbox || [];
+      const dedupedMap = new Map<string, SyncOutboxItem>();
+      for (const item of currOutbox) {
+        const key = `${item.collection}:${item.recordId}`;
+        const prev = dedupedMap.get(key);
+        if (!prev || Date.parse(item.updatedAt || '0') >= Date.parse(prev.updatedAt || '0')) {
+          dedupedMap.set(key, item);
+        }
+      }
+      if (dedupedMap.size === 0 && keySet.size === 0) {
+        await uploadAllLocalDataToCloud();
+        return {ok: true, message: 'Full cloud upload finished.'};
+      }
+      const selectedItems = Array.from(dedupedMap.entries())
+        .filter(([k]) => keySet.has(k))
+        .map(([, item]) => item);
+      if (selectedItems.length === 0) {
+        return {ok: false, message: 'Select at least one change to upload.'};
+      }
+
+      let outcome: {ok: boolean; message: string} = {ok: false, message: 'Upload cancelled.'};
+      await runSyncWithSingleFlight('upload', async () => {
+        try {
+          await flushSaveNow();
+          const snap = snapshotRef.current;
+          const cfg = snap.settings.cloudSync;
+          const mediaItems = selectedItems.filter(
+            (i) => i.collection === 'settings' && i.recordId === 'campusPhoto',
+          );
+          const recordItems = selectedItems.filter(
+            (i) => !(i.collection === 'settings' && i.recordId === 'campusPhoto'),
+          );
+
+          for (const _mi of mediaItems) {
+            const photoVal = (snap.settings.media.campusPhoto || '').trim();
+            if (photoVal.startsWith('data:image/')) {
+              const mediaRes = await pushMediaAssetImmediately(
+                cfg,
+                'campusPhoto',
+                photoVal,
+                deviceIdRef.current,
+              );
+              if (!mediaRes.ok) {
+                outcome = {ok: false, message: 'Campus photo upload failed — please retry.'};
+                showToast(outcome.message);
+                return;
+              }
+            }
+          }
+
+          if (recordItems.length > 0) {
+            const res = await pushAndPullCloudSync(snap, recordItems, true);
+            if (res.banned) {
+              await enforceDeviceBan(res.banReason);
+              outcome = {ok: false, message: 'Device access restricted by Admin.'};
+              return;
+            }
+            if (!res.ok) {
+              outcome = {ok: false, message: res.message || 'Selected upload failed.'};
+              showToast(outcome.message);
+              return;
+            }
+            const syncedAt = res.syncedAt || new Date().toISOString();
+            setSnapshot((curr) => ({
+              ...curr,
+              ...(res.mergedSnapshotPatch || {}),
+              syncOutbox: (curr.syncOutbox || []).filter(
+                (item) => !keySet.has(`${item.collection}:${item.recordId}`),
+              ),
+              conflicts: [...curr.conflicts, ...res.newConflicts],
+              settings: {
+                ...(res.mergedSnapshotPatch?.settings
+                  ? {...curr.settings, ...res.mergedSnapshotPatch.settings}
+                  : curr.settings),
+                cloudSync: {
+                  ...curr.settings.cloudSync,
+                  lastSyncedAt: syncedAt,
+                  lastCloudSyncAt: syncedAt,
+                },
+              },
+            }));
+          } else {
+            setSnapshot((curr) => ({
+              ...curr,
+              syncOutbox: (curr.syncOutbox || []).filter(
+                (item) => !keySet.has(`${item.collection}:${item.recordId}`),
+              ),
+            }));
+          }
+          await flushSaveNow();
+          const msg = `Uploaded ${selectedItems.length} selected change(s) to cloud.`;
+          setLastSyncMessage(msg);
+          setUpdateCheck({status: 'up-to-date', message: msg, checkedAt: new Date().toISOString()});
+          showToast(msg);
+          outcome = {ok: true, message: msg};
+        } catch (err) {
+          const msg =
+            err instanceof Error && err.message
+              ? err.message
+              : 'Selected upload failed — please retry.';
+          showToast(msg);
+          outcome = {ok: false, message: msg};
+        }
+      });
+      return outcome;
+    },
+    [enforceDeviceBan, flushSaveNow, runSyncWithSingleFlight, showToast, uploadAllLocalDataToCloud],
+  );
+
+  const discardOutboxItems = useCallback(
+    async (excludedKeys: string[]) => {
+      if (excludedKeys.length === 0) return;
+      const dropSet = new Set(excludedKeys);
+      setSnapshot((curr) => ({
+        ...curr,
+        syncOutbox: (curr.syncOutbox || []).filter(
+          (item) => !dropSet.has(`${item.collection}:${item.recordId}`),
+        ),
+      }));
+      await flushSaveNow();
+      showToast(`Discarded ${excludedKeys.length} excluded pending change(s).`);
+    },
+    [flushSaveNow, showToast],
+  );
+
   const checkForUpdateAndSync = useCallback(async () => {
     await runSyncWithSingleFlight('sync', async () => {
       setUpdateCheck({status: 'checking', message: 'Saving & checking for updates...'});
@@ -4942,6 +5543,11 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     deviceBanReason,
     isAdmin,
     isStudent,
+    canEnrollStudents,
+    isHomeroomTeacher,
+    isSubjectOnlyTeacher,
+    deepLinkStudentId,
+    clearDeepLinkStudentId,
     studentTrackData,
     currentTeacher,
     hasTeacherAssignments,
@@ -4966,6 +5572,9 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     upsertTeacher,
     bulkUpsertTeachers,
     deleteTeacher,
+    applyApprovedStudentFromCloud,
+    restoreFromRecycleBin,
+    permanentlyDeleteFromRecycleBin,
     upsertSubject,
     archiveSubject,
     applySubjectPreset,
@@ -4986,11 +5595,13 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     deleteCalendarEvent,
     addDirectorLog,
     updateDirectorLogStatus,
+    deleteDirectorLog,
     importHistoricalRecords,
     executeAcademicRollover,
     upsertCredential,
     upsertStudentPortalCredential,
     toggleAccountDisabled,
+    toggleTeacherCanEnrollStudents,
     importCredentialsList,
     changeCurrentPassword,
     adminResetAccountPassword,
@@ -5012,11 +5623,14 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     reconcileRemoteAdminBootstrap,
     createOneTimeBootstrapAdmin,
     uploadAllLocalDataToCloud,
+    uploadSelectedOutboxItems,
+    discardOutboxItems,
     checkForUpdateAndSync,
     applyPendingUpdate,
     resolveConflict,
     pendingEnrollmentCount,
     latestPendingEnrollmentCode,
+    latestPendingEnrollmentAt,
     enrollmentAlert,
     dismissEnrollmentAlert,
     applyEnrollmentSummary,

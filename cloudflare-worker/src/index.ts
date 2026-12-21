@@ -3,6 +3,7 @@ import type {
   D1PreparedStatement,
   ExecutionContext,
   R2Bucket,
+  ScheduledEvent,
 } from './worker-types';
 
 export interface Env {
@@ -10,10 +11,13 @@ export interface Env {
   MEDIA: R2Bucket;
   SCHOOL_SYNC_KEY: string;
   ALLOWED_ORIGINS?: string;
+  PAYMENT_WEBHOOK_SECRET?: string;
+  GEMINI_API_KEY?: string;
+  GEMINI_MODEL?: string;
+  PUBLIC_SITE_ORIGIN?: string;
 }
 
 const DEFAULT_ALLOWED_ORIGINS = [
-  'https://biftu-bar.vercel.app',
   'http://localhost:3000',
   'http://127.0.0.1:3000',
   'http://localhost:5173',
@@ -95,6 +99,7 @@ interface CredentialRow {
   password_hash: string;
   recovery_pin_hash: string;
   disabled: number | null;
+  can_enroll_students?: number | null;
   session_epoch: number | null;
   password_updated_at: string;
   device_id: string;
@@ -113,6 +118,7 @@ interface CredentialPayload {
   passwordHash: string;
   recoveryPinHash: string;
   disabled?: boolean;
+  canEnrollStudents?: boolean;
   sessionEpoch?: number;
   passwordUpdatedAt: string;
   deviceId: string;
@@ -302,9 +308,17 @@ function sanitizeAssetKey(rawKey: string): string | null {
   return decoded;
 }
 
-const PRIVATE_ENROLLMENT_MEDIA_RE = /^enrollment(?:Receipt|Portrait)\/APP-\d{4}-\d{4,6}$/;
+const PRIVATE_ENROLLMENT_MEDIA_RE = /^enrollment(?:Receipt|Portrait|Transcript)\/APP-\d{4}-\d{4,6}$/;
 const APPLICATION_CODE_RE = /^APP-\d{4}-\d{4,6}$/;
 const PUBLIC_UPLOAD_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const PUBLIC_TRANSCRIPT_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'application/pdf',
+]);
+const RECYCLE_BIN_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const PAYMENT_TX_REF_RE = /^[A-Z0-9][A-Z0-9_-]{3,63}$/;
 const FORBIDDEN_PLAINTEXT_KEYS = [
   'password',
   'portalPassword',
@@ -313,6 +327,180 @@ const FORBIDDEN_PLAINTEXT_KEYS = [
   'confirmPassword',
   'recoveryPin',
 ];
+
+let schemaUpgradesApplied = false;
+
+async function tableHasColumn(db: D1Database, table: string, column: string): Promise<boolean> {
+  const allowedTables = new Set(['sync_records', 'school_credentials', 'online_enrollments']);
+  if (!allowedTables.has(table)) return false;
+  const info = await db.prepare(`PRAGMA table_info('${table}')`).all<{name: string}>();
+  return (info.results || []).some((row) => row.name === column);
+}
+
+async function ensureSchemaUpgrades(db: D1Database): Promise<void> {
+  if (schemaUpgradesApplied) return;
+  try {
+    if (!(await tableHasColumn(db, 'sync_records', 'purge_at'))) {
+      await db.prepare(`ALTER TABLE sync_records ADD COLUMN purge_at TEXT`).run().catch(() => {});
+    }
+    if (!(await tableHasColumn(db, 'school_credentials', 'can_enroll_students'))) {
+      await db
+        .prepare(`ALTER TABLE school_credentials ADD COLUMN can_enroll_students INTEGER NOT NULL DEFAULT 0`)
+        .run()
+        .catch(() => {});
+    }
+    if (!(await tableHasColumn(db, 'online_enrollments', 'transcript_r2_key'))) {
+      await db
+        .prepare(`ALTER TABLE online_enrollments ADD COLUMN transcript_r2_key TEXT`)
+        .run()
+        .catch(() => {});
+    }
+    if (!(await tableHasColumn(db, 'online_enrollments', 'payment_tx_ref'))) {
+      await db
+        .prepare(`ALTER TABLE online_enrollments ADD COLUMN payment_tx_ref TEXT`)
+        .run()
+        .catch(() => {});
+    }
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS cbe_payment_sms (
+           tx_ref TEXT PRIMARY KEY,
+           amount_etb REAL NOT NULL,
+           paid_at TEXT,
+           raw_sender TEXT,
+           matched_application_code TEXT,
+           received_at TEXT NOT NULL
+         )`,
+      )
+      .run()
+      .catch(() => {});
+    schemaUpgradesApplied = true;
+  } catch {
+    // Allow retry on next request
+  }
+}
+
+function computePurgeAtIso(deletedAtIso: string): string {
+  const ms = Date.parse(deletedAtIso);
+  const base = Number.isNaN(ms) ? Date.now() : ms;
+  return new Date(base + RECYCLE_BIN_RETENTION_MS).toISOString();
+}
+
+function normalizePaymentTxRef(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  return value.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 64);
+}
+
+function resolvePublicSiteOrigin(env: Env, request?: Request): string {
+  const explicit = env.PUBLIC_SITE_ORIGIN?.trim();
+  if (explicit && /^https?:\/\//i.test(explicit)) {
+    return explicit.replace(/\/+$/, '');
+  }
+  const origins = env.ALLOWED_ORIGINS?.split(',').map((o) => o.trim()).filter(Boolean) || [];
+  const httpsOrigin = origins.find((o) => o.startsWith('https://'));
+  if (httpsOrigin) return httpsOrigin.replace(/\/+$/, '');
+  if (origins[0]) return origins[0].replace(/\/+$/, '');
+  if (request) {
+    try {
+      return new URL(request.url).origin;
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
+function extractEmergencyName(obj: Record<string, unknown>): string {
+  return (
+    sanitizeOptionalText(obj.emergencyContactName, 120) ||
+    sanitizeOptionalText(obj.guardianName, 120)
+  );
+}
+
+function extractEmergencyNumber(obj: Record<string, unknown>): string {
+  return (
+    sanitizeOptionalText(obj.emergencyContactNumber, 40) ||
+    sanitizeOptionalText(obj.emergencyPhone, 40)
+  );
+}
+
+function extractOrphanedR2KeysFromPayload(
+  collection: string,
+  recordId: string,
+  payloadJson: string,
+): string[] {
+  const keys = new Set<string>();
+  try {
+    const parsed = JSON.parse(payloadJson) as Record<string, unknown>;
+    if (typeof parsed.receiptR2Key === 'string' && PRIVATE_ENROLLMENT_MEDIA_RE.test(parsed.receiptR2Key)) {
+      keys.add(`media/${parsed.receiptR2Key}`);
+    }
+    if (
+      typeof parsed.transcriptR2Key === 'string' &&
+      PRIVATE_ENROLLMENT_MEDIA_RE.test(parsed.transcriptR2Key)
+    ) {
+      keys.add(`media/${parsed.transcriptR2Key}`);
+    }
+    if (
+      typeof parsed.portraitR2Key === 'string' &&
+      PRIVATE_ENROLLMENT_MEDIA_RE.test(parsed.portraitR2Key)
+    ) {
+      keys.add(`media/${parsed.portraitR2Key}`);
+    }
+  } catch {
+    // ignore malformed JSON
+  }
+  if (collection === 'media' && recordId) {
+    const safe = sanitizeAssetKey(recordId);
+    if (safe) keys.add(`media/${safe}`);
+  }
+  return Array.from(keys);
+}
+
+async function purgeExpiredRecycleBin(env: Env): Promise<number> {
+  await ensureSchemaUpgrades(env.DB);
+  const now = new Date().toISOString();
+  const expired = await env.DB.prepare(
+    `SELECT collection, record_id, payload_json
+     FROM sync_records
+     WHERE deleted_at IS NOT NULL
+       AND purge_at IS NOT NULL
+       AND purge_at <= ?
+     LIMIT 100`,
+  )
+    .bind(now)
+    .all<{collection: string; record_id: string; payload_json: string}>();
+
+  const rows = expired.results || [];
+  if (rows.length === 0) return 0;
+
+  const stmts: D1PreparedStatement[] = [];
+  const r2Keys: string[] = [];
+  for (const row of rows) {
+    stmts.push(
+      env.DB.prepare(`DELETE FROM sync_records WHERE collection = ? AND record_id = ?`).bind(
+        row.collection,
+        row.record_id,
+      ),
+    );
+    if (row.collection === 'students') {
+      stmts.push(
+        env.DB.prepare(`DELETE FROM school_credentials WHERE student_id = ?`).bind(row.record_id),
+      );
+    } else if (row.collection === 'teachers') {
+      stmts.push(
+        env.DB.prepare(`DELETE FROM school_credentials WHERE teacher_id = ?`).bind(row.record_id),
+      );
+    }
+    r2Keys.push(...extractOrphanedR2KeysFromPayload(row.collection, row.record_id, row.payload_json));
+  }
+
+  await runBatchChunked(env.DB, stmts);
+  for (const key of r2Keys) {
+    await env.MEDIA.delete(key).catch(() => {});
+  }
+  return rows.length;
+}
 
 function sanitizePrivateEnrollmentMediaKey(rawKey: string): string | null {
   let decoded = '';
@@ -488,6 +676,8 @@ async function handleGetSync(
   env: Env,
   corsHeaders: Record<string, string>,
 ): Promise<Response> {
+  await ensureSchemaUpgrades(env.DB);
+  await purgeExpiredRecycleBin(env).catch(() => {});
   const url = new URL(request.url);
   const rawSince = url.searchParams.get('since');
   if (rawSince && !isValidIsoOrEmpty(rawSince)) {
@@ -508,6 +698,8 @@ async function handlePostSync(
   env: Env,
   corsHeaders: Record<string, string>,
 ): Promise<Response> {
+  await ensureSchemaUpgrades(env.DB);
+  await purgeExpiredRecycleBin(env).catch(() => {});
   let body: {
     deviceId?: unknown;
     since?: unknown;
@@ -526,12 +718,23 @@ async function handlePostSync(
   const requestDeviceId =
     resolveRequestDeviceId(request, body?.deviceId) ?? 'unknown-device';
 
-  const bannedResp = await getBannedDeviceResponse(
-    env.DB,
-    requestDeviceId === 'unknown-device' ? null : requestDeviceId,
-    corsHeaders,
-  );
-  if (bannedResp) return bannedResp;
+  const deviceRow =
+    requestDeviceId === 'unknown-device'
+      ? null
+      : await getDeviceSessionRow(env.DB, requestDeviceId);
+
+  if (deviceRow && deviceRow.status === 'banned') {
+    return jsonResponse(
+      {
+        ok: false,
+        status: 'banned',
+        sessionEpoch: deviceRow.session_epoch,
+        reason: deviceRow.ban_reason || 'This device has been revoked by an administrator.',
+      },
+      403,
+      corsHeaders,
+    );
+  }
 
   const rawSince =
     typeof body?.since === 'string' && body.since.trim() ? body.since.trim() : null;
@@ -547,6 +750,34 @@ async function handlePostSync(
       400,
       corsHeaders,
     );
+  }
+
+  // Enforce fail-closed Teacher RBAC for student enrollment/updates at Worker level
+  if (deviceRow && deviceRow.role === 'Teacher') {
+    const writesStudents = outbox.some(
+      (item) => item && typeof item === 'object' && item.collection === 'students',
+    );
+    if (writesStudents) {
+      const cred = await env.DB.prepare(
+        `SELECT can_enroll_students, disabled, deleted_at
+         FROM school_credentials
+         WHERE account_id = ?
+         LIMIT 1`,
+      )
+        .bind(deviceRow.account_id)
+        .first<{can_enroll_students: number | null; disabled: number | null; deleted_at: string | null}>();
+      if (!cred || cred.disabled || cred.deleted_at || Number(cred.can_enroll_students || 0) !== 1) {
+        return jsonResponse(
+          {
+            ok: false,
+            error:
+              'Permission required: ask an Administrator to enable student enrollment on your account.',
+          },
+          403,
+          corsHeaders,
+        );
+      }
+    }
   }
 
   const now = new Date().toISOString();
@@ -579,6 +810,15 @@ async function handlePostSync(
         : typeof item.deletedAt === 'string' && item.deletedAt.trim()
           ? normalizeIsoTimestamp(item.deletedAt, updatedAt)
           : null;
+    const itemPayloadObj =
+      item.payload && typeof item.payload === 'object' && !Array.isArray(item.payload)
+        ? (item.payload as Record<string, unknown>)
+        : null;
+    const purgeAt = deletedAt
+      ? typeof itemPayloadObj?.purgeAt === 'string' && itemPayloadObj.purgeAt.trim()
+        ? normalizeIsoTimestamp(itemPayloadObj.purgeAt, computePurgeAtIso(deletedAt))
+        : computePurgeAtIso(deletedAt)
+      : null;
     const itemDeviceId =
       typeof item.deviceId === 'string' && item.deviceId.trim()
         ? item.deviceId.trim().slice(0, 120)
@@ -588,48 +828,55 @@ async function handlePostSync(
       const tombstoneJson = JSON.stringify({
         id: recordId,
         deletedAt,
+        purgeAt,
         updatedAt,
         deviceId: itemDeviceId,
       });
       statements.push(
         env.DB.prepare(
-          `INSERT INTO sync_records (collection, record_id, payload_json, updated_at, deleted_at, device_id)
-           VALUES (?, ?, ?, ?, ?, ?)
+          `INSERT INTO sync_records (collection, record_id, payload_json, updated_at, deleted_at, purge_at, device_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT (collection, record_id) DO UPDATE SET
              payload_json = json_set(
                COALESCE(sync_records.payload_json, '{}'),
                '$.deletedAt', excluded.deleted_at,
+               '$.purgeAt', excluded.purge_at,
                '$.updatedAt', excluded.updated_at,
                '$.deviceId', excluded.device_id
              ),
              updated_at = excluded.updated_at,
              deleted_at = excluded.deleted_at,
+             purge_at = excluded.purge_at,
              device_id = excluded.device_id
            WHERE excluded.updated_at >= sync_records.updated_at`,
-        ).bind(collection, recordId, tombstoneJson, updatedAt, deletedAt, itemDeviceId),
+        ).bind(collection, recordId, tombstoneJson, updatedAt, deletedAt, purgeAt, itemDeviceId),
       );
       continue;
     }
 
-    const basePayload: Record<string, unknown> =
-      item.payload && typeof item.payload === 'object' && !Array.isArray(item.payload)
-        ? {...(item.payload as Record<string, unknown>)}
-        : {id: recordId, value: item.payload ?? null};
+    const basePayload: Record<string, unknown> = itemPayloadObj
+      ? {...itemPayloadObj}
+      : {id: recordId, value: item.payload ?? null};
 
     if (deletedAt) {
       basePayload.deletedAt = deletedAt;
+      basePayload.purgeAt = purgeAt;
+    } else {
+      delete basePayload.deletedAt;
+      delete basePayload.purgeAt;
     }
     if (!basePayload.updatedAt) basePayload.updatedAt = updatedAt;
     if (!basePayload.deviceId) basePayload.deviceId = itemDeviceId;
 
     statements.push(
       env.DB.prepare(
-        `INSERT INTO sync_records (collection, record_id, payload_json, updated_at, deleted_at, device_id)
-         VALUES (?, ?, ?, ?, ?, ?)
+        `INSERT INTO sync_records (collection, record_id, payload_json, updated_at, deleted_at, purge_at, device_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (collection, record_id) DO UPDATE SET
            payload_json = excluded.payload_json,
            updated_at = excluded.updated_at,
            deleted_at = excluded.deleted_at,
+           purge_at = excluded.purge_at,
            device_id = excluded.device_id
          WHERE excluded.updated_at >= sync_records.updated_at`,
       ).bind(
@@ -638,6 +885,7 @@ async function handlePostSync(
         JSON.stringify(basePayload),
         updatedAt,
         deletedAt,
+        purgeAt,
         itemDeviceId,
       ),
     );
@@ -667,10 +915,11 @@ async function handleGetCredentials(
   env: Env,
   corsHeaders: Record<string, string>,
 ): Promise<Response> {
+  await ensureSchemaUpgrades(env.DB);
   const res = await env.DB.prepare(
     `SELECT account_id, username, display_name, role, teacher_id, student_id,
             password_salt, password_hash, recovery_pin_hash,
-            disabled, session_epoch,
+            disabled, can_enroll_students, session_epoch,
             password_updated_at, device_id, updated_at, deleted_at
      FROM school_credentials
      ORDER BY username ASC`,
@@ -687,6 +936,7 @@ async function handleGetCredentials(
     passwordHash: row.password_hash,
     recoveryPinHash: row.recovery_pin_hash,
     disabled: Boolean(row.disabled),
+    canEnrollStudents: row.role === 'Teacher' ? Number(row.can_enroll_students || 0) === 1 : false,
     sessionEpoch: Number(row.session_epoch || 1),
     passwordUpdatedAt: row.password_updated_at,
     deviceId: row.device_id,
@@ -694,7 +944,8 @@ async function handleGetCredentials(
     ...(row.deleted_at ? {deletedAt: row.deleted_at} : {}),
   }));
 
-  return jsonResponse({ok: true, credentials}, 200, corsHeaders);
+  const adminCount = credentials.filter((c) => c.role === 'Admin' && !c.disabled && !c.deletedAt).length;
+  return jsonResponse({ok: true, credentials, adminCount}, 200, corsHeaders);
 }
 
 function validateCredentialRecord(raw: unknown): CredentialPayload | null {
@@ -731,6 +982,8 @@ function validateCredentialRecord(raw: unknown): CredentialPayload | null {
     typeof record.recoveryPinHash === 'string' ? record.recoveryPinHash.trim() : '';
   const recoveryPinHash = recoveryPinHashRaw || 'NONE';
   const disabled = Boolean(record.disabled);
+  const canEnrollStudents =
+    role === 'Teacher' ? Boolean(record.canEnrollStudents) : false;
   const rawEpoch = Number(record.sessionEpoch);
   const sessionEpoch =
     Number.isFinite(rawEpoch) && rawEpoch >= 1 ? Math.floor(rawEpoch) : 1;
@@ -772,6 +1025,7 @@ function validateCredentialRecord(raw: unknown): CredentialPayload | null {
     passwordHash,
     recoveryPinHash,
     disabled,
+    canEnrollStudents,
     sessionEpoch,
     passwordUpdatedAt,
     deviceId,
@@ -925,6 +1179,7 @@ async function handlePostCredentials(
     return jsonResponse({ok: true, savedCount: 1, bootstrapped: true}, 201, corsHeaders);
   }
 
+  await ensureSchemaUpgrades(env.DB);
   const statements: D1PreparedStatement[] = [];
   for (const item of rawList) {
     const validated = validateCredentialRecord(item);
@@ -939,14 +1194,27 @@ async function handlePostCredentials(
       );
     }
 
+    const existingRow = await env.DB.prepare(
+      `SELECT can_enroll_students, session_epoch FROM school_credentials WHERE account_id = ? LIMIT 1`,
+    )
+      .bind(validated.accountId)
+      .first<{can_enroll_students: number | null; session_epoch: number | null}>();
+
+    const prevCanEnroll = Number(existingRow?.can_enroll_students || 0) === 1;
+    const nextCanEnroll = validated.role === 'Teacher' && Boolean(validated.canEnrollStudents);
+    const revokedEnroll = prevCanEnroll && !nextCanEnroll;
+    const nextEpoch = revokedEnroll
+      ? Math.max(Number(validated.sessionEpoch || 1), Number(existingRow?.session_epoch || 1) + 1)
+      : Math.max(Number(validated.sessionEpoch || 1), Number(existingRow?.session_epoch || 1));
+
     statements.push(
       env.DB.prepare(
         `INSERT INTO school_credentials (
            account_id, username, display_name, role, teacher_id, student_id,
            password_salt, password_hash, recovery_pin_hash,
-           disabled, session_epoch,
+           disabled, can_enroll_students, session_epoch,
            password_updated_at, device_id, updated_at, deleted_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (account_id) DO UPDATE SET
            username = excluded.username,
            display_name = excluded.display_name,
@@ -957,6 +1225,7 @@ async function handlePostCredentials(
            password_hash = excluded.password_hash,
            recovery_pin_hash = excluded.recovery_pin_hash,
            disabled = excluded.disabled,
+           can_enroll_students = excluded.can_enroll_students,
            session_epoch = excluded.session_epoch,
            password_updated_at = excluded.password_updated_at,
            device_id = excluded.device_id,
@@ -975,7 +1244,8 @@ async function handlePostCredentials(
         validated.passwordHash,
         validated.recoveryPinHash,
         validated.disabled ? 1 : 0,
-        validated.sessionEpoch ?? 1,
+        nextCanEnroll ? 1 : 0,
+        nextEpoch,
         validated.passwordUpdatedAt,
         validated.deviceId,
         validated.updatedAt,
@@ -2068,19 +2338,21 @@ async function handleGetPublicLogo(env: Env): Promise<Response> {
   return new Response(obj.body, {status: 200, headers});
 }
 
-const STATIC_CREST_FALLBACK_URL = 'https://biftu-bar.vercel.app/favicon-192x192.png';
-
 async function handleGetPublicSchoolLogo(env: Env): Promise<Response> {
   const publicCors = buildPublicVerifyCorsHeaders();
   const obj =
     (await env.MEDIA.get('media/schoolLogo')) ||
     (await env.MEDIA.get('schoolLogo'));
   if (!obj) {
+    const siteOrigin = resolvePublicSiteOrigin(env);
+    if (!siteOrigin) {
+      return new Response(null, {status: 404, headers: publicCors});
+    }
     return new Response(null, {
       status: 302,
       headers: {
         ...publicCors,
-        Location: STATIC_CREST_FALLBACK_URL,
+        Location: `${siteOrigin}/favicon-192x192.png`,
         'Cache-Control': 'public, max-age=300',
         'X-Content-Type-Options': 'nosniff',
       },
@@ -2098,6 +2370,95 @@ async function handleGetPublicSchoolLogo(env: Env): Promise<Response> {
     headers['Content-Security-Policy'] = 'sandbox';
   }
   return new Response(obj.body, {status: 200, headers});
+}
+
+async function handleGetPublicCampusPhotoMeta(env: Env): Promise<Response> {
+  const publicCors = buildPublicVerifyCorsHeaders();
+  const [head, settingsRes] = await Promise.all([
+    env.MEDIA.head('media/campusPhoto'),
+    env.DB.prepare(
+      `SELECT payload_json, updated_at
+       FROM sync_records
+       WHERE collection = ? AND deleted_at IS NULL
+       ORDER BY updated_at DESC
+       LIMIT 1`,
+    )
+      .bind('settings')
+      .all<{payload_json: string; updated_at: string}>(),
+  ]);
+
+  let campusPhotoUpdatedAt: string | null =
+    head?.customMetadata?.updatedAt || head?.uploaded?.toISOString() || null;
+  let campusPhotoOnMobile = false;
+  let campusPhotoScrimOpacity = 60;
+
+  const rawSettings = settingsRes.results?.[0]?.payload_json;
+  if (rawSettings) {
+    try {
+      const parsed = JSON.parse(rawSettings) as {
+        campusPhotoUpdatedAt?: unknown;
+        campusPhotoOnMobile?: unknown;
+        campusPhotoScrimOpacity?: unknown;
+      };
+      if (typeof parsed?.campusPhotoUpdatedAt === 'string' && parsed.campusPhotoUpdatedAt.trim()) {
+        campusPhotoUpdatedAt = parsed.campusPhotoUpdatedAt.trim();
+      }
+      campusPhotoOnMobile = Boolean(parsed?.campusPhotoOnMobile);
+      const rawScrim = Number(parsed?.campusPhotoScrimOpacity);
+      if (Number.isFinite(rawScrim)) {
+        campusPhotoScrimOpacity = Math.max(35, Math.min(85, Math.round(rawScrim)));
+      }
+    } catch {
+      // ignore malformed settings JSON
+    }
+  }
+
+  return new Response(
+    JSON.stringify({
+      ok: true,
+      hasCampusPhoto: Boolean(head),
+      campusPhotoUpdatedAt,
+      campusPhotoOnMobile,
+      campusPhotoScrimOpacity,
+    }),
+    {
+      status: 200,
+      headers: {
+        ...publicCors,
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    },
+  );
+}
+
+async function handleGetPublicCampusPhoto(env: Env): Promise<Response> {
+  const publicCors = buildPublicVerifyCorsHeaders();
+  const obj =
+    (await env.MEDIA.get('media/campusPhoto')) ||
+    (await env.MEDIA.get('campusPhoto'));
+  if (!obj) {
+    return new Response(null, {
+      status: 404,
+      headers: {
+        ...publicCors,
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  }
+  const contentType = obj.httpMetadata?.contentType || 'image/webp';
+  return new Response(obj.body, {
+    status: 200,
+    headers: {
+      ...publicCors,
+      'Content-Type': contentType,
+      ETag: obj.httpEtag,
+      'Cache-Control': 'public, max-age=300',
+      'X-Content-Type-Options': 'nosniff',
+    },
+  });
 }
 
 type AdmissionStudentType = 'New' | 'Promoted' | 'Repeated';
@@ -2121,7 +2482,9 @@ interface OnlineEnrollmentRow {
   portal_cred_salt: string | null;
   portal_cred_hash: string | null;
   receipt_r2_key: string;
+  transcript_r2_key?: string | null;
   portrait_r2_key: string | null;
+  payment_tx_ref?: string | null;
   decision_status: 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED';
   admin_feedback: string;
   assigned_enrollment_id: string | null;
@@ -2257,10 +2620,30 @@ async function generateNextApplicationCode(db: D1Database): Promise<string> {
   return `${prefix}${String(nextNum).padStart(4, '0')}`;
 }
 
+function parsePublicTranscriptUpload(
+  dataUrl: unknown,
+): {contentType: string; bytes: Uint8Array} | null {
+  if (typeof dataUrl !== 'string' || !dataUrl.trim()) return null;
+  const match = /^data:(image\/[a-zA-Z0-9.+-]+|application\/pdf);base64,([A-Za-z0-9+/=\s]+)$/.exec(
+    dataUrl.trim(),
+  );
+  if (!match) return null;
+  const contentType = match[1].toLowerCase();
+  if (!PUBLIC_TRANSCRIPT_TYPES.has(contentType)) return null;
+  try {
+    const bytes = decodeBase64ToBytes(match[2]);
+    if (bytes.byteLength === 0 || bytes.byteLength > MAX_MEDIA_BYTES) return null;
+    return {contentType, bytes};
+  } catch {
+    return null;
+  }
+}
+
 async function handlePostPublicEnroll(
   request: Request,
   env: Env,
 ): Promise<Response> {
+  await ensureSchemaUpgrades(env.DB);
   const publicCors = buildPublicVerifyCorsHeaders();
   let body: Record<string, unknown>;
   try {
@@ -2292,8 +2675,11 @@ async function handlePostPublicEnroll(
 
   let applicantProfile: Record<string, unknown>;
   let portrait: {contentType: string; bytes: Uint8Array} | null = null;
+  let transcript: {contentType: string; bytes: Uint8Array} | null = null;
   let portalCredSalt: string | null = null;
   let portalCredHash: string | null = null;
+
+  const paymentTxRef = normalizePaymentTxRef(body.paymentTxRef || body.paymentReference);
 
   const receipt = parsePublicImageUpload(body.receiptDataUrl);
   if (!receipt) {
@@ -2381,7 +2767,9 @@ async function handlePostPublicEnroll(
       section: existingSection,
       stream: existingStream,
       existingFolderId: sanitizeOptionalText(existingPayload.folderId, 32),
-      paymentReference: sanitizeOptionalText(body.paymentReference, 100),
+      emergencyContactName: extractEmergencyName(existingPayload),
+      emergencyContactNumber: extractEmergencyNumber(existingPayload),
+      paymentTxRef,
     };
   } else {
     const fullName = sanitizeOptionalText(body.fullName, 120);
@@ -2401,6 +2789,19 @@ async function handlePostPublicEnroll(
     }
     if (!Number.isInteger(gradeNum) || gradeNum < 9 || gradeNum > 12) {
       return jsonResponse({ok: false, error: 'Grade must be between 9 and 12.'}, 400, publicCors);
+    }
+
+    transcript = parsePublicTranscriptUpload(body.transcriptDataUrl);
+    if (!transcript) {
+      return jsonResponse(
+        {
+          ok: false,
+          error:
+            'A valid Previous Transcript upload (PNG, JPEG, WebP, or PDF under 5 MB) is required for New students.',
+        },
+        400,
+        publicCors,
+      );
     }
 
     const stream =
@@ -2467,11 +2868,9 @@ async function handlePostPublicEnroll(
       section,
       stream,
       motherName: sanitizeOptionalText(body.motherName, 120),
-      guardianName: sanitizeOptionalText(body.guardianName, 120),
       phone: sanitizeOptionalText(body.phone, 40),
-      emergencyContactName: sanitizeOptionalText(body.emergencyContactName, 120),
-      emergencyPhone: sanitizeOptionalText(body.emergencyPhone, 40),
-      emergencyAddress: sanitizeAddr(body.emergencyAddress),
+      emergencyContactName: extractEmergencyName(body),
+      emergencyContactNumber: extractEmergencyNumber(body),
       fin: sanitizeOptionalText(body.fin, 40),
       fan: sanitizeOptionalText(body.fan, 40),
       previousSchool: sanitizeOptionalText(body.previousSchool, 140),
@@ -2479,7 +2878,7 @@ async function handlePostPublicEnroll(
       lastGradeCompleted: sanitizeOptionalText(body.lastGradeCompleted, 12),
       previousStream: sanitizeOptionalText(body.previousStream, 40),
       address: sanitizeOptionalText(body.address, 240),
-      paymentReference: sanitizeOptionalText(body.paymentReference, 100),
+      paymentTxRef,
       addressParts: sanitizeAddr(body.addressParts),
     };
   }
@@ -2488,6 +2887,7 @@ async function handlePostPublicEnroll(
   const expectedFeeEtb = toNonNegativeFee(config.fees[studentType]);
   const applicationCode = await generateNextApplicationCode(env.DB);
   const receiptKey = `enrollmentReceipt/${applicationCode}`;
+  const transcriptKey = transcript ? `enrollmentTranscript/${applicationCode}` : null;
   const portraitKey = portrait ? `enrollmentPortrait/${applicationCode}` : null;
   const now = new Date().toISOString();
 
@@ -2502,6 +2902,20 @@ async function handlePostPublicEnroll(
       uploadedAt: now,
     },
   });
+
+  if (transcript && transcriptKey) {
+    await env.MEDIA.put(`media/${transcriptKey}`, transcript.bytes, {
+      httpMetadata: {
+        contentType: transcript.contentType,
+        cacheControl: 'private, no-store',
+      },
+      customMetadata: {
+        applicationCode,
+        kind: 'enrollmentTranscript',
+        uploadedAt: now,
+      },
+    });
+  }
 
   if (portrait && portraitKey) {
     await env.MEDIA.put(`media/${portraitKey}`, portrait.bytes, {
@@ -2521,10 +2935,11 @@ async function handlePostPublicEnroll(
     await env.DB.prepare(
       `INSERT INTO online_enrollments (
         application_code, student_type, expected_fee_etb, applicant_json,
-        portal_cred_salt, portal_cred_hash, receipt_r2_key, portrait_r2_key,
+        portal_cred_salt, portal_cred_hash, receipt_r2_key, transcript_r2_key,
+        portrait_r2_key, payment_tx_ref,
         decision_status, admin_feedback, assigned_enrollment_id,
         assigned_grade, assigned_section, submitted_at, decided_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', '', NULL, NULL, NULL, ?, NULL, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', '', NULL, NULL, NULL, ?, NULL, ?)`,
     )
       .bind(
         applicationCode,
@@ -2534,17 +2949,17 @@ async function handlePostPublicEnroll(
         portalCredSalt,
         portalCredHash,
         receiptKey,
+        transcriptKey,
         portraitKey,
+        paymentTxRef || null,
         now,
         now,
       )
       .run();
   } catch (err) {
-    // Best-effort cleanup of uploaded R2 objects if D1 insert failed
     await env.MEDIA.delete(`media/${receiptKey}`).catch(() => {});
-    if (portraitKey) {
-      await env.MEDIA.delete(`media/${portraitKey}`).catch(() => {});
-    }
+    if (transcriptKey) await env.MEDIA.delete(`media/${transcriptKey}`).catch(() => {});
+    if (portraitKey) await env.MEDIA.delete(`media/${portraitKey}`).catch(() => {});
     throw err;
   }
 
@@ -2560,7 +2975,7 @@ async function handlePostPublicEnroll(
       decisionStatus: 'PENDING_APPROVAL',
       submittedAt: now,
     },
-    201,
+    200,
     publicCors,
   );
 }
@@ -2699,15 +3114,26 @@ function mapAdminEnrollmentRow(row: OnlineEnrollmentRow): Record<string, unknown
       ? applicant.enrollmentNumber.trim().toUpperCase()
       : null;
 
+  const paymentTxRef =
+    normalizePaymentTxRef(row.payment_tx_ref) ||
+    normalizePaymentTxRef(applicant.paymentTxRef || applicant.paymentReference);
+
   return {
     applicationCode: row.application_code,
     enrollmentNumber: linkedEnr,
     studentType: row.student_type,
     expectedFeeEtb: Number(row.expected_fee_etb || 0),
-    applicant,
+    applicant: {
+      ...applicant,
+      emergencyContactName: extractEmergencyName(applicant),
+      emergencyContactNumber: extractEmergencyNumber(applicant),
+      ...(paymentTxRef ? {paymentTxRef} : {}),
+    },
     hasPortalCredential: Boolean(row.portal_cred_salt && row.portal_cred_hash),
     receiptKey: row.receipt_r2_key,
+    transcriptKey: row.transcript_r2_key || null,
     portraitKey: row.portrait_r2_key || null,
+    paymentTxRef: paymentTxRef || null,
     decisionStatus: row.decision_status,
     adminFeedback: row.admin_feedback || '',
     assignedEnrollmentId: row.assigned_enrollment_id || null,
@@ -2724,15 +3150,41 @@ async function handleGetAdminEnrollments(
   env: Env,
   corsHeaders: Record<string, string>,
 ): Promise<Response> {
+  await ensureSchemaUpgrades(env.DB);
   const url = new URL(request.url);
   const summary = await buildEnrollmentSummary(env.DB);
   if (url.searchParams.get('summary') === '1') {
     return jsonResponse({ok: true, ...summary}, 200, corsHeaders);
   }
 
+  const statusFilter = (url.searchParams.get('status') || '').trim().toUpperCase();
+  if (statusFilter === 'APPROVED') {
+    const approvedRes = await env.DB.prepare(
+      `SELECT application_code, student_type, expected_fee_etb, applicant_json,
+              portal_cred_salt, portal_cred_hash, receipt_r2_key, transcript_r2_key,
+              portrait_r2_key, payment_tx_ref,
+              decision_status, admin_feedback, assigned_enrollment_id,
+              assigned_grade, assigned_section, submitted_at, decided_at, updated_at
+       FROM online_enrollments
+       WHERE decision_status = 'APPROVED'
+       ORDER BY decided_at DESC, updated_at DESC
+       LIMIT 500`,
+    ).all<OnlineEnrollmentRow>();
+    return jsonResponse(
+      {
+        ok: true,
+        ...summary,
+        applications: (approvedRes.results || []).map(mapAdminEnrollmentRow),
+      },
+      200,
+      corsHeaders,
+    );
+  }
+
   const pendingRes = await env.DB.prepare(
     `SELECT application_code, student_type, expected_fee_etb, applicant_json,
-            portal_cred_salt, portal_cred_hash, receipt_r2_key, portrait_r2_key,
+            portal_cred_salt, portal_cred_hash, receipt_r2_key, transcript_r2_key,
+            portrait_r2_key, payment_tx_ref,
             decision_status, admin_feedback, assigned_enrollment_id,
             assigned_grade, assigned_section, submitted_at, decided_at, updated_at
      FROM online_enrollments
@@ -2742,13 +3194,14 @@ async function handleGetAdminEnrollments(
 
   const recentRes = await env.DB.prepare(
     `SELECT application_code, student_type, expected_fee_etb, applicant_json,
-            portal_cred_salt, portal_cred_hash, receipt_r2_key, portrait_r2_key,
+            portal_cred_salt, portal_cred_hash, receipt_r2_key, transcript_r2_key,
+            portrait_r2_key, payment_tx_ref,
             decision_status, admin_feedback, assigned_enrollment_id,
             assigned_grade, assigned_section, submitted_at, decided_at, updated_at
      FROM online_enrollments
      WHERE decision_status != 'PENDING_APPROVAL'
      ORDER BY decided_at DESC, updated_at DESC
-     LIMIT 50`,
+     LIMIT 100`,
   ).all<OnlineEnrollmentRow>();
 
   const combined = [...(pendingRes.results || []), ...(recentRes.results || [])];
@@ -2768,6 +3221,7 @@ async function handlePostAdminEnrollmentDecide(
   env: Env,
   corsHeaders: Record<string, string>,
 ): Promise<Response> {
+  await ensureSchemaUpgrades(env.DB);
   let body: {
     applicationCode?: unknown;
     decision?: unknown;
@@ -2775,6 +3229,7 @@ async function handlePostAdminEnrollmentDecide(
     assignedEnrollmentId?: unknown;
     assignedGrade?: unknown;
     assignedSection?: unknown;
+    folderId?: unknown;
     deviceId?: unknown;
   };
   try {
@@ -2797,7 +3252,8 @@ async function handlePostAdminEnrollmentDecide(
   const adminFeedback = sanitizeOptionalText(body.adminFeedback, 500);
   const existing = await env.DB.prepare(
     `SELECT application_code, student_type, expected_fee_etb, applicant_json,
-            portal_cred_salt, portal_cred_hash, receipt_r2_key, portrait_r2_key,
+            portal_cred_salt, portal_cred_hash, receipt_r2_key, transcript_r2_key,
+            portrait_r2_key, payment_tx_ref,
             decision_status, admin_feedback, assigned_enrollment_id,
             assigned_grade, assigned_section, submitted_at, decided_at, updated_at
      FROM online_enrollments
@@ -2810,7 +3266,27 @@ async function handlePostAdminEnrollmentDecide(
   if (!existing) {
     return jsonResponse({ok: false, error: 'Application not found.'}, 404, corsHeaders);
   }
-  if (existing.decision_status !== 'PENDING_APPROVAL') {
+
+  if (existing.decision_status === 'REJECTED' && decision === 'REJECTED') {
+    const summary = await buildEnrollmentSummary(env.DB);
+    return jsonResponse(
+      {
+        ok: true,
+        applicationCode,
+        decisionStatus: 'REJECTED',
+        decidedAt: existing.decided_at || existing.updated_at,
+        adminFeedback: existing.admin_feedback,
+        ...summary,
+      },
+      200,
+      corsHeaders,
+    );
+  }
+
+  if (
+    existing.decision_status !== 'PENDING_APPROVAL' &&
+    !(existing.decision_status === 'APPROVED' && decision === 'APPROVED' && existing.assigned_enrollment_id)
+  ) {
     return jsonResponse(
       {ok: false, error: `Application has already been ${existing.decision_status.toLowerCase()}.`},
       409,
@@ -2819,15 +3295,19 @@ async function handlePostAdminEnrollmentDecide(
   }
 
   const now = new Date().toISOString();
-  let assignedEnrollmentId: string | null = null;
-  let assignedGrade: number | null = null;
-  let assignedSection: string | null = null;
+  const deviceId = sanitizeOptionalText(body.deviceId, 80) || 'SERVER-ENROLL';
+  let assignedEnrollmentId: string | null = existing.assigned_enrollment_id || null;
+  let assignedGrade: number | null = existing.assigned_grade ?? null;
+  let assignedSection: string | null = existing.assigned_section || null;
   let portalCredentialProvisioned = false;
+  let canonicalStudent: Record<string, unknown> | null = null;
 
   if (decision === 'APPROVED') {
-    assignedEnrollmentId = sanitizeOptionalText(body.assignedEnrollmentId, 60).toUpperCase();
-    const gNum = Number(body.assignedGrade);
-    assignedSection = sanitizeOptionalText(body.assignedSection, 12).toUpperCase() || 'A';
+    const requestedEnrId = sanitizeOptionalText(body.assignedEnrollmentId, 60).toUpperCase();
+    assignedEnrollmentId = (existing.assigned_enrollment_id || requestedEnrId || '').toUpperCase();
+    const gNum = Number(body.assignedGrade ?? existing.assigned_grade);
+    assignedSection =
+      sanitizeOptionalText(body.assignedSection ?? existing.assigned_section, 12).toUpperCase() || 'A';
 
     if (!assignedEnrollmentId || !/^ENR-[A-Z0-9-]+$/.test(assignedEnrollmentId)) {
       return jsonResponse(
@@ -2845,40 +3325,169 @@ async function handlePostAdminEnrollmentDecide(
     }
     assignedGrade = gNum;
 
-    if (existing.portal_cred_salt && existing.portal_cred_hash) {
-      let displayName = assignedEnrollmentId;
+    let applicant: Record<string, unknown> = {};
+    try {
+      const parsed = JSON.parse(existing.applicant_json) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        applicant = parsed as Record<string, unknown>;
+      }
+    } catch {
+      applicant = {};
+    }
+
+    const existingStudentRow = await env.DB.prepare(
+      `SELECT payload_json FROM sync_records WHERE collection = 'students' AND record_id = ? LIMIT 1`,
+    )
+      .bind(assignedEnrollmentId)
+      .first<{payload_json: string}>();
+
+    let prevStudent: Record<string, unknown> = {};
+    if (existingStudentRow?.payload_json) {
       try {
-        const parsedApplicant = JSON.parse(existing.applicant_json) as {fullName?: unknown};
-        if (typeof parsedApplicant?.fullName === 'string' && parsedApplicant.fullName.trim()) {
-          displayName = parsedApplicant.fullName.trim().slice(0, 120);
+        const parsed = JSON.parse(existingStudentRow.payload_json) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          prevStudent = parsed as Record<string, unknown>;
         }
       } catch {
-        // fallback to enrollment ID
+        prevStudent = {};
       }
+    }
+
+    const settingsConfig = await readPublicEnrollmentConfigFromDb(env.DB);
+    const stream =
+      assignedGrade <= 10
+        ? 'General'
+        : applicant.stream === 'Social Science' || prevStudent.stream === 'Social Science'
+          ? 'Social Science'
+          : 'Natural Science';
+    const rawFolderId = sanitizeOptionalText(body.folderId, 40);
+    const folderId = rawFolderId || `${assignedGrade}${assignedSection}`;
+    const prevHistory = Array.isArray(prevStudent.onlineEnrollmentHistory)
+      ? (prevStudent.onlineEnrollmentHistory as Array<Record<string, unknown>>)
+      : [];
+    const historyEntry = {
+      applicationCode,
+      studentType: existing.student_type,
+      approvedAt: existing.decided_at || now,
+      assignedGrade,
+      assignedSection,
+    };
+    const mergedHistory = [
+      ...prevHistory.filter((h) => h && h.applicationCode !== applicationCode),
+      historyEntry,
+    ];
+
+    const emergencyContactName =
+      extractEmergencyName(applicant) || extractEmergencyName(prevStudent);
+    const emergencyContactNumber =
+      extractEmergencyNumber(applicant) || extractEmergencyNumber(prevStudent);
+
+    canonicalStudent = {
+      ...prevStudent,
+      id: assignedEnrollmentId,
+      fullName: sanitizeOptionalText(applicant.fullName, 120) || sanitizeOptionalText(prevStudent.fullName, 120) || assignedEnrollmentId,
+      gender: applicant.gender === 'Female' || prevStudent.gender === 'Female' ? 'Female' : 'Male',
+      dateOfBirth: sanitizeOptionalText(applicant.dateOfBirth, 20) || sanitizeOptionalText(prevStudent.dateOfBirth, 20) || '2010-01-01',
+      grade: assignedGrade,
+      section: assignedSection,
+      stream,
+      folderId,
+      academicYear: settingsConfig.academicYear || String(prevStudent.academicYear || '2019'),
+      registrationStatus: 'Active',
+      cardStatus: 'Active',
+      repeating: existing.student_type === 'Repeated' ? true : Boolean(prevStudent.repeating),
+      cardVersion: Math.max(1, Number(prevStudent.cardVersion || 1)),
+      cardIssuedAt: sanitizeOptionalText(prevStudent.cardIssuedAt, 40) || now,
+      emergencyContactName,
+      emergencyContactNumber,
+      emergencyPhone: emergencyContactNumber,
+      ...(typeof applicant.motherName === 'string' && applicant.motherName.trim()
+        ? {motherName: applicant.motherName.trim()}
+        : {}),
+      ...(typeof applicant.phone === 'string' && applicant.phone.trim()
+        ? {phone: applicant.phone.trim()}
+        : {}),
+      ...(typeof applicant.fin === 'string' && applicant.fin.trim()
+        ? {fin: applicant.fin.trim()}
+        : {}),
+      ...(typeof applicant.fan === 'string' && applicant.fan.trim()
+        ? {fan: applicant.fan.trim()}
+        : {}),
+      ...(typeof applicant.address === 'string' && applicant.address.trim()
+        ? {address: applicant.address.trim()}
+        : {}),
+      ...(applicant.addressParts ? {addressParts: applicant.addressParts} : {}),
+      receiptR2Key: existing.receipt_r2_key,
+      ...(existing.transcript_r2_key ? {transcriptR2Key: existing.transcript_r2_key} : {}),
+      ...(existing.portrait_r2_key ? {portraitR2Key: existing.portrait_r2_key} : {}),
+      onlineEnrollmentHistory: mergedHistory,
+      enrolledAt: sanitizeOptionalText(prevStudent.enrolledAt, 40) || now,
+      createdAt: sanitizeOptionalText(prevStudent.createdAt, 40) || now,
+      updatedAt: now,
+      deviceId,
+    };
+    delete canonicalStudent.guardianName;
+    delete canonicalStudent.emergencyAddress;
+    delete canonicalStudent.deletedAt;
+    delete canonicalStudent.purgeAt;
+
+    const batchStmts: D1PreparedStatement[] = [
+      env.DB.prepare(
+        `INSERT INTO sync_records (collection, record_id, payload_json, updated_at, deleted_at, purge_at, device_id)
+         VALUES ('students', ?, ?, ?, NULL, NULL, ?)
+         ON CONFLICT (collection, record_id) DO UPDATE SET
+           payload_json = excluded.payload_json,
+           updated_at = excluded.updated_at,
+           deleted_at = NULL,
+           purge_at = NULL,
+           device_id = excluded.device_id`,
+      ).bind(assignedEnrollmentId, JSON.stringify(canonicalStudent), now, deviceId),
+      env.DB.prepare(
+        `UPDATE online_enrollments
+         SET decision_status = 'APPROVED',
+             admin_feedback = ?,
+             assigned_enrollment_id = ?,
+             assigned_grade = ?,
+             assigned_section = ?,
+             decided_at = COALESCE(decided_at, ?),
+             updated_at = ?
+         WHERE application_code = ?`,
+      ).bind(
+        adminFeedback,
+        assignedEnrollmentId,
+        assignedGrade,
+        assignedSection,
+        now,
+        now,
+        applicationCode,
+      ),
+    ];
+
+    if (existing.portal_cred_salt && existing.portal_cred_hash) {
+      const displayName = String(canonicalStudent.fullName || assignedEnrollmentId).slice(0, 120);
       const accountId = `ACC-ST-${assignedEnrollmentId}`;
       const username = assignedEnrollmentId.toLowerCase();
-      const deviceId = sanitizeOptionalText(body.deviceId, 80) || 'SERVER-ENROLL';
-
-      await env.DB.prepare(
-        `INSERT INTO school_credentials (
-          account_id, username, display_name, role, teacher_id, student_id,
-          password_salt, password_hash, recovery_pin_hash, disabled,
-          session_epoch, password_updated_at, device_id, updated_at, deleted_at
-        ) VALUES (?, ?, ?, 'Student', NULL, ?, ?, ?, 'NONE', 0, 1, ?, ?, ?, NULL)
-        ON CONFLICT(account_id) DO UPDATE SET
-          username = excluded.username,
-          display_name = excluded.display_name,
-          role = 'Student',
-          student_id = excluded.student_id,
-          password_salt = excluded.password_salt,
-          password_hash = excluded.password_hash,
-          disabled = 0,
-          password_updated_at = excluded.password_updated_at,
-          device_id = excluded.device_id,
-          updated_at = excluded.updated_at,
-          deleted_at = NULL`,
-      )
-        .bind(
+      batchStmts.push(
+        env.DB.prepare(
+          `INSERT INTO school_credentials (
+            account_id, username, display_name, role, teacher_id, student_id,
+            password_salt, password_hash, recovery_pin_hash, disabled, can_enroll_students,
+            session_epoch, password_updated_at, device_id, updated_at, deleted_at
+          ) VALUES (?, ?, ?, 'Student', NULL, ?, ?, ?, 'NONE', 0, 0, 1, ?, ?, ?, NULL)
+          ON CONFLICT(account_id) DO UPDATE SET
+            username = excluded.username,
+            display_name = excluded.display_name,
+            role = 'Student',
+            student_id = excluded.student_id,
+            password_salt = excluded.password_salt,
+            password_hash = excluded.password_hash,
+            disabled = 0,
+            can_enroll_students = 0,
+            password_updated_at = excluded.password_updated_at,
+            device_id = excluded.device_id,
+            updated_at = excluded.updated_at,
+            deleted_at = NULL`,
+        ).bind(
           accountId,
           username,
           displayName,
@@ -2888,34 +3497,36 @@ async function handlePostAdminEnrollmentDecide(
           now,
           deviceId,
           now,
-        )
-        .run();
+        ),
+      );
       portalCredentialProvisioned = true;
     }
-  }
 
-  await env.DB.prepare(
-    `UPDATE online_enrollments
-     SET decision_status = ?,
-         admin_feedback = ?,
-         assigned_enrollment_id = ?,
-         assigned_grade = ?,
-         assigned_section = ?,
-         decided_at = ?,
-         updated_at = ?
-     WHERE application_code = ?`,
-  )
-    .bind(
-      decision,
-      adminFeedback,
-      assignedEnrollmentId,
-      assignedGrade,
-      assignedSection,
-      now,
-      now,
-      applicationCode,
+    const txRef = normalizePaymentTxRef(existing.payment_tx_ref || applicant.paymentTxRef);
+    if (txRef) {
+      batchStmts.push(
+        env.DB.prepare(
+          `UPDATE cbe_payment_sms
+           SET matched_application_code = ?
+           WHERE tx_ref = ?
+             AND (matched_application_code IS NULL OR matched_application_code = '' OR matched_application_code = ?)`,
+        ).bind(applicationCode, txRef, applicationCode),
+      );
+    }
+
+    await runBatchChunked(env.DB, batchStmts);
+  } else {
+    await env.DB.prepare(
+      `UPDATE online_enrollments
+       SET decision_status = 'REJECTED',
+           admin_feedback = ?,
+           decided_at = ?,
+           updated_at = ?
+       WHERE application_code = ?`,
     )
-    .run();
+      .bind(adminFeedback, now, now, applicationCode)
+      .run();
+  }
 
   const summary = await buildEnrollmentSummary(env.DB);
   return jsonResponse(
@@ -2929,11 +3540,640 @@ async function handlePostAdminEnrollmentDecide(
       assignedGrade,
       assignedSection,
       portalCredentialProvisioned,
+      ...(canonicalStudent ? {student: canonicalStudent} : {}),
       ...summary,
     },
     200,
     corsHeaders,
   );
+}
+
+// ---------------------------------------------------------------------------
+// CBE SMS Payment Verification & Receipt AI Reader (never auto-approving)
+// ---------------------------------------------------------------------------
+function digitsOnly(value: string): string {
+  return value.replace(/\D/g, '');
+}
+
+function accountMatchesConfiguredSchool(smsAccountRaw: string, configuredAccountRaw: string): boolean {
+  const configuredDigits = digitsOnly(configuredAccountRaw);
+  const smsDigits = digitsOnly(smsAccountRaw);
+  if (!configuredDigits || !smsDigits) return false;
+  if (smsDigits === configuredDigits) return true;
+  if (smsDigits.length >= 4 && configuredDigits.endsWith(smsDigits)) return true;
+  if (configuredDigits.length >= 4 && smsDigits.endsWith(configuredDigits.slice(-4))) return true;
+  return false;
+}
+
+function parseCbeSmsBody(rawText: string): {
+  isDebit: boolean;
+  accountDigits: string;
+  txRef: string;
+  amountEtb: number;
+  paidAt: string;
+} {
+  const lower = rawText.toLowerCase();
+  const isDebit = /\b(debited|withdrawn|transferred to|sent etb)\b/.test(lower) && !/\bcredited\b/.test(lower);
+  const accountMatch = rawText.match(/(?:account|acct|a\/c)[\s#:*]*([0-9*xX-]{4,20})/i);
+  const accountDigits = accountMatch ? digitsOnly(accountMatch[1]) : '';
+  const refMatch = rawText.match(/\b(FT[A-Z0-9]{6,20}|REF[:\s-]*([A-Z0-9-]{6,32}))\b/i);
+  const txRef = normalizePaymentTxRef(refMatch ? refMatch[2] || refMatch[1] : '');
+  const amountMatch = rawText.match(/(?:ETB|Birr)\s*([0-9,]+(?:\.[0-9]{1,2})?)/i);
+  const amountEtb = amountMatch ? Number(amountMatch[1].replace(/,/g, '')) : 0;
+  const dateMatch = rawText.match(/(\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?)/);
+  const paidAt = dateMatch ? dateMatch[1] : '';
+  return {isDebit, accountDigits, txRef, amountEtb: Number.isFinite(amountEtb) ? amountEtb : 0, paidAt};
+}
+
+async function handlePostCbeSmsWebhook(
+  request: Request,
+  env: Env,
+): Promise<Response> {
+  const corsHeaders: Record<string, string> = {'Cache-Control': 'no-store'};
+  const expected = typeof env.PAYMENT_WEBHOOK_SECRET === 'string' ? env.PAYMENT_WEBHOOK_SECRET.trim() : '';
+  const headerSecret =
+    request.headers.get('X-Payment-Webhook-Secret')?.trim() ||
+    (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '').trim();
+  if (!expected || !headerSecret || !(await constantTimeEqual(headerSecret, expected))) {
+    return jsonResponse({ok: false, error: 'Unauthorized'}, 401, corsHeaders);
+  }
+
+  let body: Record<string, unknown>;
+  try {
+    body = (await request.json()) as Record<string, unknown>;
+  } catch {
+    return jsonResponse({ok: false, error: 'Invalid JSON payload'}, 400, corsHeaders);
+  }
+
+  const config = await readPublicEnrollmentConfigFromDb(env.DB);
+  const configuredAccount = config.accountNumber || '';
+  if (!digitsOnly(configuredAccount)) {
+    return jsonResponse({ok: true, ignored: true, reason: 'school_account_unconfigured'}, 200, corsHeaders);
+  }
+
+  const rawText = typeof body.message === 'string' ? body.message : typeof body.body === 'string' ? body.body : '';
+  const parsed = parseCbeSmsBody(rawText);
+  const accountHint =
+    (typeof body.account === 'string' && body.account) ||
+    (typeof body.accountNumber === 'string' && body.accountNumber) ||
+    parsed.accountDigits;
+
+  // Drop non-matching/personal account or debit SMS immediately in memory without storing or logging
+  if (parsed.isDebit || !accountMatchesConfiguredSchool(accountHint, configuredAccount)) {
+    return jsonResponse({ok: true, ignored: true, reason: 'non_school_account'}, 200, corsHeaders);
+  }
+
+  const txRef = normalizePaymentTxRef(body.txRef || parsed.txRef);
+  const amountEtb = toNonNegativeFee(body.amountEtb ?? parsed.amountEtb);
+  const paidAt = sanitizeOptionalText(body.paidAt || parsed.paidAt, 40) || null;
+  const rawSender = sanitizeOptionalText(body.sender || body.rawSender, 40) || 'CBE';
+  if (!txRef || !PAYMENT_TX_REF_RE.test(txRef) || amountEtb <= 0) {
+    return jsonResponse({ok: true, ignored: true, reason: 'unparseable_credit'}, 200, corsHeaders);
+  }
+
+  await ensureSchemaUpgrades(env.DB);
+  const now = new Date().toISOString();
+  await env.DB.prepare(
+    `INSERT INTO cbe_payment_sms (tx_ref, amount_etb, paid_at, raw_sender, matched_application_code, received_at)
+     VALUES (?, ?, ?, ?, NULL, ?)
+     ON CONFLICT (tx_ref) DO UPDATE SET
+       amount_etb = excluded.amount_etb,
+       paid_at = COALESCE(excluded.paid_at, cbe_payment_sms.paid_at),
+       raw_sender = COALESCE(excluded.raw_sender, cbe_payment_sms.raw_sender),
+       received_at = excluded.received_at`,
+  )
+    .bind(txRef, amountEtb, paidAt, rawSender, now)
+    .run();
+
+  return jsonResponse({ok: true, txRef, amountEtb}, 200, corsHeaders);
+}
+
+async function handleGetCheckPayment(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  await ensureSchemaUpgrades(env.DB);
+  const url = new URL(request.url);
+  const txRef = normalizePaymentTxRef(url.searchParams.get('ref'));
+  const expectedAmount = toNonNegativeFee(url.searchParams.get('expected'));
+  const appCode = sanitizeOptionalText(url.searchParams.get('appCode'), 32).toUpperCase();
+
+  if (!txRef || !PAYMENT_TX_REF_RE.test(txRef)) {
+    return jsonResponse(
+      {ok: true, status: 'NOT FOUND IN SMS YET', txRef},
+      200,
+      corsHeaders,
+    );
+  }
+
+  const row = await env.DB.prepare(
+    `SELECT tx_ref, amount_etb, paid_at, raw_sender, matched_application_code, received_at
+     FROM cbe_payment_sms
+     WHERE tx_ref = ?
+     LIMIT 1`,
+  )
+    .bind(txRef)
+    .first<{
+      tx_ref: string;
+      amount_etb: number;
+      paid_at: string | null;
+      raw_sender: string | null;
+      matched_application_code: string | null;
+      received_at: string;
+    }>();
+
+  if (!row) {
+    return jsonResponse({ok: true, status: 'NOT FOUND IN SMS YET', txRef}, 200, corsHeaders);
+  }
+
+  if (row.matched_application_code && row.matched_application_code !== appCode) {
+    return jsonResponse(
+      {
+        ok: true,
+        status: 'ALREADY USED',
+        txRef: row.tx_ref,
+        amountEtb: Number(row.amount_etb),
+        paidAt: row.paid_at,
+        matchedApplicationCode: row.matched_application_code,
+      },
+      200,
+      corsHeaders,
+    );
+  }
+
+  if (expectedAmount > 0 && Math.abs(Number(row.amount_etb) - expectedAmount) > 0.01) {
+    return jsonResponse(
+      {
+        ok: true,
+        status: 'AMOUNT MISMATCH',
+        txRef: row.tx_ref,
+        amountEtb: Number(row.amount_etb),
+        expectedAmount,
+        paidAt: row.paid_at,
+      },
+      200,
+      corsHeaders,
+    );
+  }
+
+  return jsonResponse(
+    {
+      ok: true,
+      status: 'CBE SMS MATCHED',
+      txRef: row.tx_ref,
+      amountEtb: Number(row.amount_etb),
+      paidAt: row.paid_at,
+      matchedApplicationCode: row.matched_application_code || null,
+    },
+    200,
+    corsHeaders,
+  );
+}
+
+async function callGeminiApi(
+  env: Env,
+  path: string,
+  payload: unknown,
+  timeoutMs: number,
+  stream = false,
+): Promise<{ok: true; response: Response} | {ok: false; status: number; error: string}> {
+  const apiKey = typeof env.GEMINI_API_KEY === 'string' ? env.GEMINI_API_KEY.trim() : '';
+  if (!apiKey) {
+    return {ok: false, status: 503, error: 'AI service key is not configured on the Worker.'};
+  }
+  const model = (typeof env.GEMINI_MODEL === 'string' && env.GEMINI_MODEL.trim()) || 'gemini-2.5-flash';
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:${path}${stream ? '?alt=sse' : ''}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    if (res.status === 429) {
+      return {ok: false, status: 429, error: 'Quota limit reached. Try again after reset.'};
+    }
+    if (!res.ok) {
+      return {ok: false, status: res.status, error: `AI request failed (HTTP ${res.status}).`};
+    }
+    return {ok: true, response: res};
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      return {ok: false, status: 504, error: 'AI request timed out. Please try again.'};
+    }
+    return {ok: false, status: 502, error: 'Could not reach AI service.'};
+  } finally {
+    if (!stream) clearTimeout(timer);
+  }
+}
+
+async function handlePostReadReceipt(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  let body: {applicationCode?: unknown};
+  try {
+    body = (await request.json()) as {applicationCode?: unknown};
+  } catch {
+    return jsonResponse({ok: false, error: 'Invalid JSON request body.'}, 400, corsHeaders);
+  }
+  const applicationCode = sanitizeOptionalText(body.applicationCode, 32).toUpperCase();
+  if (!APPLICATION_CODE_RE.test(applicationCode)) {
+    return jsonResponse({ok: false, error: 'Invalid application code.'}, 400, corsHeaders);
+  }
+
+  const obj = await env.MEDIA.get(`media/enrollmentReceipt/${applicationCode}`);
+  if (!obj) {
+    return jsonResponse({ok: false, error: 'Receipt image not found in storage.'}, 404, corsHeaders);
+  }
+  const buf = await obj.arrayBuffer();
+  const base64 = bytesToBase64(new Uint8Array(buf));
+  const mimeType = obj.httpMetadata?.contentType || 'image/jpeg';
+  const config = await readPublicEnrollmentConfigFromDb(env.DB);
+  const configuredDigits = digitsOnly(config.accountNumber || '');
+
+  const aiResult = await callGeminiApi(
+    env,
+    'generateContent',
+    {
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              text: 'Extract payment receipt details as strict JSON with keys: txRef (string or null), amountEtb (number or null), paidAt (string or null), destinationDigits (digits string or null). Do not include markdown or extra text.',
+            },
+            {inlineData: {mimeType, data: base64}},
+          ],
+        },
+      ],
+      generationConfig: {
+        responseMimeType: 'application/json',
+        temperature: 0,
+      },
+    },
+    12000,
+  );
+  if (!aiResult.ok) {
+    return jsonResponse({ok: false, error: aiResult.error}, aiResult.status, corsHeaders);
+  }
+
+  const rawJson = (await aiResult.response.json()) as {
+    candidates?: Array<{content?: {parts?: Array<{text?: string}>}}>;
+  };
+  const text = rawJson.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
+  let extracted: {
+    txRef?: unknown;
+    amountEtb?: unknown;
+    paidAt?: unknown;
+    destinationDigits?: unknown;
+  } = {};
+  try {
+    extracted = JSON.parse(text) as typeof extracted;
+  } catch {
+    extracted = {};
+  }
+
+  const destinationDigits = digitsOnly(typeof extracted.destinationDigits === 'string' ? extracted.destinationDigits : '');
+  const matchesSchoolAccount =
+    Boolean(configuredDigits && destinationDigits) &&
+    accountMatchesConfiguredSchool(destinationDigits, configuredDigits);
+
+  return jsonResponse(
+    {
+      ok: true,
+      hint: {
+        txRef: normalizePaymentTxRef(extracted.txRef) || null,
+        amountEtb: extracted.amountEtb !== null && extracted.amountEtb !== undefined ? toNonNegativeFee(extracted.amountEtb) : null,
+        paidAt: sanitizeOptionalText(extracted.paidAt, 60) || null,
+        destinationDigits: destinationDigits ? `****${destinationDigits.slice(-4)}` : null,
+        matchesSchoolAccount,
+        flag: destinationDigits && !matchesSchoolAccount ? 'NON_SCHOOL_ACCOUNT' : null,
+      },
+    },
+    200,
+    corsHeaders,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Cloud-Synced 7-Day Recycle Bin (Admin only)
+// ---------------------------------------------------------------------------
+async function handleGetRecycleBin(
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  await ensureSchemaUpgrades(env.DB);
+  await purgeExpiredRecycleBin(env).catch(() => {});
+  const res = await env.DB.prepare(
+    `SELECT collection, record_id, payload_json, updated_at, deleted_at, purge_at
+     FROM sync_records
+     WHERE deleted_at IS NOT NULL
+     ORDER BY deleted_at DESC
+     LIMIT 300`,
+  ).all<{
+    collection: string;
+    record_id: string;
+    payload_json: string;
+    updated_at: string;
+    deleted_at: string;
+    purge_at: string | null;
+  }>();
+
+  const nowMs = Date.now();
+  const items = (res.results || []).map((row) => {
+    let displayName = row.record_id;
+    try {
+      const parsed = JSON.parse(row.payload_json) as Record<string, unknown>;
+      if (typeof parsed.fullName === 'string' && parsed.fullName.trim()) {
+        displayName = parsed.fullName.trim();
+      } else if (typeof parsed.name === 'string' && parsed.name.trim()) {
+        displayName = parsed.name.trim();
+      } else if (typeof parsed.title === 'string' && parsed.title.trim()) {
+        displayName = parsed.title.trim();
+      } else if (typeof parsed.label === 'string' && parsed.label.trim()) {
+        displayName = parsed.label.trim();
+      }
+    } catch {
+      // keep ID fallback
+    }
+    const purgeAt = row.purge_at || computePurgeAtIso(row.deleted_at);
+    const msLeft = Date.parse(purgeAt) - nowMs;
+    const daysLeft = Math.max(0, Math.ceil(msLeft / (24 * 60 * 60 * 1000)));
+    return {
+      collection: row.collection,
+      recordId: row.record_id,
+      displayName,
+      deletedAt: row.deleted_at,
+      purgeAt,
+      daysLeft,
+      updatedAt: row.updated_at,
+    };
+  });
+
+  return jsonResponse({ok: true, items}, 200, corsHeaders);
+}
+
+async function handlePostRecycleBinRestore(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  await ensureSchemaUpgrades(env.DB);
+  let body: {collection?: unknown; recordId?: unknown};
+  try {
+    body = (await request.json()) as {collection?: unknown; recordId?: unknown};
+  } catch {
+    return jsonResponse({ok: false, error: 'Invalid JSON request body.'}, 400, corsHeaders);
+  }
+  const collection = typeof body.collection === 'string' ? body.collection.trim() : '';
+  const recordId = typeof body.recordId === 'string' ? body.recordId.trim() : '';
+  if (!ALLOWED_COLLECTIONS.has(collection) || !recordId) {
+    return jsonResponse({ok: false, error: 'Invalid collection or recordId.'}, 400, corsHeaders);
+  }
+
+  const row = await env.DB.prepare(
+    `SELECT payload_json FROM sync_records WHERE collection = ? AND record_id = ? LIMIT 1`,
+  )
+    .bind(collection, recordId)
+    .first<{payload_json: string}>();
+  if (!row) {
+    return jsonResponse({ok: false, error: 'Record not found.'}, 404, corsHeaders);
+  }
+
+  const now = new Date().toISOString();
+  let parsed: Record<string, unknown> = {id: recordId};
+  try {
+    const candidate = JSON.parse(row.payload_json) as unknown;
+    if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+      parsed = candidate as Record<string, unknown>;
+    }
+  } catch {
+    parsed = {id: recordId};
+  }
+  delete parsed.deletedAt;
+  delete parsed.purgeAt;
+  parsed.updatedAt = now;
+
+  await env.DB.prepare(
+    `UPDATE sync_records
+     SET payload_json = ?, deleted_at = NULL, purge_at = NULL, updated_at = ?
+     WHERE collection = ? AND record_id = ?`,
+  )
+    .bind(JSON.stringify(parsed), now, collection, recordId)
+    .run();
+
+  return jsonResponse({ok: true, collection, recordId, restoredAt: now}, 200, corsHeaders);
+}
+
+async function handlePostRecycleBinPurge(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  await ensureSchemaUpgrades(env.DB);
+  let body: {collection?: unknown; recordId?: unknown};
+  try {
+    body = (await request.json()) as {collection?: unknown; recordId?: unknown};
+  } catch {
+    return jsonResponse({ok: false, error: 'Invalid JSON request body.'}, 400, corsHeaders);
+  }
+  const collection = typeof body.collection === 'string' ? body.collection.trim() : '';
+  const recordId = typeof body.recordId === 'string' ? body.recordId.trim() : '';
+  if (!ALLOWED_COLLECTIONS.has(collection) || !recordId) {
+    return jsonResponse({ok: false, error: 'Invalid collection or recordId.'}, 400, corsHeaders);
+  }
+
+  const row = await env.DB.prepare(
+    `SELECT payload_json FROM sync_records WHERE collection = ? AND record_id = ? LIMIT 1`,
+  )
+    .bind(collection, recordId)
+    .first<{payload_json: string}>();
+
+  const stmts: D1PreparedStatement[] = [
+    env.DB.prepare(`DELETE FROM sync_records WHERE collection = ? AND record_id = ?`).bind(
+      collection,
+      recordId,
+    ),
+  ];
+  if (collection === 'students') {
+    stmts.push(env.DB.prepare(`DELETE FROM school_credentials WHERE student_id = ?`).bind(recordId));
+  } else if (collection === 'teachers') {
+    stmts.push(env.DB.prepare(`DELETE FROM school_credentials WHERE teacher_id = ?`).bind(recordId));
+  }
+  await runBatchChunked(env.DB, stmts);
+
+  if (row?.payload_json) {
+    const r2Keys = extractOrphanedR2KeysFromPayload(collection, recordId, row.payload_json);
+    for (const key of r2Keys) {
+      await env.MEDIA.delete(key).catch(() => {});
+    }
+  }
+
+  return jsonResponse({ok: true, collection, recordId, purged: true}, 200, corsHeaders);
+}
+
+// ---------------------------------------------------------------------------
+// Admin-Only Zero-PII Gemini Assistant & Streaming Strategy Chat
+// ---------------------------------------------------------------------------
+function sanitizeAggregateMetrics(raw: unknown): Record<string, unknown> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const src = raw as Record<string, unknown>;
+  const safe: Record<string, unknown> = {};
+  for (const key of ['totalActive', 'femalePct', 'overallPassRate', 'totalMarksAvg', 'totalTeachers', 'totalFolders']) {
+    if (typeof src[key] === 'number' || (typeof src[key] === 'string' && /^\d+(\.\d+)?$/.test(src[key]))) {
+      safe[key] = Number(src[key]);
+    }
+  }
+  if (Array.isArray(src.byGrade)) {
+    safe.byGrade = src.byGrade.slice(0, 10).map((g) => {
+      const obj = (g && typeof g === 'object' ? g : {}) as Record<string, unknown>;
+      return {
+        grade: sanitizeShortText(obj.grade, 'Grade', 24),
+        total: Number(obj.total || 0),
+        male: Number(obj.male || 0),
+        female: Number(obj.female || 0),
+      };
+    });
+  }
+  if (Array.isArray(src.subjectStats)) {
+    safe.subjectStats = src.subjectStats.slice(0, 30).map((s) => {
+      const obj = (s && typeof s === 'object' ? s : {}) as Record<string, unknown>;
+      return {
+        name: sanitizeShortText(obj.name, 'Subject', 60),
+        code: sanitizeShortText(obj.code, '', 16),
+        avg: Number(obj.avg || 0),
+        passRate: Number(obj.passRate || 0),
+        count: Number(obj.count || 0),
+      };
+    });
+  }
+  return safe;
+}
+
+function languageLabel(lang: unknown): string {
+  if (lang === 'am') return 'Amharic';
+  if (lang === 'en') return 'English';
+  return 'Afaan Oromo';
+}
+
+async function handlePostAdminAiAssist(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  let body: {
+    mode?: unknown;
+    language?: unknown;
+    letterType?: unknown;
+    topic?: unknown;
+    metrics?: unknown;
+  };
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return jsonResponse({ok: false, error: 'Invalid JSON request body.'}, 400, corsHeaders);
+  }
+
+  const mode = body.mode === 'analytics_insight' ? 'analytics_insight' : 'official_letter';
+  const langName = languageLabel(body.language);
+  let prompt = '';
+
+  if (mode === 'official_letter') {
+    const letterType = sanitizeOptionalText(body.letterType, 32) || 'official';
+    const topic = sanitizeOptionalText(body.topic, 300);
+    prompt = `Write a formal, concise school letter body in ${langName} for Biftu Bari Secondary School (Kore Woreda). Letter type: ${letterType}. Topic/guidance: ${topic || 'General school communication'}. Do not invent personal names, student IDs, phone numbers, or addresses—use bracketed placeholders like [Name] if needed. Output only the letter body text.`;
+  } else {
+    const metrics = sanitizeAggregateMetrics(body.metrics);
+    prompt = `Analyze these strictly anonymous aggregate secondary school statistics and provide 4 concise, actionable recommendations in ${langName} for the school director:\n${JSON.stringify(metrics)}`;
+  }
+
+  const aiResult = await callGeminiApi(
+    env,
+    'generateContent',
+    {
+      contents: [{role: 'user', parts: [{text: prompt}]}],
+      generationConfig: {temperature: 0.3},
+    },
+    12000,
+  );
+  if (!aiResult.ok) {
+    return jsonResponse({ok: false, error: aiResult.error}, aiResult.status, corsHeaders);
+  }
+
+  const data = (await aiResult.response.json()) as {
+    candidates?: Array<{content?: {parts?: Array<{text?: string}>}}>;
+  };
+  const text = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || '';
+  return jsonResponse({ok: true, text}, 200, corsHeaders);
+}
+
+async function handlePostAdminAiChat(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  let body: {
+    language?: unknown;
+    messages?: unknown;
+    snapshot?: unknown;
+  };
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return jsonResponse({ok: false, error: 'Invalid JSON request body.'}, 400, corsHeaders);
+  }
+
+  const langName = languageLabel(body.language);
+  const rawMessages = Array.isArray(body.messages) ? body.messages.slice(-16) : [];
+  if (rawMessages.length === 0) {
+    return jsonResponse({ok: false, error: 'At least one message is required.'}, 400, corsHeaders);
+  }
+
+  const contents = rawMessages
+    .map((m) => {
+      const obj = (m && typeof m === 'object' ? m : {}) as Record<string, unknown>;
+      const role = obj.role === 'model' ? 'model' : 'user';
+      const text = sanitizeOptionalText(obj.text, 1200);
+      if (!text) return null;
+      return {role, parts: [{text}]};
+    })
+    .filter((x): x is {role: 'user' | 'model'; parts: Array<{text: string}>} => Boolean(x));
+
+  const safeSnapshot = body.snapshot ? sanitizeAggregateMetrics(body.snapshot) : null;
+  const systemInstruction = `You are a helpful school leadership strategy assistant for Biftu Bari Secondary School. Respond clearly and concisely in ${langName}. Never request or store student/teacher names, IDs, FIN/FAN, phone numbers, addresses, emergency contacts, or passwords.${safeSnapshot ? ` Anonymous aggregate snapshot: ${JSON.stringify(safeSnapshot)}` : ''}`;
+
+  const aiResult = await callGeminiApi(
+    env,
+    'streamGenerateContent',
+    {
+      systemInstruction: {parts: [{text: systemInstruction}]},
+      contents,
+      generationConfig: {temperature: 0.4},
+    },
+    25000,
+    true,
+  );
+  if (!aiResult.ok) {
+    return jsonResponse({ok: false, error: aiResult.error}, aiResult.status, corsHeaders);
+  }
+
+  return new Response(aiResult.response.body, {
+    status: 200,
+    headers: {
+      ...corsHeaders,
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    },
+  });
 }
 
 export default {
@@ -2999,14 +4239,48 @@ export default {
         try {
           return await handleGetPublicSchoolLogo(env);
         } catch {
+          const siteOrigin = resolvePublicSiteOrigin(env, request);
+          if (!siteOrigin) {
+            return new Response(null, {status: 404, headers: publicCors});
+          }
           return new Response(null, {
             status: 302,
             headers: {
               ...publicCors,
-              Location: STATIC_CREST_FALLBACK_URL,
+              Location: `${siteOrigin}/favicon-192x192.png`,
               'Cache-Control': 'public, max-age=300',
             },
           });
+        }
+      }
+      return jsonResponse({error: 'Method not allowed'}, 405, publicCors);
+    }
+
+    if (pathname === '/public/campus-photo-meta') {
+      const publicCors = buildPublicVerifyCorsHeaders();
+      if (request.method === 'OPTIONS') {
+        return new Response(null, {status: 204, headers: publicCors});
+      }
+      if (request.method === 'GET') {
+        try {
+          return await handleGetPublicCampusPhotoMeta(env);
+        } catch {
+          return jsonResponse({error: 'Internal server error'}, 500, publicCors);
+        }
+      }
+      return jsonResponse({error: 'Method not allowed'}, 405, publicCors);
+    }
+
+    if (pathname === '/public/campus-photo') {
+      const publicCors = buildPublicVerifyCorsHeaders();
+      if (request.method === 'OPTIONS') {
+        return new Response(null, {status: 204, headers: publicCors});
+      }
+      if (request.method === 'GET') {
+        try {
+          return await handleGetPublicCampusPhoto(env);
+        } catch {
+          return new Response(null, {status: 404, headers: publicCors});
         }
       }
       return jsonResponse({error: 'Method not allowed'}, 405, publicCors);
@@ -3095,6 +4369,17 @@ export default {
       return jsonResponse({error: 'Method not allowed'}, 405, publicCors);
     }
 
+    if (pathname === '/admin/payments/cbe-sms') {
+      if (request.method === 'POST') {
+        try {
+          return await handlePostCbeSmsWebhook(request, env);
+        } catch {
+          return jsonResponse({ok: false, error: 'Internal server error'}, 500, {'Cache-Control': 'no-store'});
+        }
+      }
+      return jsonResponse({error: 'Method not allowed'}, 405, {'Cache-Control': 'no-store'});
+    }
+
     const corsHeaders = buildCorsHeaders(request, env);
 
     if (request.method === 'OPTIONS') {
@@ -3168,6 +4453,55 @@ export default {
         return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
       }
 
+      if (pathname === '/admin/payments/check') {
+        if (request.method === 'GET') {
+          return await handleGetCheckPayment(request, env, corsHeaders);
+        }
+        return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
+      }
+
+      if (pathname === '/admin/payments/read-receipt') {
+        if (request.method === 'POST') {
+          return await handlePostReadReceipt(request, env, corsHeaders);
+        }
+        return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
+      }
+
+      if (pathname === '/admin/recycle-bin') {
+        if (request.method === 'GET') {
+          return await handleGetRecycleBin(env, corsHeaders);
+        }
+        return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
+      }
+
+      if (pathname === '/admin/recycle-bin/restore') {
+        if (request.method === 'POST') {
+          return await handlePostRecycleBinRestore(request, env, corsHeaders);
+        }
+        return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
+      }
+
+      if (pathname === '/admin/recycle-bin/purge') {
+        if (request.method === 'POST') {
+          return await handlePostRecycleBinPurge(request, env, corsHeaders);
+        }
+        return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
+      }
+
+      if (pathname === '/admin/ai-assist') {
+        if (request.method === 'POST') {
+          return await handlePostAdminAiAssist(request, env, corsHeaders);
+        }
+        return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
+      }
+
+      if (pathname === '/admin/ai-chat') {
+        if (request.method === 'POST') {
+          return await handlePostAdminAiChat(request, env, corsHeaders);
+        }
+        return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
+      }
+
       if (pathname.startsWith('/media/')) {
         const rawKey = pathname.slice('/media/'.length);
         const privateEnrollKey = sanitizePrivateEnrollmentMediaKey(rawKey);
@@ -3194,5 +4528,9 @@ export default {
     } catch {
       return jsonResponse({error: 'Internal server error'}, 500, corsHeaders);
     }
+  },
+
+  async scheduled(_event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(purgeExpiredRecycleBin(env).catch(() => 0));
   },
 };

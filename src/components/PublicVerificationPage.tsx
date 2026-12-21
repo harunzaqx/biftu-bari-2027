@@ -1,5 +1,5 @@
 import React, {useEffect, useState} from 'react';
-import {AlertTriangle, CheckCircle2, Loader2, ShieldAlert, XCircle} from 'lucide-react';
+import {AlertTriangle, CheckCircle2, Cloud, HardDrive, Loader2, Search, ShieldAlert, XCircle} from 'lucide-react';
 import {StudentTrackModal} from './StudentTrackModal';
 import {SCHOOL_CREST_URL} from '../data/defaults';
 import {lookupRegistryReadOnlyById} from '../services/indexedDb';
@@ -35,6 +35,8 @@ export const PublicVerificationPage: React.FC = () => {
   const [badgeOverride, setBadgeOverride] = useState<VerificationBadge | null>(null);
   const [statusCaption, setStatusCaption] = useState('');
   const [verifiedEndpoint, setVerifiedEndpoint] = useState(DEFAULT_CLOUDFLARE_SYNC_URL);
+  const [sourceMode, setSourceMode] = useState<'cloud' | 'local' | 'token' | null>(null);
+  const [checkedAt, setCheckedAt] = useState<string>('');
   const [trackOpen, setTrackOpen] = useState(false);
 
   useEffect(() => {
@@ -113,6 +115,8 @@ export const PublicVerificationPage: React.FC = () => {
           valid: false,
         });
         setStatusCaption('Record no longer exists in Biftu Bari Secondary School registry.');
+        setSourceMode(cloudData ? 'cloud' : 'local');
+        setCheckedAt(new Date().toLocaleString());
         setRegistryChecked(true);
         return;
       }
@@ -130,6 +134,8 @@ export const PublicVerificationPage: React.FC = () => {
             valid: false,
           });
           setStatusCaption('Record no longer exists in Biftu Bari Secondary School registry.');
+          setSourceMode('cloud');
+          setCheckedAt(new Date().toLocaleString());
           setRegistryChecked(true);
           return;
         }
@@ -177,6 +183,8 @@ export const PublicVerificationPage: React.FC = () => {
             ? 'A newer card was reissued for this holder. This older card is revoked.'
             : 'Status verified live against Biftu Bari Secondary School cloud registry.',
         );
+        setSourceMode('cloud');
+        setCheckedAt(new Date().toLocaleString());
         setRegistryChecked(true);
         return;
       }
@@ -194,6 +202,8 @@ export const PublicVerificationPage: React.FC = () => {
             valid: false,
           });
           setStatusCaption('Record no longer exists in Biftu Bari Secondary School registry.');
+          setSourceMode('local');
+          setCheckedAt(new Date().toLocaleString());
           setRegistryChecked(true);
           return;
         }
@@ -233,6 +243,8 @@ export const PublicVerificationPage: React.FC = () => {
               ? 'A newer card was reissued for this holder. This older card is revoked.'
               : 'Status cross-checked against this device registry.',
           );
+          setSourceMode('local');
+          setCheckedAt(new Date().toLocaleString());
           setRegistryChecked(true);
           return;
         }
@@ -248,6 +260,8 @@ export const PublicVerificationPage: React.FC = () => {
         });
         setBadgeOverride(computeVerificationBadge(liveReg, liveCard));
         setStatusCaption('Matched in archived school registry on this device.');
+        setSourceMode('local');
+        setCheckedAt(new Date().toLocaleString());
         setRegistryChecked(true);
         return;
       }
@@ -257,6 +271,8 @@ export const PublicVerificationPage: React.FC = () => {
       setStatusCaption(
         'Verified offline from signed QR card summary (connect online to confirm live status).',
       );
+      setSourceMode('token');
+      setCheckedAt(new Date().toLocaleString());
       setRegistryChecked(true);
     };
 
@@ -292,53 +308,51 @@ export const PublicVerificationPage: React.FC = () => {
             border: 'var(--status-danger-border)',
           };
 
+  const isTeacher = payload?.role === 'Teacher';
+  const passHeaderBg = isTeacher ? '#0B3D2E' : '#0B2545';
+  const passRoleLabel = isTeacher
+    ? 'OFFICIAL TEACHER CREDENTIAL'
+    : payload?.role === 'Student'
+      ? 'OFFICIAL STUDENT PASS'
+      : 'OFFICIAL ID VERIFICATION';
+
   return (
     <main
-      className="min-h-[100dvh] w-full flex items-center justify-center p-4 sm:p-6"
-      style={{background: 'var(--app-canvas)'}}
+      className="min-h-[100dvh] w-full flex items-center justify-center p-4 sm:p-6 bg-[#F1F5F9]"
     >
       <section
-        className="bb-card w-full max-w-md rounded-2xl overflow-hidden"
+        className="w-full max-w-[440px] rounded-3xl overflow-hidden bg-white border border-slate-200 shadow-xl"
         aria-label="Official ID Verification"
       >
-        {/* Top institutional crest bar */}
+        {/* Navy (Student) / Emerald (Teacher) institutional credential header */}
         <div
-          className="px-6 py-5 text-center border-b"
-          style={{
-            backgroundColor: 'var(--surface-elevated)',
-            borderColor: 'var(--border-subtle)',
-          }}
+          className="px-6 pt-6 pb-5 text-center text-white relative"
+          style={{backgroundColor: passHeaderBg}}
         >
-          <img
-            src={schoolLogo}
-            alt="Biftu Bari Secondary School Crest"
-            referrerPolicy="no-referrer"
-            className="w-16 h-16 mx-auto rounded-full object-cover bg-white border mb-3"
-            style={{borderColor: 'var(--border-subtle)'}}
-          />
-          <h1
-            className="text-lg font-bold tracking-tight"
-            style={{color: 'var(--brand-primary)'}}
-          >
+          <div className="w-[72px] h-[72px] mx-auto rounded-full p-[3px] bg-[#D99B26] shadow-md mb-3">
+            <img
+              src={schoolLogo}
+              alt="Biftu Bari Secondary School Crest"
+              referrerPolicy="no-referrer"
+              className="w-full h-full rounded-full object-cover bg-white"
+            />
+          </div>
+          <p className="text-[10px] font-bold tracking-[0.18em] text-[#F6C453] uppercase">
+            {passRoleLabel}
+          </p>
+          <h1 className="text-lg font-extrabold tracking-tight mt-1 text-white">
             Biftu Bari Secondary School
           </h1>
-          <p
-            className="text-xs mt-1"
-            style={{color: 'var(--text-secondary)'}}
-          >
-            Official Read-Only ID Verification
+          <p className="text-[11px] mt-0.5 text-white/75">
+            M.B. Sad. 2ffaa Biiftuu Barii • Read-Only Verification
           </p>
+          <div className="absolute bottom-0 inset-x-0 h-[3px] bg-[#D99B26]" aria-hidden="true" />
         </div>
 
-        <div className="p-6 space-y-5">
+        <div className="p-5 sm:p-6 space-y-4">
           {!registryChecked ? (
             <div
-              className="flex items-center justify-center gap-2.5 px-4 py-3 rounded-xl border text-sm font-semibold"
-              style={{
-                backgroundColor: 'var(--surface-elevated)',
-                color: 'var(--text-secondary)',
-                borderColor: 'var(--border-subtle)',
-              }}
+              className="flex items-center justify-center gap-2.5 px-4 py-3 rounded-xl border text-sm font-semibold bg-slate-50 text-slate-600 border-slate-200"
               role="status"
             >
               <Loader2 className="w-4 h-4 animate-spin shrink-0" />
@@ -363,66 +377,101 @@ export const PublicVerificationPage: React.FC = () => {
 
           {!payload && registryChecked ? (
             <div className="text-center space-y-2 py-4">
-              <ShieldAlert
-                className="w-10 h-10 mx-auto"
-                style={{color: 'var(--status-danger-text)'}}
-              />
-              <p className="text-sm font-semibold">
+              <ShieldAlert className="w-10 h-10 mx-auto text-red-600" />
+              <p className="text-sm font-semibold text-slate-900">
                 Verification Token Missing or Invalid
               </p>
-              <p className="text-xs" style={{color: 'var(--text-muted)'}}>
+              <p className="text-xs text-slate-500">
                 Please scan an official Biftu Bari Secondary School QR ID card.
               </p>
             </div>
           ) : payload ? (
-            <dl className="divide-y text-sm" style={{borderColor: 'var(--border-subtle)'}}>
-              <VerifyRow label="Full Name" value={payload.name} bold />
-              <VerifyRow label="Role" value={payload.role} />
-              <VerifyRow label="ID Number" value={payload.id} mono />
-              <VerifyRow
-                label={
-                  payload.role === 'Student'
-                    ? 'Class / Section / Stream'
-                    : 'Assigned Role'
-                }
-                value={payload.detail}
-              />
-              <VerifyRow label="Academic Year" value={payload.year} mono />
-              <VerifyRow
-                label="Registration Status"
-                value={
-                  badge.label === 'REVOKED / RECORD NOT FOUND'
-                    ? 'Not Found / Purged'
-                    : payload.reg
-                }
-              />
-              <VerifyRow label="Card Status" value={payload.card} />
-            </dl>
+            <div className="space-y-3">
+              {/* Primary Holder Card */}
+              <div className="rounded-2xl p-3.5 bg-slate-50 border border-slate-200 text-center">
+                <p className="text-[11px] font-medium text-slate-500 uppercase tracking-wide">
+                  Holder Full Name
+                </p>
+                <p className="text-lg font-extrabold text-[#0B2545] mt-0.5 break-words">
+                  {payload.name || '—'}
+                </p>
+              </div>
+
+              {/* Compact 2-Column Metadata Grid (zero private fields) */}
+              <dl className="grid grid-cols-2 gap-2.5 text-xs">
+                <VerifyTile label="ID Number" value={payload.id} mono />
+                <VerifyTile label="Role" value={payload.role} />
+                <VerifyTile
+                  label={payload.role === 'Student' ? 'Class / Stream' : 'Assigned Role'}
+                  value={payload.detail}
+                  spanTwo
+                />
+                <VerifyTile label="Academic Year" value={payload.year} mono />
+                <VerifyTile
+                  label="Card Status"
+                  value={payload.card}
+                />
+                <VerifyTile
+                  label="Registration Status"
+                  value={
+                    badge.label === 'REVOKED / RECORD NOT FOUND'
+                      ? 'Not Found / Purged'
+                      : payload.reg
+                  }
+                  spanTwo
+                />
+              </dl>
+            </div>
           ) : null}
 
           {registryChecked && payload && payload.role === 'Student' && (
             <button
               type="button"
               onClick={() => setTrackOpen(true)}
-              className="bb-btn-primary w-full min-h-[44px] text-sm font-semibold"
+              className="w-full min-h-[46px] px-4 rounded-xl text-sm font-bold text-white bg-[#0B2545] hover:bg-[#12355F] inline-flex items-center justify-center gap-2 transition-colors"
             >
-              Track
+              <Search className="w-4 h-4 text-[#F6C453]" />
+              <span>Track</span>
             </button>
           )}
 
-          {registryChecked && payload && statusCaption && (
-            <p
-              className="text-xs text-center pt-2 border-t"
-              style={{
-                borderColor: 'var(--border-subtle)',
-                color:
-                  badge.label === 'REVOKED / RECORD NOT FOUND'
-                    ? 'var(--status-danger-text)'
-                    : 'var(--text-muted)',
-              }}
-            >
-              {statusCaption}
-            </p>
+          {registryChecked && payload && (
+            <footer className="pt-3 border-t border-slate-200 space-y-1.5 text-center">
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-semibold"
+                style={
+                  sourceMode === 'cloud'
+                    ? {backgroundColor: '#ECFDF5', color: '#065F46', borderColor: '#A7F3D0'}
+                    : {backgroundColor: '#F8FAFC', color: '#475569', borderColor: '#CBD5E1'}
+                }
+              >
+                {sourceMode === 'cloud' ? (
+                  <Cloud className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <HardDrive className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>
+                  {sourceMode === 'cloud' ? 'Live Cloud Registry' : 'Offline Local Cache'}
+                </span>
+              </div>
+              {statusCaption && (
+                <p
+                  className="text-[11px] leading-snug"
+                  style={{
+                    color:
+                      badge.label === 'REVOKED / RECORD NOT FOUND'
+                        ? '#B91C1C'
+                        : '#64748B',
+                  }}
+                >
+                  {statusCaption}
+                </p>
+              )}
+              {checkedAt && (
+                <p className="text-[10px] text-slate-400 tabular-data">
+                  Checked: {checkedAt}
+                </p>
+              )}
+            </footer>
           )}
         </div>
       </section>
@@ -438,22 +487,20 @@ export const PublicVerificationPage: React.FC = () => {
   );
 };
 
-const VerifyRow: React.FC<{
+const VerifyTile: React.FC<{
   label: string;
   value: string;
-  bold?: boolean;
   mono?: boolean;
-}> = ({label, value, bold, mono}) => (
+  spanTwo?: boolean;
+}> = ({label, value, mono, spanTwo}) => (
   <div
-    className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-0.5 py-2.5"
-    style={{borderColor: 'var(--border-subtle)'}}
+    className={`rounded-xl p-2.5 bg-slate-50 border border-slate-200 ${spanTwo ? 'col-span-2' : ''}`}
   >
-    <dt className="text-xs" style={{color: 'var(--text-muted)'}}>
+    <dt className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
       {label}
     </dt>
     <dd
-      className={`${bold ? 'font-bold text-base' : 'font-medium'} ${mono ? 'tabular-data' : ''} sm:text-right break-words`}
-      style={{color: 'var(--text-primary)'}}
+      className={`text-xs font-bold text-slate-900 mt-0.5 break-words ${mono ? 'tabular-data' : ''}`}
     >
       {value || '—'}
     </dd>

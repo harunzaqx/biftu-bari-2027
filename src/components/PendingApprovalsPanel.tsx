@@ -5,20 +5,27 @@ import {
   Clock,
   Eye,
   FileImage,
+  FileText,
   Loader2,
   RefreshCw,
   ShieldCheck,
+  Sparkles,
   X,
   XCircle,
 } from 'lucide-react';
 import {useSchool} from '../context/SchoolContext';
 import {
-  blobToDataUrl,
+  checkCbePaymentSms,
+  readReceiptWithAi,
+  type CbeCheckResult,
+  type ReceiptAiHint,
+} from '../services/adminToolsService';
+import {
   decideAdminEnrollment,
   fetchAdminEnrollments,
   fetchPrivateEnrollmentMediaBlob,
 } from '../services/onlineEnrollmentService';
-import type {OnlineEnrollmentApplication} from '../types/school';
+import type {OnlineEnrollmentApplication, StudentRecord} from '../types/school';
 
 function formatEtb(amount: number): string {
   const safe = Number.isFinite(amount) && amount >= 0 ? amount : 0;
@@ -30,13 +37,12 @@ function formatEtb(amount: number): string {
 
 export const PendingApprovalsPanel: React.FC = () => {
   const {
-    snapshot,
     settings,
     visibleFolders,
     isAdmin,
-    upsertStudent,
-    deleteStudent,
+    applyApprovedStudentFromCloud,
     applyEnrollmentSummary,
+    refreshPendingEnrollmentSummary,
     showToast,
   } = useSchool();
 
@@ -44,15 +50,24 @@ export const PendingApprovalsPanel: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [busyCode, setBusyCode] = useState<string | null>(null);
+  const inFlightCodesRef = useRef<Set<string>>(new Set());
   const [targetFolderMap, setTargetFolderMap] = useState<Record<string, string>>({});
   const [feedbackMap, setFeedbackMap] = useState<Record<string, string>>({});
   const [showDecided, setShowDecided] = useState(false);
 
-  // Authenticated receipt modal preview (ephemeral blob URL revoked on close/unmount)
+  // CBE SMS verification & Receipt AI advisory state (never auto-approves)
+  const [smsCheckMap, setSmsCheckMap] = useState<Record<string, CbeCheckResult>>({});
+  const [manualRefMap, setManualRefMap] = useState<Record<string, string>>({});
+  const [smsBusyCode, setSmsBusyCode] = useState<string | null>(null);
+  const [aiReadMap, setAiReadMap] = useState<Record<string, {ok: boolean; hint?: ReceiptAiHint; error?: string}>>({});
+  const [aiBusyCode, setAiBusyCode] = useState<string | null>(null);
+
+  // Authenticated receipt/transcript modal preview (ephemeral blob URL revoked on close/unmount)
   const [previewModal, setPreviewModal] = useState<{
     applicationCode: string;
     label: string;
     url: string | null;
+    isPdf?: boolean;
     loading: boolean;
     error: string;
   } | null>(null);
@@ -107,11 +122,15 @@ export const PendingApprovalsPanel: React.FC = () => {
     void loadApplications();
   }, [loadApplications]);
 
-  const handleOpenReceipt = async (app: OnlineEnrollmentApplication) => {
+  const handleOpenMedia = async (
+    app: OnlineEnrollmentApplication,
+    key: string,
+    title: string,
+  ) => {
     revokePreviewUrl();
     setPreviewModal({
       applicationCode: app.applicationCode,
-      label: `Payment Receipt — ${app.applicationCode}`,
+      label: `${title} — ${app.applicationCode}`,
       url: null,
       loading: true,
       error: '',
@@ -119,15 +138,15 @@ export const PendingApprovalsPanel: React.FC = () => {
     const res = await fetchPrivateEnrollmentMediaBlob(
       settings.cloudSync,
       settings.deviceId,
-      app.receiptKey,
+      key,
     );
     if (!res.ok || !res.blob) {
       setPreviewModal({
         applicationCode: app.applicationCode,
-        label: `Payment Receipt — ${app.applicationCode}`,
+        label: `${title} — ${app.applicationCode}`,
         url: null,
         loading: false,
-        error: res.error || 'Could not load receipt image.',
+        error: res.error || `Could not load ${title.toLowerCase()}.`,
       });
       return;
     }
@@ -135,11 +154,70 @@ export const PendingApprovalsPanel: React.FC = () => {
     previewUrlRef.current = blobUrl;
     setPreviewModal({
       applicationCode: app.applicationCode,
-      label: `Payment Receipt — ${app.applicationCode}`,
+      label: `${title} — ${app.applicationCode}`,
       url: blobUrl,
+      isPdf: res.blob.type === 'application/pdf',
       loading: false,
       error: '',
     });
+  };
+
+  const handleOpenReceipt = (app: OnlineEnrollmentApplication) =>
+    handleOpenMedia(app, app.receiptKey, 'Payment Receipt');
+
+  const handleOpenTranscript = (app: OnlineEnrollmentApplication) => {
+    if (!app.transcriptKey) return;
+    void handleOpenMedia(app, app.transcriptKey, 'Previous Transcript');
+  };
+
+  const handleCheckCbeSms = async (app: OnlineEnrollmentApplication) => {
+    const ref = (
+      manualRefMap[app.applicationCode] ??
+      app.paymentTxRef ??
+      app.applicant.paymentReference ??
+      ''
+    )
+      .trim()
+      .toUpperCase();
+    if (!ref) {
+      showToast('Enter a transaction reference first to check CBE SMS.');
+      return;
+    }
+    setSmsBusyCode(app.applicationCode);
+    try {
+      const res = await checkCbePaymentSms(settings.cloudSync, settings.deviceId, {
+        ref,
+        expected: app.expectedFeeEtb,
+        appCode: app.applicationCode,
+      });
+      setSmsCheckMap((prev) => ({...prev, [app.applicationCode]: res}));
+    } finally {
+      setSmsBusyCode(null);
+    }
+  };
+
+  const handleReadReceiptAi = async (app: OnlineEnrollmentApplication) => {
+    setAiBusyCode(app.applicationCode);
+    try {
+      const res = await readReceiptWithAi(
+        settings.cloudSync,
+        settings.deviceId,
+        app.applicationCode,
+      );
+      setAiReadMap((prev) => ({...prev, [app.applicationCode]: res}));
+      if (res.ok && res.hint?.txRef) {
+        const extractedRef = res.hint.txRef.trim().toUpperCase();
+        setManualRefMap((prev) => ({...prev, [app.applicationCode]: extractedRef}));
+        const smsRes = await checkCbePaymentSms(settings.cloudSync, settings.deviceId, {
+          ref: extractedRef,
+          expected: app.expectedFeeEtb,
+          appCode: app.applicationCode,
+        });
+        setSmsCheckMap((prev) => ({...prev, [app.applicationCode]: smsRes}));
+      }
+    } finally {
+      setAiBusyCode(null);
+    }
   };
 
   const handleClosePreview = () => {
@@ -149,6 +227,7 @@ export const PendingApprovalsPanel: React.FC = () => {
 
   const handleApprove = async (app: OnlineEnrollmentApplication) => {
     if (!isAdmin) return;
+    if (inFlightCodesRef.current.has(app.applicationCode)) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       showToast('Internet connection is required to approve online applications.');
       return;
@@ -157,169 +236,47 @@ export const PendingApprovalsPanel: React.FC = () => {
     const folder = visibleFolders.find((f) => f.id === chosenFolderId);
     const assignedGrade = folder?.grade ?? app.applicant.grade;
     const assignedSection = folder?.section ?? (app.applicant.section || 'A');
-    const assignedStream =
-      assignedGrade <= 10
-        ? 'General'
-        : folder?.stream || app.applicant.stream || 'Natural Science';
     const adminFeedback = (feedbackMap[app.applicationCode] || '').trim();
+    const linkedEnrId = (
+      app.enrollmentNumber ||
+      app.applicant.enrollmentNumber ||
+      ''
+    )
+      .trim()
+      .toUpperCase();
 
+    inFlightCodesRef.current.add(app.applicationCode);
     setBusyCode(app.applicationCode);
     try {
-      const nowIso = new Date().toISOString();
-      const isReturning =
-        app.studentType === 'Promoted' || app.studentType === 'Repeated';
-      const linkedEnrId = (
-        app.enrollmentNumber ||
-        app.applicant.enrollmentNumber ||
-        ''
-      )
-        .trim()
-        .toUpperCase();
-
-      if (isReturning) {
-        const existingStudent = snapshot.students.find(
-          (s) => s.id.toUpperCase() === linkedEnrId,
-        );
-        if (!existingStudent) {
-          showToast(
-            `Student record ${linkedEnrId || '(missing ID)'} was not found in local records. Sync records and retry.`,
-          );
-          return;
-        }
-
-        const previousSnapshot = {...existingStudent};
-        const updatedStudent = upsertStudent({
-          ...existingStudent,
-          id: existingStudent.id,
-          grade: assignedGrade,
-          section: assignedSection,
-          stream: assignedStream,
-          folderId: folder?.id || chosenFolderId,
-          academicYear: settings.academicYear,
-          registrationStatus: 'Active',
-          cardStatus: 'Active',
-        });
-
-        const decisionRes = await decideAdminEnrollment(settings.cloudSync, settings.deviceId, {
-          applicationCode: app.applicationCode,
-          decision: 'APPROVED',
-          adminFeedback,
-          assignedEnrollmentId: updatedStudent.id,
-          assignedGrade,
-          assignedSection,
-        });
-
-        if (!decisionRes.ok) {
-          // Restore the existing returning student cleanly if server rejected the decision
-          upsertStudent(previousSnapshot);
-          showToast(decisionRes.error || 'Approval failed on server; please retry.');
-          return;
-        }
-
-        if (decisionRes.summary) {
-          applyEnrollmentSummary(decisionRes.summary);
-        }
-
-        setApplications((prev) =>
-          prev.map((item) =>
-            item.applicationCode === app.applicationCode
-              ? {
-                  ...item,
-                  decisionStatus: 'APPROVED',
-                  adminFeedback,
-                  assignedEnrollmentId: updatedStudent.id,
-                  assignedGrade,
-                  assignedSection,
-                  decidedAt: decisionRes.decidedAt || nowIso,
-                }
-              : item,
-          ),
-        );
-
-        showToast(
-          `Updated ${updatedStudent.fullName} (${updatedStudent.id}) to Grade ${assignedGrade}-${assignedSection} (${app.studentType})`,
-        );
-        return;
-      }
-
-      // New student canonical creation flow
-      let portraitDataUrl = '';
-      if (app.portraitKey) {
-        const photoRes = await fetchPrivateEnrollmentMediaBlob(
-          settings.cloudSync,
-          settings.deviceId,
-          app.portraitKey,
-          8000,
-        );
-        if (photoRes.ok && photoRes.blob) {
-          portraitDataUrl = await blobToDataUrl(photoRes.blob).catch(() => '');
-        }
-      }
-
-      const savedStudent = upsertStudent({
-        fullName: app.applicant.fullName,
-        gender: app.applicant.gender,
-        dateOfBirth: app.applicant.dateOfBirth,
-        grade: assignedGrade,
-        section: assignedSection,
-        stream: assignedStream,
-        folderId: folder?.id || chosenFolderId,
-        academicYear: settings.academicYear,
-        registrationStatus: 'Active',
-        cardStatus: 'Active',
-        cardVersion: 1,
-        cardIssuedAt: nowIso,
-        cardIssuedEpoch: Math.floor(Date.now() / 1000),
-        motherName: app.applicant.motherName || '',
-        guardianName: app.applicant.guardianName || '',
-        phone: app.applicant.phone || '',
-        emergencyContactName: app.applicant.emergencyContactName || '',
-        emergencyPhone: app.applicant.emergencyPhone || '',
-        emergencyAddress: app.applicant.emergencyAddress,
-        fin: app.applicant.fin || '',
-        fan: app.applicant.fan || '',
-        address: app.applicant.address || '',
-        addressParts: app.applicant.addressParts,
-        ...(app.applicant.previousSchool
-          ? {
-              origin: {
-                previousSchoolName: app.applicant.previousSchool,
-                lastGradeCompleted: app.applicant.lastGradeCompleted || '',
-                previousStream: app.applicant.previousStream || 'General',
-                transferCertNo: app.applicant.transferCertNo || '',
-                region: app.applicant.addressParts?.region || '',
-                zone: app.applicant.addressParts?.zone || '',
-                woreda: app.applicant.addressParts?.woreda || '',
-                town: app.applicant.addressParts?.town || '',
-                kebele: app.applicant.addressParts?.kebele || '',
-              },
-            }
-          : {}),
-        ...(portraitDataUrl
-          ? {photoUrl: portraitDataUrl, identityPhotoRaw: portraitDataUrl}
-          : {}),
-        enrolledAt: nowIso,
-      });
-
       const decisionRes = await decideAdminEnrollment(settings.cloudSync, settings.deviceId, {
         applicationCode: app.applicationCode,
         decision: 'APPROVED',
         adminFeedback,
-        assignedEnrollmentId: savedStudent.id,
+        folderId: folder?.id || chosenFolderId,
         assignedGrade,
         assignedSection,
+        ...(linkedEnrId ? {assignedEnrollmentId: linkedEnrId} : {}),
       });
 
       if (!decisionRes.ok) {
-        // Roll back local draft student record so approval remains atomic
-        deleteStudent(savedStudent.id);
         showToast(decisionRes.error || 'Approval failed on server; please retry.');
         return;
       }
 
+      if (decisionRes.student) {
+        applyApprovedStudentFromCloud(decisionRes.student as unknown as StudentRecord);
+      }
+
       if (decisionRes.summary) {
         applyEnrollmentSummary(decisionRes.summary);
+      } else {
+        void refreshPendingEnrollmentSummary();
       }
+
+      const assignedId =
+        (typeof decisionRes.student?.id === 'string' && decisionRes.student.id) ||
+        linkedEnrId;
+      const nowIso = decisionRes.decidedAt || new Date().toISOString();
 
       setApplications((prev) =>
         prev.map((item) =>
@@ -328,28 +285,31 @@ export const PendingApprovalsPanel: React.FC = () => {
                 ...item,
                 decisionStatus: 'APPROVED',
                 adminFeedback,
-                assignedEnrollmentId: savedStudent.id,
+                assignedEnrollmentId: assignedId,
                 assignedGrade,
                 assignedSection,
-                decidedAt: decisionRes.decidedAt || nowIso,
+                decidedAt: nowIso,
               }
             : item,
         ),
       );
 
       showToast(
-        `Approved ${app.applicant.fullName} as ${savedStudent.id} (Grade ${assignedGrade}-${assignedSection})${
+        `Approved ${app.applicant.fullName}${assignedId ? ` as ${assignedId}` : ''} (Grade ${assignedGrade}-${assignedSection})${
           decisionRes.portalCredentialProvisioned ? ' • Portal login activated' : ''
         }`,
       );
     } finally {
+      inFlightCodesRef.current.delete(app.applicationCode);
       setBusyCode(null);
     }
   };
 
   const handleReject = async (app: OnlineEnrollmentApplication) => {
     if (!isAdmin) return;
+    if (inFlightCodesRef.current.has(app.applicationCode)) return;
     const adminFeedback = (feedbackMap[app.applicationCode] || '').trim();
+    inFlightCodesRef.current.add(app.applicationCode);
     setBusyCode(app.applicationCode);
     try {
       const decisionRes = await decideAdminEnrollment(settings.cloudSync, settings.deviceId, {
@@ -363,6 +323,8 @@ export const PendingApprovalsPanel: React.FC = () => {
       }
       if (decisionRes.summary) {
         applyEnrollmentSummary(decisionRes.summary);
+      } else {
+        void refreshPendingEnrollmentSummary();
       }
       const nowIso = decisionRes.decidedAt || new Date().toISOString();
       setApplications((prev) =>
@@ -379,6 +341,7 @@ export const PendingApprovalsPanel: React.FC = () => {
       );
       showToast(`Application ${app.applicationCode} marked as rejected.`);
     } finally {
+      inFlightCodesRef.current.delete(app.applicationCode);
       setBusyCode(null);
     }
   };
@@ -537,15 +500,27 @@ export const PendingApprovalsPanel: React.FC = () => {
                       Payment Ref
                     </span>
                     <span className="font-mono font-semibold">
-                      {app.applicant.paymentReference || '—'}
+                      {app.paymentTxRef || app.applicant.paymentReference || '—'}
                     </span>
                   </div>
-                  {app.applicant.guardianName && (
+                  {(app.applicant.emergencyContactName || app.applicant.guardianName) && (
                     <div>
                       <span className="block text-[11px]" style={{color: 'var(--text-muted)'}}>
-                        Guardian
+                        Emergency Contact Name
                       </span>
-                      <span className="font-semibold">{app.applicant.guardianName}</span>
+                      <span className="font-semibold">
+                        {app.applicant.emergencyContactName || app.applicant.guardianName}
+                      </span>
+                    </div>
+                  )}
+                  {(app.applicant.emergencyContactNumber || app.applicant.emergencyPhone) && (
+                    <div>
+                      <span className="block text-[11px]" style={{color: 'var(--text-muted)'}}>
+                        Emergency Contact Number
+                      </span>
+                      <span className="font-semibold tabular-data">
+                        {app.applicant.emergencyContactNumber || app.applicant.emergencyPhone}
+                      </span>
                     </div>
                   )}
                   {app.applicant.motherName && (
@@ -573,6 +548,112 @@ export const PendingApprovalsPanel: React.FC = () => {
                     </div>
                   )}
                 </div>
+
+                {/* Advisory CBE SMS & Receipt AI Verification Readouts (never auto-approves) */}
+                {(smsCheckMap[app.applicationCode] || aiReadMap[app.applicationCode]) && (
+                  <div className="space-y-2 text-xs">
+                    {smsCheckMap[app.applicationCode] && (() => {
+                      const sms = smsCheckMap[app.applicationCode];
+                      return (
+                        <div
+                          className="rounded-xl p-2.5 border flex flex-wrap items-center justify-between gap-2"
+                          style={
+                            sms.status === 'CBE SMS MATCHED'
+                              ? {
+                                  backgroundColor: 'var(--status-success-bg)',
+                                  borderColor: 'var(--status-success-border)',
+                                  color: 'var(--status-success-text)',
+                                }
+                              : sms.status === 'AMOUNT MISMATCH' ||
+                                  sms.status === 'ALREADY USED'
+                                ? {
+                                    backgroundColor: 'var(--status-danger-bg)',
+                                    borderColor: 'var(--status-danger-border)',
+                                    color: 'var(--status-danger-text)',
+                                  }
+                                : {
+                                    backgroundColor: 'var(--status-warning-bg)',
+                                    borderColor: 'var(--status-warning-border)',
+                                    color: 'var(--status-warning-text)',
+                                  }
+                          }
+                        >
+                          <span className="font-bold">
+                            {sms.status || 'CHECK FAILED'}
+                          </span>
+                          <span className="opacity-90">
+                            {sms.ok
+                              ? sms.amountEtb != null
+                                ? `Paid: ${formatEtb(sms.amountEtb)}${sms.matchedApplicationCode ? ` • Used by ${sms.matchedApplicationCode}` : ''}`
+                                : `Ref: ${sms.txRef || '—'}`
+                              : sms.error || 'Could not check CBE SMS.'}
+                          </span>
+                        </div>
+                      );
+                    })()}
+                    {aiReadMap[app.applicationCode] && (() => {
+                      const ai = aiReadMap[app.applicationCode];
+                      return (
+                        <div
+                          className="rounded-xl p-2.5 border space-y-1"
+                          style={{
+                            backgroundColor: 'var(--surface-elevated)',
+                            borderColor: ai.hint?.flag === 'NON_SCHOOL_ACCOUNT'
+                              ? 'var(--status-danger-border)'
+                              : 'var(--border-subtle)',
+                          }}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2 font-bold">
+                            <span className="inline-flex items-center gap-1" style={{color: 'var(--brand-primary)'}}>
+                              <Sparkles className="w-3.5 h-3.5" />
+                              Screenshot hint — verify in CBE or SMS
+                            </span>
+                            {ai.hint?.flag === 'NON_SCHOOL_ACCOUNT' && (
+                              <span className="px-2 py-0.5 rounded bg-red-100 text-red-700 font-extrabold text-[10px]">
+                                NON_SCHOOL_ACCOUNT
+                              </span>
+                            )}
+                          </div>
+                          {ai.ok && ai.hint ? (
+                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                              <div>
+                                <span className="block opacity-70">Ref</span>
+                                <span className="font-mono font-semibold">
+                                  {ai.hint.txRef || '—'}
+                                </span>
+                              </div>
+                              <div>
+                                <span className="block opacity-70">Amount</span>
+                                <span className="font-semibold">
+                                  {ai.hint.amountEtb != null
+                                    ? formatEtb(Number(ai.hint.amountEtb))
+                                    : '—'}
+                                </span>
+                              </div>
+                              <div>
+                                <span className="block opacity-70">Account Digits</span>
+                                <span className="font-semibold">
+                                  {ai.hint.destinationDigits || '—'}
+                                  {ai.hint.matchesSchoolAccount ? ' ✓' : ''}
+                                </span>
+                              </div>
+                              <div>
+                                <span className="block opacity-70">Date</span>
+                                <span className="font-semibold">
+                                  {ai.hint.paidAt || '—'}
+                                </span>
+                              </div>
+                            </div>
+                          ) : (
+                            <p className="text-[11px] text-red-700">
+                              {ai.error || 'AI could not read this receipt.'}
+                            </p>
+                          )}
+                        </div>
+                      );
+                    })()}
+                  </div>
+                )}
 
                 {/* Controls */}
                 <div
@@ -617,18 +698,93 @@ export const PendingApprovalsPanel: React.FC = () => {
                       className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
                     />
                   </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs font-semibold mb-1">
+                      Transaction Reference Cross-Check (manual or from Read Receipt)
+                    </label>
+                    <div className="flex flex-wrap sm:flex-nowrap gap-2">
+                      <input
+                        type="text"
+                        value={
+                          manualRefMap[app.applicationCode] ??
+                          app.paymentTxRef ??
+                          app.applicant.paymentReference ??
+                          ''
+                        }
+                        onChange={(e) =>
+                          setManualRefMap((prev) => ({
+                            ...prev,
+                            [app.applicationCode]: e.target.value.toUpperCase(),
+                          }))
+                        }
+                        placeholder="e.g., FT25312ABCDE"
+                        className="bb-input flex-1 min-w-[160px] text-[16px] font-mono uppercase placeholder:normal-case placeholder:italic placeholder:text-[var(--text-muted)]"
+                      />
+                      <button
+                        type="button"
+                        disabled={smsBusyCode === app.applicationCode}
+                        onClick={() => void handleCheckCbeSms(app)}
+                        className="bb-btn-secondary min-h-[44px] px-4 text-xs font-semibold inline-flex items-center justify-center gap-1.5 shrink-0 disabled:opacity-60"
+                      >
+                        {smsBusyCode === app.applicationCode ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <ShieldCheck className="w-4 h-4" />
+                        )}
+                        <span>Check CBE SMS</span>
+                      </button>
+                    </div>
+                  </div>
                 </div>
 
                 {/* Action Row */}
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => void handleOpenReceipt(app)}
-                    className="bb-btn-secondary min-h-[44px] px-3.5 text-xs font-semibold inline-flex items-center gap-1.5"
-                  >
-                    <Eye className="w-4 h-4" />
-                    <span>View Receipt</span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenReceipt(app)}
+                      className="bb-btn-secondary min-h-[44px] px-3 text-xs font-semibold inline-flex items-center gap-1.5"
+                    >
+                      <Eye className="w-4 h-4" />
+                      <span>View Receipt</span>
+                    </button>
+                    {app.transcriptKey && (
+                      <button
+                        type="button"
+                        onClick={() => handleOpenTranscript(app)}
+                        className="bb-btn-secondary min-h-[44px] px-3 text-xs font-semibold inline-flex items-center gap-1.5"
+                      >
+                        <FileText className="w-4 h-4" />
+                        <span>View Transcript</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={smsBusyCode === app.applicationCode}
+                      onClick={() => void handleCheckCbeSms(app)}
+                      className="bb-btn-secondary min-h-[44px] px-3 text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60"
+                    >
+                      {smsBusyCode === app.applicationCode ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <ShieldCheck className="w-4 h-4" />
+                      )}
+                      <span>Check CBE SMS</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={aiBusyCode === app.applicationCode}
+                      onClick={() => void handleReadReceiptAi(app)}
+                      className="bb-btn-secondary min-h-[44px] px-3 text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60"
+                    >
+                      {aiBusyCode === app.applicationCode ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Sparkles className="w-4 h-4" />
+                      )}
+                      <span>Read Receipt</span>
+                    </button>
+                  </div>
 
                   <div className="flex items-center gap-2">
                     <button
@@ -779,11 +935,20 @@ export const PendingApprovalsPanel: React.FC = () => {
                 </div>
               )}
               {!previewModal.loading && previewModal.url && (
-                <img
-                  src={previewModal.url}
-                  alt={previewModal.label}
-                  className="max-w-full max-h-[68vh] object-contain rounded-lg"
-                />
+                previewModal.isPdf ? (
+                  <iframe
+                    src={previewModal.url}
+                    title={previewModal.label}
+                    className="w-full h-[68vh] rounded-lg border bg-white"
+                    style={{borderColor: 'var(--border-subtle)'}}
+                  />
+                ) : (
+                  <img
+                    src={previewModal.url}
+                    alt={previewModal.label}
+                    className="max-w-full max-h-[68vh] object-contain rounded-lg"
+                  />
+                )
               )}
             </div>
           </div>

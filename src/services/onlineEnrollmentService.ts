@@ -10,8 +10,9 @@ import type {
   StudentAdmissionType,
 } from '../types/school';
 
-export const DEFAULT_ENROLLMENT_WORKER_URL =
-  'https://biftu-bari-2027.harunaman281.workers.dev';
+import {resolveCloudflareSyncUrl} from '../utils/cloudSyncConfig';
+
+export const DEFAULT_ENROLLMENT_WORKER_URL = resolveCloudflareSyncUrl();
 
 export function resolveEnrollmentWorkerBaseUrl(
   cloudSync?: Partial<CloudSyncConfig>,
@@ -20,7 +21,7 @@ export function resolveEnrollmentWorkerBaseUrl(
   if (raw && /^https?:\/\//i.test(raw)) {
     return raw.replace(/\/+$/, '');
   }
-  return DEFAULT_ENROLLMENT_WORKER_URL;
+  return resolveCloudflareSyncUrl();
 }
 
 export function extractEnrollmentIdFromQrText(raw: string): string | null {
@@ -177,7 +178,9 @@ export type SubmitPublicEnrollmentPayload =
   | (OnlineEnrollmentApplicantProfile & {
       studentType: 'New';
       receiptDataUrl: string;
+      transcriptDataUrl: string;
       portraitDataUrl?: string;
+      paymentTxRef?: string;
       portalCredential?: {
         passwordSalt: string;
         passwordHash: string;
@@ -187,6 +190,7 @@ export type SubmitPublicEnrollmentPayload =
       studentType: 'Promoted' | 'Repeated';
       enrollmentNumber: string;
       paymentReference?: string;
+      paymentTxRef?: string;
       receiptDataUrl: string;
     };
 
@@ -204,7 +208,10 @@ export async function submitPublicEnrollment(
   error?: string;
 }> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    return {ok: false, error: 'Internet connection is required to submit your online application.'};
+    return {ok: false, error: 'Could not reach school server. Please check connection and tap Submit again.'};
+  }
+  if (!baseUrl || !/^https?:\/\//i.test(baseUrl)) {
+    return {ok: false, error: 'Could not reach school server. Please check connection and tap Submit again.'};
   }
   try {
     const res = await fetchWithTimeout(
@@ -332,6 +339,7 @@ export async function fetchAdminEnrollments(
   cloudSync: CloudSyncConfig,
   deviceId: string,
   timeoutMs = 12000,
+  status?: 'APPROVED',
 ): Promise<{
   ok: boolean;
   summary?: OnlineEnrollmentSummary;
@@ -345,9 +353,13 @@ export async function fetchAdminEnrollments(
     return {ok: false, error: 'Configure Cloud Sync endpoint and key in Settings first.'};
   }
   const baseUrl = resolveEnrollmentWorkerBaseUrl(cloudSync);
+  if (!baseUrl) {
+    return {ok: false, error: 'Cloud Sync endpoint URL is not configured.'};
+  }
   try {
+    const qs = status ? `?status=${encodeURIComponent(status)}` : '';
     const res = await fetchWithTimeout(
-      `${baseUrl}/admin/enrollments`,
+      `${baseUrl}/admin/enrollments${qs}`,
       {
         method: 'GET',
         headers: buildAdminHeaders(cloudSync, deviceId),
@@ -393,6 +405,7 @@ export async function decideAdminEnrollment(
     assignedEnrollmentId?: string;
     assignedGrade?: number;
     assignedSection?: string;
+    folderId?: string;
   },
   timeoutMs = 12000,
 ): Promise<{
@@ -400,6 +413,7 @@ export async function decideAdminEnrollment(
   summary?: OnlineEnrollmentSummary;
   decidedAt?: string;
   portalCredentialProvisioned?: boolean;
+  student?: Record<string, unknown>;
   error?: string;
 }> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -424,6 +438,7 @@ export async function decideAdminEnrollment(
       error?: string;
       decidedAt?: string;
       portalCredentialProvisioned?: boolean;
+      student?: Record<string, unknown>;
       pendingCount?: number;
       latestPendingAt?: string | null;
       latestApplicationCode?: string | null;
@@ -435,6 +450,7 @@ export async function decideAdminEnrollment(
       ok: true,
       decidedAt: data.decidedAt,
       portalCredentialProvisioned: Boolean(data.portalCredentialProvisioned),
+      student: data.student,
       summary: {
         pendingCount: Number(data.pendingCount || 0),
         latestPendingAt: data.latestPendingAt || null,
@@ -458,7 +474,7 @@ export async function fetchPrivateEnrollmentMediaBlob(
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return {ok: false, error: 'Offline'};
   }
-  if (!/^enrollment(?:Receipt|Portrait)\/APP-\d{4}-\d{4,6}$/.test(mediaKey)) {
+  if (!/^enrollment(?:Receipt|Portrait|Transcript)\/APP-\d{4}-\d{4,6}$/.test(mediaKey)) {
     return {ok: false, error: 'Invalid media key'};
   }
   const baseUrl = resolveEnrollmentWorkerBaseUrl(cloudSync);

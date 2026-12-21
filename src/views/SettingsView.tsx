@@ -3,12 +3,18 @@ import {
   AlertTriangle,
   ArrowRight,
   Building2,
+  ChevronDown,
+  ChevronRight,
   Cloud,
   CloudUpload,
   GraduationCap,
+  Image as ImageIcon,
   KeyRound,
   Loader2,
+  Monitor,
   RefreshCw,
+  RotateCcw,
+  Smartphone,
   Stethoscope,
   Trash2,
   Upload,
@@ -21,13 +27,16 @@ import {HighlightText, SearchBox} from '../components/SearchBox';
 import {StampStudio} from '../components/StampStudio';
 import {TreeDisclosure} from '../components/TreeDisclosure';
 import {useSchool} from '../context/SchoolContext';
+import {SCHOOL_CAMPUS_URL, SCHOOL_CREST_URL} from '../data/defaults';
 import {subjectAppliesToFolder} from '../data/subjectPresets';
 import type {CalendarDisplayMode, SyncProvider, ThemeMode} from '../types/school';
 import {normalizeEndpoint} from '../services/syncEngine';
+import {clampScrimOpacity, getEffectiveCampusPhoto} from '../utils/campusPhoto';
 import {stripTrailingSlash} from '../utils/cloudSyncConfig';
 import {getEffectiveSchoolLogo} from '../utils/schoolLogo';
 import {getMissingProfileFields, resolveDirectorSignatory} from '../utils/identity';
 import {compressImageForUpload} from '../utils/imageCompression';
+import {matchesUniversalQuery} from '../utils/universalSearch';
 
 const SETTINGS_GROUP_IDS = [
   'settings-profile',
@@ -109,6 +118,18 @@ export const SettingsView: React.FC = () => {
   const [passMarkError, setPassMarkError] = useState<string | null>(null);
   const [logoSizeNote, setLogoSizeNote] = useState('');
   const [logoUploadError, setLogoUploadError] = useState('');
+  const [campusSizeNote, setCampusSizeNote] = useState('');
+  const [campusUploadError, setCampusUploadError] = useState('');
+  const [campusPreviewOpen, setCampusPreviewOpen] = useState(false);
+  const [campusPreviewMode, setCampusPreviewMode] = useState<'desktop' | 'phone'>('desktop');
+  const [scrimError, setScrimError] = useState<string | null>(null);
+
+  // Reset search overrides and collapsed-by-default preview when leaving Settings
+  useEffect(() => {
+    return () => {
+      setCampusPreviewOpen(false);
+    };
+  }, []);
 
   const buildCloudSyncFromForm = () => {
     const trimmedUrl = stripTrailingSlash(endpointUrl);
@@ -175,9 +196,11 @@ export const SettingsView: React.FC = () => {
       {
         disclosureId: 'settings-profile',
         targetId: 'settings-profile',
-        label: 'School Profile & Photo (Stamp & Signature Studio)',
-        description: 'School name, location, office phone, director name & title, crest logo, circular school stamp, optional director stamp on card back, signature studio',
-        keywords: 'school name phone office tel logo crest stamp director stamp card back title signature afaan oromo recolor eraser threshold opacity rotation photo portrait',
+        label: 'School Profile & Photo (Stamp, Signature & Campus Background)',
+        description:
+          'School name, location, office phone, director name & title, crest logo, reset default crest, campus photo sign-in background, mobile toggle, dim level, circular school stamp, director stamp, signature studio',
+        keywords:
+          'school name phone office tel logo crest reset default app crest campus photo sign in background wallpaper mobile dim scrim opacity preview stamp director stamp card back title signature afaan oromo recolor eraser threshold opacity rotation photo portrait',
       },
       {
         disclosureId: 'settings-doctor',
@@ -212,9 +235,9 @@ export const SettingsView: React.FC = () => {
         targetId: 'settings-online-enrollment',
         label: 'Online Enrollment & Fees',
         description:
-          'Public self-enrollment bank/mobile money account, ETB fees for New, Promoted, and Repeated students, and browser alerts',
+          'Public self-enrollment bank/mobile money account, payment instruction, ETB fees for New, Promoted, and Repeated students, browser alerts, and CBE SMS Forwarder setup',
         keywords:
-          'online enrollment fees etb bank telebirr cbe account number new promoted repeated registration payment receipt alerts',
+          'online enrollment fees etb bank telebirr cbe account number instruction new promoted repeated registration payment receipt alerts sms forwarder webhook regex',
       },
       {
         disclosureId: 'settings-credentials',
@@ -234,12 +257,10 @@ export const SettingsView: React.FC = () => {
       },
     ];
     if (!normalizedQuery) return index;
-    const tokens = normalizedQuery.split(' ').filter(Boolean);
-    return index.filter((item) => {
-      const haystack = `${item.label} ${item.description} ${item.keywords}`.toLowerCase();
-      return tokens.every((tok) => haystack.includes(tok));
-    });
-  }, [normalizedQuery]);
+    return index.filter((item) =>
+      matchesUniversalQuery(settingsQuery, [item.label, item.description, item.keywords]),
+    );
+  }, [normalizedQuery, settingsQuery]);
 
   const searchMatchedGroupIds = useMemo(
     () => new Set(deepMatches.map((m) => m.disclosureId)),
@@ -405,6 +426,52 @@ export const SettingsView: React.FC = () => {
     }
   };
 
+  const handleResetLogo = () => {
+    setLogoSizeNote('');
+    setLogoUploadError('');
+    updateSettings({media: {...settings.media, schoolLogo: SCHOOL_CREST_URL}});
+    showToast('Reset logo to default app crest');
+  };
+
+  const handleCampusPhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setCampusSizeNote('');
+    setCampusUploadError('');
+    try {
+      // 'receipt' bounds longest edge to 1600px and target < 4.5 MB
+      const result = await compressImageForUpload(file, {
+        kind: 'receipt',
+        preserveAlpha: false,
+      });
+      updateSettings({
+        media: {...settings.media, campusPhoto: result.dataUrl},
+        campusPhotoUpdatedAt: new Date().toISOString(),
+      });
+      setCampusSizeNote(result.summary);
+      showToast(`Updated campus background photo (${result.summary})`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not process campus photo.';
+      setCampusUploadError(msg);
+      showToast(msg);
+    }
+  };
+
+  const handleResetCampusPhoto = () => {
+    setCampusSizeNote('');
+    setCampusUploadError('');
+    updateSettings({
+      media: {...settings.media, campusPhoto: ''},
+      campusPhotoUpdatedAt: new Date().toISOString(),
+    });
+    showToast('Reset Sign-In background to default campus photo');
+  };
+
+  const effectiveCampusPreviewUrl = getEffectiveCampusPhoto(settings);
+  const currentScrimOpacity = clampScrimOpacity(settings.campusPhotoScrimOpacity ?? 60);
+  const showCampusOnMobile = Boolean(settings.campusPhotoOnMobile);
+
   const sectionMatched = (id: string) =>
     !normalizedQuery || searchMatchedGroupIds.has(id);
 
@@ -423,14 +490,14 @@ export const SettingsView: React.FC = () => {
     <div className="space-y-4 max-w-5xl mx-auto">
       {/* Sticky Deep Settings Search Bar — always mounted outside filtered branches */}
       <div
-        className="rounded-2xl p-3 space-y-2"
+        className="rounded-2xl p-3 space-y-2 border"
         style={{
           position: 'sticky',
           top: 'var(--app-header-height, 56px)',
-          zIndex: 20,
+          zIndex: 25,
           backgroundColor: 'var(--surface-card)',
-          border: '1px solid var(--border-subtle)',
-          borderBottom: '1px solid var(--border-subtle)',
+          opacity: 1,
+          borderColor: 'var(--border-subtle)',
           boxShadow: 'var(--shadow-card)',
         }}
       >
@@ -498,7 +565,7 @@ export const SettingsView: React.FC = () => {
 
       {/* School Profile & Photo + Smart Stamp Studio + Signature Studio */}
       {sectionMatched('settings-profile') && (
-        <div id="settings-profile" className="scroll-target">
+        <div id="settings-profile" className="scroll-mt-28">
           <TreeDisclosure
             id="settings-profile"
             title={<HighlightText text="School Profile & Photo (Stamp & Signature Studio)" query={normalizedQuery} />}
@@ -517,7 +584,7 @@ export const SettingsView: React.FC = () => {
                     className="w-20 h-20 rounded-full object-cover bg-white border"
                     style={{borderColor: 'var(--border-subtle)'}}
                   />
-                  <label className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs cursor-pointer">
+                  <label className="bb-btn-secondary w-full max-w-[180px] justify-center inline-flex items-center gap-1.5 text-xs cursor-pointer">
                     <Upload className="w-3.5 h-3.5" />
                     <span>Upload Logo</span>
                     <input
@@ -527,6 +594,18 @@ export const SettingsView: React.FC = () => {
                       className="hidden"
                     />
                   </label>
+                  <button
+                    type="button"
+                    onClick={handleResetLogo}
+                    className="w-full max-w-[180px] min-h-[38px] px-2.5 rounded-lg border text-[11px] font-semibold inline-flex items-center justify-center gap-1.5 hover:bg-[var(--brand-soft)]"
+                    style={{
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-secondary)',
+                    }}
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>Reset to Default App Crest</span>
+                  </button>
                   {logoSizeNote && (
                     <span className="text-[11px] font-semibold text-emerald-700 text-center">
                       {logoSizeNote}
@@ -621,6 +700,249 @@ export const SettingsView: React.FC = () => {
                 </div>
               </div>
 
+              {/* Admin-Only Campus Photo (Sign-In Background) */}
+              {isAdmin && (
+                <div
+                  id="settings-campus-photo-section"
+                  className="scroll-mt-28 pt-5 border-t space-y-4"
+                  style={{borderColor: 'var(--border-subtle)'}}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <h4 className="text-sm font-bold flex items-center gap-2">
+                        <ImageIcon className="w-4 h-4" style={{color: 'var(--brand-accent)'}} />
+                        <span>Campus Photo (Sign-In Background)</span>
+                      </h4>
+                      <p className="text-xs mt-0.5" style={{color: 'var(--text-muted)'}}>
+                        Displayed behind the Sign-In card on tablets & desktops (optional on phones). Compressed automatically up to 1600px (&lt; 4.5 MB).
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-start">
+                    <div className="md:col-span-5 space-y-2">
+                      <div
+                        className="relative aspect-video w-full rounded-xl overflow-hidden border bg-slate-900"
+                        style={{borderColor: 'var(--border-subtle)'}}
+                      >
+                        <img
+                          src={effectiveCampusPreviewUrl || SCHOOL_CAMPUS_URL}
+                          alt="Sign-In Campus Background"
+                          className="w-full h-full object-cover"
+                        />
+                        <div
+                          className="absolute inset-0 pointer-events-none"
+                          style={{
+                            backgroundColor: `rgba(11, 37, 69, ${currentScrimOpacity / 100})`,
+                          }}
+                        />
+                        <span className="absolute bottom-2 right-2 px-2 py-0.5 rounded-md text-[10px] font-bold text-white bg-black/50 tabular-data">
+                          Dim {currentScrimOpacity}%
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <label className="bb-btn-secondary flex-1 min-w-[140px] justify-center inline-flex items-center gap-1.5 text-xs cursor-pointer">
+                          <Upload className="w-3.5 h-3.5" />
+                          <span>Upload Campus Photo</span>
+                          <input
+                            type="file"
+                            accept="image/png,image/jpeg,image/webp"
+                            onChange={(e) => void handleCampusPhotoUpload(e)}
+                            className="hidden"
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          onClick={handleResetCampusPhoto}
+                          className="bb-btn-secondary min-h-[44px] px-3 text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>Reset to Default</span>
+                        </button>
+                      </div>
+                      {campusSizeNote && (
+                        <p className="text-[11px] font-semibold text-emerald-700">{campusSizeNote}</p>
+                      )}
+                      {campusUploadError && (
+                        <p className="text-[11px] font-semibold text-red-600">{campusUploadError}</p>
+                      )}
+                    </div>
+
+                    <div className="md:col-span-7 space-y-3 text-xs">
+                      <label
+                        className="flex items-center justify-between gap-3 p-3 rounded-xl border cursor-pointer"
+                        style={{
+                          backgroundColor: 'var(--surface-elevated)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      >
+                        <div>
+                          <div className="font-semibold">Show Dimmed Campus Photo on Phones</div>
+                          <div className="text-[11px]" style={{color: 'var(--text-muted)'}}>
+                            Off by default so small phones stay fast and lightweight over mobile data.
+                          </div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={showCampusOnMobile}
+                          onChange={(e) =>
+                            updateSettings({campusPhotoOnMobile: e.target.checked})
+                          }
+                          className="w-5 h-5 rounded accent-[#0B2545] shrink-0"
+                        />
+                      </label>
+
+                      <div
+                        className="p-3 rounded-xl border space-y-2.5"
+                        style={{
+                          backgroundColor: 'var(--surface-elevated)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <label htmlFor="campus-scrim-range" className="font-semibold">
+                            Backdrop Dim Level (35%–85%)
+                          </label>
+                          <div className="w-20">
+                            <NumericInput
+                              id="campus-scrim-num"
+                              inputMode="numeric"
+                              min={35}
+                              max={85}
+                              defaultValue={60}
+                              fieldLabel="Backdrop Dim Level"
+                              value={currentScrimOpacity}
+                              onCommitNumber={(val) => {
+                                setScrimError(null);
+                                updateSettings({campusPhotoScrimOpacity: clampScrimOpacity(val)});
+                              }}
+                              onValidationError={setScrimError}
+                              className="bb-input w-full text-center text-[16px] py-1 min-h-[36px] tabular-data"
+                            />
+                          </div>
+                        </div>
+                        <input
+                          id="campus-scrim-range"
+                          type="range"
+                          min={35}
+                          max={85}
+                          step={1}
+                          value={currentScrimOpacity}
+                          onChange={(e) => {
+                            setScrimError(null);
+                            updateSettings({campusPhotoScrimOpacity: clampScrimOpacity(Number(e.target.value))});
+                          }}
+                          className="w-full accent-[#0B2545]"
+                        />
+                        {scrimError && (
+                          <p className="text-[11px] font-medium" style={{color: 'var(--status-warning-text)'}}>
+                            {scrimError}
+                          </p>
+                        )}
+                      </div>
+
+                      {/* Collapsed-by-default Live Preview */}
+                      <div
+                        className="rounded-xl border overflow-hidden"
+                        style={{borderColor: 'var(--border-subtle)'}}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setCampusPreviewOpen((prev) => !prev)}
+                          aria-expanded={campusPreviewOpen}
+                          className="w-full min-h-[44px] px-3.5 py-2 flex items-center justify-between text-xs font-semibold hover:bg-[var(--brand-soft)] transition-colors"
+                          style={{backgroundColor: 'var(--surface-elevated)'}}
+                        >
+                          <span>Live Preview</span>
+                          {campusPreviewOpen ? (
+                            <ChevronDown className="w-4 h-4 shrink-0" />
+                          ) : (
+                            <ChevronRight className="w-4 h-4 shrink-0" />
+                          )}
+                        </button>
+                        {campusPreviewOpen && (
+                          <div className="p-3 space-y-3 bg-[var(--surface-card)]">
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setCampusPreviewMode('phone')}
+                                className="min-h-[36px] px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5"
+                                style={
+                                  campusPreviewMode === 'phone'
+                                    ? {backgroundColor: '#0B2545', color: '#FFFFFF', borderColor: '#0B2545'}
+                                    : {borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)'}
+                                }
+                              >
+                                <Smartphone className="w-3.5 h-3.5" />
+                                <span>Phone (360px)</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setCampusPreviewMode('desktop')}
+                                className="min-h-[36px] px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5"
+                                style={
+                                  campusPreviewMode === 'desktop'
+                                    ? {backgroundColor: '#0B2545', color: '#FFFFFF', borderColor: '#0B2545'}
+                                    : {borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)'}
+                                }
+                              >
+                                <Monitor className="w-3.5 h-3.5" />
+                                <span>Desktop (16:9)</span>
+                              </button>
+                            </div>
+
+                            <div className="flex justify-center">
+                              <div
+                                className={`relative rounded-xl overflow-hidden border flex items-center justify-center p-4 ${
+                                  campusPreviewMode === 'phone'
+                                    ? 'w-full max-w-[360px] min-h-[260px]'
+                                    : 'w-full aspect-video'
+                                }`}
+                                style={{
+                                  backgroundColor: '#F8FAFC',
+                                  borderColor: 'var(--border-subtle)',
+                                }}
+                              >
+                                {(campusPreviewMode === 'desktop' || showCampusOnMobile) && (
+                                  <>
+                                    <img
+                                      src={effectiveCampusPreviewUrl || SCHOOL_CAMPUS_URL}
+                                      alt=""
+                                      className="absolute inset-0 w-full h-full object-cover"
+                                    />
+                                    <div
+                                      className="absolute inset-0"
+                                      style={{
+                                        backgroundColor: `rgba(11, 37, 69, ${currentScrimOpacity / 100})`,
+                                      }}
+                                    />
+                                  </>
+                                )}
+                                <div className="relative z-10 w-full max-w-[240px] rounded-xl bg-white p-3 shadow-lg border border-slate-200 text-center space-y-2">
+                                  <img
+                                    src={getEffectiveSchoolLogo(settings)}
+                                    alt=""
+                                    className="w-9 h-9 mx-auto rounded-full object-cover border border-[#D99B26]"
+                                  />
+                                  <div className="text-[11px] font-bold text-[#0B2545]">
+                                    Biftu Bari Secondary School
+                                  </div>
+                                  <div className="h-6 rounded bg-slate-100 border border-slate-200" />
+                                  <div className="h-6 rounded bg-slate-100 border border-slate-200" />
+                                  <div className="h-7 rounded bg-[#0B2545] text-white text-[10px] font-semibold flex items-center justify-center">
+                                    Sign In to Portal
+                                  </div>
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
               <div className="pt-4 border-t" style={{borderColor: 'var(--border-subtle)'}}>
                 <StampStudio />
               </div>
@@ -631,7 +953,7 @@ export const SettingsView: React.FC = () => {
 
       {/* System Self-Doctor & Data Fixer */}
       {sectionMatched('settings-doctor') && (
-        <div id="settings-doctor" className="scroll-target">
+        <div id="settings-doctor" className="scroll-mt-28">
           <TreeDisclosure
             id="settings-doctor"
             title={<HighlightText text="System Self-Doctor & Data Fixer" query={normalizedQuery} />}
@@ -685,7 +1007,7 @@ export const SettingsView: React.FC = () => {
       )}
       {/* Appearance & Auto-Lock */}
       {sectionMatched('settings-appearance') && (
-        <div id="settings-appearance" className="scroll-target">
+        <div id="settings-appearance" className="scroll-mt-28">
           <TreeDisclosure
             id="settings-appearance"
             title={<HighlightText text="Appearance & Security Lock" query={normalizedQuery} />}
@@ -791,7 +1113,7 @@ export const SettingsView: React.FC = () => {
 
       {/* Grading, Calendar & Promotion */}
       {sectionMatched('settings-grading') && (
-        <div id="settings-grading" className="scroll-target">
+        <div id="settings-grading" className="scroll-mt-28">
           <TreeDisclosure
             id="settings-grading"
             title={<HighlightText text="Grading & Promotion" query={normalizedQuery} />}
@@ -873,7 +1195,7 @@ export const SettingsView: React.FC = () => {
 
       {/* Cloud & Device Sync */}
       {sectionMatched('settings-sync') && (
-        <div id="settings-sync" className="scroll-target">
+        <div id="settings-sync" className="scroll-mt-28">
           <TreeDisclosure
             id="settings-sync"
             title={<HighlightText text="Cloud & Device Sync" query={normalizedQuery} />}
@@ -910,7 +1232,7 @@ export const SettingsView: React.FC = () => {
                   syncFormDirtyRef.current = true;
                   setEndpointUrl(e.target.value);
                 }}
-                placeholder="e.g., https://biftu-bari-2027.harunaman281.workers.dev"
+                placeholder="e.g., https://your-worker.workers.dev"
                 className="bb-input w-full"
               />
             </div>
@@ -1099,7 +1421,7 @@ export const SettingsView: React.FC = () => {
 
       {/* Online Enrollment & Fees (Admin only) */}
       {isAdmin && sectionMatched('settings-online-enrollment') && (
-        <div id="settings-online-enrollment" className="scroll-target">
+        <div id="settings-online-enrollment" className="scroll-mt-28">
           <TreeDisclosure
             id="settings-online-enrollment"
             title={<HighlightText text="Online Enrollment & Fees" query={normalizedQuery} />}
@@ -1120,7 +1442,7 @@ export const SettingsView: React.FC = () => {
 
       {/* Accounts & Security — Connected Devices, Password Change & Restore */}
       {sectionMatched('settings-credentials') && (
-        <div id="settings-credentials" className="scroll-target">
+        <div id="settings-credentials" className="scroll-mt-28">
           <TreeDisclosure
             id="settings-credentials"
             title={<HighlightText text="Accounts & Security" query={normalizedQuery} />}
@@ -1137,7 +1459,7 @@ export const SettingsView: React.FC = () => {
 
       {/* Storage & Backup — One-Time Demo Purge */}
       {sectionMatched('settings-storage') && (
-        <div id="settings-storage" className="scroll-target">
+        <div id="settings-storage" className="scroll-mt-28">
           <TreeDisclosure
             id="settings-storage"
             title={<HighlightText text="Storage & Backup" query={normalizedQuery} />}

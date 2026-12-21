@@ -1,4 +1,4 @@
-import React, {useEffect, useRef, useState} from 'react';
+import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {
   ArrowLeft,
   BarChart3,
@@ -7,6 +7,8 @@ import {
   BookOpenCheck,
   Building2,
   CalendarClock,
+  ChevronDown,
+  ChevronRight,
   ClipboardCheck,
   CloudUpload,
   CreditCard,
@@ -16,11 +18,14 @@ import {
   FolderOpen,
   GraduationCap,
   IdCard,
+  Languages,
   LayoutDashboard,
+  Link2,
   Loader2,
   Lock,
   LogOut,
   Menu,
+  MessageSquare,
   Moon,
   MoreVertical,
   PanelLeftClose,
@@ -34,6 +39,7 @@ import {
   ShieldCheck,
   Stamp,
   Sun,
+  Trash2,
   Undo2,
   UserPlus,
   Users,
@@ -42,10 +48,14 @@ import {
 } from 'lucide-react';
 import {useSchool} from '../context/SchoolContext';
 import type {RouteId, ThemeMode} from '../types/school';
+import {resolvePublicSiteOrigin} from '../utils/campusPhoto';
 import {formatDateByMode, formatShortTime} from '../utils/ethiopianDate';
+import {buildClassFolderHierarchy} from '../utils/folderHierarchy';
 import {getEffectiveSchoolLogo} from '../utils/schoolLogo';
+import {AdminChatSheet} from './AdminChatSheet';
 import {PWAInstallButton} from './PWAInstallButton';
 import {QrScannerModal} from './QrScannerModal';
+import {deduplicateOutboxItems, SelectiveUploadSheet} from './SelectiveUploadSheet';
 import {TreeDisclosure} from './TreeDisclosure';
 
 const ROUTE_TITLES: Record<RouteId, string> = {
@@ -60,6 +70,7 @@ const ROUTE_TITLES: Record<RouteId, string> = {
   director: 'Director Office',
   print: 'Print Center',
   database: 'Database & Archives',
+  'recycle-bin': 'Recycle Bin',
   settings: 'Settings',
 };
 
@@ -74,6 +85,8 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
     settings,
     session,
     isAdmin,
+    canEnrollStudents,
+    isSubjectOnlyTeacher,
     isOnline,
     activeRoute,
     activeFolderId,
@@ -93,6 +106,7 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
     dismissUndoToast,
     performUndo,
     setTheme,
+    updateSettings,
     lockSession,
     pendingEnrollmentCount,
     enrollmentAlert,
@@ -101,21 +115,50 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
     isSyncing,
     isUploading,
     updateCheck,
-    uploadAllLocalDataToCloud,
+    uploadSelectedOutboxItems,
+    discardOutboxItems,
     checkForUpdateAndSync,
     applyPendingUpdate,
     toastMessage,
     showToast,
   } = useSchool();
 
-  const pendingOutboxCount = snapshot.syncOutbox.length;
+  const dedupedOutbox = useMemo(
+    () => deduplicateOutboxItems(snapshot.syncOutbox || []),
+    [snapshot.syncOutbox],
+  );
+  const pendingOutboxCount = dedupedOutbox.length;
+  const folderHierarchy = useMemo(
+    () => buildClassFolderHierarchy(visibleFolders),
+    [visibleFolders],
+  );
   const lastCloudSyncIso = settings.cloudSync.lastCloudSyncAt || settings.cloudSync.lastSyncedAt;
   const lastCloudSyncLabel = lastCloudSyncIso ? formatShortTime(lastCloudSyncIso) : 'Never synced';
+  const uiLang = settings.uiLanguage || 'en';
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [overflowOpen, setOverflowOpen] = useState(false);
   const [scannerOpen, setScannerOpen] = useState(false);
+  const [uploadSheetOpen, setUploadSheetOpen] = useState(false);
+  const [adminChatOpen, setAdminChatOpen] = useState(false);
+  const [expandedGrade, setExpandedGrade] = useState<number | null>(null);
+  const [expandedStream, setExpandedStream] = useState<string | null>(null);
+
+  const copyShareableLink = async (kind: 'enroll' | 'verify') => {
+    const base = resolvePublicSiteOrigin(settings.publicSiteUrl);
+    if (!base) {
+      showToast('Site link unavailable.');
+      return;
+    }
+    const url = kind === 'enroll' ? `${base}/?enroll=1` : `${base}/?verify=1`;
+    try {
+      await navigator.clipboard.writeText(url);
+      showToast(kind === 'enroll' ? 'Online Enrollment link copied!' : 'ID Verify link copied!');
+    } catch {
+      showToast(url);
+    }
+  };
 
   const desktopNavScrollRef = useRef<HTMLElement | null>(null);
   const mobileNavScrollRef = useRef<HTMLElement | null>(null);
@@ -170,6 +213,17 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
     return () => document.removeEventListener('mousedown', onClick);
   }, [overflowOpen]);
 
+  // Close overflow menu on route change or drawer open
+  useEffect(() => {
+    setOverflowOpen(false);
+    setExpandedGrade(null);
+    setExpandedStream(null);
+  }, [activeRoute, activeFolderId, activeTab]);
+
+  useEffect(() => {
+    if (mobileMenuOpen) setOverflowOpen(false);
+  }, [mobileMenuOpen]);
+
   // Reset sidebar disclosures when mobile drawer closes so accordions never remain stuck open
   const prevMobileMenuRef = useRef(false);
   useEffect(() => {
@@ -179,6 +233,8 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
       setDisclosureOpen('nav-id', false);
       setDisclosureOpen('nav-id-studio', false);
       setDisclosureOpen('nav-academics', false);
+      setExpandedGrade(null);
+      setExpandedStream(null);
     }
     prevMobileMenuRef.current = mobileMenuOpen;
   }, [mobileMenuOpen, setDisclosureOpen]);
@@ -237,26 +293,33 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
     setMobileMenuOpen(false);
   };
 
-  const primaryNav: Array<{id: RouteId; label: string; icon: React.ReactNode}> = [
+  const primaryNav: Array<{id: RouteId; label: string; icon: React.ReactNode; adminOnly?: boolean; hideForSubjectOnly?: boolean}> = [
     {id: 'dashboard', label: 'Dashboard', icon: <LayoutDashboard className="w-4 h-4" />},
-    {id: 'students', label: 'Students', icon: <GraduationCap className="w-4 h-4" />},
-    {id: 'teachers', label: 'Teachers', icon: <Users className="w-4 h-4" />},
-    {id: 'subjects', label: 'Subjects', icon: <BookOpen className="w-4 h-4" />},
+    {id: 'students', label: 'Students', icon: <GraduationCap className="w-4 h-4" />, hideForSubjectOnly: true},
+    {id: 'teachers', label: 'Teachers', icon: <Users className="w-4 h-4" />, adminOnly: true},
+    {id: 'subjects', label: 'Subjects', icon: <BookOpen className="w-4 h-4" />, adminOnly: true},
   ];
 
-  const academicNav: Array<{id: RouteId; label: string; icon: React.ReactNode}> = [
+  const academicNav: Array<{id: RouteId; label: string; icon: React.ReactNode; adminOnly?: boolean}> = [
     {id: 'attendance', label: 'Attendance', icon: <ClipboardCheck className="w-4 h-4" />},
     {id: 'marks', label: 'Marks & Grades', icon: <BookOpenCheck className="w-4 h-4" />},
-    {id: 'timetable', label: 'Create Timetable', icon: <CalendarClock className="w-4 h-4" />},
-    {id: 'analytics', label: 'Analytics', icon: <BarChart3 className="w-4 h-4" />},
+    {id: 'timetable', label: isSubjectOnlyTeacher ? 'My Timetable' : 'Create Timetable', icon: <CalendarClock className="w-4 h-4" />},
+    {id: 'analytics', label: 'Analytics', icon: <BarChart3 className="w-4 h-4" />, adminOnly: true},
   ];
 
   const officeNav: Array<{id: RouteId; label: string; icon: React.ReactNode; adminOnly?: boolean}> = [
     {id: 'director', label: 'Director Office', icon: <Building2 className="w-4 h-4" />, adminOnly: true},
-    {id: 'print', label: 'Print Center', icon: <Printer className="w-4 h-4" />},
+    {id: 'print', label: 'Print Center', icon: <Printer className="w-4 h-4" />, adminOnly: true},
     {id: 'database', label: 'Database', icon: <Database className="w-4 h-4" />, adminOnly: true},
+    {id: 'recycle-bin', label: 'Recycle Bin', icon: <Trash2 className="w-4 h-4" />, adminOnly: true},
     {id: 'settings', label: 'Settings', icon: <Settings className="w-4 h-4" />, adminOnly: true},
   ];
+
+  const visiblePrimaryNav = primaryNav.filter(
+    (item) => (!item.adminOnly || isAdmin) && (!item.hideForSubjectOnly || !isSubjectOnlyTeacher),
+  );
+  const visibleAcademicNav = academicNav.filter((item) => !item.adminOnly || isAdmin);
+  const visibleOfficeNav = officeNav.filter((item) => !item.adminOnly || isAdmin);
 
   const isEnrollGroupActive =
     (activeRoute === 'students' || activeRoute === 'teachers') &&
@@ -323,7 +386,7 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
           paddingLeft: 'env(safe-area-inset-left)',
         }}
       >
-        {/* Zone 1: Pinned Top Brand Header */}
+        {/* Zone 1: Pinned Two-Line Brand Header */}
         <div
           className="flex items-center gap-2.5 px-3 py-3 border-b shrink-0"
           style={{borderColor: 'var(--border-subtle)'}}
@@ -332,19 +395,25 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
             src={getEffectiveSchoolLogo(settings)}
             alt="Biftu Bari Crest"
             referrerPolicy="no-referrer"
-            className="w-9 h-9 rounded-full object-cover bg-white border shrink-0"
-            style={{borderColor: 'var(--border-subtle)'}}
+            className="w-10 h-10 rounded-full object-cover bg-white shrink-0"
+            style={{border: '2px solid #D99B26'}}
           />
           {!collapsed && (
             <div className="min-w-0 flex-1">
               <div
-                className="text-sm font-bold leading-tight truncate"
-                style={{color: 'var(--brand-primary)'}}
+                className="text-sm font-extrabold leading-tight truncate"
+                style={{color: '#0B2545'}}
               >
-                Biftu Bari Secondary School
+                Biftu Bari
               </div>
-              <div className="text-[11px] truncate" style={{color: 'var(--text-muted)'}}>
-                AY {settings.academicYear} · {settings.activeSemester}
+              <div
+                className="text-xs font-medium leading-tight truncate"
+                style={{color: 'var(--text-secondary)'}}
+              >
+                Secondary School
+              </div>
+              <div className="text-[11px] truncate tabular-data mt-0.5" style={{color: 'var(--text-muted)'}}>
+                AY {settings.academicYear} • {settings.activeSemester}
               </div>
             </div>
           )}
@@ -386,7 +455,7 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
           className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-2.5 py-2.5 space-y-1.5"
           aria-label="Main navigation"
         >
-          {primaryNav.map((item) => {
+          {visiblePrimaryNav.map((item) => {
             const isActive =
               activeRoute === item.id && !activeFolderId && activeTab !== 'enroll';
             return (
@@ -415,6 +484,7 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
           {!collapsed ? (
             <>
               {/* Quick Folders */}
+              {!isSubjectOnlyTeacher && (
               <TreeDisclosure
                 id="nav-folders"
                 title="Quick Folders"
@@ -432,46 +502,135 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
                 icon={<FolderOpen className="w-4 h-4" style={{color: 'var(--brand-accent)'}} />}
               >
                 <div className="sidebar-tree-branch space-y-0.5 py-0.5">
-                  {visibleFolders.map((folder) => {
-                    const isActive =
-                      activeRoute === 'students' &&
-                      activeFolderId === folder.id &&
-                      activeTab !== 'enroll';
+                  {folderHierarchy.map((gradeNode) => {
+                    const gradeOpen = expandedGrade === gradeNode.grade;
                     return (
-                      <button
-                        key={folder.id}
-                        ref={isActive ? activeRef : undefined}
-                        type="button"
-                        onClick={() => {
-                          navigateAndScrollTo({
-                            route: 'students',
-                            folderId: folder.id,
-                            tab: undefined,
-                            disclosureIds: ['nav-folders'],
-                            targetId: 'students-list-section',
-                          });
-                          setMobileMenuOpen(false);
-                        }}
-                        className={`w-full min-h-[44px] flex items-center justify-between gap-2 px-2.5 rounded-lg text-xs text-left transition-colors ${
-                          isActive ? 'font-semibold' : 'hover:bg-[var(--brand-soft)]'
-                        }`}
-                        style={
-                          isActive
-                            ? {
-                                backgroundColor: 'var(--brand-soft)',
-                                color: 'var(--brand-primary)',
-                              }
-                            : {color: 'var(--text-secondary)'}
-                        }
-                      >
-                        <span className="truncate">{folder.label}</span>
-                      </button>
+                      <div key={gradeNode.grade} className="space-y-0.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setExpandedGrade((prev) => (prev === gradeNode.grade ? null : gradeNode.grade));
+                            setExpandedStream(null);
+                          }}
+                          className="w-full min-h-[44px] flex items-center justify-between gap-2 px-2 rounded-lg text-xs font-bold text-left hover:bg-[var(--brand-soft)]"
+                          style={{color: 'var(--text-primary)'}}
+                        >
+                          <span className="flex items-center gap-1.5 min-w-0">
+                            {gradeOpen ? (
+                              <ChevronDown className="w-3.5 h-3.5 shrink-0" style={{color: '#0B2545'}} />
+                            ) : (
+                              <ChevronRight className="w-3.5 h-3.5 shrink-0" style={{color: 'var(--text-muted)'}} />
+                            )}
+                            <span className="truncate">{gradeNode.label}</span>
+                          </span>
+                        </button>
+                        {gradeOpen && (
+                          <div className="pl-3 space-y-0.5">
+                            {gradeNode.streams && gradeNode.streams.length > 0
+                              ? gradeNode.streams.map((streamNode) => {
+                                  const sKey = `${gradeNode.grade}:${streamNode.stream}`;
+                                  const streamOpen = expandedStream === sKey;
+                                  return (
+                                    <div key={sKey} className="space-y-0.5">
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setExpandedStream((prev) => (prev === sKey ? null : sKey))
+                                        }
+                                        className="w-full min-h-[44px] flex items-center gap-1.5 px-2 rounded-lg text-xs font-semibold text-left hover:bg-[var(--brand-soft)]"
+                                        style={{color: 'var(--text-secondary)'}}
+                                      >
+                                        {streamOpen ? (
+                                          <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                                        ) : (
+                                          <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+                                        )}
+                                        <span className="truncate">{streamNode.stream}</span>
+                                      </button>
+                                      {streamOpen && (
+                                        <div className="pl-4 space-y-0.5">
+                                          {streamNode.folders.map((folder) => {
+                                            const isActive =
+                                              activeRoute === 'students' &&
+                                              activeFolderId === folder.id &&
+                                              activeTab !== 'enroll';
+                                            return (
+                                              <button
+                                                key={folder.id}
+                                                ref={isActive ? activeRef : undefined}
+                                                type="button"
+                                                onClick={() => {
+                                                  navigateAndScrollTo({
+                                                    route: 'students',
+                                                    folderId: folder.id,
+                                                    tab: undefined,
+                                                    disclosureIds: ['nav-folders'],
+                                                    targetId: 'students-list-section',
+                                                  });
+                                                  setMobileMenuOpen(false);
+                                                }}
+                                                className={`w-full min-h-[44px] flex items-center justify-between gap-2 px-2.5 rounded-lg text-xs text-left transition-colors ${
+                                                  isActive ? 'font-semibold' : 'hover:bg-[var(--brand-soft)]'
+                                                }`}
+                                                style={
+                                                  isActive
+                                                    ? {backgroundColor: 'var(--brand-soft)', color: '#0B2545'}
+                                                    : {color: 'var(--text-secondary)'}
+                                                }
+                                              >
+                                                <span className="truncate">Section {folder.section}</span>
+                                              </button>
+                                            );
+                                          })}
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })
+                              : gradeNode.folders.map((folder) => {
+                                  const isActive =
+                                    activeRoute === 'students' &&
+                                    activeFolderId === folder.id &&
+                                    activeTab !== 'enroll';
+                                  return (
+                                    <button
+                                      key={folder.id}
+                                      ref={isActive ? activeRef : undefined}
+                                      type="button"
+                                      onClick={() => {
+                                        navigateAndScrollTo({
+                                          route: 'students',
+                                          folderId: folder.id,
+                                          tab: undefined,
+                                          disclosureIds: ['nav-folders'],
+                                          targetId: 'students-list-section',
+                                        });
+                                        setMobileMenuOpen(false);
+                                      }}
+                                      className={`w-full min-h-[44px] flex items-center justify-between gap-2 px-2.5 rounded-lg text-xs text-left transition-colors ${
+                                        isActive ? 'font-semibold' : 'hover:bg-[var(--brand-soft)]'
+                                      }`}
+                                      style={
+                                        isActive
+                                          ? {backgroundColor: 'var(--brand-soft)', color: '#0B2545'}
+                                          : {color: 'var(--text-secondary)'}
+                                      }
+                                    >
+                                      <span className="truncate">Section {folder.section}</span>
+                                    </button>
+                                  );
+                                })}
+                          </div>
+                        )}
+                      </div>
                     );
                   })}
                 </div>
               </TreeDisclosure>
+              )}
 
               {/* Hierarchical Enroll Group */}
+              {(isAdmin || (canEnrollStudents && !isSubjectOnlyTeacher)) && (
               <TreeDisclosure
                 id="nav-enroll"
                 title={
@@ -547,8 +706,10 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
                     )}
                 </div>
               </TreeDisclosure>
+              )}
 
               {/* Hierarchical ID Group with Nested ID Studio Sub-Tree */}
+              {isAdmin && (
               <TreeDisclosure
                 id="nav-id"
                 title="ID"
@@ -688,6 +849,7 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
                   </TreeDisclosure>
                 </div>
               </TreeDisclosure>
+              )}
 
               {/* Academics Group */}
               <TreeDisclosure
@@ -712,7 +874,7 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
                 icon={<BookOpenCheck className="w-4 h-4" style={{color: 'var(--brand-accent)'}} />}
               >
                 <div className="sidebar-tree-branch space-y-0.5 py-0.5">
-                  {academicNav.map((item) => {
+                  {visibleAcademicNav.map((item) => {
                     const isActive = activeRoute === item.id;
                     return renderTreeChild(
                       item.id,
@@ -727,12 +889,12 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
               </TreeDisclosure>
 
               {/* Office & Administration Links */}
+              {visibleOfficeNav.length > 0 && (
               <div
                 className="pt-2 mt-2 border-t space-y-1"
                 style={{borderColor: 'var(--border-subtle)'}}
               >
-                {officeNav
-                  .filter((item) => !item.adminOnly || isAdmin)
+                {visibleOfficeNav
                   .map((item) => {
                     const isActive =
                       activeRoute === item.id &&
@@ -771,52 +933,57 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
                     );
                   })}
               </div>
+              )}
             </>
           ) : (
             <div className="space-y-1 pt-2 border-t" style={{borderColor: 'var(--border-subtle)'}}>
-              <button
-                type="button"
-                onClick={() =>
-                  navigateAndScrollTo({
-                    route: 'students',
-                    folderId: activeFolderId ?? undefined,
-                    tab: 'enroll',
-                    disclosureIds: ['nav-enroll'],
-                  })
-                }
-                title="Enroll"
-                aria-label="Enroll"
-                className="w-full min-h-[44px] flex items-center justify-center rounded-xl transition-colors hover:bg-[var(--brand-soft)]"
-                style={
-                  isEnrollGroupActive
-                    ? {backgroundColor: 'var(--brand-primary)', color: 'var(--text-on-brand)'}
-                    : {color: 'var(--text-primary)'}
-                }
-              >
-                <UserPlus className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  navigateAndScrollTo({
-                    route: 'print',
-                    tab: 'show-id',
-                    disclosureIds: ['nav-id'],
-                    targetId: 'print-show-id',
-                  })
-                }
-                title="ID Cards & Studio"
-                aria-label="ID Cards & Studio"
-                className="w-full min-h-[44px] flex items-center justify-center rounded-xl transition-colors hover:bg-[var(--brand-soft)]"
-                style={
-                  isIdGroupActive
-                    ? {backgroundColor: 'var(--brand-primary)', color: 'var(--text-on-brand)'}
-                    : {color: 'var(--text-primary)'}
-                }
-              >
-                <IdCard className="w-4 h-4" />
-              </button>
-              {[...academicNav, ...officeNav.filter((i) => !i.adminOnly || isAdmin)].map(
+              {(isAdmin || (canEnrollStudents && !isSubjectOnlyTeacher)) && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    navigateAndScrollTo({
+                      route: 'students',
+                      folderId: activeFolderId ?? undefined,
+                      tab: 'enroll',
+                      disclosureIds: ['nav-enroll'],
+                    })
+                  }
+                  title="Enroll"
+                  aria-label="Enroll"
+                  className="w-full min-h-[44px] flex items-center justify-center rounded-xl transition-colors hover:bg-[var(--brand-soft)]"
+                  style={
+                    isEnrollGroupActive
+                      ? {backgroundColor: 'var(--brand-primary)', color: 'var(--text-on-brand)'}
+                      : {color: 'var(--text-primary)'}
+                  }
+                >
+                  <UserPlus className="w-4 h-4" />
+                </button>
+              )}
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    navigateAndScrollTo({
+                      route: 'print',
+                      tab: 'show-id',
+                      disclosureIds: ['nav-id'],
+                      targetId: 'print-show-id',
+                    })
+                  }
+                  title="ID Cards & Studio"
+                  aria-label="ID Cards & Studio"
+                  className="w-full min-h-[44px] flex items-center justify-center rounded-xl transition-colors hover:bg-[var(--brand-soft)]"
+                  style={
+                    isIdGroupActive
+                      ? {backgroundColor: 'var(--brand-primary)', color: 'var(--text-on-brand)'}
+                      : {color: 'var(--text-primary)'}
+                  }
+                >
+                  <IdCard className="w-4 h-4" />
+                </button>
+              )}
+              {[...visibleAcademicNav, ...visibleOfficeNav].map(
                 (item) => {
                   const isActive = activeRoute === item.id;
                   return (
@@ -845,9 +1012,9 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
           )}
         </nav>
 
-        {/* Zone 3: Pinned Bottom Footer (always reachable on short landscape & split-screen) */}
+        {/* Zone 3: Pinned Bottom Sync Card & Session Footer */}
         <div
-          className="p-2 border-t space-y-1.5 shrink-0"
+          className="p-2.5 border-t space-y-2 shrink-0"
           style={{
             borderColor: 'var(--border-subtle)',
             backgroundColor: 'var(--surface-sidebar)',
@@ -855,59 +1022,83 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
         >
           {!collapsed ? (
             <>
-              <button
-                type="button"
-                onClick={() => void checkForUpdateAndSync()}
-                disabled={isSyncing}
-                className="bb-btn-secondary w-full min-h-[44px] flex items-center justify-center gap-2 text-xs px-2.5"
+              <div
+                className="rounded-2xl border p-2.5 space-y-2"
+                style={{
+                  backgroundColor: 'var(--surface-elevated)',
+                  borderColor: 'var(--border-subtle)',
+                }}
               >
-                <RefreshCw className={`w-4 h-4 shrink-0 ${isSyncing ? 'animate-spin' : ''}`} />
-                <span className="truncate">
-                  {isSyncing ? 'Syncing...' : 'Check for Update & Sync'}
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={() => void uploadAllLocalDataToCloud()}
-                disabled={isUploading}
-                className="bb-btn-secondary w-full min-h-[44px] flex items-center justify-between gap-2 text-xs px-2.5 py-1.5 text-left"
-              >
-                <span className="flex items-center gap-2 min-w-0">
-                  {isUploading ? (
-                    <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
-                  ) : (
-                    <CloudUpload className="w-4 h-4 shrink-0" />
-                  )}
-                  <span className="min-w-0">
-                    <span className="block font-semibold truncate">
-                      {isUploading ? 'Uploading to Cloud...' : 'Upload All Local Data to Cloud'}
-                    </span>
+                <div className="flex items-center justify-between gap-2 px-1 text-[11px]">
+                  <span className="inline-flex items-center gap-1.5 font-semibold" style={{color: isOnline ? 'var(--status-success-text)' : 'var(--status-warning-text)'}}>
                     <span
-                      className="block text-[10px] truncate tabular-data"
-                      style={{color: 'var(--text-muted)'}}
-                    >
-                      {pendingOutboxCount} pending · Last: {lastCloudSyncLabel}
-                    </span>
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{backgroundColor: isOnline ? '#16A34A' : '#D97706'}}
+                    />
+                    {isOnline ? 'Online' : 'Offline'}
                   </span>
-                </span>
-              </button>
-              <div className="[@media(max-height:460px)]:hidden">
-                <PWAInstallButton />
-              </div>
-              <div className="flex items-center justify-between gap-2 px-1.5 text-[11px]">
-                <span className="truncate" style={{color: 'var(--text-muted)'}}>
-                  {autoSaveStatus}
-                </span>
-                <span
-                  className="shrink-0 font-semibold"
+                  <span className="truncate tabular-data" style={{color: 'var(--text-muted)'}}>
+                    Last: {lastCloudSyncLabel}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void checkForUpdateAndSync()}
+                  disabled={isSyncing}
+                  className="w-full min-h-[44px] flex items-center gap-2.5 px-3 py-1.5 rounded-xl border text-left transition-colors hover:bg-[var(--brand-soft)] disabled:opacity-60"
                   style={{
-                    color: isOnline
-                      ? 'var(--status-success-text)'
-                      : 'var(--status-warning-text)',
+                    backgroundColor: 'var(--surface-card)',
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-primary)',
                   }}
                 >
-                  {isOnline ? 'Online' : 'Offline'}
-                </span>
+                  <RefreshCw className={`w-4 h-4 shrink-0 ${isSyncing ? 'animate-spin' : ''}`} style={{color: '#0B2545'}} />
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-xs font-bold truncate">
+                      {isSyncing ? 'Syncing...' : 'Check for Update & Sync'}
+                    </span>
+                    <span className="block text-[10px] truncate" style={{color: 'var(--text-muted)'}}>
+                      Pull cloud updates &amp; app build
+                    </span>
+                  </span>
+                </button>
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      setUploadSheetOpen(true);
+                    }}
+                    disabled={isUploading}
+                    className="w-full min-h-[44px] flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl text-left text-white transition-opacity hover:opacity-95 disabled:opacity-60"
+                    style={{backgroundColor: '#0B2545'}}
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      {isUploading ? (
+                        <Loader2 className="w-4 h-4 shrink-0 animate-spin" style={{color: '#D99B26'}} />
+                      ) : (
+                        <CloudUpload className="w-4 h-4 shrink-0" style={{color: '#D99B26'}} />
+                      )}
+                      <span className="min-w-0">
+                        <span className="block text-xs font-bold truncate">
+                          {isUploading ? 'Uploading...' : 'Upload All Local Data to Cloud'}
+                        </span>
+                        <span className="block text-[10px] text-slate-200 truncate">
+                          Review &amp; push selected edits
+                        </span>
+                      </span>
+                    </span>
+                    <span
+                      className="px-1.5 py-0.5 rounded-full text-[10px] font-bold shrink-0 tabular-data"
+                      style={{backgroundColor: '#D99B26', color: '#0B2545'}}
+                    >
+                      {pendingOutboxCount > 99 ? '99+' : pendingOutboxCount}
+                    </span>
+                  </button>
+                )}
+              </div>
+              <div className="[@media(max-height:460px)]:hidden">
+                <PWAInstallButton />
               </div>
             </>
           ) : (
@@ -923,32 +1114,31 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
               >
                 <RefreshCw className={`w-4 h-4 ${isSyncing ? 'animate-spin' : ''}`} />
               </button>
-              <button
-                type="button"
-                onClick={() => void uploadAllLocalDataToCloud()}
-                disabled={isUploading}
-                title={`Upload All Local Data to Cloud (${pendingOutboxCount} pending · Last: ${lastCloudSyncLabel})`}
-                aria-label="Upload All Local Data to Cloud"
-                className="relative w-full min-h-[44px] flex items-center justify-center rounded-xl hover:bg-[var(--brand-soft)]"
-                style={{color: 'var(--brand-primary)'}}
-              >
-                {isUploading ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <CloudUpload className="w-4 h-4" />
-                )}
-                {pendingOutboxCount > 0 && !isUploading && (
-                  <span
-                    className="absolute top-1.5 right-2 min-w-[16px] h-4 px-1 rounded-full text-[10px] font-bold flex items-center justify-center tabular-data"
-                    style={{
-                      backgroundColor: 'var(--brand-primary)',
-                      color: '#FFFFFF',
-                    }}
-                  >
-                    {pendingOutboxCount > 99 ? '99+' : pendingOutboxCount}
-                  </span>
-                )}
-              </button>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => setUploadSheetOpen(true)}
+                  disabled={isUploading}
+                  title={`Upload All Local Data to Cloud (${pendingOutboxCount} pending · Last: ${lastCloudSyncLabel})`}
+                  aria-label="Upload All Local Data to Cloud"
+                  className="relative w-full min-h-[44px] flex items-center justify-center rounded-xl text-white"
+                  style={{backgroundColor: '#0B2545'}}
+                >
+                  {isUploading ? (
+                    <Loader2 className="w-4 h-4 animate-spin" style={{color: '#D99B26'}} />
+                  ) : (
+                    <CloudUpload className="w-4 h-4" style={{color: '#D99B26'}} />
+                  )}
+                  {pendingOutboxCount > 0 && !isUploading && (
+                    <span
+                      className="absolute top-1 right-1 min-w-[16px] h-4 px-1 rounded-full text-[10px] font-bold flex items-center justify-center tabular-data"
+                      style={{backgroundColor: '#D99B26', color: '#0B2545'}}
+                    >
+                      {pendingOutboxCount > 99 ? '99+' : pendingOutboxCount}
+                    </span>
+                  )}
+                </button>
+              )}
             </div>
           )}
 
@@ -957,7 +1147,7 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
               <div className="min-w-0 flex-1">
                 <div className="text-xs font-semibold truncate">{session.displayName}</div>
                 <div className="text-[11px] truncate" style={{color: 'var(--text-muted)'}}>
-                  {session.role}
+                  {session.role} · {autoSaveStatus}
                 </div>
               </div>
             )}
@@ -1067,10 +1257,11 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
               )}
 
               <span
-                className="font-bold text-sm sm:text-base truncate min-w-0"
+                className="font-bold text-sm sm:text-base truncate min-w-0 flex-1"
                 style={{color: 'var(--brand-primary)'}}
               >
-                {settings.schoolName}
+                <span className="sm:hidden">{ROUTE_TITLES[activeRoute]}</span>
+                <span className="hidden sm:inline">{settings.schoolName}</span>
               </span>
             </div>
 
@@ -1125,55 +1316,59 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
                 </button>
               )}
 
-              <button
-                type="button"
-                onClick={() => void uploadAllLocalDataToCloud()}
-                disabled={isUploading}
-                aria-label="Upload All Local Data to Cloud"
-                title={`Upload All Local Data to Cloud (${pendingOutboxCount} pending · Last: ${lastCloudSyncLabel})`}
-                className="relative min-h-[44px] min-w-[44px] xl:px-3 inline-flex items-center justify-center gap-1.5 rounded-xl text-xs font-semibold border transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
-                style={{
-                  backgroundColor: 'var(--surface-elevated)',
-                  borderColor: 'var(--border-subtle)',
-                  color: 'var(--brand-primary)',
-                }}
-              >
-                {isUploading ? (
-                  <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
-                ) : (
-                  <CloudUpload className="w-4 h-4 shrink-0" />
-                )}
-                <span className="hidden xl:inline">
-                  {isUploading ? 'Uploading...' : 'Upload to Cloud'}
-                </span>
-                {pendingOutboxCount > 0 && (
-                  <span
-                    className="px-1.5 py-0.5 rounded-full text-[10px] font-bold leading-none tabular-data"
-                    style={{
-                      backgroundColor: 'var(--brand-primary)',
-                      color: '#FFFFFF',
-                    }}
-                  >
-                    {pendingOutboxCount > 99 ? '99+' : pendingOutboxCount}
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => setUploadSheetOpen(true)}
+                  disabled={isUploading}
+                  aria-label="Upload All Local Data to Cloud"
+                  title={`Upload All Local Data to Cloud (${pendingOutboxCount} pending · Last: ${lastCloudSyncLabel})`}
+                  className="relative min-h-[44px] min-w-[44px] xl:px-3 inline-flex items-center justify-center gap-1.5 rounded-xl text-xs font-semibold border transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
+                  style={{
+                    backgroundColor: 'var(--surface-elevated)',
+                    borderColor: 'var(--border-subtle)',
+                    color: '#0B2545',
+                  }}
+                >
+                  {isUploading ? (
+                    <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+                  ) : (
+                    <CloudUpload className="w-4 h-4 shrink-0" />
+                  )}
+                  <span className="hidden xl:inline">
+                    {isUploading ? 'Uploading...' : 'Upload to Cloud'}
                   </span>
-                )}
-              </button>
+                  {pendingOutboxCount > 0 && (
+                    <span
+                      className="px-1.5 py-0.5 rounded-full text-[10px] font-bold leading-none tabular-data"
+                      style={{
+                        backgroundColor: '#D99B26',
+                        color: '#0B2545',
+                      }}
+                    >
+                      {pendingOutboxCount > 99 ? '99+' : pendingOutboxCount}
+                    </span>
+                  )}
+                </button>
+              )}
 
-              <button
-                type="button"
-                onClick={() => setScannerOpen(true)}
-                aria-label="Open ID Scanner"
-                title="ID Scanner"
-                className="min-h-[44px] min-w-[44px] sm:px-3 inline-flex items-center justify-center gap-1.5 rounded-xl text-xs font-semibold border transition-colors whitespace-nowrap shrink-0"
-                style={{
-                  backgroundColor: 'var(--brand-soft)',
-                  borderColor: 'var(--border-strong)',
-                  color: 'var(--brand-primary)',
-                }}
-              >
-                <ScanLine className="w-4 h-4 shrink-0" />
-                <span className="hidden sm:inline">ID Scanner</span>
-              </button>
+              {!isSubjectOnlyTeacher && (
+                <button
+                  type="button"
+                  onClick={() => setScannerOpen(true)}
+                  aria-label="Open ID Scanner"
+                  title="ID Scanner"
+                  className="hidden sm:inline-flex min-h-[44px] min-w-[44px] sm:px-3 items-center justify-center gap-1.5 rounded-xl text-xs font-semibold border transition-colors whitespace-nowrap shrink-0"
+                  style={{
+                    backgroundColor: 'var(--brand-soft)',
+                    borderColor: 'var(--border-strong)',
+                    color: 'var(--brand-primary)',
+                  }}
+                >
+                  <ScanLine className="w-4 h-4 shrink-0" />
+                  <span className="hidden sm:inline">ID Scanner</span>
+                </button>
+              )}
 
               {onOpenSearch && (
                 <button
@@ -1181,7 +1376,7 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
                   onClick={onOpenSearch}
                   aria-label="Global search (Ctrl+K)"
                   title="Search (Ctrl+K)"
-                  className="min-h-[44px] min-w-[44px] md:px-3 inline-flex items-center justify-center gap-1.5 rounded-xl text-xs font-medium hover:bg-[var(--brand-soft)] border md:border-[var(--border-subtle)] border-transparent shrink-0"
+                  className="hidden sm:inline-flex min-h-[44px] min-w-[44px] md:px-3 items-center justify-center gap-1.5 rounded-xl text-xs font-medium hover:bg-[var(--brand-soft)] border md:border-[var(--border-subtle)] border-transparent shrink-0"
                   style={{color: 'var(--text-secondary)'}}
                 >
                   <Search className="w-4 h-4 shrink-0" />
@@ -1261,26 +1456,177 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
 
                 {overflowOpen && (
                   <div
-                    className="absolute right-0 mt-1.5 w-64 rounded-2xl p-1.5 z-50 border"
+                    className="absolute right-0 mt-1.5 w-72 max-w-[90vw] max-h-[80dvh] overflow-y-auto rounded-2xl p-1.5 z-50 border"
                     style={{
                       backgroundColor: 'var(--surface-card)',
-                      borderColor: 'var(--border-subtle)',
+                      borderColor: '#D99B26',
                       boxShadow: 'var(--shadow-elevated)',
                     }}
                     role="menu"
                   >
+                    {/* Session Header */}
+                    <div
+                      className="rounded-xl px-3 py-2.5 mb-1.5 text-white flex items-center justify-between gap-2"
+                      style={{backgroundColor: '#0B2545'}}
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold truncate">{session.displayName}</div>
+                        <div className="flex items-center gap-1.5 mt-0.5">
+                          <span
+                            className="px-1.5 py-0.5 rounded-full text-[10px] font-bold"
+                            style={{backgroundColor: '#D99B26', color: '#0B2545'}}
+                          >
+                            {session.role}
+                          </span>
+                          <span className="inline-flex items-center gap-1 text-[10px] text-slate-200">
+                            <span
+                              className="w-2 h-2 rounded-full"
+                              style={{backgroundColor: isOnline ? '#4ADE80' : '#FBBF24'}}
+                            />
+                            {isOnline ? 'Online' : 'Offline'}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    {onOpenSearch && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setOverflowOpen(false);
+                          onOpenSearch();
+                        }}
+                        className="w-full min-h-[44px] flex items-center gap-2.5 px-3 rounded-xl text-sm font-medium hover:bg-[var(--brand-soft)] text-left"
+                      >
+                        <Search className="w-4 h-4 shrink-0" style={{color: '#0B2545'}} />
+                        <span>Quick Search</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        const nextLang = uiLang === 'en' ? 'om' : 'en';
+                        updateSettings({uiLanguage: nextLang});
+                        showToast(nextLang === 'om' ? 'Language set to Afaan Oromo (OM)' : 'Language set to English (EN)');
+                        setOverflowOpen(false);
+                      }}
+                      className="w-full min-h-[44px] flex items-center justify-between gap-2 px-3 rounded-xl text-sm font-medium hover:bg-[var(--brand-soft)] text-left"
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <Languages className="w-4 h-4 shrink-0" style={{color: '#0B2545'}} />
+                        <span>Language</span>
+                      </span>
+                      <span
+                        className="px-2 py-0.5 rounded-full text-[11px] font-bold"
+                        style={{backgroundColor: '#FEF3C7', color: '#92400E'}}
+                      >
+                        {uiLang === 'om' ? 'OM / EN' : uiLang === 'am' ? 'AM / EN' : 'EN / OM'}
+                      </span>
+                    </button>
+
+                    {isAdmin && (
+                      <>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setOverflowOpen(false);
+                            dismissEnrollmentAlert();
+                            navigateAndScrollTo({
+                              route: 'students',
+                              tab: 'pending-approvals',
+                              disclosureIds: ['nav-enroll'],
+                            });
+                          }}
+                          className="w-full min-h-[44px] flex items-center justify-between gap-2 px-3 rounded-xl text-sm font-medium hover:bg-[var(--brand-soft)] text-left"
+                        >
+                          <span className="flex items-center gap-2.5">
+                            <ClipboardCheck className="w-4 h-4 shrink-0" style={{color: '#0B2545'}} />
+                            <span>Pending Approvals</span>
+                          </span>
+                          {pendingEnrollmentCount > 0 && (
+                            <span
+                              className="px-1.5 py-0.5 rounded-full text-[10px] font-bold tabular-data"
+                              style={{backgroundColor: '#B91C1C', color: '#FFFFFF'}}
+                            >
+                              {pendingEnrollmentCount}
+                            </span>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setOverflowOpen(false);
+                            navigateAndScrollTo({
+                              route: 'students',
+                              tab: 'pending-approvals',
+                              disclosureIds: ['nav-enroll'],
+                            });
+                          }}
+                          className="w-full min-h-[44px] flex items-center gap-2.5 px-3 rounded-xl text-sm font-medium hover:bg-[var(--brand-soft)] text-left"
+                        >
+                          <UserPlus className="w-4 h-4 shrink-0" style={{color: '#0B2545'}} />
+                          <span>Online Enrolled</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setOverflowOpen(false);
+                            setAdminChatOpen(true);
+                          }}
+                          className="w-full min-h-[44px] flex items-center gap-2.5 px-3 rounded-xl text-sm font-medium hover:bg-[var(--brand-soft)] text-left"
+                        >
+                          <MessageSquare className="w-4 h-4 shrink-0" style={{color: '#D99B26'}} />
+                          <span>Admin Chat</span>
+                        </button>
+                      </>
+                    )}
+
                     <button
                       type="button"
                       role="menuitem"
                       onClick={() => {
                         setOverflowOpen(false);
-                        setScannerOpen(true);
+                        void copyShareableLink('enroll');
                       }}
                       className="w-full min-h-[44px] flex items-center gap-2.5 px-3 rounded-xl text-sm font-medium hover:bg-[var(--brand-soft)] text-left"
                     >
-                      <ScanLine className="w-4 h-4 shrink-0" />
-                      <span>ID Scanner</span>
+                      <Link2 className="w-4 h-4 shrink-0" style={{color: '#0B2545'}} />
+                      <span>Copy Online Enrollment Link</span>
                     </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setOverflowOpen(false);
+                        void copyShareableLink('verify');
+                      }}
+                      className="w-full min-h-[44px] flex items-center gap-2.5 px-3 rounded-xl text-sm font-medium hover:bg-[var(--brand-soft)] text-left"
+                    >
+                      <ShieldCheck className="w-4 h-4 shrink-0" style={{color: '#0B2545'}} />
+                      <span>Copy ID Verify Link</span>
+                    </button>
+
+                    {!isSubjectOnlyTeacher && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setOverflowOpen(false);
+                          setScannerOpen(true);
+                        }}
+                        className="w-full min-h-[44px] flex items-center gap-2.5 px-3 rounded-xl text-sm font-medium hover:bg-[var(--brand-soft)] text-left"
+                      >
+                        <ScanLine className="w-4 h-4 shrink-0" style={{color: '#0B2545'}} />
+                        <span>ID Scanner</span>
+                      </button>
+                    )}
 
                     <button
                       type="button"
@@ -1292,34 +1638,36 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
                       disabled={isSyncing}
                       className="w-full min-h-[44px] flex items-center gap-2.5 px-3 rounded-xl text-sm font-medium hover:bg-[var(--brand-soft)] text-left"
                     >
-                      <RefreshCw className={`w-4 h-4 shrink-0 ${isSyncing ? 'animate-spin' : ''}`} />
+                      <RefreshCw className={`w-4 h-4 shrink-0 ${isSyncing ? 'animate-spin' : ''}`} style={{color: '#0B2545'}} />
                       <span>{isSyncing ? 'Syncing...' : 'Check for Update & Sync'}</span>
                     </button>
 
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setOverflowOpen(false);
-                        void uploadAllLocalDataToCloud();
-                      }}
-                      disabled={isUploading}
-                      className="w-full min-h-[44px] flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl text-sm font-medium hover:bg-[var(--brand-soft)] text-left"
-                    >
-                      <span className="flex items-center gap-2.5 min-w-0">
-                        {isUploading ? (
-                          <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
-                        ) : (
-                          <CloudUpload className="w-4 h-4 shrink-0" />
-                        )}
-                        <span className="min-w-0">
-                          <span className="block truncate">Upload All Local Data to Cloud</span>
-                          <span className="block text-[11px] truncate tabular-data" style={{color: 'var(--text-muted)'}}>
-                            {pendingOutboxCount} pending · Last: {lastCloudSyncLabel}
+                    {isAdmin && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setOverflowOpen(false);
+                          setUploadSheetOpen(true);
+                        }}
+                        disabled={isUploading}
+                        className="w-full min-h-[44px] flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl text-sm font-medium hover:bg-[var(--brand-soft)] text-left"
+                      >
+                        <span className="flex items-center gap-2.5 min-w-0">
+                          {isUploading ? (
+                            <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+                          ) : (
+                            <CloudUpload className="w-4 h-4 shrink-0" style={{color: '#0B2545'}} />
+                          )}
+                          <span className="min-w-0">
+                            <span className="block truncate">Upload All Local Data to Cloud</span>
+                            <span className="block text-[11px] truncate tabular-data" style={{color: 'var(--text-muted)'}}>
+                              {pendingOutboxCount} pending · Last: {lastCloudSyncLabel}
+                            </span>
                           </span>
                         </span>
-                      </span>
-                    </button>
+                      </button>
+                    )}
 
                     {undoStack.length > 0 && (
                       <button
@@ -1371,7 +1719,7 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
                         className="w-full min-h-[44px] flex items-center gap-2.5 px-3 rounded-xl text-sm font-medium hover:bg-[var(--brand-soft)] text-left"
                       >
                         <Settings className="w-4 h-4 shrink-0" />
-                        <span>Settings & Backup</span>
+                        <span>Settings &amp; Backup</span>
                       </button>
                     )}
 
@@ -1516,6 +1864,27 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
           onClose={() => setScannerOpen(false)}
           onVerified={(p) => showToast(`Verified: ${p.name} (${p.id})`)}
         />
+      )}
+
+      {/* Selective Cloud Upload Preview Sheet (Admin only) */}
+      {isAdmin && (
+        <SelectiveUploadSheet
+          open={uploadSheetOpen}
+          outbox={snapshot.syncOutbox || []}
+          isUploading={isUploading}
+          onClose={() => setUploadSheetOpen(false)}
+          onUploadSelected={async (keys) => {
+            await uploadSelectedOutboxItems(keys);
+          }}
+          onDiscardExcluded={async (keys) => {
+            await discardOutboxItems(keys);
+          }}
+        />
+      )}
+
+      {/* Admin Thinking Partner Chat Sheet (Admin only) */}
+      {isAdmin && (
+        <AdminChatSheet open={adminChatOpen} onClose={() => setAdminChatOpen(false)} />
       )}
 
       {/* Floating 6-second Undo toast */}

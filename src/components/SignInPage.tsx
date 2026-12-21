@@ -3,6 +3,8 @@ import {
   AlertTriangle,
   ArrowLeft,
   Calendar,
+  ChevronDown,
+  ChevronRight,
   Cloud,
   CloudDownload,
   Eye,
@@ -22,6 +24,11 @@ import {useSchool} from '../context/SchoolContext';
 import {normalizeEndpoint} from '../services/syncEngine';
 import type {CloudSyncConfig} from '../types/school';
 import {
+  clampScrimOpacity,
+  getEffectiveCampusPhoto,
+  readCampusPhotoMirror,
+} from '../utils/campusPhoto';
+import {
   DEFAULT_CLOUDFLARE_SYNC_URL,
   hasBuildTimeSyncKey,
   resolveCloudflareSyncUrl,
@@ -37,6 +44,79 @@ import {
   msUntilNextLocalMidnight,
 } from '../utils/ethiopianDate';
 import {getEffectiveSchoolLogo} from '../utils/schoolLogo';
+
+type SignInLang = 'en' | 'om' | 'am';
+
+const SIGNIN_COPY: Record<
+  SignInLang,
+  {
+    tagline: string;
+    subtitle: string;
+    usernameLabel: string;
+    passwordLabel: string;
+    signInBtn: string;
+    forgotBtn: string;
+    refreshBtn: string;
+    enrollBtn: string;
+    guideTitle: string;
+    guideBody: string;
+    aboutTitle: string;
+    aboutBody: string;
+    footerLine: string;
+  }
+> = {
+  en: {
+    tagline: 'Learning • Leadership • Excellence',
+    subtitle: 'M.B. Sad. 2ffaa Biiftuu Barii • Kore Woreda',
+    usernameLabel: 'Username or Student ID',
+    passwordLabel: 'Password',
+    signInBtn: 'Sign In to Portal',
+    forgotBtn: 'Forgot password?',
+    refreshBtn: 'Refresh Login Credentials',
+    enrollBtn: 'Online Enrollment',
+    guideTitle: 'Online Self-Registration Guide',
+    guideBody:
+      'New, Promoted, and Repeated students can submit their admission form, view the school bank account and ETB fee, upload a clear payment receipt, and track approval status directly at Online Enrollment.',
+    aboutTitle: 'About Biftu Bari Secondary School',
+    aboutBody:
+      'Serving Grades 9–12 (General, Natural Science, and Social Science) in Kore Woreda. Offline-first academic records, verified QR ID cards, and transparent digital administration.',
+    footerLine: 'Quality Education • Academic Excellence • Bright Future',
+  },
+  om: {
+    tagline: 'Barnoota • Hoggansa • Caalmaa',
+    subtitle: 'M.B. Sad. 2ffaa Biiftuu Barii • Aanaa Koree',
+    usernameLabel: 'Maqaa Fayyadamaa ykn ID Barataa',
+    passwordLabel: 'Jecha Icciitii',
+    signInBtn: 'Gara Poortaaliitti Seeni',
+    forgotBtn: 'Jecha icciitii irraanfattee?',
+    refreshBtn: 'Ragaa Seensaa Haaromsi',
+    enrollBtn: 'Galmee Toora Interneetii',
+    guideTitle: 'Qajeelfama Galmee Toora Interneetii',
+    guideBody:
+      'Barattoonni Haaraan, Kan Darbanii fi Kan Irra Deebi\'an unka galmee guutuun, herrega baankii fi kaffaltii ETB ilaaluun, nagahee kaffaltii fe\'uu fi haala hayyamaa hordofuu ni danda\'u.',
+    aboutTitle: 'Waa\'ee M.B. Sad. 2ffaa Biiftuu Barii',
+    aboutBody:
+      'Kutaa 9–12 (Waliigalaa, Saayinsii Uumamaa fi Saayinsii Hawaasaa) Aanaa Koreetti tajaajila kenna. Ragaa qulqulluu, kaardii QR mirkanaa\'aa fi bulchiinsa ammayyaa.',
+    footerLine: 'Barnoota Qulqullina Qabu • Caalmaa Barnootaa • Egeree Ifa',
+  },
+  am: {
+    tagline: 'ትምህርት • አመራር • ልህቀት',
+    subtitle: 'ቢፍቱ ባሪ ሁለተኛ ደረጃ ት/ቤት • ኮሬ ወረዳ',
+    usernameLabel: 'የተጠቃሚ ስም ወይም የተማሪ መለያ',
+    passwordLabel: 'የይለፍ ቃል',
+    signInBtn: 'ወደ ፖርታል ይግቡ',
+    forgotBtn: 'የይለፍ ቃል ረስተዋል?',
+    refreshBtn: 'የመግቢያ መረጃ አድስ',
+    enrollBtn: 'የመስመር ላይ ምዝገባ',
+    guideTitle: 'የመስመር ላይ ምዝገባ መመሪያ',
+    guideBody:
+      'አዲስ፣ የታለፉ እና የሚደግሙ ተማሪዎች ቅጹን መሙላት፣ የትምህርት ቤቱን ባንክ አካውንትና ክፍያ (ETB) ማየት፣ ደረሰኝ መጫን እና የምዝገባ ሁኔታቸውን መከታተል ይችላሉ።',
+    aboutTitle: 'ስለ ቢፍቱ ባሪ ሁለተኛ ደረጃ ትምህርት ቤት',
+    aboutBody:
+      'ከ9ኛ–12ኛ ክፍል (አጠቃላይ፣ የተፈጥሮ ሳይንስ እና ማህበራዊ ሳይንስ) በኮሬ ወረዳ ያገለግላል። አስተማማኝ ዲጂታል መዝገቦች እና በQR የተረጋገጠ መታወቂያ።',
+    footerLine: 'ጥራት ያለው ትምህርት • የትምህርት ልህቀት • ብሩህ ተስፋ',
+  },
+};
 
 /**
  * Unified, compact single-card Portal Sign In for Biftu Bari Secondary School.
@@ -70,6 +150,33 @@ export const SignInPage: React.FC = () => {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [uiLang, setUiLang] = useState<SignInLang>(() => settings.uiLanguage || 'en');
+  const [enrollGuideOpen, setEnrollGuideOpen] = useState(false);
+  const [aboutOpen, setAboutOpen] = useState(false);
+
+  const t = SIGNIN_COPY[uiLang];
+  const mirror = useMemo(() => readCampusPhotoMirror(), [settings.campusPhotoUpdatedAt, settings.campusPhotoOnMobile, settings.campusPhotoScrimOpacity]);
+  const campusPhotoOnMobile = Boolean(
+    settings.campusPhotoOnMobile ?? mirror.campusPhotoOnMobile,
+  );
+  const campusScrimOpacity = clampScrimOpacity(
+    settings.campusPhotoScrimOpacity ?? mirror.campusPhotoScrimOpacity ?? 60,
+  );
+  const campusPhotoSrc = useMemo(
+    () =>
+      getEffectiveCampusPhoto(
+        settings,
+        settings.cloudSync.endpointUrl || resolveCloudflareSyncUrl(),
+      ),
+    [settings],
+  );
+  const ethiopicFont =
+    uiLang === 'am' ? "'Noto Sans Ethiopic', 'Inter', system-ui, sans-serif" : undefined;
+
+  const handleLangChange = (next: SignInLang) => {
+    setUiLang(next);
+    updateSettings({uiLanguage: next});
+  };
 
   // Forgot / Restore password state
   const [recoveryCode, setRecoveryCode] = useState('');
@@ -446,64 +553,127 @@ export const SignInPage: React.FC = () => {
 
   return (
     <main
-      className="min-h-[100dvh] w-full flex items-center justify-center overflow-x-clip bg-[#F8FAFC]"
-      style={{
-        paddingTop: 'max(1rem, env(safe-area-inset-top))',
-        paddingBottom: 'max(1rem, env(safe-area-inset-bottom))',
-        paddingLeft: 'max(0.75rem, env(safe-area-inset-left))',
-        paddingRight: 'max(0.75rem, env(safe-area-inset-right))',
-      }}
+      className="relative min-h-[100dvh] w-full flex flex-col justify-between overflow-x-clip bg-[#F8FAFC]"
+      style={{fontFamily: ethiopicFont}}
     >
-      <section
-        className="w-full max-w-[440px]"
-        aria-label="Sign in to Biftu Bari Secondary School"
-      >
+      {/* Optional Dynamic Campus Photo Backdrop (skipped below md: unless enabled) */}
+      {campusPhotoSrc && (
         <div
-          className="w-full rounded-2xl overflow-hidden border bg-white"
-          style={{
-            borderColor: 'var(--border-subtle)',
-            boxShadow: '0 10px 30px -12px rgba(11, 37, 69, 0.14)',
-          }}
+          className={`fixed inset-0 z-0 pointer-events-none ${
+            campusPhotoOnMobile ? 'block' : 'hidden md:block'
+          }`}
+          aria-hidden="true"
         >
-          {/* Crisp 3px institutional accent bar */}
-          <div className="h-[3px] w-full bg-[#0B3B8C]" aria-hidden="true" />
-          <div className="h-[1px] w-full bg-[#D99B26]/90" aria-hidden="true" />
+          <img
+            src={campusPhotoSrc}
+            alt=""
+            className="w-full h-full object-cover"
+          />
+          <div
+            className="absolute inset-0"
+            style={{backgroundColor: `rgba(11, 37, 69, ${campusScrimOpacity / 100})`}}
+          />
+        </div>
+      )}
 
-          <div className="p-5 sm:p-7">
-            {/* Compact Unified Crest Header */}
-            <header className="flex flex-col items-center text-center mb-4">
-              <div className="w-[64px] h-[64px] rounded-full p-[2.5px] bg-[#D99B26] shadow-sm mb-2.5">
-                <img
-                  src={getEffectiveSchoolLogo(settings)}
-                  alt="Biftu Bari Secondary School Crest"
-                  className="w-full h-full rounded-full object-cover bg-white"
-                />
+      {/* Curved Navy & Gold Institutional Top Header */}
+      <header
+        className="relative z-10 w-full bg-[#0B2545] text-white pt-4 pb-8 px-4 sm:px-6 text-center shadow-md"
+        style={{
+          paddingTop: 'max(1rem, env(safe-area-inset-top))',
+          borderBottomLeftRadius: '50% 24px',
+          borderBottomRightRadius: '50% 24px',
+          borderBottom: '3px solid #D99B26',
+        }}
+      >
+        <div className="max-w-[520px] mx-auto flex flex-col items-center">
+          <div className="w-full flex items-center justify-end mb-1">
+            <div
+              className="inline-flex items-center p-0.5 rounded-lg bg-white/10 border border-white/15"
+              role="group"
+              aria-label="Language switcher"
+            >
+              {(
+                [
+                  {id: 'en', label: 'EN'},
+                  {id: 'om', label: 'OM'},
+                  {id: 'am', label: 'AM'},
+                ] as const
+              ).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => handleLangChange(item.id)}
+                  className="min-h-[30px] px-2.5 rounded-md text-[11px] font-bold transition-colors"
+                  style={
+                    uiLang === item.id
+                      ? {backgroundColor: '#D99B26', color: '#0B2545'}
+                      : {color: 'rgba(255,255,255,0.85)'}
+                  }
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="w-[64px] h-[64px] rounded-full p-[2.5px] bg-[#D99B26] shadow-md mb-2">
+            <img
+              src={getEffectiveSchoolLogo(settings)}
+              alt="Biftu Bari Secondary School Crest"
+              className="w-full h-full rounded-full object-cover bg-white"
+            />
+          </div>
+          <h1 className="text-[1.15rem] sm:text-[1.35rem] font-extrabold tracking-tight leading-snug text-white">
+            Biftu Bari Secondary School
+          </h1>
+          <p className="text-[11.5px] italic font-medium text-[#F6C453] mt-0.5">
+            {t.tagline}
+          </p>
+          <p className="text-[11px] text-white/80 mt-0.5">
+            {t.subtitle}
+          </p>
+        </div>
+      </header>
+
+      {/* Centered White Sign-In Card */}
+      <div
+        className="relative z-10 flex-1 w-full flex flex-col items-center justify-center py-5 -mt-5"
+        style={{
+          paddingLeft: 'max(0.75rem, env(safe-area-inset-left))',
+          paddingRight: 'max(0.75rem, env(safe-area-inset-right))',
+        }}
+      >
+        <section
+          className="w-full max-w-[440px] space-y-3"
+          aria-label="Sign in to Biftu Bari Secondary School"
+        >
+          <div
+            className="w-full rounded-2xl overflow-hidden border bg-white"
+            style={{
+              borderColor: 'var(--border-subtle)',
+              boxShadow: '0 14px 36px -14px rgba(11, 37, 69, 0.25)',
+            }}
+          >
+            <div className="p-5 sm:p-6">
+              {/* Live Addis Ababa Dual E.C./G.C. Weekday Pill */}
+              <div className="flex justify-center mb-3.5">
+                <div
+                  className="inline-flex flex-wrap items-center justify-center gap-x-1.5 gap-y-0.5 px-3 py-1.5 rounded-lg border text-[11px] font-semibold tabular-data max-w-full bg-[#F8FAFC]"
+                  style={{
+                    borderColor: 'var(--border-subtle)',
+                    color: '#0B2545',
+                  }}
+                  aria-live="polite"
+                >
+                  <Calendar className="w-3.5 h-3.5 shrink-0 text-[#D99B26]" aria-hidden="true" />
+                  <span>{liveDate.weekday}</span>
+                  <span className="opacity-40" aria-hidden="true">•</span>
+                  <span>{liveDate.ecDate}</span>
+                  <span className="opacity-40" aria-hidden="true">/</span>
+                  <span>{liveDate.gcDate}</span>
+                </div>
               </div>
-              <h1
-                className="text-[1.15rem] sm:text-[1.3rem] font-bold tracking-tight leading-snug"
-                style={{color: '#0B2545'}}
-              >
-                Biftu Bari Secondary School
-              </h1>
-              <p className="text-[11.5px] font-medium mt-0.5 text-slate-600">
-                M.B. Sad. 2ffaa Biiftuu Barii • Kore Woreda
-              </p>
-              <div
-                className="mt-2 inline-flex flex-wrap items-center justify-center gap-x-1.5 gap-y-0.5 px-2.5 py-1 rounded-lg border text-[11px] font-medium tabular-data max-w-full bg-[#F8FAFC]"
-                style={{
-                  borderColor: 'var(--border-subtle)',
-                  color: '#0B3B8C',
-                }}
-                aria-live="polite"
-              >
-                <Calendar className="w-3 h-3 shrink-0 text-[#D99B26]" aria-hidden="true" />
-                <span>{liveDate.weekday}</span>
-                <span className="opacity-40" aria-hidden="true">•</span>
-                <span>{liveDate.ecDate}</span>
-                <span className="opacity-40" aria-hidden="true">/</span>
-                <span>{liveDate.gcDate}</span>
-              </div>
-            </header>
 
             {showBootstrapAdminCard ? (
               <div className="pt-3 border-t border-slate-100">
@@ -777,7 +947,7 @@ export const SignInPage: React.FC = () => {
                         htmlFor="signin-username"
                         className="block text-xs font-semibold mb-1 text-slate-800"
                       >
-                        Username or Student ID
+                        {t.usernameLabel}
                       </label>
                       <div className="relative flex items-center min-h-[48px] w-full rounded-lg border border-slate-300 bg-[#F8FAFC] focus-within:ring-2 focus-within:ring-[#0B3B8C]/30 focus-within:border-[#0B3B8C]">
                         <User
@@ -807,7 +977,7 @@ export const SignInPage: React.FC = () => {
                         htmlFor="signin-password"
                         className="block text-xs font-semibold mb-1 text-slate-800"
                       >
-                        Password
+                        {t.passwordLabel}
                       </label>
                       <div className="relative flex items-center min-h-[48px] w-full rounded-lg border border-slate-300 bg-[#F8FAFC] focus-within:ring-2 focus-within:ring-[#0B3B8C]/30 focus-within:border-[#0B3B8C]">
                         <Lock
@@ -852,7 +1022,7 @@ export const SignInPage: React.FC = () => {
                       ) : (
                         <Lock className="w-4 h-4" aria-hidden="true" />
                       )}
-                      <span>{busy ? 'Verifying...' : 'Sign In to Portal'}</span>
+                      <span>{busy ? 'Verifying...' : t.signInBtn}</span>
                     </button>
 
                     <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 pt-0.5">
@@ -867,7 +1037,7 @@ export const SignInPage: React.FC = () => {
                         }}
                         className="min-h-[44px] px-1 text-xs font-semibold hover:underline rounded-md text-[#0B3B8C]"
                       >
-                        Forgot password?
+                        {t.forgotBtn}
                       </button>
 
                       <button
@@ -880,7 +1050,7 @@ export const SignInPage: React.FC = () => {
                           className={`w-3.5 h-3.5 shrink-0 ${isSyncing || busy ? 'animate-spin' : ''}`}
                           aria-hidden="true"
                         />
-                        <span>Refresh Login Credentials</span>
+                        <span>{t.refreshBtn}</span>
                       </button>
                     </div>
 
@@ -1144,7 +1314,7 @@ export const SignInPage: React.FC = () => {
                       type="url"
                       value={cloudUrlInput}
                       onChange={(e) => setCloudUrlInput(e.target.value)}
-                      placeholder="e.g., https://biftu-bari-2027.harunaman281.workers.dev"
+                      placeholder="e.g., https://your-worker.workers.dev"
                       className="w-full min-h-[44px] px-3 rounded-lg border border-slate-300 bg-[#F8FAFC] text-[16px] text-slate-900 placeholder:italic placeholder:text-slate-400 outline-none"
                       required
                     />
@@ -1196,7 +1366,7 @@ export const SignInPage: React.FC = () => {
                 }}
               >
                 <UserPlus className="w-4 h-4 shrink-0 text-[#0B3B8C]" aria-hidden="true" />
-                <span>Online Enrollment</span>
+                <span>{t.enrollBtn}</span>
               </a>
 
               <div className="flex flex-wrap items-center justify-center gap-2 text-[11px]">
@@ -1240,8 +1410,69 @@ export const SignInPage: React.FC = () => {
               </div>
             </footer>
           </div>
-        </div>
-      </section>
+          </div>
+
+          {/* Collapsed-by-default Public Guides */}
+          <div className="space-y-2">
+            <div className="rounded-xl border border-slate-200 bg-white/95 overflow-hidden shadow-sm">
+              <button
+                type="button"
+                onClick={() => setEnrollGuideOpen((prev) => !prev)}
+                aria-expanded={enrollGuideOpen}
+                className="w-full min-h-[44px] px-4 py-2 flex items-center justify-between text-xs font-semibold text-[#0B2545] hover:bg-slate-50"
+              >
+                <span>{t.guideTitle}</span>
+                {enrollGuideOpen ? (
+                  <ChevronDown className="w-4 h-4 shrink-0 text-[#D99B26]" />
+                ) : (
+                  <ChevronRight className="w-4 h-4 shrink-0 text-slate-400" />
+                )}
+              </button>
+              {enrollGuideOpen && (
+                <div className="px-4 pb-3.5 text-xs leading-relaxed text-slate-600 border-t border-slate-100 pt-2.5">
+                  {t.guideBody}
+                </div>
+              )}
+            </div>
+
+            <div className="rounded-xl border border-slate-200 bg-white/95 overflow-hidden shadow-sm">
+              <button
+                type="button"
+                onClick={() => setAboutOpen((prev) => !prev)}
+                aria-expanded={aboutOpen}
+                className="w-full min-h-[44px] px-4 py-2 flex items-center justify-between text-xs font-semibold text-[#0B2545] hover:bg-slate-50"
+              >
+                <span>{t.aboutTitle}</span>
+                {aboutOpen ? (
+                  <ChevronDown className="w-4 h-4 shrink-0 text-[#D99B26]" />
+                ) : (
+                  <ChevronRight className="w-4 h-4 shrink-0 text-slate-400" />
+                )}
+              </button>
+              {aboutOpen && (
+                <div className="px-4 pb-3.5 text-xs leading-relaxed text-slate-600 border-t border-slate-100 pt-2.5">
+                  {t.aboutBody}
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
+      </div>
+
+      {/* Matching Curved Navy & Gold Institutional Bottom Footer */}
+      <footer
+        className="relative z-10 w-full bg-[#0B2545] text-white/90 pt-5 pb-4 px-4 text-center"
+        style={{
+          paddingBottom: 'max(1rem, env(safe-area-inset-bottom))',
+          borderTopLeftRadius: '50% 18px',
+          borderTopRightRadius: '50% 18px',
+          borderTop: '2.5px solid #D99B26',
+        }}
+      >
+        <p className="text-[11px] font-semibold tracking-wide text-[#F6C453]">
+          {t.footerLine}
+        </p>
+      </footer>
     </main>
   );
 };

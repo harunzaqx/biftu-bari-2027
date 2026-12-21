@@ -362,7 +362,8 @@ export function deduplicatingUpsertStudent(
   const fin = normalizeFin(incoming.fin);
   const fan = normalizeFan(incoming.fan);
   const phone = normalizePhone(incoming.phone);
-  const emPhone = normalizePhone(incoming.emergencyPhone);
+  const emPhone = normalizePhone(incoming.emergencyContactNumber || incoming.emergencyPhone);
+  const emName = (incoming.emergencyContactName || incoming.guardianName || '').trim();
   const nameN = normText(incoming.fullName);
   const motherN = normText(incoming.motherName);
   const streamN = normText(incoming.stream);
@@ -404,10 +405,15 @@ export function deduplicatingUpsertStudent(
       fin: fin || prev.fin,
       fan: fan || prev.fan,
       phone: phone || prev.phone,
-      emergencyPhone: emPhone || prev.emergencyPhone,
+      emergencyContactName: emName || prev.emergencyContactName || prev.guardianName || '',
+      emergencyContactNumber: emPhone || prev.emergencyContactNumber || prev.emergencyPhone || '',
+      emergencyPhone: emPhone || prev.emergencyContactNumber || prev.emergencyPhone || '',
+      guardianName: undefined,
+      emergencyAddress: undefined,
       updatedAt: now,
       deviceId,
       deletedAt: undefined,
+      purgeAt: undefined,
     };
     const nextList = [...existingList];
     nextList[matchIdx] = upgraded;
@@ -440,14 +446,14 @@ export function deduplicatingUpsertStudent(
     repeating: incoming.repeating,
     isMonitor: incoming.isMonitor,
     isLegacyArchive: incoming.isLegacyArchive,
-    guardianName: incoming.guardianName || '',
     motherName: incoming.motherName || '',
+    emergencyContactName: emName,
+    emergencyContactNumber: emPhone,
     phone,
     emergencyPhone: emPhone,
     address:
       incoming.address || formatAddressParts(incoming.addressParts) || '',
     addressParts: incoming.addressParts,
-    emergencyAddress: incoming.emergencyAddress,
     origin: incoming.origin,
     fin,
     fan,
@@ -531,7 +537,9 @@ export function deduplicatingUpsertTeacher(
     registrationStatus: incoming.registrationStatus || 'Active',
     cardStatus: incoming.cardStatus || 'Active',
     phone,
-    emergencyPhone: normalizePhone(incoming.emergencyPhone),
+    emergencyContactName: (incoming.emergencyContactName || '').trim(),
+    emergencyContactNumber: normalizePhone(incoming.emergencyContactNumber || incoming.emergencyPhone),
+    emergencyPhone: normalizePhone(incoming.emergencyContactNumber || incoming.emergencyPhone),
     qualification: incoming.qualification || '',
     identityPhotoRaw: incoming.identityPhotoRaw,
     isLegacyArchive: incoming.isLegacyArchive,
@@ -560,8 +568,11 @@ export function getMissingProfileFields(
   if (role === 'Student') {
     const s = person as StudentRecord;
     if (!s.motherName?.trim()) missing.push('Mother Name');
-    if (!s.guardianName?.trim() || s.guardianName === 'Parent / Guardian') {
-      missing.push('Guardian');
+    if (!(s.emergencyContactName?.trim() || (s.guardianName?.trim() && s.guardianName !== 'Parent / Guardian'))) {
+      missing.push('Emergency Contact Name');
+    }
+    if (!(s.emergencyContactNumber?.trim() || s.emergencyPhone?.trim())) {
+      missing.push('Emergency Contact Number');
     }
     if (!s.fin || s.fin.length < 6) missing.push('FIN');
     if (!s.address && !formatAddressParts(s.addressParts)) missing.push('Address');

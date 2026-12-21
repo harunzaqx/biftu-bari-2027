@@ -134,6 +134,71 @@ export function getBilingualWeekday(dateInput: Date | string = new Date()): stri
   return BILINGUAL_WEEKDAYS[safe.getDay()];
 }
 
+export function isEthiopianLeapYear(ecYear: number): boolean {
+  return ((ecYear % 4) + 4) % 4 === 3;
+}
+
+export function getEthiopianMonthDays(ecYear: number, ecMonth: number): number {
+  if (ecMonth >= 1 && ecMonth <= 12) return 30;
+  return isEthiopianLeapYear(ecYear) ? 6 : 5;
+}
+
+export function formatEcDdMmYyyy(ec: {year: number; month: number; day: number}): string {
+  return `${String(ec.day).padStart(2, '0')}/${String(ec.month).padStart(2, '0')}/${String(ec.year).padStart(4, '0')}`;
+}
+
+export function parseEcDdMmYyyy(raw: string): {
+  valid: boolean;
+  year?: number;
+  month?: number;
+  day?: number;
+  isoDate?: string;
+  error?: string;
+} {
+  const cleaned = raw.trim();
+  if (!cleaned) return {valid: false, error: 'Enter a date in DD/MM/YYYY (E.C.) format.'};
+  const m = /^(\d{1,2})\s*[/\-.]\s*(\d{1,2})\s*[/\-.]\s*(\d{4})$/.exec(cleaned);
+  if (!m) return {valid: false, error: 'Use DD/MM/YYYY format (e.g., 15/01/2019).'};
+  const day = parseInt(m[1], 10);
+  const month = parseInt(m[2], 10);
+  const year = parseInt(m[3], 10);
+  if (year < 1900 || year > 2200) {
+    return {valid: false, error: 'Ethiopian year must be between 1900 and 2200.'};
+  }
+  if (month < 1 || month > 13) {
+    return {valid: false, error: 'Ethiopian month must be between 01 and 13.'};
+  }
+  const maxDays = getEthiopianMonthDays(year, month);
+  if (day < 1 || day > maxDays) {
+    return {
+      valid: false,
+      error: `${ETHIOPIAN_MONTHS[month - 1]} ${year} E.C. has ${maxDays} day(s).`,
+    };
+  }
+  const gc = ecToGc(year, month, day);
+  const isoDate = `${gc.getFullYear()}-${String(gc.getMonth() + 1).padStart(2, '0')}-${String(gc.getDate()).padStart(2, '0')}`;
+  return {valid: true, year, month, day, isoDate};
+}
+
+export function getDatePartsInAddisAbaba(dateInput: Date | string = new Date()): Date {
+  const d = typeof dateInput === 'string' ? new Date(dateInput) : dateInput;
+  const safe = Number.isNaN(d.getTime()) ? new Date() : d;
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Africa/Addis_Ababa',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(safe);
+    const y = Number(parts.find((p) => p.type === 'year')?.value || safe.getFullYear());
+    const mo = Number(parts.find((p) => p.type === 'month')?.value || safe.getMonth() + 1);
+    const da = Number(parts.find((p) => p.type === 'day')?.value || safe.getDate());
+    return new Date(y, mo - 1, da);
+  } catch {
+    return new Date(safe.getFullYear(), safe.getMonth(), safe.getDate());
+  }
+}
+
 export function formatDualDateWithWeekday(dateInput: Date | string = new Date()): {
   weekday: string;
   ecDate: string;
@@ -141,8 +206,7 @@ export function formatDualDateWithWeekday(dateInput: Date | string = new Date())
   dualDate: string;
   full: string;
 } {
-  const d = typeof dateInput === 'string' ? new Date(dateInput) : dateInput;
-  const safe = Number.isNaN(d.getTime()) ? new Date() : d;
+  const safe = getDatePartsInAddisAbaba(dateInput);
   const weekday = getBilingualWeekday(safe);
   const ecDate = gcToEc(safe).formatted;
   const gcDate = `${safe.toLocaleDateString('en-GB', {

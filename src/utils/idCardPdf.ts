@@ -717,8 +717,8 @@ export async function renderIdCardFaces(
   fillSpacedText(bctx, 'EMERGENCY CONTACT', brx, by, 1.6, 'left');
   by += 23;
   const emergencyText = isStudent
-    ? `${st!.emergencyContactName || st!.guardianName || 'Guardian'} • ${st!.emergencyPhone || st!.phone || '—'}`
-    : `${tc!.emergencyContactName ? `${tc!.emergencyContactName} • ` : ''}${tc!.emergencyPhone || tc!.phone || '—'}`;
+    ? `${st!.emergencyContactName || st!.guardianName || 'Emergency Contact'} • ${st!.emergencyContactNumber || st!.emergencyPhone || st!.phone || '—'}`
+    : `${tc!.emergencyContactName ? `${tc!.emergencyContactName} • ` : ''}${tc!.emergencyContactNumber || tc!.emergencyPhone || tc!.phone || '—'}`;
   fitFontSize(bctx, emergencyText, brw, 17, 13.5, (sz) => `700 ${sz}px system-ui, sans-serif`);
   bctx.fillStyle = '#0F172A';
   bctx.fillText(emergencyText, brx, by);
@@ -1076,8 +1076,9 @@ export function exportDossierPdf(student: StudentRecord, snapshot: SchoolDatabas
     ['FIN (12 digits)', groupDigits(student.fin, 4, 12)],
     ['FAN (16 digits)', groupDigits(student.fan, 4, 16)],
     ["Mother's Name", student.motherName || '—'],
-    ['Guardian / Phone', `${student.guardianName || '—'} / ${student.phone || '—'}`],
-    ['Emergency Phone', student.emergencyPhone || '—'],
+    ['Emergency Contact Name', student.emergencyContactName || student.guardianName || '—'],
+    ['Emergency Contact Number', student.emergencyContactNumber || student.emergencyPhone || '—'],
+    ['Student Phone', student.phone || '—'],
     ['Registration Status', student.registrationStatus],
     ['Card Status', student.cardStatus],
   ];

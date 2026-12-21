@@ -106,6 +106,7 @@ export async function createCredentialRecord(params: {
   password: string;
   recoveryPin?: string;
   disabled?: boolean;
+  canEnrollStudents?: boolean;
   sessionEpoch?: number;
   deviceId: string;
 }): Promise<SchoolCredential> {
@@ -126,6 +127,9 @@ export async function createCredentialRecord(params: {
     passwordHash,
     recoveryPinHash,
     disabled: Boolean(params.disabled),
+    ...(params.role === 'Teacher'
+      ? {canEnrollStudents: Boolean(params.canEnrollStudents)}
+      : {}),
     sessionEpoch: params.sessionEpoch && params.sessionEpoch >= 1 ? Math.floor(params.sessionEpoch) : 1,
     passwordUpdatedAt: now,
     deviceId: params.deviceId,

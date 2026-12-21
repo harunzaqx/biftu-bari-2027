@@ -1,6 +1,7 @@
 import React, {useMemo, useRef, useState} from 'react';
 import {CheckCircle2, Lock, Save, Unlock, UserX} from 'lucide-react';
 import {useSchool} from '../context/SchoolContext';
+import {EthiopianDateInput} from '../components/EthiopianDateInput';
 import {HierarchicalSubjectPicker} from '../components/HierarchicalSubjectPicker';
 import {NumericInput, clampNumericValue, sanitizeNumericDraft} from '../components/NumericInput';
 import {subjectAppliesToFolder} from '../data/subjectPresets';
@@ -502,12 +503,14 @@ export const MarksView: React.FC = () => {
                 Tracked independently from homeroom daily attendance.
               </p>
             </div>
-            <input
-              type="date"
-              value={attDate}
-              onChange={(e) => setAttDate(e.target.value)}
-              className="bb-input text-xs"
-            />
+            <div className="min-w-[200px]">
+              <EthiopianDateInput
+                value={attDate}
+                onChange={(nextIso) => {
+                  if (nextIso) setAttDate(nextIso);
+                }}
+              />
+            </div>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
             {activeStudents.map((st) => {

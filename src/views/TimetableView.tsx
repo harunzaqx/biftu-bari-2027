@@ -28,6 +28,7 @@ export const TimetableView: React.FC = () => {
     snapshot,
     settings,
     isAdmin,
+    isSubjectOnlyTeacher,
     hasTeacherAssignments,
     currentTeacher,
     getAllowedSubjectsForFolder,
@@ -93,10 +94,25 @@ export const TimetableView: React.FC = () => {
 
   const slotMap = useMemo(() => {
     const map = new Map<string, TimetableSlot>();
+    if (isSubjectOnlyTeacher) {
+      snapshot.timetable
+        .filter(
+          (t) =>
+            !t.deletedAt &&
+            Boolean(
+              currentTeacher &&
+                (t.teacherId === currentTeacher.id ||
+                  t.substituteTeacherId === currentTeacher.id),
+            ),
+        )
+        .forEach((t) => map.set(`${t.day}_${t.period}`, t));
+      return map;
+    }
     const allowedSubIds = new Set(folderSubjects.map((s) => s.id));
     const isHomeroom = Boolean(activeFolder && isHomeroomForFolder(activeFolder.id));
     snapshot.timetable
       .filter((t) => {
+        if (t.deletedAt) return false;
         if (t.folderId !== effectiveFolderId) return false;
         if (isAdmin || isHomeroom) return true;
         return (
@@ -106,7 +122,16 @@ export const TimetableView: React.FC = () => {
       })
       .forEach((t) => map.set(`${t.day}_${t.period}`, t));
     return map;
-  }, [snapshot.timetable, effectiveFolderId, folderSubjects, activeFolder, isHomeroomForFolder, isAdmin, currentTeacher]);
+  }, [
+    snapshot.timetable,
+    effectiveFolderId,
+    folderSubjects,
+    activeFolder,
+    isHomeroomForFolder,
+    isAdmin,
+    isSubjectOnlyTeacher,
+    currentTeacher,
+  ]);
 
   // Remaining-quota subject palette
   const subjectQuotas = useMemo(() => {
@@ -265,6 +290,8 @@ export const TimetableView: React.FC = () => {
     snapshot.subjects.find((s) => s.id === id)?.name || id;
   const getTeacherName = (id: string) =>
     snapshot.teachers.find((t) => t.id === id)?.fullName || 'Unassigned';
+  const getFolderLabel = (id: string) =>
+    snapshot.classFolders.find((f) => f.id === id)?.label || id;
 
   const renderSlotCard = (day: TimetableSlot['day'], period: number) => {
     const slot = slotMap.get(`${day}_${period}`);
@@ -315,11 +342,22 @@ export const TimetableView: React.FC = () => {
               {getSubjectName(slot.subjectId)}
             </div>
             <div className="text-[11px] truncate mt-0.5" style={{color: 'var(--text-secondary)'}}>
-              {getTeacherName(slot.teacherId)}
-              {slot.substituteTeacherId && (
-                <span style={{color: 'var(--status-warning-text)'}}>
-                  {' '}(Sub: {getTeacherName(slot.substituteTeacherId)})
+              {isSubjectOnlyTeacher ? (
+                <span>
+                  {getFolderLabel(slot.folderId)}
+                  {currentTeacher && slot.substituteTeacherId === currentTeacher.id
+                    ? ' (Substitute)'
+                    : ''}
                 </span>
+              ) : (
+                <>
+                  {getTeacherName(slot.teacherId)}
+                  {slot.substituteTeacherId && (
+                    <span style={{color: 'var(--status-warning-text)'}}>
+                      {' '}(Sub: {getTeacherName(slot.substituteTeacherId)})
+                    </span>
+                  )}
+                </>
               )}
             </div>
           </>
@@ -360,7 +398,9 @@ export const TimetableView: React.FC = () => {
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div>
             <h2 className="font-bold text-base">
-              Weekly Timetable · {activeFolder?.label || folderId}
+              {isSubjectOnlyTeacher
+                ? 'My Timetable (Read-Only)'
+                : `Weekly Timetable · ${activeFolder?.label || folderId}`}
             </h2>
             <p className="text-xs tabular-data" style={{color: 'var(--text-muted)'}}>
               Starts {cfg.startTime} · {cfg.periodDurationMinutes} min periods · Locked {cfg.breakDurationMinutes} min break after P{cfg.breakAfterPeriod}
@@ -368,20 +408,22 @@ export const TimetableView: React.FC = () => {
           </div>
 
           <div className="flex flex-wrap gap-2">
-            <select
-              value={effectiveFolderId}
-              onChange={(e) => {
-                setFolderId(e.target.value);
-                setSwapSource(null);
-              }}
-              className="bb-input sm:w-52"
-            >
-              {visibleFolders.map((f) => (
-                <option key={f.id} value={f.id}>
-                  {f.label}
-                </option>
-              ))}
-            </select>
+            {!isSubjectOnlyTeacher && (
+              <select
+                value={effectiveFolderId}
+                onChange={(e) => {
+                  setFolderId(e.target.value);
+                  setSwapSource(null);
+                }}
+                className="bb-input sm:w-52"
+              >
+                {visibleFolders.map((f) => (
+                  <option key={f.id} value={f.id}>
+                    {f.label}
+                  </option>
+                ))}
+              </select>
+            )}
 
             <button
               type="button"
@@ -460,35 +502,39 @@ export const TimetableView: React.FC = () => {
       </div>
 
       {/* Remaining-Quota Subject Palette */}
-      <section className="no-print bb-card rounded-2xl p-4 space-y-2">
-        <h3 className="text-xs font-bold" style={{color: 'var(--text-muted)'}}>
-          Subject Weekly Quotas (Remaining / Target)
-        </h3>
-        <div className="flex flex-wrap gap-2">
-          {subjectQuotas.map((q) => (
-            <span
-              key={q.subject.id}
-              className="px-2.5 py-1 rounded-lg border text-xs tabular-data font-medium"
-              style={{
-                backgroundColor:
-                  q.remaining === 0 ? 'var(--status-success-bg)' : 'var(--surface-elevated)',
-                borderColor:
-                  q.remaining === 0 ? 'var(--status-success-border)' : 'var(--border-subtle)',
-                color:
-                  q.remaining === 0 ? 'var(--status-success-text)' : 'var(--text-primary)',
-              }}
-            >
-              {q.subject.code}: {q.remaining}/{q.target}
-            </span>
-          ))}
-        </div>
-      </section>
+      {!isSubjectOnlyTeacher && (
+        <section className="no-print bb-card rounded-2xl p-4 space-y-2">
+          <h3 className="text-xs font-bold" style={{color: 'var(--text-muted)'}}>
+            Subject Weekly Quotas (Remaining / Target)
+          </h3>
+          <div className="flex flex-wrap gap-2">
+            {subjectQuotas.map((q) => (
+              <span
+                key={q.subject.id}
+                className="px-2.5 py-1 rounded-lg border text-xs tabular-data font-medium"
+                style={{
+                  backgroundColor:
+                    q.remaining === 0 ? 'var(--status-success-bg)' : 'var(--surface-elevated)',
+                  borderColor:
+                    q.remaining === 0 ? 'var(--status-success-border)' : 'var(--border-subtle)',
+                  color:
+                    q.remaining === 0 ? 'var(--status-success-text)' : 'var(--text-primary)',
+                }}
+              >
+                {q.subject.code}: {q.remaining}/{q.target}
+              </span>
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* Print Header */}
       <div className="hidden print:block text-center mb-4">
         <h1 className="text-lg font-bold">{settings.schoolName}</h1>
         <p className="text-xs">
-          Weekly Timetable — {activeFolder?.label} · Academic Year {settings.academicYear} E.C.
+          {isSubjectOnlyTeacher
+            ? `My Timetable — ${currentTeacher?.fullName || 'Teacher'} · Academic Year ${settings.academicYear} E.C.`
+            : `Weekly Timetable — ${activeFolder?.label} · Academic Year ${settings.academicYear} E.C.`}
         </p>
       </div>
 

@@ -1,5 +1,6 @@
 import React, {useMemo, useState} from 'react';
 import {Save} from 'lucide-react';
+import {EthiopianDateInput} from '../components/EthiopianDateInput';
 import {HierarchicalSubjectPicker} from '../components/HierarchicalSubjectPicker';
 import {useSchool} from '../context/SchoolContext';
 import {subjectAppliesToFolder} from '../data/subjectPresets';
@@ -127,15 +128,15 @@ export const AttendanceView: React.FC = () => {
     <div className="space-y-5 max-w-6xl mx-auto">
       <div className="bb-card rounded-2xl p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         <div>
-          <label className="block text-xs font-medium mb-1">Date</label>
-          <input
-            type="date"
+          <EthiopianDateInput
+            label="Date (E.C.)"
             value={date}
-            onChange={(e) => {
-              setDate(e.target.value);
-              setDraft({});
+            onChange={(nextIso) => {
+              if (nextIso) {
+                setDate(nextIso);
+                setDraft({});
+              }
             }}
-            className="bb-input w-full"
           />
         </div>
         <div>

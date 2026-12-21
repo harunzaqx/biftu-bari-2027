@@ -1,0 +1,309 @@
+import type {CloudSyncConfig} from '../types/school';
+import {resolveEnrollmentWorkerBaseUrl} from './onlineEnrollmentService';
+
+function adminHeaders(cloudSync: CloudSyncConfig, deviceId: string): Record<string, string> {
+  const headers: Record<string, string> = {
+    'X-School-Device-Id': deviceId,
+  };
+  if (cloudSync.publicKey?.trim()) {
+    headers['X-School-Sync-Key'] = cloudSync.publicKey.trim();
+  }
+  return headers;
+}
+
+export type CbeCheckStatus =
+  | 'CBE SMS MATCHED'
+  | 'AMOUNT MISMATCH'
+  | 'ALREADY USED'
+  | 'NOT FOUND IN SMS YET';
+
+export interface CbeCheckResult {
+  ok: boolean;
+  status?: CbeCheckStatus;
+  txRef?: string;
+  amountEtb?: number;
+  expectedAmount?: number;
+  paidAt?: string | null;
+  matchedApplicationCode?: string | null;
+  error?: string;
+}
+
+export async function checkCbePaymentSms(
+  cloudSync: CloudSyncConfig,
+  deviceId: string,
+  params: {ref: string; expected: number; appCode: string},
+): Promise<CbeCheckResult> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {ok: false, error: 'Offline. Connect to verify CBE SMS.'};
+  }
+  const baseUrl = resolveEnrollmentWorkerBaseUrl(cloudSync);
+  if (!baseUrl || !cloudSync.publicKey?.trim()) {
+    return {ok: false, error: 'Cloud sync is not configured.'};
+  }
+  try {
+    const qs = new URLSearchParams({
+      ref: params.ref.trim().toUpperCase(),
+      expected: String(params.expected || 0),
+      appCode: params.appCode.trim().toUpperCase(),
+    });
+    const res = await fetch(`${baseUrl}/admin/payments/check?${qs.toString()}`, {
+      method: 'GET',
+      headers: adminHeaders(cloudSync, deviceId),
+      cache: 'no-store',
+    });
+    const data = (await res.json()) as CbeCheckResult;
+    if (!res.ok || !data.ok) {
+      return {ok: false, error: data.error || `HTTP ${res.status}`};
+    }
+    return data;
+  } catch {
+    return {ok: false, error: 'Could not reach payment check endpoint.'};
+  }
+}
+
+export interface ReceiptAiHint {
+  txRef: string | null;
+  amountEtb: number | null;
+  paidAt: string | null;
+  destinationDigits: string | null;
+  matchesSchoolAccount: boolean;
+  flag: 'NON_SCHOOL_ACCOUNT' | null;
+}
+
+export async function readReceiptWithAi(
+  cloudSync: CloudSyncConfig,
+  deviceId: string,
+  applicationCode: string,
+): Promise<{ok: boolean; hint?: ReceiptAiHint; error?: string}> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {ok: false, error: 'Offline. Connect to read receipt.'};
+  }
+  const baseUrl = resolveEnrollmentWorkerBaseUrl(cloudSync);
+  if (!baseUrl || !cloudSync.publicKey?.trim()) {
+    return {ok: false, error: 'Cloud sync is not configured.'};
+  }
+  try {
+    const res = await fetch(`${baseUrl}/admin/payments/read-receipt`, {
+      method: 'POST',
+      headers: {
+        ...adminHeaders(cloudSync, deviceId),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({applicationCode: applicationCode.trim().toUpperCase()}),
+    });
+    const data = (await res.json()) as {ok?: boolean; hint?: ReceiptAiHint; error?: string};
+    if (!res.ok || !data.ok || !data.hint) {
+      return {ok: false, error: data.error || `HTTP ${res.status}`};
+    }
+    return {ok: true, hint: data.hint};
+  } catch {
+    return {ok: false, error: 'Could not read receipt right now.'};
+  }
+}
+
+export interface RemoteRecycleBinItem {
+  collection: string;
+  recordId: string;
+  displayName: string;
+  deletedAt: string;
+  purgeAt: string;
+  daysLeft: number;
+  updatedAt: string;
+}
+
+export async function fetchRemoteRecycleBin(
+  cloudSync: CloudSyncConfig,
+  deviceId: string,
+): Promise<{ok: boolean; items?: RemoteRecycleBinItem[]; error?: string}> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {ok: false, error: 'Offline'};
+  }
+  const baseUrl = resolveEnrollmentWorkerBaseUrl(cloudSync);
+  if (!baseUrl || !cloudSync.publicKey?.trim()) {
+    return {ok: false, error: 'Cloud sync is not configured.'};
+  }
+  try {
+    const res = await fetch(`${baseUrl}/admin/recycle-bin`, {
+      method: 'GET',
+      headers: adminHeaders(cloudSync, deviceId),
+      cache: 'no-store',
+    });
+    const data = (await res.json()) as {ok?: boolean; items?: RemoteRecycleBinItem[]; error?: string};
+    if (!res.ok || !data.ok) {
+      return {ok: false, error: data.error || `HTTP ${res.status}`};
+    }
+    return {ok: true, items: Array.isArray(data.items) ? data.items : []};
+  } catch {
+    return {ok: false, error: 'Could not load cloud recycle bin.'};
+  }
+}
+
+export async function restoreRemoteRecycleBinItem(
+  cloudSync: CloudSyncConfig,
+  deviceId: string,
+  collection: string,
+  recordId: string,
+): Promise<{ok: boolean; error?: string}> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {ok: false, error: 'Offline'};
+  }
+  const baseUrl = resolveEnrollmentWorkerBaseUrl(cloudSync);
+  if (!baseUrl || !cloudSync.publicKey?.trim()) {
+    return {ok: false, error: 'Cloud sync is not configured.'};
+  }
+  try {
+    const res = await fetch(`${baseUrl}/admin/recycle-bin/restore`, {
+      method: 'POST',
+      headers: {
+        ...adminHeaders(cloudSync, deviceId),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({collection, recordId}),
+    });
+    const data = (await res.json()) as {ok?: boolean; error?: string};
+    return res.ok && data.ok ? {ok: true} : {ok: false, error: data.error || `HTTP ${res.status}`};
+  } catch {
+    return {ok: false, error: 'Network error restoring record.'};
+  }
+}
+
+export async function purgeRemoteRecycleBinItem(
+  cloudSync: CloudSyncConfig,
+  deviceId: string,
+  collection: string,
+  recordId: string,
+): Promise<{ok: boolean; error?: string}> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {ok: false, error: 'Offline'};
+  }
+  const baseUrl = resolveEnrollmentWorkerBaseUrl(cloudSync);
+  if (!baseUrl || !cloudSync.publicKey?.trim()) {
+    return {ok: false, error: 'Cloud sync is not configured.'};
+  }
+  try {
+    const res = await fetch(`${baseUrl}/admin/recycle-bin/purge`, {
+      method: 'POST',
+      headers: {
+        ...adminHeaders(cloudSync, deviceId),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({collection, recordId}),
+    });
+    const data = (await res.json()) as {ok?: boolean; error?: string};
+    return res.ok && data.ok ? {ok: true} : {ok: false, error: data.error || `HTTP ${res.status}`};
+  } catch {
+    return {ok: false, error: 'Network error deleting record.'};
+  }
+}
+
+export type AdminAiLanguage = 'om' | 'am' | 'en';
+
+export async function requestAdminAiAssist(
+  cloudSync: CloudSyncConfig,
+  deviceId: string,
+  payload: {
+    mode: 'official_letter' | 'analytics_insight';
+    language: AdminAiLanguage;
+    letterType?: string;
+    topic?: string;
+    metrics?: Record<string, unknown>;
+  },
+): Promise<{ok: boolean; text?: string; error?: string}> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {ok: false, error: 'Offline. Connect to use AI Assistant.'};
+  }
+  const baseUrl = resolveEnrollmentWorkerBaseUrl(cloudSync);
+  if (!baseUrl || !cloudSync.publicKey?.trim()) {
+    return {ok: false, error: 'Cloud sync is not configured.'};
+  }
+  try {
+    const res = await fetch(`${baseUrl}/admin/ai-assist`, {
+      method: 'POST',
+      headers: {
+        ...adminHeaders(cloudSync, deviceId),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = (await res.json()) as {ok?: boolean; text?: string; error?: string};
+    if (!res.ok || !data.ok) {
+      return {ok: false, error: data.error || `HTTP ${res.status}`};
+    }
+    return {ok: true, text: data.text || ''};
+  } catch {
+    return {ok: false, error: 'Could not reach AI Assistant.'};
+  }
+}
+
+export async function streamAdminAiChat(
+  cloudSync: CloudSyncConfig,
+  deviceId: string,
+  payload: {
+    language: AdminAiLanguage;
+    messages: Array<{role: 'user' | 'model'; text: string}>;
+    snapshot?: Record<string, unknown>;
+  },
+  onChunk: (delta: string) => void,
+  signal?: AbortSignal,
+): Promise<{ok: boolean; error?: string}> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {ok: false, error: 'Offline. Connect to chat with AI Assistant.'};
+  }
+  const baseUrl = resolveEnrollmentWorkerBaseUrl(cloudSync);
+  if (!baseUrl || !cloudSync.publicKey?.trim()) {
+    return {ok: false, error: 'Cloud sync is not configured.'};
+  }
+  try {
+    const res = await fetch(`${baseUrl}/admin/ai-chat`, {
+      method: 'POST',
+      headers: {
+        ...adminHeaders(cloudSync, deviceId),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+      signal,
+    });
+    if (!res.ok) {
+      try {
+        const errData = (await res.json()) as {error?: string};
+        return {ok: false, error: errData.error || `HTTP ${res.status}`};
+      } catch {
+        return {ok: false, error: `HTTP ${res.status}`};
+      }
+    }
+    if (!res.body) {
+      return {ok: false, error: 'Streaming response unavailable.'};
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    while (true) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, {stream: true});
+      const lines = buffer.split('\n');
+      buffer = lines.pop() || '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) continue;
+        const raw = trimmed.slice(5).trim();
+        if (!raw || raw === '[DONE]') continue;
+        try {
+          const parsed = JSON.parse(raw) as {
+            candidates?: Array<{content?: {parts?: Array<{text?: string}>}}>;
+          };
+          const text = parsed.candidates?.[0]?.content?.parts?.[0]?.text;
+          if (text) onChunk(text);
+        } catch {
+          // ignore partial SSE JSON
+        }
+      }
+    }
+    return {ok: true};
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      return {ok: false, error: 'Request cancelled.'};
+    }
+    return {ok: false, error: 'Could not reach AI Strategy Chat.'};
+  }
+}

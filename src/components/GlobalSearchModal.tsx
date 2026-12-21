@@ -1,9 +1,11 @@
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {ArrowRight, CloudUpload, Loader2, X} from 'lucide-react';
 import {HighlightText, SearchBox} from './SearchBox';
+import {deduplicateOutboxItems} from './SelectiveUploadSheet';
 import {useSchool} from '../context/SchoolContext';
 import type {RouteId} from '../types/school';
 import {formatShortTime} from '../utils/ethiopianDate';
+import {SETTINGS_SEARCH_INDEX, matchesUniversalQuery} from '../utils/universalSearch';
 
 interface Props {
   onClose: () => void;
@@ -15,11 +17,13 @@ export const GlobalSearchModal: React.FC<Props> = ({onClose}) => {
     visibleStudents,
     visibleFolders,
     isAdmin,
+    isSubjectOnlyTeacher,
     isUploading,
     uploadAllLocalDataToCloud,
     navigateAndScrollTo,
   } = useSchool();
   const [query, setQuery] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -31,8 +35,18 @@ export const GlobalSearchModal: React.FC<Props> = ({onClose}) => {
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
 
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedQuery(query), 120);
+    return () => window.clearTimeout(timer);
+  }, [query]);
+
+  const dedupedOutboxCount = useMemo(
+    () => deduplicateOutboxItems(snapshot.syncOutbox || []).length,
+    [snapshot.syncOutbox],
+  );
+
   const results = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = debouncedQuery.trim();
     const items: Array<{
       id: string;
       group: string;
@@ -41,36 +55,35 @@ export const GlobalSearchModal: React.FC<Props> = ({onClose}) => {
       onSelect: () => void;
     }> = [];
 
-    const navItems: Array<{route: RouteId; label: string; adminOnly?: boolean}> = [
-      {route: 'dashboard', label: 'Dashboard'},
-      {route: 'students', label: 'Students Directory'},
-      {route: 'teachers', label: 'Teachers Directory'},
-      {route: 'subjects', label: 'Subjects & Presets'},
-      {route: 'attendance', label: 'Attendance'},
-      {route: 'marks', label: 'Marks & Gradebook'},
-      {route: 'timetable', label: 'Create Timetable'},
-      {route: 'analytics', label: 'Analytics'},
-      {route: 'print', label: 'Print Center'},
-      {route: 'director', label: 'Director Office', adminOnly: true},
-      {route: 'database', label: 'Database Explorer', adminOnly: true},
-      {route: 'settings', label: 'Settings', adminOnly: true},
+    const navItems: Array<{route: RouteId; label: string; keywords: string; adminOnly?: boolean; hideForSubjectOnly?: boolean}> = [
+      {route: 'dashboard', label: 'Dashboard', keywords: 'home overview summary stats'},
+      {route: 'students', label: 'Students Directory', keywords: 'roster enroll pending approvals', hideForSubjectOnly: true},
+      {route: 'teachers', label: 'Teachers Directory', keywords: 'staff homeroom workload', adminOnly: true},
+      {route: 'subjects', label: 'Subjects & Presets', keywords: 'curriculum periods courses', adminOnly: true},
+      {route: 'attendance', label: 'Attendance', keywords: 'roll call present absent late'},
+      {route: 'marks', label: 'Marks & Gradebook', keywords: 'scores exams grades semester'},
+      {route: 'timetable', label: isSubjectOnlyTeacher ? 'My Timetable' : 'Create Timetable', keywords: 'schedule periods weekly'},
+      {route: 'analytics', label: 'Analytics', keywords: 'reports charts statistics', adminOnly: true},
+      {route: 'print', label: 'Print Center', keywords: 'id cards pdf badges print', adminOnly: true},
+      {route: 'director', label: 'Director Office', keywords: 'official letters xalayaa calendar logs', adminOnly: true},
+      {route: 'database', label: 'Database Explorer', keywords: 'archives rollover backup', adminOnly: true},
+      {route: 'recycle-bin', label: 'Recycle Bin', keywords: 'restore deleted trash 7 days', adminOnly: true},
+      {route: 'settings', label: 'Settings', keywords: 'configuration fees campus photo logo backup', adminOnly: true},
     ];
 
-    const pendingCount = snapshot.syncOutbox.length;
     const lastSyncIso =
       snapshot.settings.cloudSync.lastCloudSyncAt || snapshot.settings.cloudSync.lastSyncedAt;
     const lastSyncText = lastSyncIso ? formatShortTime(lastSyncIso) : 'Never synced';
 
     if (
-      !q ||
-      'upload all local data to cloud backup sync'.includes(q) ||
-      'cloud upload'.includes(q)
+      isAdmin &&
+      (!q || matchesUniversalQuery(q, ['upload all local data to cloud backup sync push']))
     ) {
       items.push({
         id: 'action-upload-all-cloud',
         group: 'Cloud Backup',
         title: isUploading ? 'Uploading to Cloud...' : 'Upload All Local Data to Cloud',
-        subtitle: `${pendingCount} pending · Last synced: ${lastSyncText}`,
+        subtitle: `${dedupedOutboxCount} pending · Last synced: ${lastSyncText}`,
         onSelect: () => {
           void uploadAllLocalDataToCloud();
           onClose();
@@ -79,8 +92,13 @@ export const GlobalSearchModal: React.FC<Props> = ({onClose}) => {
     }
 
     navItems
-      .filter((n) => (!n.adminOnly || isAdmin) && (!q || n.label.toLowerCase().includes(q)))
-      .slice(0, q ? 4 : 6)
+      .filter(
+        (n) =>
+          (!n.adminOnly || isAdmin) &&
+          (!n.hideForSubjectOnly || !isSubjectOnlyTeacher) &&
+          (!q || matchesUniversalQuery(q, [n.label, n.keywords])),
+      )
+      .slice(0, q ? 5 : 6)
       .forEach((n) =>
         items.push({
           id: `nav-${n.route}`,
@@ -95,106 +113,138 @@ export const GlobalSearchModal: React.FC<Props> = ({onClose}) => {
       );
 
     if (q) {
-      visibleStudents
-        .filter(
-          (s) =>
-            s.fullName.toLowerCase().includes(q) ||
-            s.id.toLowerCase().includes(q) ||
-            (s.fin || '').includes(q),
-        )
-        .slice(0, 6)
-        .forEach((s) =>
-          items.push({
-            id: `st-${s.id}`,
-            group: 'Students',
-            title: s.fullName,
-            subtitle: `${s.id} · Grade ${s.grade}${s.section} (${s.stream})`,
-            onSelect: () => {
-              navigateAndScrollTo({
-                route: 'students',
-                folderId: s.folderId,
-                targetId: 'students-list-section',
-              });
-              onClose();
-            },
-          }),
-        );
+      if (!isSubjectOnlyTeacher) {
+        visibleStudents
+          .filter((s) =>
+            matchesUniversalQuery(q, [
+              s.fullName,
+              s.id,
+              `Grade ${s.grade}`,
+              `Section ${s.section}`,
+              s.stream,
+              s.registrationStatus,
+            ]),
+          )
+          .slice(0, 6)
+          .forEach((s) =>
+            items.push({
+              id: `st-${s.id}`,
+              group: 'Students',
+              title: s.fullName,
+              subtitle: `${s.id} · Grade ${s.grade}${s.section} (${s.stream})`,
+              onSelect: () => {
+                navigateAndScrollTo({
+                  route: 'students',
+                  folderId: s.folderId,
+                  targetId: 'students-list-section',
+                });
+                onClose();
+              },
+            }),
+          );
+      }
 
-      snapshot.teachers
-        .filter(
-          (t) =>
-            !t.deletedAt &&
-            (t.fullName.toLowerCase().includes(q) ||
-              t.id.toLowerCase().includes(q) ||
-              t.assignedRole.toLowerCase().includes(q)),
-        )
-        .slice(0, 4)
-        .forEach((t) =>
-          items.push({
-            id: `tc-${t.id}`,
-            group: 'Teachers',
-            title: t.fullName,
-            subtitle: `${t.id} · ${t.assignedRole}`,
-            onSelect: () => {
-              navigateAndScrollTo({route: 'teachers'});
-              onClose();
-            },
-          }),
-        );
+      if (isAdmin) {
+        snapshot.teachers
+          .filter(
+            (t) =>
+              !t.deletedAt &&
+              matchesUniversalQuery(q, [t.fullName, t.id, t.assignedRole, t.qualification]),
+          )
+          .slice(0, 5)
+          .forEach((t) =>
+            items.push({
+              id: `tc-${t.id}`,
+              group: 'Teachers',
+              title: t.fullName,
+              subtitle: `${t.id} · ${t.assignedRole}`,
+              onSelect: () => {
+                navigateAndScrollTo({route: 'teachers'});
+                onClose();
+              },
+            }),
+          );
 
-      snapshot.subjects
-        .filter(
-          (sub) =>
-            sub.name.toLowerCase().includes(q) ||
-            sub.code.toLowerCase().includes(q) ||
-            sub.id.toLowerCase().includes(q),
-        )
-        .slice(0, 5)
-        .forEach((sub) =>
-          items.push({
-            id: `sub-${sub.id}`,
-            group: 'Subjects',
-            title: sub.name,
-            subtitle: `${sub.code} · ${sub.weeklyPeriods} periods/wk`,
-            onSelect: () => {
-              navigateAndScrollTo({route: 'subjects'});
-              onClose();
-            },
-          }),
-        );
+        snapshot.subjects
+          .filter((sub) => matchesUniversalQuery(q, [sub.name, sub.code, sub.id]))
+          .slice(0, 5)
+          .forEach((sub) =>
+            items.push({
+              id: `sub-${sub.id}`,
+              group: 'Subjects',
+              title: sub.name,
+              subtitle: `${sub.code} · ${sub.weeklyPeriods} periods/wk`,
+              onSelect: () => {
+                navigateAndScrollTo({route: 'subjects'});
+                onClose();
+              },
+            }),
+          );
 
-      visibleFolders
-        .filter((f) => f.label.toLowerCase().includes(q))
-        .slice(0, 4)
-        .forEach((f) =>
-          items.push({
-            id: `fld-${f.id}`,
-            group: 'Sections',
-            title: f.label,
-            subtitle: `${f.academicYearEc || f.academicYear} E.C.`,
-            onSelect: () => {
-              navigateAndScrollTo({
-                route: 'students',
-                folderId: f.id,
-                disclosureIds: ['nav-folders'],
-              });
-              onClose();
-            },
-          }),
-        );
+        SETTINGS_SEARCH_INDEX.filter((entry) =>
+          matchesUniversalQuery(q, [entry.title, entry.subtitle, entry.keywords]),
+        )
+          .slice(0, 5)
+          .forEach((entry) =>
+            items.push({
+              id: `cfg-${entry.id}`,
+              group: 'Settings',
+              title: entry.title,
+              subtitle: entry.subtitle,
+              onSelect: () => {
+                navigateAndScrollTo({
+                  route: 'settings',
+                  disclosureIds: entry.sectionKey ? [entry.sectionKey] : undefined,
+                  targetId: entry.targetId,
+                });
+                onClose();
+              },
+            }),
+          );
+      }
+
+      if (!isSubjectOnlyTeacher) {
+        visibleFolders
+          .filter((f) =>
+            matchesUniversalQuery(q, [
+              f.label,
+              `Grade ${f.grade}`,
+              `Section ${f.section}`,
+              f.stream,
+            ]),
+          )
+          .slice(0, 4)
+          .forEach((f) =>
+            items.push({
+              id: `fld-${f.id}`,
+              group: 'Sections',
+              title: f.label,
+              subtitle: `${f.academicYearEc || f.academicYear} E.C.`,
+              onSelect: () => {
+                navigateAndScrollTo({
+                  route: 'students',
+                  folderId: f.id,
+                  disclosureIds: ['nav-folders'],
+                });
+                onClose();
+              },
+            }),
+          );
+      }
     }
 
     return items;
   }, [
-    query,
+    debouncedQuery,
     visibleStudents,
     snapshot.teachers,
     snapshot.subjects,
-    snapshot.syncOutbox.length,
     snapshot.settings.cloudSync.lastCloudSyncAt,
     snapshot.settings.cloudSync.lastSyncedAt,
+    dedupedOutboxCount,
     visibleFolders,
     isAdmin,
+    isSubjectOnlyTeacher,
     isUploading,
     uploadAllLocalDataToCloud,
     navigateAndScrollTo,
@@ -224,7 +274,7 @@ export const GlobalSearchModal: React.FC<Props> = ({onClose}) => {
             autoFocus
             value={query}
             onChange={setQuery}
-            placeholder="Search students, teachers, subjects, sections, or pages..."
+            placeholder="Search any word: students, teachers, subjects, settings, or pages..."
             ariaLabel="Global search"
             actions={
               <button
@@ -261,7 +311,7 @@ export const GlobalSearchModal: React.FC<Props> = ({onClose}) => {
                     ))}
                   <div className="min-w-0">
                     <div className="text-sm font-semibold truncate">
-                      <HighlightText text={item.title} query={query} />
+                      <HighlightText text={item.title} query={debouncedQuery} />
                     </div>
                     <div className="text-xs truncate" style={{color: 'var(--text-muted)'}}>
                       {item.group} · {item.subtitle}

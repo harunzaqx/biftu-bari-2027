@@ -19,5 +19,12 @@ database_id = "96a02be0-93f4-4003-8942-fa5f013c7459"
 binding = "MEDIA"
 bucket_name = "biftu-bari-media"
 
-# Set the shared sync secret before deploying:
+# Set secrets before deploying:
 #   npx wrangler secret put SCHOOL_SYNC_KEY
+#   npx wrangler secret put PAYMENT_WEBHOOK_SECRET
+#   npx wrangler secret put GEMINI_API_KEY
+# Optional vars:
+#   GEMINI_MODEL = "gemini-2.5-flash"
+
+[triggers]
+crons = ["0 3 * * *"]

@@ -1,7 +1,6 @@
 import type {CloudSyncConfig, SyncProvider} from '../types/school';
 
-export const DEFAULT_CLOUDFLARE_SYNC_URL =
-  'https://biftu-bari-2027.harunaman281.workers.dev';
+export const DEFAULT_CLOUDFLARE_SYNC_URL = '';
 
 export const DEFAULT_SYNC_PROVIDER_ALIAS = 'cloudflare-d1';
 export const CLOUD_SYNC_MIRROR_LS_KEY = 'biftu_bari_cloud_sync_v1';
@@ -157,7 +156,7 @@ export function hasSavedCloudSyncConfig(
  * Resolves cloud sync configuration in strict priority order:
  *   1. User-saved config in IndexedDB
  *   2. LocalStorage mirror (survives IndexedDB resets, sign-outs, updates & purges)
- *   3. Build-time Vite/Vercel defaults (cloudflare-d1 -> https://biftu-bari-2027.harunaman281.workers.dev + VITE_SCHOOL_SYNC_KEY)
+ *   3. Build-time Vite/Vercel defaults (VITE_CLOUDFLARE_SYNC_URL + VITE_SCHOOL_SYNC_KEY)
  */
 export function resolveEffectiveCloudSyncConfig(
   saved?: Partial<CloudSyncConfig> | null,

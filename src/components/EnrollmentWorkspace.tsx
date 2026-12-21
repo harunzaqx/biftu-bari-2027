@@ -605,6 +605,7 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
     settings,
     visibleFolders,
     isAdmin,
+    canEnrollStudents,
     upsertStudent,
     upsertTeacher,
     upsertStudentPortalCredential,
@@ -619,6 +620,9 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
   );
   const [step, setStep] = useState(0);
   const [stepError, setStepError] = useState('');
+  const [stepErrorStage, setStepErrorStage] = useState<number | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
+  const stepErrorRef = useRef<HTMLDivElement | null>(null);
   const [mobileSummaryOpen, setMobileSummaryOpen] = useState(false);
   const [savingPdf, setSavingPdf] = useState(false);
   const [draftRestored, setDraftRestored] = useState(false);
@@ -626,6 +630,14 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
   const [stageSavedAt, setStageSavedAt] = useState<string | null>(null);
   const [keyboardCompact, setKeyboardCompact] = useState(false);
   const dialogRef = useRef<HTMLDivElement>(null);
+
+  const reportValidationError = (msg: string, targetStage?: number) => {
+    setStepError(msg);
+    setStepErrorStage(targetStage ?? null);
+    window.setTimeout(() => {
+      stepErrorRef.current?.scrollIntoView({behavior: 'smooth', block: 'center'});
+    }, 30);
+  };
 
   // Auto-collapse enrollment chrome when mobile soft keyboard reduces viewport height
   useEffect(() => {
@@ -690,9 +702,6 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
   // ==================== STUDENT STATE ====================
   const [stFullName, setStFullName] = useState(initialStudent?.fullName || '');
   const [stMotherName, setStMotherName] = useState(initialStudent?.motherName || '');
-  const [stGuardianName, setStGuardianName] = useState(
-    initialStudent?.guardianName === 'Parent / Guardian' ? '' : initialStudent?.guardianName || '',
-  );
   const [stGender, setStGender] = useState<'Male' | 'Female'>(initialStudent?.gender || 'Male');
   const [stDob, setStDob] = useState(initialStudent?.dateOfBirth || '2010-01-01');
   const [stPhone, setStPhone] = useState(initialStudent?.phone || '');
@@ -741,10 +750,12 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
       (initialStudent?.address ? parsePastedAddress(initialStudent.address) : EMPTY_ADDR),
   );
   const [stEmContactName, setStEmContactName] = useState(
-    initialStudent?.emergencyContactName || initialStudent?.guardianName || '',
+    initialStudent?.emergencyContactName ||
+      (initialStudent?.guardianName === 'Parent / Guardian' ? '' : initialStudent?.guardianName || ''),
   );
-  const [stEmPhone, setStEmPhone] = useState(initialStudent?.emergencyPhone || '');
-  const [stEmAddr, setStEmAddr] = useState<AddressInfo>(initialStudent?.emergencyAddress || EMPTY_ADDR);
+  const [stEmPhone, setStEmPhone] = useState(
+    initialStudent?.emergencyContactNumber || initialStudent?.emergencyPhone || '',
+  );
 
   // Admin-only optional Student Self-Tracking portal password (never saved to drafts or local state after hashing)
   const [stPortalPwd, setStPortalPwd] = useState('');
@@ -851,7 +862,6 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
       if (mode === 'student' && d.stFullName !== undefined) {
         setStFullName(d.stFullName || '');
         setStMotherName(d.stMotherName || '');
-        setStGuardianName(d.stGuardianName || '');
         setStGender(d.stGender === 'Female' ? 'Female' : 'Male');
         setStDob(d.stDob || '2010-01-01');
         setStPhone(d.stPhone || '');
@@ -861,9 +871,8 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
           setStFolderId(d.stFolderId);
         }
         setStAddr(d.stAddr || EMPTY_ADDR);
-        setStEmContactName(d.stEmContactName || '');
+        setStEmContactName(d.stEmContactName || d.stGuardianName || '');
         setStEmPhone(d.stEmPhone || '');
-        setStEmAddr(d.stEmAddr || EMPTY_ADDR);
         setStOriginSchool(d.stOriginSchool || '');
         setStOriginGrade(d.stOriginGrade || '');
         setStOriginStream(d.stOriginStream || 'General');
@@ -904,7 +913,6 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
             JSON.stringify({
               stFullName,
               stMotherName,
-              stGuardianName,
               stGender,
               stDob,
               stPhone,
@@ -914,7 +922,6 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
               stAddr,
               stEmContactName,
               stEmPhone,
-              stEmAddr,
               stOriginSchool,
               stOriginGrade,
               stOriginStream,
@@ -956,7 +963,6 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
     mode,
     stFullName,
     stMotherName,
-    stGuardianName,
     stGender,
     stDob,
     stPhone,
@@ -966,7 +972,6 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
     stAddr,
     stEmContactName,
     stEmPhone,
-    stEmAddr,
     stOriginSchool,
     stOriginGrade,
     stOriginStream,
@@ -993,7 +998,6 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
     if (mode === 'student') {
       setStFullName('');
       setStMotherName('');
-      setStGuardianName('');
       setStPhone('');
       setStFin('');
       setStFan('');
@@ -1002,7 +1006,6 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
       setStAddr(EMPTY_ADDR);
       setStEmContactName('');
       setStEmPhone('');
-      setStEmAddr(EMPTY_ADDR);
       setStOriginSchool('');
       setStOriginGrade('');
       setStTransferCertNo('');
@@ -1203,53 +1206,54 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
 
   const validateCurrentStep = (targetStep = step): boolean => {
     setStepError('');
+    setStepErrorStage(null);
     if (mode === 'student') {
       if (targetStep === 0) {
         if (stFullName.trim().length < 2) {
-          setStepError('Enter the student’s full name to continue.');
+          reportValidationError('Stage 1 (Identity): Enter the student’s full name to continue.', 0);
           return false;
         }
         if (stPhone.trim() && !isValidEthiopianPhone(stPhone)) {
-          setStepError('Phone must be 10 digits (09… / 07…) or 13 chars (+251…).');
+          reportValidationError('Stage 1 (Identity): Phone must be 10 digits (09… / 07…) or 13 chars (+251…).', 0);
           return false;
         }
         if (stFin && normalizeFin(stFin).length !== 12) {
-          setStepError('FIN must be exactly 12 digits or left blank until issued.');
+          reportValidationError('Stage 1 (Identity): FIN must be exactly 12 digits or left blank until issued.', 0);
           return false;
         }
         if (stFan && normalizeFan(stFan).length !== 16) {
-          setStepError('FAN must be exactly 16 digits or left blank until issued.');
+          reportValidationError('Stage 1 (Identity): FAN must be exactly 16 digits or left blank until issued.', 0);
           return false;
         }
       }
       if (targetStep === 1 && !selectedFolder) {
-        setStepError('Select a class section for placement.');
+        reportValidationError('Stage 2 (Placement): Select a class section for placement.', 1);
         return false;
       }
       if (targetStep === 2 && stEmPhone.trim() && !isValidEthiopianPhone(stEmPhone)) {
-        setStepError('Emergency phone must be 10 digits (09… / 07…) or +251….');
+        reportValidationError('Stage 3 (Address): Emergency phone must be 10 digits (09… / 07…) or +251….', 2);
         return false;
       }
     } else {
       if (targetStep === 0) {
         if (tcFullName.trim().length < 2) {
-          setStepError('Enter the teacher’s full name to continue.');
+          reportValidationError('Stage 1 (Identity): Enter the teacher’s full name to continue.', 0);
           return false;
         }
         if (tcPhone.trim() && !isValidEthiopianPhone(tcPhone)) {
-          setStepError('Phone must be 10 digits (09… / 07…) or 13 chars (+251…).');
+          reportValidationError('Stage 1 (Identity): Phone must be 10 digits (09… / 07…) or 13 chars (+251…).', 0);
           return false;
         }
         if (tcFin && normalizeFin(tcFin).length !== 12) {
-          setStepError('FIN must be exactly 12 digits or left blank.');
+          reportValidationError('Stage 1 (Identity): FIN must be exactly 12 digits or left blank.', 0);
           return false;
         }
         if (tcFan && normalizeFan(tcFan).length !== 16) {
-          setStepError('FAN must be exactly 16 digits or left blank.');
+          reportValidationError('Stage 1 (Identity): FAN must be exactly 16 digits or left blank.', 0);
           return false;
         }
         if (tcEmPhone.trim() && !isValidEthiopianPhone(tcEmPhone)) {
-          setStepError('Emergency phone must be valid or left blank.');
+          reportValidationError('Stage 1 (Identity): Emergency phone must be valid or left blank.', 0);
           return false;
         }
       }
@@ -1324,10 +1328,10 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
       registrationStatus: mappedReg,
       enrollmentType: (stEnrollStatus === 'Transferred In' ? 'Transferred In' : 'Active') as 'Transferred In' | 'Active',
       cardStatus: (mappedReg !== 'Active' && stCardStatus === 'Active' ? 'Revoked' : stCardStatus) as CardStatus,
-      guardianName: cleanEnteredValue(stGuardianName) || cleanEnteredValue(stEmContactName),
       motherName: cleanEnteredValue(stMotherName),
       emergencyContactName: cleanEnteredValue(stEmContactName) || undefined,
       phone: normalizePhone(stPhone),
+      emergencyContactNumber: normalizePhone(stEmPhone),
       emergencyPhone: normalizePhone(stEmPhone),
       fin: normalizeFin(stFin),
       fan: normalizeFan(stFan),
@@ -1335,7 +1339,6 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
       identityPhotoStamped: stPhotoStamped || mergeTarget?.identityPhotoStamped || undefined,
       address: formatAddressParts(stAddr),
       addressParts: stAddr,
-      emergencyAddress: stEmAddr,
       origin: {
         ...stAddr,
         previousSchoolName: cleanEnteredValue(stOriginSchool),
@@ -1392,6 +1395,13 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
   const handleSaveStage = () => {
     if (!validateCurrentStep(step)) return;
     if (mode === 'student') {
+      if (!isAdmin && !canEnrollStudents) {
+        const msg =
+          'Permission required: ask an Administrator to enable student enrollment on your account.';
+        setStepError(msg);
+        showToast(msg);
+        return;
+      }
       if (stFullName.trim().length < 2) {
         setStepError('Enter the student’s full name before saving this stage.');
         return;
@@ -1427,6 +1437,12 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
       return;
     }
 
+    if (!isAdmin) {
+      const msg = 'Only Admin accounts can add or edit teacher records.';
+      setStepError(msg);
+      showToast(msg);
+      return;
+    }
     if (tcFullName.trim().length < 2) {
       setStepError('Enter the teacher’s full name before saving this stage.');
       return;
@@ -1447,67 +1463,107 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
     showToast(`Stage saved • Auto-Saved Offline (${formatShortTime(nowIso)})`);
   };
 
-  const finalizeStudentSave = (mergeTarget?: StudentRecord) => {
+  const finalizeStudentSave = async (mergeTarget?: StudentRecord) => {
+    if (isSaving) return;
+    setStepError('');
+    setStepErrorStage(null);
+    if (!isAdmin && !canEnrollStudents) {
+      const msg =
+        'Permission required: ask an Administrator to enable student enrollment on your account.';
+      reportValidationError(msg);
+      showToast(msg);
+      return;
+    }
     if (!validateCurrentStep(0) || !validateCurrentStep(1) || !validateCurrentStep(2)) {
       return;
     }
     if (isAdmin && stPortalPwd.trim() && stPortalPwd.length < 8) {
       setStPortalPwdError('Portal password must be at least 8 characters.');
-      setStepError('Portal password must be at least 8 characters.');
+      reportValidationError('Stage 3 (Address): Portal password must be at least 8 characters.', 2);
       return;
     }
     setStPortalPwdError('');
-    const folder = selectedFolder || folders[0];
-    const saved = upsertStudent(buildStudentPayload(mergeTarget));
+    setIsSaving(true);
+    try {
+      const folder = selectedFolder || folders[0];
+      const saved = upsertStudent(buildStudentPayload(mergeTarget));
 
-    if (stIsMonitor && folder) {
-      setFolderMonitor(folder.id, saved.id);
-    } else if (!stIsMonitor && folder?.monitorStudentId === saved.id) {
-      setFolderMonitor(folder.id, undefined);
-    }
+      if (stIsMonitor && folder) {
+        setFolderMonitor(folder.id, saved.id);
+      } else if (!stIsMonitor && folder?.monitorStudentId === saved.id) {
+        setFolderMonitor(folder.id, undefined);
+      }
 
-    const pendingPortalPwd = isAdmin ? stPortalPwd : '';
-    if (pendingPortalPwd.trim()) {
-      setStPortalPwd('');
-      setShowStPortalPwd(false);
-      setStPortalPwdStatus('Saving portal password...');
-      void upsertStudentPortalCredential(saved.id, pendingPortalPwd, saved.fullName).then((res) => {
-        setStPortalPwdStatus(res.message);
-        if (res.ok) showToast(res.message);
+      const pendingPortalPwd = isAdmin ? stPortalPwd : '';
+      if (pendingPortalPwd.trim()) {
+        setStPortalPwd('');
+        setShowStPortalPwd(false);
+        setStPortalPwdStatus('Saving portal password...');
+        const pwdRes = await upsertStudentPortalCredential(
+          saved.id,
+          pendingPortalPwd,
+          saved.fullName,
+        );
+        setStPortalPwdStatus(pwdRes.message);
+        if (pwdRes.ok) showToast(pwdRes.message);
+      }
+
+      sessionStorage.removeItem(draftKey);
+      onSavedStudent?.(saved);
+      setReceipt({
+        kind: 'student',
+        student: saved,
+        savedAtIso: new Date().toISOString(),
+        wasMerge: Boolean(mergeTarget),
       });
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? `Could not save student record: ${err.message}`
+          : 'Could not save student record. Please review the form and try again.';
+      reportValidationError(msg);
+      showToast(msg);
+    } finally {
+      setIsSaving(false);
     }
-
-    sessionStorage.removeItem(draftKey);
-    onSavedStudent?.(saved);
-    setReceipt({
-      kind: 'student',
-      student: saved,
-      savedAtIso: new Date().toISOString(),
-      wasMerge: Boolean(mergeTarget),
-    });
   };
 
-  const finalizeTeacherSave = (mergeTarget?: TeacherRecord) => {
+  const finalizeTeacherSave = async (mergeTarget?: TeacherRecord) => {
+    if (isSaving) return;
+    setStepError('');
+    setStepErrorStage(null);
     if (!validateCurrentStep(0)) return;
-    const saved = upsertTeacher(buildTeacherPayload(mergeTarget));
+    setIsSaving(true);
+    try {
+      const saved = upsertTeacher(buildTeacherPayload(mergeTarget));
 
-    if (tcHomeroomId) {
-      setFolderHomeroom(tcHomeroomId, saved.id);
-    } else if (initialTeacher?.homeroomFolderId) {
-      const prevFld = snapshot.classFolders.find((f) => f.id === initialTeacher.homeroomFolderId);
-      if (prevFld?.homeroomTeacherId === saved.id) {
-        setFolderHomeroom(prevFld.id, undefined);
+      if (tcHomeroomId) {
+        setFolderHomeroom(tcHomeroomId, saved.id);
+      } else if (initialTeacher?.homeroomFolderId) {
+        const prevFld = snapshot.classFolders.find((f) => f.id === initialTeacher.homeroomFolderId);
+        if (prevFld?.homeroomTeacherId === saved.id) {
+          setFolderHomeroom(prevFld.id, undefined);
+        }
       }
-    }
 
-    sessionStorage.removeItem(draftKey);
-    onSavedTeacher?.(saved);
-    setReceipt({
-      kind: 'teacher',
-      teacher: saved,
-      savedAtIso: new Date().toISOString(),
-      wasMerge: Boolean(mergeTarget),
-    });
+      sessionStorage.removeItem(draftKey);
+      onSavedTeacher?.(saved);
+      setReceipt({
+        kind: 'teacher',
+        teacher: saved,
+        savedAtIso: new Date().toISOString(),
+        wasMerge: Boolean(mergeTarget),
+      });
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? `Could not save teacher record: ${err.message}`
+          : 'Could not save teacher record. Please review the form and try again.';
+      reportValidationError(msg);
+      showToast(msg);
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   const handleSaveIdCardPdf = async () => {
@@ -1797,12 +1853,12 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                   />
                 </svg>
               </div>
-              <h3 className="text-xl font-bold tracking-tight">
-                {receipt.wasMerge
-                  ? 'Existing Record Updated'
-                  : receipt.kind === 'student'
-                    ? 'Student Enrolled Successfully'
-                    : 'Teacher Enrolled Successfully'}
+              <h3 className="text-xl font-bold tracking-tight tabular-data">
+                {receipt.kind === 'student' && receipt.student
+                  ? `Saved ${recId} to ${snapshot.classFolders.find((f) => f.id === receipt.student!.folderId)?.label || receipt.student.folderId}`
+                  : receipt.wasMerge
+                    ? `Updated ${recId}`
+                    : `Saved ${recId}`}
               </h3>
               <p className="text-xs font-medium tabular-data" style={{color: 'var(--status-success-text)'}}>
                 Auto-Saved Offline • {formatShortTime(receipt.savedAtIso)}
@@ -1871,7 +1927,7 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                 className="bb-btn-secondary min-h-[44px] inline-flex items-center justify-center gap-2 text-sm"
               >
                 <FileText className="w-4 h-4" />
-                <span>Open Profile Drawer</span>
+                <span>View Profile</span>
               </button>
 
               <button
@@ -1894,7 +1950,7 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                 className="bb-btn-primary min-h-[44px] inline-flex items-center justify-center gap-2 text-sm"
               >
                 <Check className="w-4 h-4" />
-                <span>Done</span>
+                <span>Close</span>
               </button>
             </div>
           </div>
@@ -2177,16 +2233,29 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
               {/* Inline per-step validation alert */}
               {stepError && (
                 <div
+                  ref={stepErrorRef}
                   role="alert"
-                  className="bb-view-enter rounded-xl border px-3.5 py-2.5 text-sm font-medium flex items-center gap-2"
+                  className="bb-view-enter rounded-xl border px-3.5 py-2.5 text-sm font-medium flex flex-wrap items-center justify-between gap-2"
                   style={{
                     backgroundColor: 'var(--status-danger-bg)',
                     color: 'var(--status-danger-text)',
                     borderColor: 'var(--status-danger-border)',
                   }}
                 >
-                  <AlertTriangle className="w-4 h-4 shrink-0" />
-                  <span>{stepError}</span>
+                  <div className="flex items-center gap-2 min-w-0">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span>{stepError}</span>
+                  </div>
+                  {stepErrorStage !== null && stepErrorStage !== step && (
+                    <button
+                      type="button"
+                      onClick={() => setStep(stepErrorStage)}
+                      className="min-h-[36px] px-3 rounded-lg text-xs font-bold border bg-white/90 shrink-0"
+                      style={{borderColor: 'var(--status-danger-border)', color: 'var(--status-danger-text)'}}
+                    >
+                      Go to Stage {stepErrorStage + 1}
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -2275,16 +2344,6 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                       </div>
 
                       <DualDobField dob={stDob} onChange={setStDob} />
-
-                      <div className="col-span-full min-w-0">
-                        <label className="block text-xs font-semibold mb-1.5">Guardian Full Name</label>
-                        <input
-                          className="enroll-field"
-                          value={stGuardianName}
-                          onChange={(e) => setStGuardianName(e.target.value)}
-                          placeholder="e.g., Gemechu Tadesse (parent or guardian)"
-                        />
-                      </div>
 
                       <div className="min-w-0">
                         <div className="flex items-center justify-between gap-2 mb-1.5">
@@ -2833,54 +2892,34 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                     </div>
 
                     <div className="pt-3 border-t space-y-3" style={{borderColor: 'var(--border-subtle)'}}>
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <h5 className="text-xs font-bold uppercase tracking-wide" style={{color: 'var(--brand-primary)'}}>
-                          Emergency Contact
-                        </h5>
-                        <button
-                          type="button"
-                          onClick={() => setStEmAddr({...stAddr})}
-                          className="min-h-[44px] px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 border hover:bg-[var(--brand-soft)]"
-                          style={{borderColor: 'var(--border-subtle)', color: 'var(--brand-accent)'}}
-                        >
-                          <Copy className="w-3.5 h-3.5" />
-                          <span>Copy to Emergency Caller Address</span>
-                        </button>
-                      </div>
+                      <h5 className="text-xs font-bold uppercase tracking-wide" style={{color: 'var(--brand-primary)'}}>
+                        Emergency Contact
+                      </h5>
 
                       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-2 gap-4">
-                        <div className="col-span-full min-w-0">
+                        <div className="min-w-0">
                           <label className="block text-xs font-semibold mb-1.5">Emergency Contact Name</label>
                           <input
                             ref={stEmNameRef}
-                            className="enroll-field"
-                            placeholder="e.g., Aster Bekele"
+                            className="enroll-field text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
+                            placeholder="e.g., Abebe Tadesse"
                             value={stEmContactName}
                             onChange={(e) => setStEmContactName(e.target.value)}
                             onKeyDown={(e) => advanceFocusOnEnter(e, stEmPhoneRef.current)}
                           />
                         </div>
-                        <div className="col-span-full min-w-0">
-                          <label className="block text-xs font-semibold mb-1.5">Emergency Phone</label>
+                        <div className="min-w-0">
+                          <label className="block text-xs font-semibold mb-1.5">Emergency Contact Number</label>
                           <NumericInput
                             ref={stEmPhoneRef}
                             inputMode="tel"
                             allowEmpty
                             sanitize={normalizePhone}
-                            className="enroll-field tabular-data"
+                            className="enroll-field text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
                             value={stEmPhone}
                             onRawChange={setStEmPhone}
                             onCommitString={setStEmPhone}
                             placeholder="e.g., 0911223344"
-                          />
-                        </div>
-                        <div className="col-span-full min-w-0">
-                          <label className="block text-xs font-semibold mb-1.5">Emergency Caller Address</label>
-                          <AutoGrowTextarea
-                            value={formatAddressParts(stEmAddr)}
-                            onChange={(val) => setStEmAddr(parsePastedAddress(val))}
-                            placeholder="e.g., Kore Town, 01 Kebele (or copy from above)"
-                            ariaLabel="Emergency caller address"
                           />
                         </div>
                       </div>
@@ -3071,12 +3110,9 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                             </button>
                           </div>
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1.5 text-xs leading-relaxed">
-                            <div className="sm:col-span-2 min-w-0 break-words"><span className="text-[var(--text-muted)]">Residential:</span> <strong>{formatAddressParts(stAddr) || '—'}</strong></div>
-                            <div className="min-w-0 break-words"><span className="text-[var(--text-muted)]">Emergency Contact:</span> <strong>{stEmContactName.trim() || stGuardianName.trim() || '—'}</strong></div>
-                            <div className="min-w-0 break-words"><span className="text-[var(--text-muted)]">Emergency Phone:</span> <strong className="tabular-data break-words">{normalizePhone(stEmPhone) || '—'}</strong></div>
-                            {formatAddressParts(stEmAddr) && (
-                              <div className="sm:col-span-2 min-w-0 break-words"><span className="text-[var(--text-muted)]">Caller Address:</span> <strong>{formatAddressParts(stEmAddr)}</strong></div>
-                            )}
+                            <div className="sm:col-span-2 min-w-0 break-words"><span className="text-[var(--text-muted)]">Address:</span> <strong>{formatAddressParts(stAddr) || '—'}</strong></div>
+                            <div className="min-w-0 break-words"><span className="text-[var(--text-muted)]">Emergency Contact Name:</span> <strong>{stEmContactName.trim() || '—'}</strong></div>
+                            <div className="min-w-0 break-words"><span className="text-[var(--text-muted)]">Emergency Contact Number:</span> <strong className="tabular-data break-words">{normalizePhone(stEmPhone) || '—'}</strong></div>
                           </div>
                         </section>
 
@@ -3095,20 +3131,22 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                           {studentDuplicate ? (
                             <button
                               type="button"
-                              onClick={() => finalizeStudentSave(studentDuplicate.record)}
-                              className="bb-btn-primary min-h-[44px] px-4 text-xs inline-flex items-center gap-1.5"
+                              disabled={isSaving}
+                              onClick={() => void finalizeStudentSave(studentDuplicate.record)}
+                              className="bb-btn-primary min-h-[44px] px-4 text-xs inline-flex items-center gap-1.5 disabled:opacity-60"
                             >
-                              <UserCheck className="w-4 h-4" />
-                              <span>Update Existing Record</span>
+                              {isSaving ? <Loader2 className="w-4 h-4 animate-spin" /> : <UserCheck className="w-4 h-4" />}
+                              <span>{isSaving ? 'Saving...' : 'Update Existing Record'}</span>
                             </button>
                           ) : (
                             <button
                               type="button"
-                              onClick={() => finalizeStudentSave()}
-                              className="bb-btn-primary min-h-[44px] px-4 text-xs inline-flex items-center gap-1.5"
+                              disabled={isSaving}
+                              onClick={() => void finalizeStudentSave()}
+                              className="bb-btn-primary min-h-[44px] px-4 text-xs inline-flex items-center gap-1.5 disabled:opacity-60"
                             >
-                              <Check className="w-4 h-4" />
-                              <span>{isEditingExisting || savedPersonId ? 'Update Existing Record' : 'Confirm & Save New Record'}</span>
+                              {isSaving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
+                              <span>{isSaving ? 'Saving...' : isEditingExisting || savedPersonId ? 'Update Existing Record' : 'Confirm & Save New Record'}</span>
                             </button>
                           )}
                         </section>
@@ -3401,12 +3439,12 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                           />
                         </div>
                         <div className="col-span-full min-w-0">
-                          <label className="block text-xs font-semibold mb-1.5">Emergency Caller Address</label>
+                          <label className="block text-xs font-semibold mb-1.5">Address</label>
                           <AutoGrowTextarea
                             value={formatAddressParts(tcEmAddr)}
                             onChange={(val) => setTcEmAddr(parsePastedAddress(val))}
                             placeholder="e.g., Kore Town, 01 Kebele"
-                            ariaLabel="Teacher emergency caller address"
+                            ariaLabel="Teacher emergency address"
                           />
                         </div>
                       </div>
@@ -3770,20 +3808,22 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                           {teacherDuplicate ? (
                             <button
                               type="button"
-                              onClick={() => finalizeTeacherSave(teacherDuplicate.record)}
-                              className="bb-btn-primary min-h-[44px] px-4 text-xs inline-flex items-center gap-1.5"
+                              disabled={isSaving}
+                              onClick={() => void finalizeTeacherSave(teacherDuplicate.record)}
+                              className="bb-btn-primary min-h-[44px] px-4 text-xs inline-flex items-center gap-1.5 disabled:opacity-60"
                             >
-                              <UserCheck className="w-4 h-4" />
-                              <span>Update Existing Record</span>
+                              {isSaving ? <Loader2 className="w-4 h-4 animate-spin" /> : <UserCheck className="w-4 h-4" />}
+                              <span>{isSaving ? 'Saving...' : 'Update Existing Record'}</span>
                             </button>
                           ) : (
                             <button
                               type="button"
-                              onClick={() => finalizeTeacherSave()}
-                              className="bb-btn-primary min-h-[44px] px-4 text-xs inline-flex items-center gap-1.5"
+                              disabled={isSaving}
+                              onClick={() => void finalizeTeacherSave()}
+                              className="bb-btn-primary min-h-[44px] px-4 text-xs inline-flex items-center gap-1.5 disabled:opacity-60"
                             >
-                              <Check className="w-4 h-4" />
-                              <span>{isEditingExisting || savedPersonId ? 'Update Existing Record' : 'Confirm & Save New Record'}</span>
+                              {isSaving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
+                              <span>{isSaving ? 'Saving...' : isEditingExisting || savedPersonId ? 'Update Existing Record' : 'Confirm & Save New Record'}</span>
                             </button>
                           )}
                         </section>
@@ -3872,20 +3912,23 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
               ) : (
                 <button
                   type="button"
+                  disabled={isSaving}
                   onClick={() =>
-                    mode === 'student'
+                    void (mode === 'student'
                       ? finalizeStudentSave(studentDuplicate?.record)
-                      : finalizeTeacherSave(teacherDuplicate?.record)
+                      : finalizeTeacherSave(teacherDuplicate?.record))
                   }
-                  className="bb-btn-primary min-h-[44px] px-4 sm:px-5 inline-flex items-center gap-1.5 text-sm"
+                  className="bb-btn-primary min-h-[44px] px-4 sm:px-5 inline-flex items-center gap-1.5 text-sm disabled:opacity-60"
                 >
-                  <Check className="w-4 h-4" />
+                  {isSaving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
                   <span>
-                    {(mode === 'student' ? studentDuplicate : teacherDuplicate)
-                      ? 'Update Existing'
-                      : isEditingExisting || savedPersonId
-                        ? 'Save Changes'
-                        : 'Confirm & Save'}
+                    {isSaving
+                      ? 'Saving...'
+                      : (mode === 'student' ? studentDuplicate : teacherDuplicate)
+                        ? 'Update Existing'
+                        : isEditingExisting || savedPersonId
+                          ? 'Save Changes'
+                          : 'Confirm & Save'}
                   </span>
                 </button>
               )}

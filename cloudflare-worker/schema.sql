@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS sync_records (
   payload_json TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   deleted_at TEXT,
+  purge_at TEXT,
   device_id TEXT NOT NULL,
   PRIMARY KEY (collection, record_id)
 );
@@ -36,6 +37,9 @@ CREATE INDEX IF NOT EXISTS idx_sync_records_collection_updated
 
 CREATE INDEX IF NOT EXISTS idx_sync_records_deleted_at
   ON sync_records (deleted_at);
+
+CREATE INDEX IF NOT EXISTS idx_sync_records_purge_at
+  ON sync_records (purge_at);
 
 CREATE INDEX IF NOT EXISTS idx_sync_records_device_id
   ON sync_records (device_id);
@@ -52,6 +56,7 @@ CREATE TABLE IF NOT EXISTS school_credentials (
   password_hash TEXT NOT NULL,
   recovery_pin_hash TEXT NOT NULL,
   disabled INTEGER NOT NULL DEFAULT 0,
+  can_enroll_students INTEGER NOT NULL DEFAULT 0,
   session_epoch INTEGER NOT NULL DEFAULT 1,
   password_updated_at TEXT NOT NULL,
   device_id TEXT NOT NULL,
@@ -101,7 +106,9 @@ CREATE TABLE IF NOT EXISTS online_enrollments (
   portal_cred_salt TEXT,
   portal_cred_hash TEXT,
   receipt_r2_key TEXT NOT NULL,
+  transcript_r2_key TEXT,
   portrait_r2_key TEXT,
+  payment_tx_ref TEXT,
   decision_status TEXT NOT NULL DEFAULT 'PENDING_APPROVAL' CHECK (
     decision_status IN ('PENDING_APPROVAL', 'APPROVED', 'REJECTED')
   ),
@@ -119,3 +126,20 @@ CREATE INDEX IF NOT EXISTS idx_online_enrollments_status_submitted
 
 CREATE INDEX IF NOT EXISTS idx_online_enrollments_submitted
   ON online_enrollments (submitted_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_online_enrollments_tx_ref
+  ON online_enrollments (payment_tx_ref);
+
+-- Verified incoming CBE school-account credit transactions only.
+-- Never store full SMS bodies, balances, or personal account alerts.
+CREATE TABLE IF NOT EXISTS cbe_payment_sms (
+  tx_ref TEXT PRIMARY KEY,
+  amount_etb REAL NOT NULL,
+  paid_at TEXT,
+  raw_sender TEXT,
+  matched_application_code TEXT,
+  received_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_cbe_payment_sms_matched
+  ON cbe_payment_sms (matched_application_code);

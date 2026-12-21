@@ -1,8 +1,18 @@
-import React, {useMemo} from 'react';
+import React, {useMemo, useState} from 'react';
+import {Loader2, Sparkles} from 'lucide-react';
+import {AdminAiStrategyChat} from '../components/AdminAiStrategyChat';
 import {useSchool} from '../context/SchoolContext';
+import {
+  requestAdminAiAssist,
+  type AdminAiLanguage,
+} from '../services/adminToolsService';
 
 export const AnalyticsView: React.FC = () => {
-  const {snapshot, visibleStudents, settings} = useSchool();
+  const {snapshot, visibleStudents, settings, isAdmin} = useSchool();
+  const [insightLang, setInsightLang] = useState<AdminAiLanguage>('om');
+  const [insightText, setInsightText] = useState('');
+  const [insightLoading, setInsightLoading] = useState(false);
+  const [insightError, setInsightError] = useState('');
 
   const data = useMemo(() => {
     const active = visibleStudents.filter((s) => s.registrationStatus === 'Active');
@@ -59,6 +69,47 @@ export const AnalyticsView: React.FC = () => {
     };
   }, [visibleStudents, snapshot.marks, snapshot.subjects, settings.academicYear, settings.activeSemester]);
 
+  if (!isAdmin) {
+    return (
+      <div className="bb-card rounded-2xl p-8 text-center max-w-lg mx-auto">
+        <p className="font-semibold">Admin Access Required</p>
+        <p className="text-sm mt-1" style={{color: 'var(--text-muted)'}}>
+          Whole-school analytics and AI strategy tools are restricted to Administrator accounts.
+        </p>
+      </div>
+    );
+  }
+
+  const handleGenerateInsight = async () => {
+    setInsightLoading(true);
+    setInsightError('');
+    const res = await requestAdminAiAssist(settings.cloudSync, settings.deviceId, {
+      mode: 'analytics_insight',
+      language: insightLang,
+      metrics: {
+        academicYear: settings.academicYear,
+        semester: settings.activeSemester,
+        activeStudents: data.totalActive,
+        femaleSharePct: data.femalePct,
+        meanScore: data.totalMarksAvg,
+        passRatePct: data.overallPassRate,
+        byGrade: data.byGrade,
+        subjects: data.subjectStats.map((s) => ({
+          code: s.code,
+          avg: s.avg,
+          passRatePct: s.passRate,
+          gradedCount: s.count,
+        })),
+      },
+    });
+    setInsightLoading(false);
+    if (!res.ok || !res.text) {
+      setInsightError(res.error || 'Could not generate analytics insights.');
+      return;
+    }
+    setInsightText(res.text);
+  };
+
   return (
     <div className="space-y-6 max-w-7xl mx-auto">
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -67,6 +118,61 @@ export const AnalyticsView: React.FC = () => {
         <StatTile label="Mean Score" value={data.totalMarksAvg} />
         <StatTile label="Pass Rate (>=50)" value={`${data.overallPassRate}%`} />
       </div>
+
+      <section className="bb-card rounded-2xl p-5 sm:p-6 space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-bold inline-flex items-center gap-2">
+              <Sparkles className="w-4 h-4" style={{color: 'var(--brand-primary)'}} />
+              <span>Analytics Insights (Aggregate Only)</span>
+            </h2>
+            <p className="text-xs mt-0.5" style={{color: 'var(--text-muted)'}}>
+              Only anonymous grade/subject totals and pass rates are sent to the server AI endpoint.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={insightLang}
+              onChange={(e) => setInsightLang(e.target.value as AdminAiLanguage)}
+              aria-label="Insight language"
+              className="bb-input text-xs py-1.5 min-h-[40px] w-auto"
+            >
+              <option value="om">Afaan Oromo</option>
+              <option value="am">Amharic</option>
+              <option value="en">English</option>
+            </select>
+            <button
+              type="button"
+              onClick={() => void handleGenerateInsight()}
+              disabled={insightLoading}
+              className="bb-btn-primary inline-flex items-center gap-1.5 text-xs min-h-[40px] whitespace-nowrap"
+            >
+              {insightLoading ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Sparkles className="w-3.5 h-3.5" />
+              )}
+              <span>{insightLoading ? 'Analyzing...' : 'Generate Insights'}</span>
+            </button>
+          </div>
+        </div>
+        {insightError && (
+          <p className="text-xs font-medium" style={{color: 'var(--status-danger-text)'}}>
+            {insightError}
+          </p>
+        )}
+        {insightText && (
+          <div
+            className="rounded-xl border p-4 text-sm whitespace-pre-wrap leading-relaxed"
+            style={{
+              backgroundColor: 'var(--surface-elevated)',
+              borderColor: 'var(--border-subtle)',
+            }}
+          >
+            {insightText}
+          </div>
+        )}
+      </section>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Enrollment bar chart (pure local SVG/CSS, zero CDN) */}
@@ -155,6 +261,8 @@ export const AnalyticsView: React.FC = () => {
           )}
         </section>
       </div>
+
+      <AdminAiStrategyChat />
     </div>
   );
 };

@@ -134,6 +134,7 @@ export const AccountsSecurityPanel: React.FC = () => {
     upsertCredential,
     upsertStudentPortalCredential,
     toggleAccountDisabled,
+    toggleTeacherCanEnrollStudents,
     importCredentialsList,
     pullCredentialsNow,
     showToast,
@@ -198,6 +199,7 @@ export const AccountsSecurityPanel: React.FC = () => {
   const [showTPwd, setShowTPwd] = useState(false);
   const [tPin, setTPin] = useState('');
   const [showTPin, setShowTPin] = useState(false);
+  const [tCanEnroll, setTCanEnroll] = useState(false);
   const [tBusy, setTBusy] = useState(false);
   const [tFeedback, setTFeedback] = useState<{ok: boolean; message: string} | null>(null);
 
@@ -1338,6 +1340,7 @@ export const AccountsSecurityPanel: React.FC = () => {
               teacherId: tTeacherId || undefined,
               password: tPwd,
               recoveryPin: tPin.trim() || undefined,
+              canEnrollStudents: tCanEnroll,
             });
             setTFeedback({ok: res.ok, message: res.message});
             if (res.ok) {
@@ -1346,6 +1349,7 @@ export const AccountsSecurityPanel: React.FC = () => {
               setTTeacherId('');
               setTPwd('');
               setTPin('');
+              setTCanEnroll(false);
             }
           } finally {
             setTBusy(false);
@@ -1428,6 +1432,26 @@ export const AccountsSecurityPanel: React.FC = () => {
           onBlurReset={hideAllSensitive}
           placeholder="e.g., 1234 (optional PIN)"
         />
+        <label
+          className="sm:col-span-2 lg:col-span-3 flex items-center gap-2.5 px-3 py-2 rounded-xl border min-h-[44px] cursor-pointer select-none"
+          style={{
+            backgroundColor: 'var(--surface-elevated)',
+            borderColor: 'var(--border-subtle)',
+          }}
+        >
+          <input
+            type="checkbox"
+            checked={tCanEnroll}
+            onChange={(e) => setTCanEnroll(e.target.checked)}
+            className="w-4 h-4 rounded accent-[#0B3B8C]"
+          />
+          <span className="text-xs font-semibold" style={{color: 'var(--text-primary)'}}>
+            Allow Student Enrollment
+          </span>
+          <span className="text-[11px]" style={{color: 'var(--text-muted)'}}>
+            (OFF by default — enables registering/editing students in assigned classes only)
+          </span>
+        </label>
         <button
           type="submit"
           disabled={tBusy}
@@ -1531,6 +1555,24 @@ export const AccountsSecurityPanel: React.FC = () => {
                           >
                             {acc.disabled ? 'Disabled' : 'Active'}
                           </span>
+                          <span
+                            className="px-2 py-0.5 rounded-md text-[11px] font-bold border"
+                            style={
+                              acc.canEnrollStudents
+                                ? {
+                                    backgroundColor: 'var(--brand-soft)',
+                                    color: 'var(--brand-primary)',
+                                    borderColor: 'var(--border-strong)',
+                                  }
+                                : {
+                                    backgroundColor: 'var(--surface-card)',
+                                    color: 'var(--text-muted)',
+                                    borderColor: 'var(--border-subtle)',
+                                  }
+                            }
+                          >
+                            {acc.canEnrollStudents ? 'Can Enroll Students' : 'Enroll Disabled'}
+                          </span>
                         </div>
                         <div className="text-xs truncate" style={{color: 'var(--text-secondary)'}}>
                           {acc.username}
@@ -1538,6 +1580,27 @@ export const AccountsSecurityPanel: React.FC = () => {
                         </div>
                       </div>
                       <div className="flex flex-wrap gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={async () => {
+                            hideAllSensitive();
+                            setLifecycleFeedback(null);
+                            setAccountBusyId(acc.accountId);
+                            try {
+                              const res = await toggleTeacherCanEnrollStudents(
+                                acc.accountId,
+                                !acc.canEnrollStudents,
+                              );
+                              setLifecycleFeedback(res);
+                            } finally {
+                              setAccountBusyId(null);
+                            }
+                          }}
+                          className="bb-btn-secondary min-h-[44px] px-3 text-xs"
+                        >
+                          {acc.canEnrollStudents ? 'Revoke Enroll' : 'Allow Enroll'}
+                        </button>
                         <button
                           type="button"
                           disabled={isBusy}

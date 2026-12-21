@@ -31,7 +31,7 @@ export const StudentProfileDrawer: React.FC<StudentDrawerProps> = ({
   onDelete,
   onShowQr,
 }) => {
-  const {isAdmin, settings, setFolderMonitor, snapshot, navigateAndScrollTo} = useSchool();
+  const {isAdmin, canEnrollStudents, settings, setFolderMonitor, snapshot, navigateAndScrollTo} = useSchool();
   const missing = getMissingProfileFields(student, 'Student');
   const age = computeAgeFromDob(student.dateOfBirth);
   const fullAddr = student.address || formatAddressParts(student.addressParts);
@@ -153,7 +153,7 @@ export const StudentProfileDrawer: React.FC<StudentDrawerProps> = ({
                 className="bb-btn-secondary inline-flex items-center justify-center gap-2 text-xs"
               >
                 <MessageSquare className="w-4 h-4" />
-                <span>SMS Guardian</span>
+                <span>SMS Emergency Contact</span>
               </a>
             </div>
           )}
@@ -165,8 +165,15 @@ export const StudentProfileDrawer: React.FC<StudentDrawerProps> = ({
             {isAdmin && (
               <>
                 <DrawerRow label="Mother's Name" value={student.motherName || '—'} />
-                <DrawerRow label="Guardian" value={student.guardianName || '—'} />
-                <DrawerRow label="Emergency Phone" value={student.emergencyPhone || '—'} mono />
+                <DrawerRow
+                  label="Emergency Contact Name"
+                  value={student.emergencyContactName || student.guardianName || '—'}
+                />
+                <DrawerRow
+                  label="Emergency Contact Number"
+                  value={student.emergencyContactNumber || student.emergencyPhone || '—'}
+                  mono
+                />
                 <DrawerRow label="FIN" value={student.fin || '—'} mono />
                 <DrawerRow label="FAN" value={student.fan || '—'} mono />
                 <DrawerRow label="Address" value={fullAddr || '—'} />
@@ -280,6 +287,12 @@ export const StudentProfileDrawer: React.FC<StudentDrawerProps> = ({
             <FileDown className="w-4 h-4 shrink-0" />
             <span>Official Transcript PDF</span>
           </button>
+          {(isAdmin || canEnrollStudents) && onEdit && (
+            <button type="button" onClick={onEdit} className="bb-btn-primary inline-flex items-center gap-1.5 text-xs">
+              <Edit3 className="w-4 h-4" />
+              <span>Edit</span>
+            </button>
+          )}
           {isAdmin && (
             <>
               <button
@@ -295,12 +308,6 @@ export const StudentProfileDrawer: React.FC<StudentDrawerProps> = ({
                 <Shield className="w-4 h-4" />
                 <span>{student.isMonitor ? 'Unset Monitor' : 'Set Monitor'}</span>
               </button>
-              {onEdit && (
-                <button type="button" onClick={onEdit} className="bb-btn-primary inline-flex items-center gap-1.5 text-xs">
-                  <Edit3 className="w-4 h-4" />
-                  <span>Edit</span>
-                </button>
-              )}
               {onDelete && (
                 <button
                   type="button"

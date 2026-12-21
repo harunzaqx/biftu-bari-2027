@@ -29,6 +29,7 @@ export const DashboardView: React.FC = () => {
     visibleStudents,
     visibleFolders,
     isAdmin,
+    isSubjectOnlyTeacher,
     isOnline,
     isSyncing,
     isUploading,
@@ -36,6 +37,7 @@ export const DashboardView: React.FC = () => {
     lastSyncMessage,
     navigateAndScrollTo,
     updateCheck,
+    pendingEnrollmentCount,
     uploadAllLocalDataToCloud,
     checkForUpdateAndSync,
   } = useSchool();
@@ -179,6 +181,7 @@ export const DashboardView: React.FC = () => {
     <div className="space-y-6 max-w-7xl mx-auto">
       <DashboardHeroCarousel />
 
+      {isAdmin && (
       <section
         className="bb-card px-4 py-3 rounded-2xl border space-y-2.5"
         aria-label="Cloud Sync and Backup"
@@ -260,8 +263,10 @@ export const DashboardView: React.FC = () => {
           </div>
         )}
       </section>
+      )}
 
-      {/* Key metrics strip */}
+      {/* Key metrics strip — Admin only (never expose whole-school KPIs to non-Admins) */}
+      {isAdmin && (
       <section className="grid grid-cols-2 lg:grid-cols-5 gap-3 sm:gap-4" aria-label="School summary">
         <MetricCard
           label="Active Students"
@@ -303,17 +308,15 @@ export const DashboardView: React.FC = () => {
               {subjectSummary.unstaffedCount} unstaffed slots
             </div>
           </button>
-          {isAdmin && (
-            <button
-              type="button"
-              onClick={() => navigateAndScrollTo({route: 'subjects', tab: 'new'})}
-              className="min-h-[36px] px-2.5 rounded-lg text-[11px] font-semibold inline-flex items-center justify-center gap-1 hover:bg-[var(--brand-soft)] border"
-              style={{borderColor: 'var(--border-subtle)', color: 'var(--brand-primary)'}}
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>Add Subject</span>
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => navigateAndScrollTo({route: 'subjects', tab: 'new'})}
+            className="min-h-[36px] px-2.5 rounded-lg text-[11px] font-semibold inline-flex items-center justify-center gap-1 hover:bg-[var(--brand-soft)] border"
+            style={{borderColor: 'var(--border-subtle)', color: 'var(--brand-primary)'}}
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Add Subject</span>
+          </button>
         </div>
         <MetricCard
           label="Today Attendance"
@@ -328,6 +331,7 @@ export const DashboardView: React.FC = () => {
           onClick={() => navigateAndScrollTo({route: 'marks'})}
         />
       </section>
+      )}
 
       {stats.conflictsCount > 0 && isAdmin && (
         <section
@@ -359,7 +363,8 @@ export const DashboardView: React.FC = () => {
 
       {/* Two-column workspace shortcuts + class folders */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        <section className="lg:col-span-7 bb-card rounded-2xl p-5 sm:p-6 space-y-4">
+        {!isSubjectOnlyTeacher && (
+        <section className="lg:col-span-12 bb-card rounded-2xl p-5 sm:p-6 space-y-4">
           <div className="flex items-center justify-between gap-2">
             <h3 className="text-base font-bold">Class Folders</h3>
             <button
@@ -411,51 +416,125 @@ export const DashboardView: React.FC = () => {
             })}
           </div>
         </section>
+        )}
 
-        <section className="lg:col-span-5 bb-card rounded-2xl p-5 sm:p-6 space-y-4">
+        <section className={`${isSubjectOnlyTeacher ? 'lg:col-span-12' : 'lg:col-span-12'} bb-card rounded-2xl p-5 sm:p-6 space-y-4`}>
           <h3 className="text-base font-bold">Quick Actions</h3>
-          <div className="divide-y" style={{borderColor: 'var(--border-subtle)'}}>
+          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3">
             {[
-              {label: 'Record Attendance', desc: 'Homeroom & subject roll call', route: 'attendance' as const, icon: <ClipboardCheck className="w-4 h-4" />},
-              {label: 'Enter Marks & Ranks', desc: 'Continuous, midterm & final', route: 'marks' as const, icon: <BookOpenCheck className="w-4 h-4" />},
-              {label: 'Manage Students & IDs', desc: 'Enroll, transfer & QR scan', route: 'students' as const, icon: <GraduationCap className="w-4 h-4" />},
-              {label: 'Faculty Directory', desc: 'Roles & subject assignments', route: 'teachers' as const, icon: <Users className="w-4 h-4" />},
-              {label: 'Create Timetable', desc: 'Weekly periods & rooms', route: 'timetable' as const, icon: <CalendarClock className="w-4 h-4" />},
-              {label: 'Print Center & PDFs', desc: 'QR ID cards & report sheets', route: 'print' as const, icon: <Printer className="w-4 h-4" />},
-              {label: 'Academic Analytics', desc: 'Pass rates & distributions', route: 'analytics' as const, icon: <BarChart3 className="w-4 h-4" />},
-            ].map((item) => (
-              <button
-                key={item.route}
-                type="button"
-                onClick={() => navigateAndScrollTo({route: item.route})}
-                className="w-full min-h-[52px] py-2.5 px-2 -mx-2 rounded-xl flex items-center justify-between gap-3 text-left transition-colors hover:bg-[var(--brand-soft)]"
-              >
-                <div className="flex items-center gap-3 min-w-0">
-                  <span
-                    className="w-9 h-9 rounded-lg flex items-center justify-center shrink-0"
-                    style={{
-                      backgroundColor: 'var(--brand-soft)',
-                      color: 'var(--brand-primary)',
-                    }}
-                  >
-                    {item.icon}
-                  </span>
-                  <div className="min-w-0">
-                    <div className="text-sm font-semibold truncate">{item.label}</div>
-                    <div className="text-xs truncate" style={{color: 'var(--text-muted)'}}>
+              {
+                label: 'Record Attendance',
+                desc: isSubjectOnlyTeacher ? 'Subject roll call' : 'Homeroom & subject roll call',
+                route: 'attendance' as const,
+                icon: <ClipboardCheck className="w-5 h-5" />,
+                primary: true,
+              },
+              {
+                label: 'Enter Marks & Ranks',
+                desc: 'Continuous, midterm & final',
+                route: 'marks' as const,
+                icon: <BookOpenCheck className="w-5 h-5" />,
+              },
+              {
+                label: isSubjectOnlyTeacher ? 'My Timetable' : 'Create Timetable',
+                desc: isSubjectOnlyTeacher ? 'Read-only personal schedule' : 'Weekly periods & teachers',
+                route: 'timetable' as const,
+                icon: <CalendarClock className="w-5 h-5" />,
+              },
+              ...(!isSubjectOnlyTeacher
+                ? [
+                    {
+                      label: 'Manage Students & IDs',
+                      desc: 'Assigned class roster & QR scan',
+                      route: 'students' as const,
+                      icon: <GraduationCap className="w-5 h-5" />,
+                      badgeCount: isAdmin && pendingEnrollmentCount > 0 ? pendingEnrollmentCount : 0,
+                    },
+                  ]
+                : []),
+              ...(isAdmin
+                ? [
+                    {
+                      label: 'Faculty Directory',
+                      desc: 'Roles & subject assignments',
+                      route: 'teachers' as const,
+                      icon: <Users className="w-5 h-5" />,
+                    },
+                    {
+                      label: 'Print Center & PDFs',
+                      desc: 'QR ID cards & report sheets',
+                      route: 'print' as const,
+                      icon: <Printer className="w-5 h-5" />,
+                    },
+                    {
+                      label: 'Academic Analytics',
+                      desc: 'Pass rates & distributions',
+                      route: 'analytics' as const,
+                      icon: <BarChart3 className="w-5 h-5" />,
+                    },
+                  ]
+                : []),
+            ].map((item) => {
+              const isPrimary = Boolean(item.primary);
+              return (
+                <button
+                  key={item.route}
+                  type="button"
+                  onClick={() => navigateAndScrollTo({route: item.route})}
+                  className={`relative rounded-2xl p-4 border text-left flex flex-col justify-between gap-3 min-h-[112px] transition-transform active:scale-[0.985] ${
+                    isPrimary
+                      ? 'bg-[#0B2545] text-white border-[#0B2545] shadow-md hover:bg-[#0F315B]'
+                      : 'hover:bg-[var(--brand-soft)]'
+                  }`}
+                  style={
+                    isPrimary
+                      ? undefined
+                      : {
+                          backgroundColor: 'var(--surface-elevated)',
+                          borderColor: 'var(--border-subtle)',
+                        }
+                  }
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <span
+                      className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0"
+                      style={
+                        isPrimary
+                          ? {backgroundColor: 'rgba(217, 155, 38, 0.2)', color: '#F6C453'}
+                          : {backgroundColor: 'var(--brand-soft)', color: 'var(--brand-primary)'}
+                      }
+                    >
+                      {item.icon}
+                    </span>
+                    {typeof item.badgeCount === 'number' && item.badgeCount > 0 && (
+                      <span
+                        className="px-2 py-0.5 rounded-full text-[11px] font-bold tabular-data shrink-0"
+                        style={{backgroundColor: '#D99B26', color: '#0B2545'}}
+                        aria-label={`${item.badgeCount} pending online enrollments`}
+                      >
+                        {item.badgeCount}
+                      </span>
+                    )}
+                  </div>
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="text-xs sm:text-sm font-bold leading-snug">{item.label}</div>
+                    <div
+                      className="text-[11px] leading-snug"
+                      style={{color: isPrimary ? 'rgba(255,255,255,0.78)' : 'var(--text-muted)'}}
+                    >
                       {item.desc}
                     </div>
                   </div>
-                </div>
-                <ArrowRight className="w-4 h-4 shrink-0" style={{color: 'var(--text-muted)'}} />
-              </button>
-            ))}
+                </button>
+              );
+            })}
           </div>
         </section>
       </div>
 
       {/* Honor Roll & Academic Calendar / Exam Countdown */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {!isSubjectOnlyTeacher && (
         <section className="lg:col-span-6 bb-card rounded-2xl p-5 sm:p-6 space-y-4">
           <div className="flex items-center justify-between gap-2">
             <h3 className="text-base font-bold inline-flex items-center gap-2">
@@ -517,8 +596,9 @@ export const DashboardView: React.FC = () => {
             </div>
           )}
         </section>
+        )}
 
-        <section className="lg:col-span-6 bb-card rounded-2xl p-5 sm:p-6 space-y-4">
+        <section className={`${isSubjectOnlyTeacher ? 'lg:col-span-12' : 'lg:col-span-6'} bb-card rounded-2xl p-5 sm:p-6 space-y-4`}>
           <div className="flex items-center justify-between gap-2">
             <h3 className="text-base font-bold inline-flex items-center gap-2">
               <CalendarDays className="w-4 h-4" style={{color: 'var(--brand-accent)'}} />

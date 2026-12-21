@@ -18,6 +18,7 @@ export type RouteId =
   | 'director'
   | 'print'
   | 'database'
+  | 'recycle-bin'
   | 'settings';
 
 export type RegistrationStatus =
@@ -44,6 +45,7 @@ export interface SchoolCredential {
   passwordHash: string; // base64 PBKDF2-SHA256
   recoveryPinHash: string; // base64 salted hash (salt:hash) or 'NONE'
   disabled?: boolean;
+  canEnrollStudents?: boolean;
   sessionEpoch?: number;
   passwordUpdatedAt: string;
   deviceId: string;
@@ -239,9 +241,10 @@ export interface StudentRecord {
   repeating?: boolean;
   isMonitor?: boolean;
   isLegacyArchive?: boolean;
-  guardianName: string;
+  guardianName?: string;
   motherName?: string;
   emergencyContactName?: string;
+  emergencyContactNumber?: string;
   phone?: string;
   emergencyPhone?: string;
   address?: string;
@@ -257,12 +260,23 @@ export interface StudentRecord {
   cardIssuedEpoch?: number;
   cardVersion?: number;
   cardValidUntil?: string;
+  receiptR2Key?: string;
+  transcriptR2Key?: string;
+  portraitR2Key?: string;
+  onlineEnrollmentHistory?: Array<{
+    applicationCode: string;
+    studentType: StudentAdmissionType;
+    approvedAt: string;
+    assignedGrade: number;
+    assignedSection: string;
+  }>;
   previousTranscripts?: PreviousTranscriptGroups;
   schoolYearHistory?: Record<string, StudentYearSummary>;
   enrolledAt: string;
   createdAt?: string;
   updatedAt: string;
   deletedAt?: string;
+  purgeAt?: string;
   deviceId: string;
 }
 
@@ -287,6 +301,7 @@ export interface TeacherRecord {
   addressParts?: AddressInfo;
   emergencyAddress?: AddressInfo;
   emergencyContactName?: string;
+  emergencyContactNumber?: string;
   phone?: string;
   emergencyPhone?: string;
   qualification: string;
@@ -301,6 +316,7 @@ export interface TeacherRecord {
   createdAt?: string;
   updatedAt: string;
   deletedAt?: string;
+  purgeAt?: string;
   deviceId: string;
 }
 
@@ -354,7 +370,7 @@ export interface TimetableSlot {
 export interface DirectorLog {
   id: string;
   date: string;
-  category: 'Notice' | 'Transfer' | 'Discipline' | 'Approval' | 'Audit';
+  category: 'Notice' | 'Transfer' | 'Discipline' | 'Approval' | 'Audit' | 'Letter';
   title: string;
   details: string;
   relatedPersonId?: string;
@@ -362,7 +378,19 @@ export interface DirectorLog {
   createdBy: string;
   updatedAt: string;
   deletedAt?: string;
+  purgeAt?: string;
   deviceId: string;
+  letterMeta?: {
+    refNo: string;
+    dateEc: string;
+    dateIso: string;
+    recipient: string;
+    subject: string;
+    cc: string;
+    language: 'om' | 'am' | 'en' | 'bilingual';
+    templateKey: string;
+    includeDirectorStamp?: boolean;
+  };
 }
 
 export interface ArchiveSectionSnapshot {
@@ -481,6 +509,7 @@ export interface SchoolMediaAssets {
   schoolStamp: string;
   directorStamp: string;
   directorSignature: string;
+  campusPhoto?: string;
   includeDirectorStampOnCardBack?: boolean;
   schoolStampTransform?: StampTransform;
   directorStampTransform?: StampTransform;
@@ -525,6 +554,7 @@ export interface OnlineEnrollmentApplicantProfile {
   guardianName?: string;
   phone?: string;
   emergencyContactName?: string;
+  emergencyContactNumber?: string;
   emergencyPhone?: string;
   emergencyAddress?: AddressInfo;
   fin?: string;
@@ -535,6 +565,7 @@ export interface OnlineEnrollmentApplicantProfile {
   previousStream?: string;
   address?: string;
   paymentReference?: string;
+  paymentTxRef?: string;
   addressParts?: AddressInfo;
 }
 
@@ -546,7 +577,9 @@ export interface OnlineEnrollmentApplication {
   applicant: OnlineEnrollmentApplicantProfile;
   hasPortalCredential: boolean;
   receiptKey: string;
+  transcriptKey?: string | null;
   portraitKey: string | null;
+  paymentTxRef?: string | null;
   decisionStatus: OnlineEnrollmentDecisionStatus;
   adminFeedback: string;
   assignedEnrollmentId: string | null;
@@ -616,6 +649,11 @@ export interface SchoolSettings {
   cloudSync: CloudSyncConfig;
   media: SchoolMediaAssets;
   logoUpdatedAt?: string;
+  campusPhotoUpdatedAt?: string;
+  campusPhotoOnMobile?: boolean;
+  campusPhotoScrimOpacity?: number;
+  publicSiteUrl?: string;
+  uiLanguage?: 'en' | 'om' | 'am';
   lastSavedAt?: string;
 }
 
@@ -747,6 +785,7 @@ export interface SessionState {
   role: UserRole | null;
   teacherId?: string;
   studentId?: string;
+  canEnrollStudents?: boolean;
   sessionEpoch?: number;
   lastActiveAt: number;
   backgroundedAt: number | null;

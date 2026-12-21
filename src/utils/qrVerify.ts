@@ -32,22 +32,28 @@ function base64UrlDecode(input: string): string {
   return new TextDecoder().decode(bytes);
 }
 
-export const DEFAULT_VERIFY_BASE_URL = 'https://biftu-bar.vercel.app';
+export const DEFAULT_VERIFY_BASE_URL = '';
 
-export const LEGACY_VERIFY_HOSTS = ['biftu-bari-school-2026.vercel.app'] as const;
+export const LEGACY_VERIFY_HOSTS = [] as const;
 
 function resolveCanonicalVerifyBase(): string {
   const override = (
-    import.meta.env.VITE_VERIFY_BASE_URL as string | undefined
-  )?.trim();
-  if (!override) return DEFAULT_VERIFY_BASE_URL;
-  try {
-    const parsed = new URL(override);
-    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-      return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+    (import.meta.env.VITE_VERIFY_BASE_URL as string | undefined) ||
+    (import.meta.env.VITE_PUBLIC_SITE_URL as string | undefined) ||
+    ''
+  ).trim();
+  if (override) {
+    try {
+      const parsed = new URL(override);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+      }
+    } catch {
+      // fall through to runtime window origin
     }
-  } catch {
-    // Fall back strictly to the default verification origin
+  }
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    return window.location.origin.replace(/\/+$/, '');
   }
   return DEFAULT_VERIFY_BASE_URL;
 }
@@ -56,12 +62,14 @@ export const CANONICAL_VERIFY_BASE = resolveCanonicalVerifyBase();
 
 function getAcceptedVerifyHosts(): Set<string> {
   const hosts = new Set<string>(LEGACY_VERIFY_HOSTS);
-  try {
-    hosts.add(new URL(CANONICAL_VERIFY_BASE).hostname.toLowerCase());
-  } catch {
-    hosts.add('biftu-bar.vercel.app');
+  const liveBase = resolveCanonicalVerifyBase();
+  if (liveBase) {
+    try {
+      hosts.add(new URL(liveBase).hostname.toLowerCase());
+    } catch {
+      // ignore invalid URL
+    }
   }
-  hosts.add('biftu-bar.vercel.app');
   if (typeof window !== 'undefined' && window.location?.hostname) {
     hosts.add(window.location.hostname.toLowerCase());
   }

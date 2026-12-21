@@ -1,5 +1,6 @@
 import {SCHOOL_CREST_URL} from '../data/defaults';
 import type {SchoolSettings} from '../types/school';
+import {DEFAULT_CLOUDFLARE_SYNC_URL} from './cloudSyncConfig';
 
 export const SCHOOL_LOGO_CACHE_KEY = 'bb_school_logo_cache_v1';
 
@@ -48,8 +49,10 @@ export function getEffectiveSchoolLogo(settings?: SchoolSettings | null): string
   return settingsLogo || SCHOOL_CREST_URL;
 }
 
-export const PUBLIC_SCHOOL_LOGO_URL =
-  'https://biftu-bari-2027.harunaman281.workers.dev/public/school-logo';
+export function getPublicSchoolLogoUrl(endpointUrl?: string): string {
+  const base = (endpointUrl || DEFAULT_CLOUDFLARE_SYNC_URL || '').trim().replace(/\/+$/, '');
+  return base ? `${base}/public/school-logo` : SCHOOL_CREST_URL;
+}
 
 function appendCacheVersion(url: string, version?: string): string {
   if (!url || url.startsWith('data:')) return url;

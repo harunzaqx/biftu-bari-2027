@@ -12,9 +12,10 @@ import type {
 } from '../types/school';
 import {CANONICAL_SHARED_PRESETS} from './subjectPresets';
 import {getDefaultCloudSyncConfig} from '../utils/cloudSyncConfig';
+import defaultCampusPhoto from '../assets/images/biftu_bari_campus_1797686940303.jpg';
 
-export const SCHOOL_CREST_URL = '/src/assets/images/biftu_bari_crest_1797686940238.jpg';
-export const SCHOOL_CAMPUS_URL = '/src/assets/images/biftu_bari_campus_1797686940303.jpg';
+export const SCHOOL_CREST_URL = '/school-crest.png';
+export const SCHOOL_CAMPUS_URL = defaultCampusPhoto;
 
 /**
  * Canonical Ethiopian Secondary School sections (Grades 9–12, Streams & Sections).
@@ -140,8 +141,11 @@ export function buildDefaultSettings(deviceId: string): SchoolSettings {
       schoolStamp: '',
       directorStamp: '',
       directorSignature: '',
+      campusPhoto: '',
       includeDirectorStampOnCardBack: false,
     },
+    campusPhotoOnMobile: false,
+    campusPhotoScrimOpacity: 60,
   };
 }
 
@@ -279,10 +283,10 @@ export function buildDemoSeedData(deviceId: string): Pick<
       registrationStatus: item[6],
       cardStatus: item[7],
       isMonitor: item[8],
-      guardianName: `Parent of ${item[0].split(' ')[0]}`,
+      emergencyContactName: `Parent of ${item[0].split(' ')[0]}`,
       motherName: idx % 3 === 0 ? '' : 'Ayelech Tadesse',
       phone: idx % 5 === 0 ? '' : `091${idx % 10}10${seq}`,
-      emergencyPhone: `092210${seq}`,
+      emergencyContactNumber: `092210${seq}`,
       address: 'Oromia, West Arsi Zone, Kore Woreda, Kore Town, 01 Kebele',
       addressParts: {
         region: 'Oromia',

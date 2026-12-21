@@ -456,7 +456,6 @@ export const OnlineEnrollmentPage: React.FC = () => {
   const [newStep, setNewStep] = useState(0);
   const [fullName, setFullName] = useState('');
   const [motherName, setMotherName] = useState('');
-  const [guardianName, setGuardianName] = useState('');
   const [gender, setGender] = useState<'Male' | 'Female'>('Male');
   const [dateOfBirth, setDateOfBirth] = useState('2010-01-01');
   const [phone, setPhone] = useState('');
@@ -472,8 +471,13 @@ export const OnlineEnrollmentPage: React.FC = () => {
   const [pasteBox, setPasteBox] = useState('');
   const [addressParts, setAddressParts] = useState<AddressInfo>(EMPTY_ADDR);
   const [emergencyContactName, setEmergencyContactName] = useState('');
-  const [emergencyPhone, setEmergencyPhone] = useState('');
-  const [emergencyAddress, setEmergencyAddress] = useState<AddressInfo>(EMPTY_ADDR);
+  const [emergencyContactNumber, setEmergencyContactNumber] = useState('');
+
+  // Required Previous Transcript upload (New students only: image compressed <=1600px <4.5MB or PDF <5MB)
+  const [transcriptDataUrl, setTranscriptDataUrl] = useState('');
+  const [transcriptFileName, setTranscriptFileName] = useState('');
+  const [transcriptSizeNote, setTranscriptSizeNote] = useState('');
+  const [transcriptBusy, setTranscriptBusy] = useState(false);
 
   // Optional portal password (client-side fresh 16-byte salt + PBKDF2-SHA256)
   const [portalPassword, setPortalPassword] = useState('');
@@ -788,6 +792,52 @@ export const OnlineEnrollmentPage: React.FC = () => {
     }
   };
 
+  const handleTranscriptSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setSubmitError('');
+    setTranscriptBusy(true);
+    try {
+      const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
+      if (isPdf) {
+        if (file.size > 5 * 1024 * 1024) {
+          setSubmitError('Transcript PDF must be smaller than 5 MB.');
+          return;
+        }
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.onerror = () => reject(new Error('Failed to read PDF transcript.'));
+          reader.readAsDataURL(file);
+        });
+        if (!isMountedRef.current) return;
+        setTranscriptDataUrl(dataUrl);
+        setTranscriptFileName(file.name);
+        setTranscriptSizeNote(`PDF • ${(file.size / (1024 * 1024)).toFixed(2)} MB`);
+      } else {
+        const result = await compressImageForUpload(file, {
+          kind: 'receipt',
+          preserveAlpha: false,
+        });
+        if (!isMountedRef.current) return;
+        if (result.outputBytes > 4.5 * 1024 * 1024) {
+          setSubmitError('Compressed transcript image still exceeds 4.5 MB. Try a clearer photo.');
+          return;
+        }
+        setTranscriptDataUrl(result.dataUrl);
+        setTranscriptFileName(file.name);
+        setTranscriptSizeNote(result.summary);
+      }
+    } catch (err) {
+      if (isMountedRef.current) {
+        setSubmitError(err instanceof Error ? err.message : 'Could not process transcript file.');
+      }
+    } finally {
+      if (isMountedRef.current) setTranscriptBusy(false);
+    }
+  };
+
   const validateNewStudentStep = (stepIdx: number): boolean => {
     setSubmitError('');
     if (stepIdx === 0) {
@@ -808,6 +858,10 @@ export const OnlineEnrollmentPage: React.FC = () => {
         return false;
       }
     }
+    if (stepIdx === 1 && !transcriptDataUrl) {
+      setSubmitError('Please upload your Previous Transcript (PNG, JPEG, WebP, or PDF).');
+      return false;
+    }
     return true;
   };
 
@@ -815,6 +869,13 @@ export const OnlineEnrollmentPage: React.FC = () => {
     e.preventDefault();
     setSubmitError('');
     setShowPortalPassword(false);
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setSubmitError('Could not reach school server. Please check connection and tap Submit again.');
+      return;
+    }
+
+    const cleanTxRef = paymentReference.trim().toUpperCase();
 
     if (studentType === 'Promoted' || studentType === 'Repeated') {
       if (!verifiedMatch?.id) {
@@ -830,12 +891,16 @@ export const OnlineEnrollmentPage: React.FC = () => {
         const res = await submitPublicEnrollment({
           studentType,
           enrollmentNumber: verifiedMatch.id,
-          paymentReference: paymentReference.trim(),
+          paymentReference: cleanTxRef,
+          paymentTxRef: cleanTxRef,
           receiptDataUrl,
         });
         if (!isMountedRef.current) return;
         if (!res.ok || !res.applicationCode) {
-          setSubmitError(res.error || 'Could not submit renewal application.');
+          setSubmitError(
+            res.error ||
+              'Could not reach school server. Please check connection and tap Submit again.',
+          );
           return;
         }
         setReceiptResult({
@@ -856,6 +921,11 @@ export const OnlineEnrollmentPage: React.FC = () => {
     // New student submission
     if (!validateNewStudentStep(0)) {
       setNewStep(0);
+      return;
+    }
+    if (!transcriptDataUrl) {
+      setNewStep(1);
+      setSubmitError('Please upload your Previous Transcript (PNG, JPEG, WebP, or PDF).');
       return;
     }
     if (!receiptDataUrl) {
@@ -888,11 +958,9 @@ export const OnlineEnrollmentPage: React.FC = () => {
         section,
         stream: grade <= 10 ? 'General' : stream,
         motherName: motherName.trim(),
-        guardianName: guardianName.trim(),
         phone: normalizePhone(phone),
         emergencyContactName: emergencyContactName.trim(),
-        emergencyPhone: normalizePhone(emergencyPhone),
-        emergencyAddress,
+        emergencyContactNumber: normalizePhone(emergencyContactNumber),
         fin: normalizeFin(fin),
         fan: normalizeFan(fan),
         previousSchool: previousSchool.trim(),
@@ -901,15 +969,20 @@ export const OnlineEnrollmentPage: React.FC = () => {
         previousStream: previousStream.trim(),
         address: formattedAddr,
         addressParts,
-        paymentReference: paymentReference.trim(),
+        paymentReference: cleanTxRef,
+        paymentTxRef: cleanTxRef,
         receiptDataUrl,
+        transcriptDataUrl,
         ...(portraitDataUrl ? {portraitDataUrl} : {}),
         ...(portalCredential ? {portalCredential} : {}),
       });
 
       if (!isMountedRef.current) return;
       if (!res.ok || !res.applicationCode) {
-        setSubmitError(res.error || 'Could not submit application.');
+        setSubmitError(
+          res.error ||
+            'Could not reach school server. Please check connection and tap Submit again.',
+        );
         return;
       }
       setReceiptResult({
@@ -922,7 +995,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
       window.scrollTo({top: 0, behavior: 'smooth'});
     } catch {
       if (isMountedRef.current) {
-        setSubmitError('Something went wrong while preparing your application. Please try again.');
+        setSubmitError('Could not reach school server. Please check connection and tap Submit again.');
       }
     } finally {
       if (isMountedRef.current) setSubmitting(false);
@@ -1047,9 +1120,11 @@ export const OnlineEnrollmentPage: React.FC = () => {
         <input
           type="text"
           value={paymentReference}
-          onChange={(e) => setPaymentReference(e.target.value)}
+          onChange={(e) => setPaymentReference(e.target.value.toUpperCase())}
           placeholder="e.g., FT26354ABCD"
-          className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
+          autoCapitalize="characters"
+          spellCheck={false}
+          className="bb-input w-full text-[16px] font-mono placeholder:italic placeholder:font-sans placeholder:text-[var(--text-muted)]"
         />
       </div>
 
@@ -1734,17 +1809,6 @@ export const OnlineEnrollmentPage: React.FC = () => {
 
                         <DualDobPicker dob={dateOfBirth} onChange={setDateOfBirth} />
 
-                        <div className="sm:col-span-2">
-                          <label className="block text-xs font-semibold mb-1">Guardian Full Name</label>
-                          <input
-                            type="text"
-                            value={guardianName}
-                            onChange={(e) => setGuardianName(e.target.value)}
-                            placeholder="e.g., Gemechu Tadesse (parent or guardian)"
-                            className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
-                          />
-                        </div>
-
                         <div>
                           <div className="flex items-center justify-between mb-1">
                             <label className="text-xs font-semibold">FIN (digits only)</label>
@@ -1881,6 +1945,75 @@ export const OnlineEnrollmentPage: React.FC = () => {
                             className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
                           />
                         </div>
+
+                        <div
+                          className="sm:col-span-2 rounded-xl p-3.5 border space-y-2.5"
+                          style={{
+                            backgroundColor: 'var(--surface-elevated)',
+                            borderColor: transcriptDataUrl
+                              ? 'var(--status-success-border)'
+                              : 'var(--border-strong)',
+                          }}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-bold">
+                              Previous Transcript <span className="text-red-600">*</span>
+                            </span>
+                            {transcriptSizeNote && (
+                              <span className="text-[11px] font-semibold text-emerald-700">
+                                {transcriptSizeNote}
+                              </span>
+                            )}
+                          </div>
+                          {transcriptDataUrl ? (
+                            <div className="flex items-center justify-between gap-3 text-xs">
+                              <div className="min-w-0">
+                                <span className="block font-semibold truncate">
+                                  {transcriptFileName || 'Transcript attached'}
+                                </span>
+                                <span className="text-[11px]" style={{color: 'var(--text-muted)'}}>
+                                  Stored privately for Admin review only
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setTranscriptDataUrl('');
+                                  setTranscriptFileName('');
+                                  setTranscriptSizeNote('');
+                                }}
+                                className="min-h-[36px] px-2 font-semibold text-red-600 shrink-0"
+                              >
+                                Remove
+                              </button>
+                            </div>
+                          ) : (
+                            <label
+                              className="min-h-[82px] rounded-xl border-2 border-dashed flex flex-col items-center justify-center gap-1 p-3 cursor-pointer text-center hover:bg-black/5 transition-colors"
+                              style={{borderColor: 'var(--border-strong)'}}
+                            >
+                              {transcriptBusy ? (
+                                <Loader2 className="w-5 h-5 animate-spin" />
+                              ) : (
+                                <Upload className="w-5 h-5" style={{color: 'var(--brand-accent)'}} />
+                              )}
+                              <span className="text-xs font-semibold">
+                                {transcriptBusy
+                                  ? 'Processing transcript...'
+                                  : 'Upload Previous Transcript (Required for New Students)'}
+                              </span>
+                              <span className="text-[11px]" style={{color: 'var(--text-muted)'}}>
+                                PNG, JPEG, WebP (compressed under 4.5 MB) or PDF (under 5 MB)
+                              </span>
+                              <input
+                                type="file"
+                                accept="image/png,image/jpeg,image/webp,application/pdf"
+                                onChange={(e) => void handleTranscriptSelect(e)}
+                                className="hidden"
+                              />
+                            </label>
+                          )}
+                        </div>
                       </div>
                     </div>
                   )}
@@ -1979,20 +2112,9 @@ export const OnlineEnrollmentPage: React.FC = () => {
                       </div>
 
                       <div className="pt-3 border-t space-y-3" style={{borderColor: 'var(--border-subtle)'}}>
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="text-xs font-bold uppercase tracking-wide" style={{color: 'var(--brand-primary)'}}>
-                            Emergency Contact
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => setEmergencyAddress({...addressParts})}
-                            className="min-h-[38px] px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 border"
-                            style={{borderColor: 'var(--border-subtle)', color: 'var(--brand-accent)'}}
-                          >
-                            <Copy className="w-3.5 h-3.5" />
-                            <span>Copy Residential Address</span>
-                          </button>
-                        </div>
+                        <span className="block text-xs font-bold uppercase tracking-wide" style={{color: 'var(--brand-primary)'}}>
+                          Emergency Contact
+                        </span>
 
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                           <div>
@@ -2001,28 +2123,19 @@ export const OnlineEnrollmentPage: React.FC = () => {
                               type="text"
                               value={emergencyContactName}
                               onChange={(e) => setEmergencyContactName(e.target.value)}
-                              placeholder="e.g., Aster Bekele"
+                              placeholder="e.g., Abebe Tadesse"
                               className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
                             />
                           </div>
                           <div>
-                            <label className="block text-xs font-semibold mb-1">Emergency Phone</label>
-                            <input
-                              type="tel"
-                              value={emergencyPhone}
-                              onChange={(e) => setEmergencyPhone(e.target.value)}
-                              placeholder="e.g., 0911223344"
-                              className="bb-input w-full text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
-                            />
-                          </div>
-                          <div className="sm:col-span-2">
-                            <label className="block text-xs font-semibold mb-1">Emergency Caller Address</label>
+                            <label className="block text-xs font-semibold mb-1">Emergency Contact Number</label>
                             <input
                               type="text"
-                              value={formatAddressParts(emergencyAddress)}
-                              onChange={(e) => setEmergencyAddress(parsePastedAddress(e.target.value))}
-                              placeholder="e.g., Kore Town, 01 Kebele"
-                              className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
+                              inputMode="tel"
+                              value={emergencyContactNumber}
+                              onChange={(e) => setEmergencyContactNumber(e.target.value)}
+                              placeholder="e.g., 0911223344"
+                              className="bb-input w-full text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
                             />
                           </div>
                         </div>

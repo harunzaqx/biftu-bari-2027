@@ -335,7 +335,7 @@ export const QrScannerModal: React.FC<Props> = ({onClose, onVerified}) => {
               <input
                 value={manualText}
                 onChange={(e) => setManualText(e.target.value)}
-                placeholder="e.g., https://biftu-bar.vercel.app/?verify=1&id=...&t=..."
+                placeholder="e.g., https://your-school-site/?verify=1&id=...&t=..."
                 className="bb-input flex-1"
               />
               <button

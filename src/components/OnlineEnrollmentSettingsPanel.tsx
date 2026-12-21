@@ -1,4 +1,4 @@
-import React, {useEffect, useState} from 'react';
+import React, {useEffect, useMemo, useState} from 'react';
 import {
   Bell,
   BellOff,
@@ -6,9 +6,12 @@ import {
   Copy,
   ExternalLink,
   Save,
+  Smartphone,
 } from 'lucide-react';
 import {useSchool} from '../context/SchoolContext';
 import type {OnlineEnrollmentConfig, StudentAdmissionType} from '../types/school';
+import {resolvePublicSiteOrigin} from '../utils/campusPhoto';
+import {resolveEffectiveCloudSyncConfig, stripTrailingSlash} from '../utils/cloudSyncConfig';
 import {NumericInput} from './NumericInput';
 
 const FEE_TYPES: Array<{type: StudentAdmissionType; label: string; hint: string}> = [
@@ -33,6 +36,7 @@ export const OnlineEnrollmentSettingsPanel: React.FC = () => {
   );
   const [feeErrors, setFeeErrors] = useState<Partial<Record<StudentAdmissionType, string | null>>>({});
   const [copiedLink, setCopiedLink] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const [notifPermission, setNotifPermission] = useState<NotificationPermission | 'unsupported'>(() => {
     if (typeof Notification === 'undefined') return 'unsupported';
@@ -59,10 +63,36 @@ export const OnlineEnrollmentSettingsPanel: React.FC = () => {
     existing?.browserAlertsEnabled,
   ]);
 
+  const smsSetup = useMemo(() => {
+    const cfg = resolveEffectiveCloudSyncConfig(settings.cloudSync);
+    const workerBase = stripTrailingSlash(cfg.endpointUrl || '');
+    const digits = accountNumber.replace(/\D/g, '');
+    const tail = digits.length >= 4 ? digits.slice(-4) : '';
+    const webhookUrl = workerBase
+      ? `${workerBase}/admin/payments/cbe-sms`
+      : '<WORKER_BASE_URL>/admin/payments/cbe-sms';
+    const senderRegex = '^CBE$';
+    const bodyRegex = tail
+      ? `(?i)(credited|transferred).*${tail}.*(FT[A-Z0-9]{8,}|\\b[A-Z0-9]{10,16}\\b)`
+      : '(?i)(credited|transferred).*(FT[A-Z0-9]{8,}|\\b[A-Z0-9]{10,16}\\b)';
+    return {workerBase, webhookUrl, senderRegex, bodyRegex, tail, configured: Boolean(workerBase)};
+  }, [settings.cloudSync, accountNumber]);
+
   if (!isAdmin) return null;
 
-  const publicUrl =
-    typeof window !== 'undefined' ? `${window.location.origin}/?enroll=1` : '/?enroll=1';
+  const siteOrigin = resolvePublicSiteOrigin(settings.publicSiteUrl);
+  const publicUrl = siteOrigin ? `${siteOrigin}/?enroll=1` : '/?enroll=1';
+
+  const copyField = async (key: string, text: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 2000);
+      showToast(`${label} copied`);
+    } catch {
+      showToast(`Could not copy ${label.toLowerCase()}`);
+    }
+  };
 
   const handleToggleBrowserAlerts = async () => {
     if (browserAlertsEnabled) {
@@ -233,15 +263,21 @@ export const OnlineEnrollmentSettingsPanel: React.FC = () => {
               className="bb-input w-full text-[16px] font-mono placeholder:italic placeholder:font-sans placeholder:text-[var(--text-muted)]"
             />
           </div>
-          <div>
-            <label className="block text-xs font-semibold mb-1">Payment Instruction (optional)</label>
-            <input
-              type="text"
+          <div className="sm:col-span-2">
+            <label htmlFor="payment-instruction-textarea" className="block text-xs font-semibold mb-1">
+              Payment Instruction (optional)
+            </label>
+            <textarea
+              id="payment-instruction-textarea"
+              rows={2}
               value={paymentInstruction}
               onChange={(e) => setPaymentInstruction(e.target.value)}
-              placeholder="e.g., Write student full name as transfer reason"
-              className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
+              placeholder="e.g., Write full name as transfer note."
+              className="bb-input w-full text-[16px] leading-snug placeholder:italic placeholder:text-[var(--text-muted)] resize-y"
             />
+            <p className="text-[11px] mt-1 leading-snug" style={{color: 'var(--text-muted)'}}>
+              Applicants see this note beside your account number before uploading their receipt.
+            </p>
           </div>
         </div>
       </div>
@@ -276,9 +312,9 @@ export const OnlineEnrollmentSettingsPanel: React.FC = () => {
                   className="bb-input w-full text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
                 />
                 {feeErrors[fee.type] ? (
-                  <p className="text-[11px] text-red-600 mt-0.5">{feeErrors[fee.type]}</p>
+                  <p className="text-[11px] text-red-600 mt-1 leading-snug break-words">{feeErrors[fee.type]}</p>
                 ) : (
-                  <p className="text-[11px] mt-0.5" style={{color: 'var(--text-muted)'}}>
+                  <p className="text-[11px] mt-1 leading-snug break-words" style={{color: 'var(--text-muted)'}}>
                     {fee.hint}
                   </p>
                 )}
@@ -323,6 +359,93 @@ export const OnlineEnrollmentSettingsPanel: React.FC = () => {
             ? 'Disable Browser Alerts'
             : 'Enable Browser Alerts'}
         </button>
+      </div>
+
+      {/* Copyable Admin-Only Phone SMS Forwarder Setup Card */}
+      <div
+        className="rounded-xl p-4 border space-y-3"
+        style={{
+          backgroundColor: 'var(--surface-elevated)',
+          borderColor: 'var(--border-subtle)',
+        }}
+      >
+        <div className="space-y-0.5">
+          <div className="text-xs font-bold flex items-center gap-1.5" style={{color: 'var(--brand-primary)'}}>
+            <Smartphone className="w-4 h-4 shrink-0" />
+            <span>Phone SMS Forwarder Setup (CBE Verification)</span>
+          </div>
+          <p className="text-[11px] leading-snug" style={{color: 'var(--text-muted)'}}>
+            Configure your Android SMS Forwarder app on the school phone to push incoming CBE credit alerts securely to your Worker endpoint. Never share or display your webhook secret.
+          </p>
+        </div>
+
+        <div className="space-y-2.5 text-xs">
+          {(
+            [
+              {
+                key: 'webhook',
+                label: 'Webhook POST URL',
+                value: smsSetup.webhookUrl,
+                note: smsSetup.configured ? undefined : 'Set your Cloud Sync Worker URL first to populate this live URL.',
+              },
+              {
+                key: 'header',
+                label: 'Required Secret Header Name',
+                value: 'X-Payment-Webhook-Secret',
+                note: 'Set the header value to your Worker PAYMENT_WEBHOOK_SECRET environment binding.',
+              },
+              {
+                key: 'sender',
+                label: 'Sender Filter Regex',
+                value: smsSetup.senderRegex,
+              },
+              {
+                key: 'body',
+                label: 'Body Filter Regex',
+                value: smsSetup.bodyRegex,
+                note: smsSetup.tail
+                  ? `Derived from the last 4 digits (${smsSetup.tail}) of your saved account number.`
+                  : 'Save your CBE account number above to include its trailing digits automatically.',
+              },
+            ] as Array<{key: string; label: string; value: string; note?: string}>
+          ).map((item) => (
+            <div
+              key={item.key}
+              className="rounded-lg border p-2.5 space-y-1"
+              style={{
+                backgroundColor: 'var(--surface-card)',
+                borderColor: 'var(--border-subtle)',
+              }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold" style={{color: 'var(--text-secondary)'}}>
+                  {item.label}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void copyField(item.key, item.value, item.label)}
+                  className="min-h-[32px] px-2.5 rounded-md border text-[11px] font-semibold inline-flex items-center gap-1 hover:bg-[var(--brand-soft)] shrink-0"
+                  style={{borderColor: 'var(--border-subtle)', color: 'var(--brand-primary)'}}
+                >
+                  {copiedKey === item.key ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                  <span>{copiedKey === item.key ? 'Copied' : 'Copy'}</span>
+                </button>
+              </div>
+              <div className="font-mono text-[11px] break-all" style={{color: 'var(--text-primary)'}}>
+                {item.value}
+              </div>
+              {item.note && (
+                <p className="text-[11px] leading-snug" style={{color: 'var(--text-muted)'}}>
+                  {item.note}
+                </p>
+              )}
+            </div>
+          ))}
+        </div>
       </div>
 
       <div className="flex items-center justify-end">
