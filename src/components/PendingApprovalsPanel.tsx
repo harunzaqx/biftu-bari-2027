@@ -30,6 +30,7 @@ function formatEtb(amount: number): string {
 
 export const PendingApprovalsPanel: React.FC = () => {
   const {
+    snapshot,
     settings,
     visibleFolders,
     isAdmin,
@@ -164,6 +165,84 @@ export const PendingApprovalsPanel: React.FC = () => {
 
     setBusyCode(app.applicationCode);
     try {
+      const nowIso = new Date().toISOString();
+      const isReturning =
+        app.studentType === 'Promoted' || app.studentType === 'Repeated';
+      const linkedEnrId = (
+        app.enrollmentNumber ||
+        app.applicant.enrollmentNumber ||
+        ''
+      )
+        .trim()
+        .toUpperCase();
+
+      if (isReturning) {
+        const existingStudent = snapshot.students.find(
+          (s) => s.id.toUpperCase() === linkedEnrId,
+        );
+        if (!existingStudent) {
+          showToast(
+            `Student record ${linkedEnrId || '(missing ID)'} was not found in local records. Sync records and retry.`,
+          );
+          return;
+        }
+
+        const previousSnapshot = {...existingStudent};
+        const updatedStudent = upsertStudent({
+          ...existingStudent,
+          id: existingStudent.id,
+          grade: assignedGrade,
+          section: assignedSection,
+          stream: assignedStream,
+          folderId: folder?.id || chosenFolderId,
+          academicYear: settings.academicYear,
+          registrationStatus: 'Active',
+          cardStatus: 'Active',
+        });
+
+        const decisionRes = await decideAdminEnrollment(settings.cloudSync, settings.deviceId, {
+          applicationCode: app.applicationCode,
+          decision: 'APPROVED',
+          adminFeedback,
+          assignedEnrollmentId: updatedStudent.id,
+          assignedGrade,
+          assignedSection,
+        });
+
+        if (!decisionRes.ok) {
+          // Restore the existing returning student cleanly if server rejected the decision
+          upsertStudent(previousSnapshot);
+          showToast(decisionRes.error || 'Approval failed on server; please retry.');
+          return;
+        }
+
+        if (decisionRes.summary) {
+          applyEnrollmentSummary(decisionRes.summary);
+        }
+
+        setApplications((prev) =>
+          prev.map((item) =>
+            item.applicationCode === app.applicationCode
+              ? {
+                  ...item,
+                  decisionStatus: 'APPROVED',
+                  adminFeedback,
+                  assignedEnrollmentId: updatedStudent.id,
+                  assignedGrade,
+                  assignedSection,
+                  decidedAt: decisionRes.decidedAt || nowIso,
+                }
+              : item,
+          ),
+        );
+
+        showToast(
+          `Updated ${updatedStudent.fullName} (${updatedStudent.id}) to Grade ${assignedGrade}-${assignedSection} (${app.studentType})`,
+        );
+        return;
+      }
+
+      // New student canonical creation flow
       let portraitDataUrl = '';
       if (app.portraitKey) {
         const photoRes = await fetchPrivateEnrollmentMediaBlob(
@@ -177,7 +256,6 @@ export const PendingApprovalsPanel: React.FC = () => {
         }
       }
 
-      const nowIso = new Date().toISOString();
       const savedStudent = upsertStudent({
         fullName: app.applicant.fullName,
         gender: app.applicant.gender,
@@ -195,12 +273,31 @@ export const PendingApprovalsPanel: React.FC = () => {
         motherName: app.applicant.motherName || '',
         guardianName: app.applicant.guardianName || '',
         phone: app.applicant.phone || '',
+        emergencyContactName: app.applicant.emergencyContactName || '',
         emergencyPhone: app.applicant.emergencyPhone || '',
+        emergencyAddress: app.applicant.emergencyAddress,
         fin: app.applicant.fin || '',
         fan: app.applicant.fan || '',
         address: app.applicant.address || '',
         addressParts: app.applicant.addressParts,
-        ...(portraitDataUrl ? {photoUrl: portraitDataUrl} : {}),
+        ...(app.applicant.previousSchool
+          ? {
+              origin: {
+                previousSchoolName: app.applicant.previousSchool,
+                lastGradeCompleted: app.applicant.lastGradeCompleted || '',
+                previousStream: app.applicant.previousStream || 'General',
+                transferCertNo: app.applicant.transferCertNo || '',
+                region: app.applicant.addressParts?.region || '',
+                zone: app.applicant.addressParts?.zone || '',
+                woreda: app.applicant.addressParts?.woreda || '',
+                town: app.applicant.addressParts?.town || '',
+                kebele: app.applicant.addressParts?.kebele || '',
+              },
+            }
+          : {}),
+        ...(portraitDataUrl
+          ? {photoUrl: portraitDataUrl, identityPhotoRaw: portraitDataUrl}
+          : {}),
         enrolledAt: nowIso,
       });
 
@@ -392,8 +489,11 @@ export const PendingApprovalsPanel: React.FC = () => {
                       )}
                     </div>
                     <p className="text-xs font-mono" style={{color: 'var(--text-muted)'}}>
-                      {app.applicationCode} · Submitted{' '}
-                      {new Date(app.submittedAt).toLocaleString()}
+                      {app.applicationCode}
+                      {(app.enrollmentNumber || app.applicant.enrollmentNumber) && (
+                        <> · Existing ID: <strong>{app.enrollmentNumber || app.applicant.enrollmentNumber}</strong></>
+                      )}
+                      {' '}· Submitted {new Date(app.submittedAt).toLocaleString()}
                     </p>
                   </div>
 
@@ -557,7 +657,9 @@ export const PendingApprovalsPanel: React.FC = () => {
                       ) : (
                         <CheckCircle2 className="w-4 h-4" />
                       )}
-                      <span>Approve &amp; Enroll</span>
+                      <span>
+                        {app.studentType === 'New' ? 'Approve & Enroll' : 'Approve & Update Student'}
+                      </span>
                     </button>
                   </div>
                 </div>

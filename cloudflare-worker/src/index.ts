@@ -2290,31 +2290,10 @@ async function handlePostPublicEnroll(
     return jsonResponse({ok: false, error: 'Please select a valid student type.'}, 400, publicCors);
   }
 
-  const fullName = sanitizeOptionalText(body.fullName, 120);
-  const gender = body.gender === 'Male' || body.gender === 'Female' ? body.gender : null;
-  const dateOfBirth = sanitizeOptionalText(body.dateOfBirth, 20);
-  const gradeNum = Number(body.grade);
-  const section = sanitizeOptionalText(body.section, 12).toUpperCase() || 'A';
-
-  if (fullName.length < 2) {
-    return jsonResponse({ok: false, error: 'Full name is required.'}, 400, publicCors);
-  }
-  if (!gender) {
-    return jsonResponse({ok: false, error: 'Gender is required.'}, 400, publicCors);
-  }
-  if (!dateOfBirth || !/^\d{4}-\d{2}-\d{2}$/.test(dateOfBirth)) {
-    return jsonResponse({ok: false, error: 'Valid date of birth is required.'}, 400, publicCors);
-  }
-  if (!Number.isInteger(gradeNum) || gradeNum < 9 || gradeNum > 12) {
-    return jsonResponse({ok: false, error: 'Grade must be between 9 and 12.'}, 400, publicCors);
-  }
-
-  const stream =
-    gradeNum <= 10
-      ? 'General'
-      : body.stream === 'Social Science'
-        ? 'Social Science'
-        : 'Natural Science';
+  let applicantProfile: Record<string, unknown>;
+  let portrait: {contentType: string; bytes: Uint8Array} | null = null;
+  let portalCredSalt: string | null = null;
+  let portalCredHash: string | null = null;
 
   const receipt = parsePublicImageUpload(body.receiptDataUrl);
   if (!receipt) {
@@ -2328,44 +2307,181 @@ async function handlePostPublicEnroll(
     );
   }
 
-  let portrait: {contentType: string; bytes: Uint8Array} | null = null;
-  if (body.portraitDataUrl !== undefined && body.portraitDataUrl !== null && body.portraitDataUrl !== '') {
-    portrait = parsePublicImageUpload(body.portraitDataUrl);
-    if (!portrait) {
+  if (studentType === 'Promoted' || studentType === 'Repeated') {
+    const rawEnr = sanitizeOptionalText(body.enrollmentNumber, 64).toUpperCase();
+    if (!/^ENR-[A-Z0-9-]{3,48}$/.test(rawEnr)) {
       return jsonResponse(
-        {ok: false, error: 'Portrait photo must be PNG, JPEG, or WebP under 5 MB.'},
+        {ok: false, error: 'A valid existing Enrollment Number (e.g., ENR-2026-0001) is required.'},
         400,
         publicCors,
       );
     }
-  }
 
-  let portalCredSalt: string | null = null;
-  let portalCredHash: string | null = null;
-  if (body.portalCredential !== undefined && body.portalCredential !== null) {
-    if (typeof body.portalCredential !== 'object' || Array.isArray(body.portalCredential)) {
-      return jsonResponse({ok: false, error: 'Invalid portal credential verifier.'}, 400, publicCors);
-    }
-    const credObj = body.portalCredential as Record<string, unknown>;
-    if (hasForbiddenPlaintextKey(credObj)) {
+    const studentRow = await env.DB.prepare(
+      `SELECT record_id, payload_json, deleted_at
+       FROM sync_records
+       WHERE collection = 'students' AND UPPER(record_id) = ?
+       LIMIT 1`,
+    )
+      .bind(rawEnr)
+      .first<{record_id: string; payload_json: string; deleted_at: string | null}>();
+
+    if (!studentRow || studentRow.deleted_at) {
       return jsonResponse(
-        {ok: false, error: 'Plaintext passwords must not be sent. Hash client-side first.'},
-        400,
+        {ok: false, error: 'No active student record matched that Enrollment Number.'},
+        404,
         publicCors,
       );
     }
-    if (
-      !isValidBase64Range(credObj.passwordSalt, 20, 36) ||
-      !isValidBase64Range(credObj.passwordHash, 40, 64)
-    ) {
+
+    let existingPayload: Record<string, unknown> = {};
+    try {
+      const parsed = JSON.parse(studentRow.payload_json) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        existingPayload = parsed as Record<string, unknown>;
+      }
+    } catch {
+      existingPayload = {};
+    }
+
+    if (existingPayload.deletedAt) {
       return jsonResponse(
-        {ok: false, error: 'Invalid salted PBKDF2 portal credential verifier.'},
-        400,
+        {ok: false, error: 'No active student record matched that Enrollment Number.'},
+        404,
         publicCors,
       );
     }
-    portalCredSalt = credObj.passwordSalt.trim();
-    portalCredHash = credObj.passwordHash.trim();
+
+    const existingGrade = Number(existingPayload.grade);
+    const safeGrade =
+      Number.isInteger(existingGrade) && existingGrade >= 9 && existingGrade <= 12
+        ? existingGrade
+        : 9;
+    const existingSection =
+      sanitizeOptionalText(existingPayload.section, 12).toUpperCase() || 'A';
+    const existingStream =
+      safeGrade <= 10
+        ? 'General'
+        : existingPayload.stream === 'Social Science'
+          ? 'Social Science'
+          : 'Natural Science';
+    const existingName =
+      sanitizeOptionalText(existingPayload.fullName, 120) || studentRow.record_id;
+    const existingGender =
+      existingPayload.gender === 'Female' ? 'Female' : 'Male';
+    const existingDob =
+      sanitizeOptionalText(existingPayload.dateOfBirth, 20) || '2010-01-01';
+
+    applicantProfile = {
+      enrollmentNumber: studentRow.record_id.toUpperCase(),
+      fullName: existingName,
+      gender: existingGender,
+      dateOfBirth: existingDob,
+      grade: safeGrade,
+      section: existingSection,
+      stream: existingStream,
+      existingFolderId: sanitizeOptionalText(existingPayload.folderId, 32),
+      paymentReference: sanitizeOptionalText(body.paymentReference, 100),
+    };
+  } else {
+    const fullName = sanitizeOptionalText(body.fullName, 120);
+    const gender = body.gender === 'Male' || body.gender === 'Female' ? body.gender : null;
+    const dateOfBirth = sanitizeOptionalText(body.dateOfBirth, 20);
+    const gradeNum = Number(body.grade);
+    const section = sanitizeOptionalText(body.section, 12).toUpperCase() || 'A';
+
+    if (fullName.length < 2) {
+      return jsonResponse({ok: false, error: 'Full name is required.'}, 400, publicCors);
+    }
+    if (!gender) {
+      return jsonResponse({ok: false, error: 'Gender is required.'}, 400, publicCors);
+    }
+    if (!dateOfBirth || !/^\d{4}-\d{2}-\d{2}$/.test(dateOfBirth)) {
+      return jsonResponse({ok: false, error: 'Valid date of birth is required.'}, 400, publicCors);
+    }
+    if (!Number.isInteger(gradeNum) || gradeNum < 9 || gradeNum > 12) {
+      return jsonResponse({ok: false, error: 'Grade must be between 9 and 12.'}, 400, publicCors);
+    }
+
+    const stream =
+      gradeNum <= 10
+        ? 'General'
+        : body.stream === 'Social Science'
+          ? 'Social Science'
+          : 'Natural Science';
+
+    if (body.portraitDataUrl !== undefined && body.portraitDataUrl !== null && body.portraitDataUrl !== '') {
+      portrait = parsePublicImageUpload(body.portraitDataUrl);
+      if (!portrait) {
+        return jsonResponse(
+          {ok: false, error: 'Portrait photo must be PNG, JPEG, or WebP under 5 MB.'},
+          400,
+          publicCors,
+        );
+      }
+    }
+
+    if (body.portalCredential !== undefined && body.portalCredential !== null) {
+      if (typeof body.portalCredential !== 'object' || Array.isArray(body.portalCredential)) {
+        return jsonResponse({ok: false, error: 'Invalid portal credential verifier.'}, 400, publicCors);
+      }
+      const credObj = body.portalCredential as Record<string, unknown>;
+      if (hasForbiddenPlaintextKey(credObj)) {
+        return jsonResponse(
+          {ok: false, error: 'Plaintext passwords must not be sent. Hash client-side first.'},
+          400,
+          publicCors,
+        );
+      }
+      if (
+        !isValidBase64Range(credObj.passwordSalt, 20, 36) ||
+        !isValidBase64Range(credObj.passwordHash, 40, 64)
+      ) {
+        return jsonResponse(
+          {ok: false, error: 'Invalid salted PBKDF2 portal credential verifier.'},
+          400,
+          publicCors,
+        );
+      }
+      portalCredSalt = credObj.passwordSalt.trim();
+      portalCredHash = credObj.passwordHash.trim();
+    }
+
+    const sanitizeAddr = (raw: unknown) => {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+      const obj = raw as Record<string, unknown>;
+      return {
+        region: sanitizeOptionalText(obj.region, 80),
+        zone: sanitizeOptionalText(obj.zone, 80),
+        woreda: sanitizeOptionalText(obj.woreda, 80),
+        town: sanitizeOptionalText(obj.town, 80),
+        kebele: sanitizeOptionalText(obj.kebele, 80),
+      };
+    };
+
+    applicantProfile = {
+      fullName,
+      gender,
+      dateOfBirth,
+      grade: gradeNum,
+      section,
+      stream,
+      motherName: sanitizeOptionalText(body.motherName, 120),
+      guardianName: sanitizeOptionalText(body.guardianName, 120),
+      phone: sanitizeOptionalText(body.phone, 40),
+      emergencyContactName: sanitizeOptionalText(body.emergencyContactName, 120),
+      emergencyPhone: sanitizeOptionalText(body.emergencyPhone, 40),
+      emergencyAddress: sanitizeAddr(body.emergencyAddress),
+      fin: sanitizeOptionalText(body.fin, 40),
+      fan: sanitizeOptionalText(body.fan, 40),
+      previousSchool: sanitizeOptionalText(body.previousSchool, 140),
+      transferCertNo: sanitizeOptionalText(body.transferCertNo, 60),
+      lastGradeCompleted: sanitizeOptionalText(body.lastGradeCompleted, 12),
+      previousStream: sanitizeOptionalText(body.previousStream, 40),
+      address: sanitizeOptionalText(body.address, 240),
+      paymentReference: sanitizeOptionalText(body.paymentReference, 100),
+      addressParts: sanitizeAddr(body.addressParts),
+    };
   }
 
   const config = await readPublicEnrollmentConfigFromDb(env.DB);
@@ -2400,34 +2516,6 @@ async function handlePostPublicEnroll(
       },
     });
   }
-
-  const applicantProfile = {
-    fullName,
-    gender,
-    dateOfBirth,
-    grade: gradeNum,
-    section,
-    stream,
-    motherName: sanitizeOptionalText(body.motherName, 120),
-    guardianName: sanitizeOptionalText(body.guardianName, 120),
-    phone: sanitizeOptionalText(body.phone, 40),
-    emergencyPhone: sanitizeOptionalText(body.emergencyPhone, 40),
-    fin: sanitizeOptionalText(body.fin, 40),
-    fan: sanitizeOptionalText(body.fan, 40),
-    previousSchool: sanitizeOptionalText(body.previousSchool, 140),
-    address: sanitizeOptionalText(body.address, 240),
-    paymentReference: sanitizeOptionalText(body.paymentReference, 100),
-    addressParts:
-      body.addressParts && typeof body.addressParts === 'object' && !Array.isArray(body.addressParts)
-        ? {
-            region: sanitizeOptionalText((body.addressParts as Record<string, unknown>).region, 80),
-            zone: sanitizeOptionalText((body.addressParts as Record<string, unknown>).zone, 80),
-            woreda: sanitizeOptionalText((body.addressParts as Record<string, unknown>).woreda, 80),
-            kebele: sanitizeOptionalText((body.addressParts as Record<string, unknown>).kebele, 80),
-            houseNo: sanitizeOptionalText((body.addressParts as Record<string, unknown>).houseNo, 40),
-          }
-        : undefined,
-  };
 
   try {
     await env.DB.prepare(
@@ -2464,6 +2552,9 @@ async function handlePostPublicEnroll(
     {
       ok: true,
       applicationCode,
+      ...(typeof applicantProfile.enrollmentNumber === 'string'
+        ? {enrollmentNumber: applicantProfile.enrollmentNumber}
+        : {}),
       studentType,
       expectedFeeEtb,
       decisionStatus: 'PENDING_APPROVAL',
@@ -2481,7 +2572,10 @@ async function handleGetPublicEnrollmentStatus(
   const publicCors = buildPublicVerifyCorsHeaders();
   const url = new URL(request.url);
   const rawCode = (url.searchParams.get('code') || '').trim().toUpperCase();
-  if (!APPLICATION_CODE_RE.test(rawCode)) {
+  const isAppCode = APPLICATION_CODE_RE.test(rawCode);
+  const isEnrCode = /^ENR-[A-Z0-9-]{3,48}$/.test(rawCode);
+
+  if (!isAppCode && !isEnrCode) {
     return jsonResponse(
       {found: false, message: 'No matching application found.'},
       200,
@@ -2489,24 +2583,39 @@ async function handleGetPublicEnrollmentStatus(
     );
   }
 
-  const row = await env.DB.prepare(
-    `SELECT application_code, student_type, decision_status, decided_at,
-            admin_feedback, assigned_enrollment_id, assigned_grade, assigned_section
-     FROM online_enrollments
-     WHERE application_code = ?
-     LIMIT 1`,
-  )
-    .bind(rawCode)
-    .first<{
-      application_code: string;
-      student_type: AdmissionStudentType;
-      decision_status: 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED';
-      decided_at: string | null;
-      admin_feedback: string;
-      assigned_enrollment_id: string | null;
-      assigned_grade: number | null;
-      assigned_section: string | null;
-    }>();
+  type StatusRow = {
+    application_code: string;
+    student_type: AdmissionStudentType;
+    applicant_json: string;
+    decision_status: 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED';
+    decided_at: string | null;
+    admin_feedback: string;
+    assigned_enrollment_id: string | null;
+    assigned_grade: number | null;
+    assigned_section: string | null;
+  };
+
+  const row = isAppCode
+    ? await env.DB.prepare(
+        `SELECT application_code, student_type, applicant_json, decision_status, decided_at,
+                admin_feedback, assigned_enrollment_id, assigned_grade, assigned_section
+         FROM online_enrollments
+         WHERE application_code = ?
+         LIMIT 1`,
+      )
+        .bind(rawCode)
+        .first<StatusRow>()
+    : await env.DB.prepare(
+        `SELECT application_code, student_type, applicant_json, decision_status, decided_at,
+                admin_feedback, assigned_enrollment_id, assigned_grade, assigned_section
+         FROM online_enrollments
+         WHERE UPPER(COALESCE(assigned_enrollment_id, '')) = ?
+            OR UPPER(COALESCE(json_extract(applicant_json, '$.enrollmentNumber'), '')) = ?
+         ORDER BY submitted_at DESC
+         LIMIT 1`,
+      )
+        .bind(rawCode, rawCode)
+        .first<StatusRow>();
 
   if (!row) {
     return jsonResponse(
@@ -2516,10 +2625,21 @@ async function handleGetPublicEnrollmentStatus(
     );
   }
 
+  let linkedEnrollmentNumber: string | null = null;
+  try {
+    const parsed = JSON.parse(row.applicant_json) as {enrollmentNumber?: unknown};
+    if (typeof parsed?.enrollmentNumber === 'string' && parsed.enrollmentNumber.trim()) {
+      linkedEnrollmentNumber = parsed.enrollmentNumber.trim().toUpperCase();
+    }
+  } catch {
+    linkedEnrollmentNumber = null;
+  }
+
   return jsonResponse(
     {
       found: true,
       applicationCode: row.application_code,
+      enrollmentNumber: linkedEnrollmentNumber || row.assigned_enrollment_id || null,
       studentType: row.student_type,
       decisionStatus: row.decision_status,
       decidedAt: row.decided_at || null,
@@ -2574,8 +2694,14 @@ function mapAdminEnrollmentRow(row: OnlineEnrollmentRow): Record<string, unknown
     applicant = {};
   }
 
+  const linkedEnr =
+    typeof applicant.enrollmentNumber === 'string' && applicant.enrollmentNumber.trim()
+      ? applicant.enrollmentNumber.trim().toUpperCase()
+      : null;
+
   return {
     applicationCode: row.application_code,
+    enrollmentNumber: linkedEnr,
     studentType: row.student_type,
     expectedFeeEtb: Number(row.expected_fee_etb || 0),
     applicant,

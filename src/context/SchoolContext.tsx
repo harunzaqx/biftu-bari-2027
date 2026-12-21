@@ -416,6 +416,13 @@ interface SchoolContextValue {
   pullCredentialsNow: (
     configOverride?: CloudSyncConfig,
   ) => Promise<{ok: boolean; count: number; message: string}>;
+  reconcileRemoteAdminBootstrap: (
+    endpointOverride?: string,
+  ) => Promise<{
+    ok: boolean;
+    needsAdminBootstrap: boolean;
+    purgedStaleLocalAdmins: boolean;
+  }>;
   createOneTimeBootstrapAdmin: (params: {
     username: string;
     password: string;
@@ -4165,6 +4172,67 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     [snapshot.credentials],
   );
 
+  const reconcileRemoteAdminBootstrap = useCallback(
+    async (endpointOverride?: string) => {
+      if (!navigator.onLine) {
+        return {
+          ok: false,
+          needsAdminBootstrap: false,
+          purgedStaleLocalAdmins: false,
+        };
+      }
+      const endpoint = normalizeEndpoint(
+        endpointOverride ||
+          snapshotRef.current.settings.cloudSync.endpointUrl ||
+          resolveCloudflareSyncUrl() ||
+          DEFAULT_CLOUDFLARE_SYNC_URL,
+      );
+      if (!endpoint) {
+        return {
+          ok: false,
+          needsAdminBootstrap: false,
+          purgedStaleLocalAdmins: false,
+        };
+      }
+      const remote = await checkPublicAdminBootstrapStatus(endpoint, 4000);
+      if (!remote.ok) {
+        return {
+          ok: false,
+          needsAdminBootstrap: false,
+          purgedStaleLocalAdmins: false,
+        };
+      }
+      if (!remote.needsAdminBootstrap) {
+        return {
+          ok: true,
+          needsAdminBootstrap: false,
+          purgedStaleLocalAdmins: false,
+        };
+      }
+
+      // D1 confirmed zero active Admin rows: drop any stale cached local Admin rows
+      const currentCreds = snapshotRef.current.credentials;
+      const hadLocalAdmins = currentCreds.some((c) => c.role === 'Admin');
+      if (hadLocalAdmins) {
+        const cleanedCreds = currentCreds.filter((c) => c.role !== 'Admin');
+        const nextSnapshot: SchoolDatabaseSnapshot = {
+          ...snapshotRef.current,
+          credentials: cleanedCreds,
+        };
+        snapshotRef.current = nextSnapshot;
+        setSnapshot(nextSnapshot);
+        await saveSnapshotToStorage(nextSnapshot);
+      }
+
+      return {
+        ok: true,
+        needsAdminBootstrap: true,
+        purgedStaleLocalAdmins: hadLocalAdmins,
+      };
+    },
+    [],
+  );
+
   const createOneTimeBootstrapAdmin = useCallback(
     async (params: {
       username: string;
@@ -4941,6 +5009,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     lastSyncMessage,
     updateCheck,
     pullCredentialsNow,
+    reconcileRemoteAdminBootstrap,
     createOneTimeBootstrapAdmin,
     uploadAllLocalDataToCloud,
     checkForUpdateAndSync,

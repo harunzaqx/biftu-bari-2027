@@ -1,7 +1,10 @@
-import React, {useEffect, useRef, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import jsQR from 'jsqr';
 import {
   AlertCircle,
   ArrowLeft,
+  ArrowRight,
+  Camera,
   Check,
   CheckCircle2,
   Clock,
@@ -10,28 +13,51 @@ import {
   EyeOff,
   FileImage,
   Loader2,
+  MapPin,
+  QrCode,
   RefreshCw,
   Search,
   ShieldCheck,
+  Sparkles,
   Upload,
   UserCheck,
+  X,
   XCircle,
 } from 'lucide-react';
 import {SCHOOL_CREST_URL} from '../data/defaults';
 import {
   DEFAULT_ENROLLMENT_WORKER_URL,
+  extractEnrollmentIdFromQrText,
   fetchPublicEnrollmentConfig,
   fetchPublicEnrollmentStatus,
   submitPublicEnrollment,
+  verifyExistingStudentById,
 } from '../services/onlineEnrollmentService';
 import type {
+  AddressInfo,
   PublicEnrollmentConfig,
   PublicEnrollmentStatus,
+  PublicVerifyMatch,
   StreamType,
   StudentAdmissionType,
 } from '../types/school';
-import {compressImageForUpload} from '../utils/imageCompression';
 import {derivePbkdf2Hash, generateSaltBase64} from '../utils/crypto';
+import {
+  ETHIOPIAN_MONTHS,
+  computeAgeFromDob,
+  ecToGc,
+  gcToEc,
+} from '../utils/ethiopianDate';
+import {
+  formatAddressParts,
+  formatFanGrouped,
+  formatFinGrouped,
+  normalizeFan,
+  normalizeFin,
+  normalizePhone,
+  parsePastedAddress,
+} from '../utils/identity';
+import {compressImageForUpload} from '../utils/imageCompression';
 import {
   applyFaviconFromLogo,
   readCachedSchoolLogo,
@@ -46,11 +72,59 @@ const STUDENT_TYPES: Array<{
   hint: string;
 }> = [
   {type: 'New', label: 'New Student', hint: 'First-time admission or transfer'},
-  {type: 'Promoted', label: 'Promoted', hint: 'Continuing to next grade level'},
-  {type: 'Repeated', label: 'Repeated', hint: 'Re-enrolling in the same grade'},
+  {type: 'Promoted', label: 'Promoted', hint: 'Continuing with existing ID card'},
+  {type: 'Repeated', label: 'Repeated', hint: 'Re-enrolling with existing ID card'},
 ];
 
+const NEW_STUDENT_STEPS = [
+  {id: 0, short: 'Identity'},
+  {id: 1, short: 'Placement'},
+  {id: 2, short: 'Address'},
+  {id: 3, short: 'Payment'},
+] as const;
+
 const SECTIONS = ['A', 'B', 'C', 'D', 'E', 'F'];
+const EMPTY_ADDR: AddressInfo = {region: '', zone: '', woreda: '', town: '', kebele: ''};
+const LOCAL_PRESET = 'Oromia, West Arsi Zone, Kore Woreda, Kore Town, 01 Kebele';
+
+const GC_MONTHS = [
+  'January', 'February', 'March', 'April', 'May', 'June',
+  'July', 'August', 'September', 'October', 'November', 'December',
+] as const;
+
+function isEthiopianLeapYear(ecYear: number): boolean {
+  return ((ecYear % 4) + 4) % 4 === 3;
+}
+
+function getEcMonthMaxDays(ecYear: number, ecMonth: number): number {
+  if (ecMonth === 13) return isEthiopianLeapYear(ecYear) ? 6 : 5;
+  return 30;
+}
+
+function getGcMonthMaxDays(gcYear: number, gcMonth: number): number {
+  return new Date(gcYear, gcMonth, 0).getDate();
+}
+
+function formatMaskedDateInput(raw: string): string {
+  const digits = raw.replace(/\D/g, '').slice(0, 8);
+  if (digits.length <= 2) return digits;
+  if (digits.length <= 4) return `${digits.slice(0, 2)}/${digits.slice(2)}`;
+  return `${digits.slice(0, 2)}/${digits.slice(2, 4)}/${digits.slice(4)}`;
+}
+
+function toIsoDate(d: Date): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function isoToDdMmYyyy(iso: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || '');
+  if (!m) return '';
+  return `${m[3]}/${m[2]}/${m[1]}`;
+}
+
+function ecToDdMmYyyy(ec: {year: number; month: number; day: number}): string {
+  return `${String(ec.day).padStart(2, '0')}/${String(ec.month).padStart(2, '0')}/${ec.year}`;
+}
 
 function formatEtb(amount: number): string {
   const safe = Number.isFinite(amount) && amount >= 0 ? amount : 0;
@@ -61,9 +135,291 @@ function formatEtb(amount: number): string {
 }
 
 /**
+ * Dual Ethiopian / Gregorian Date of Birth input matching internal Admin enrollment.
+ */
+const DualDobPicker: React.FC<{
+  dob: string;
+  onChange: (iso: string) => void;
+}> = ({dob, onChange}) => {
+  const safeIso = /^\d{4}-\d{2}-\d{2}$/.test(dob) ? dob : '2010-01-01';
+  const ec = useMemo(() => gcToEc(safeIso), [safeIso]);
+  const age = useMemo(() => computeAgeFromDob(safeIso), [safeIso]);
+  const gcParts = useMemo(() => {
+    const [y, m, d] = safeIso.split('-').map(Number);
+    return {year: y || 2010, month: m || 1, day: d || 1};
+  }, [safeIso]);
+
+  const [ecText, setEcText] = useState(() => ecToDdMmYyyy(ec));
+  const [gcText, setGcText] = useState(() => isoToDdMmYyyy(safeIso));
+  const [ecError, setEcError] = useState('');
+  const [gcError, setGcError] = useState('');
+  const lastRef = useRef(safeIso);
+
+  useEffect(() => {
+    if (lastRef.current !== safeIso) {
+      lastRef.current = safeIso;
+      setGcText(isoToDdMmYyyy(safeIso));
+      setEcText(ecToDdMmYyyy(gcToEc(safeIso)));
+      setEcError('');
+      setGcError('');
+    }
+  }, [safeIso]);
+
+  const ecYears = useMemo(() => {
+    const currYear = gcToEc(new Date()).year;
+    return Array.from({length: 40}, (_, i) => currYear - 5 - i);
+  }, []);
+
+  const gcYears = useMemo(() => {
+    const currYear = new Date().getFullYear();
+    return Array.from({length: 40}, (_, i) => currYear - 5 - i);
+  }, []);
+
+  const commitIso = (nextIso: string) => {
+    lastRef.current = nextIso;
+    onChange(nextIso);
+    setGcText(isoToDdMmYyyy(nextIso));
+    setEcText(ecToDdMmYyyy(gcToEc(nextIso)));
+    setEcError('');
+    setGcError('');
+  };
+
+  const handleEcText = (raw: string) => {
+    const formatted = formatMaskedDateInput(raw);
+    setEcText(formatted);
+    if (!formatted) {
+      setEcError('');
+      return;
+    }
+    if (formatted.length < 10) {
+      setEcError('Use DD/MM/YYYY (E.C.)');
+      return;
+    }
+    const match = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(formatted);
+    if (!match) {
+      setEcError('Use DD/MM/YYYY format.');
+      return;
+    }
+    const day = Number(match[1]);
+    const month = Number(match[2]);
+    const year = Number(match[3]);
+    const currEcYear = gcToEc(new Date()).year;
+    if (year < 1900 || year > currEcYear) {
+      setEcError(`Year must be 1900–${currEcYear}.`);
+      return;
+    }
+    if (month < 1 || month > 13) {
+      setEcError('Month must be 01–13.');
+      return;
+    }
+    const maxDay = getEcMonthMaxDays(year, month);
+    if (day < 1 || day > maxDay) {
+      setEcError(`Day must be 01–${maxDay}.`);
+      return;
+    }
+    const gcDate = ecToGc(year, month, day);
+    if (Number.isNaN(gcDate.getTime())) {
+      setEcError('Invalid Ethiopian date.');
+      return;
+    }
+    const nextIso = toIsoDate(gcDate);
+    lastRef.current = nextIso;
+    onChange(nextIso);
+    setGcText(isoToDdMmYyyy(nextIso));
+    setEcError('');
+    setGcError('');
+  };
+
+  const handleGcText = (raw: string) => {
+    const formatted = formatMaskedDateInput(raw);
+    setGcText(formatted);
+    if (!formatted) {
+      setGcError('');
+      return;
+    }
+    if (formatted.length < 10) {
+      setGcError('Use DD/MM/YYYY (G.C.)');
+      return;
+    }
+    const match = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(formatted);
+    if (!match) {
+      setGcError('Use DD/MM/YYYY format.');
+      return;
+    }
+    const day = Number(match[1]);
+    const month = Number(match[2]);
+    const year = Number(match[3]);
+    const currGcYear = new Date().getFullYear();
+    if (year < 1900 || year > currGcYear) {
+      setGcError(`Year must be 1900–${currGcYear}.`);
+      return;
+    }
+    if (month < 1 || month > 12) {
+      setGcError('Month must be 01–12.');
+      return;
+    }
+    const maxDay = getGcMonthMaxDays(year, month);
+    if (day < 1 || day > maxDay) {
+      setGcError(`Day must be 01–${maxDay}.`);
+      return;
+    }
+    const nextIso = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    lastRef.current = nextIso;
+    onChange(nextIso);
+    setEcText(ecToDdMmYyyy(gcToEc(nextIso)));
+    setEcError('');
+    setGcError('');
+  };
+
+  return (
+    <div
+      className="sm:col-span-2 rounded-xl border p-3.5 space-y-3"
+      style={{
+        backgroundColor: 'var(--surface-elevated)',
+        borderColor: 'var(--border-subtle)',
+      }}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-xs font-semibold">
+          Date of Birth (E.C. / G.C.) <span className="text-red-600">*</span>
+        </span>
+        <span className="text-[11px] font-bold tabular-data" style={{color: 'var(--brand-primary)'}}>
+          Age: {age}
+        </span>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        {/* Ethiopian Calendar */}
+        <div className="space-y-1.5">
+          <label className="block text-[11px] font-semibold" style={{color: 'var(--text-secondary)'}}>
+            Ethiopian Calendar (DD/MM/YYYY)
+          </label>
+          <input
+            type="text"
+            inputMode="numeric"
+            value={ecText}
+            onChange={(e) => handleEcText(e.target.value)}
+            placeholder="e.g., 22/04/2002"
+            className="bb-input w-full text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
+          />
+          <div className="grid grid-cols-3 gap-1.5">
+            <select
+              aria-label="Ethiopian day"
+              value={ec.day}
+              onChange={(e) => commitIso(toIsoDate(ecToGc(ec.year, ec.month, Number(e.target.value))))}
+              className="bb-input text-xs px-2"
+            >
+              {Array.from({length: getEcMonthMaxDays(ec.year, ec.month)}, (_, i) => i + 1).map((d) => (
+                <option key={d} value={d}>{d}</option>
+              ))}
+            </select>
+            <select
+              aria-label="Ethiopian month"
+              value={ec.month}
+              onChange={(e) => {
+                const m = Number(e.target.value);
+                const maxD = getEcMonthMaxDays(ec.year, m);
+                commitIso(toIsoDate(ecToGc(ec.year, m, Math.min(ec.day, maxD))));
+              }}
+              className="bb-input text-xs px-1"
+            >
+              {ETHIOPIAN_MONTHS.map((name, i) => (
+                <option key={name} value={i + 1}>{name}</option>
+              ))}
+            </select>
+            <select
+              aria-label="Ethiopian year"
+              value={ec.year}
+              onChange={(e) => {
+                const y = Number(e.target.value);
+                const maxD = getEcMonthMaxDays(y, ec.month);
+                commitIso(toIsoDate(ecToGc(y, ec.month, Math.min(ec.day, maxD))));
+              }}
+              className="bb-input text-xs px-1.5 tabular-data"
+            >
+              {!ecYears.includes(ec.year) && <option value={ec.year}>{ec.year}</option>}
+              {ecYears.map((y) => (
+                <option key={y} value={y}>{y}</option>
+              ))}
+            </select>
+          </div>
+          {ecError && <p className="text-[11px] font-medium text-red-600">{ecError}</p>}
+        </div>
+
+        {/* Gregorian Calendar */}
+        <div className="space-y-1.5">
+          <label className="block text-[11px] font-semibold" style={{color: 'var(--text-secondary)'}}>
+            Gregorian Calendar (DD/MM/YYYY)
+          </label>
+          <input
+            type="text"
+            inputMode="numeric"
+            value={gcText}
+            onChange={(e) => handleGcText(e.target.value)}
+            placeholder="e.g., 01/01/2010"
+            className="bb-input w-full text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
+          />
+          <div className="grid grid-cols-3 gap-1.5">
+            <select
+              aria-label="Gregorian day"
+              value={gcParts.day}
+              onChange={(e) =>
+                commitIso(
+                  `${gcParts.year}-${String(gcParts.month).padStart(2, '0')}-${String(Number(e.target.value)).padStart(2, '0')}`,
+                )
+              }
+              className="bb-input text-xs px-2"
+            >
+              {Array.from({length: getGcMonthMaxDays(gcParts.year, gcParts.month)}, (_, i) => i + 1).map((d) => (
+                <option key={d} value={d}>{d}</option>
+              ))}
+            </select>
+            <select
+              aria-label="Gregorian month"
+              value={gcParts.month}
+              onChange={(e) => {
+                const m = Number(e.target.value);
+                const maxD = getGcMonthMaxDays(gcParts.year, m);
+                commitIso(
+                  `${gcParts.year}-${String(m).padStart(2, '0')}-${String(Math.min(gcParts.day, maxD)).padStart(2, '0')}`,
+                );
+              }}
+              className="bb-input text-xs px-1"
+            >
+              {GC_MONTHS.map((name, i) => (
+                <option key={name} value={i + 1}>{name.slice(0, 3)}</option>
+              ))}
+            </select>
+            <select
+              aria-label="Gregorian year"
+              value={gcParts.year}
+              onChange={(e) => {
+                const y = Number(e.target.value);
+                const maxD = getGcMonthMaxDays(y, gcParts.month);
+                commitIso(
+                  `${y}-${String(gcParts.month).padStart(2, '0')}-${String(Math.min(gcParts.day, maxD)).padStart(2, '0')}`,
+                );
+              }}
+              className="bb-input text-xs px-1.5 tabular-data"
+            >
+              {!gcYears.includes(gcParts.year) && <option value={gcParts.year}>{gcParts.year}</option>}
+              {gcYears.map((y) => (
+                <option key={y} value={y}>{y}</option>
+              ))}
+            </select>
+          </div>
+          {gcError && <p className="text-[11px] font-medium text-red-600">{gcError}</p>}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+/**
  * Standalone Public Online Student Self-Enrollment Portal (?enroll=1).
- * Zero sidebar, zero Admin state/notifications, zero IndexedDB writes,
- * and zero secret sync keys.
+ * Strictly branched by student type:
+ * - New: full canonical student enrollment structure + auto-compressed payment receipt
+ * - Promoted / Repeated: ENR lookup (type / camera QR scan / QR image upload) -> public verify -> receipt only
  */
 export const OnlineEnrollmentPage: React.FC = () => {
   const [activeTab, setActiveTab] = useState<PortalTab>(() => {
@@ -75,33 +431,55 @@ export const OnlineEnrollmentPage: React.FC = () => {
   const [configLoading, setConfigLoading] = useState(true);
   const [configError, setConfigError] = useState('');
 
-  // Form fields
+  // Shared type & payment fields
   const [studentType, setStudentType] = useState<StudentAdmissionType>('New');
-  const [fullName, setFullName] = useState('');
-  const [gender, setGender] = useState<'Male' | 'Female'>('Male');
-  const [dateOfBirth, setDateOfBirth] = useState('');
-  const [grade, setGrade] = useState<number>(9);
-  const [section, setSection] = useState('A');
-  const [stream, setStream] = useState<StreamType>('General');
-  const [motherName, setMotherName] = useState('');
-  const [guardianName, setGuardianName] = useState('');
-  const [phone, setPhone] = useState('');
-  const [emergencyPhone, setEmergencyPhone] = useState('');
-  const [previousSchool, setPreviousSchool] = useState('');
-  const [fin, setFin] = useState('');
-  const [fan, setFan] = useState('');
-  const [address, setAddress] = useState('');
   const [paymentReference, setPaymentReference] = useState('');
-
-  // Optional portal password (hashed client-side with fresh salt + PBKDF2-SHA256)
-  const [portalPassword, setPortalPassword] = useState('');
-  const [showPortalPassword, setShowPortalPassword] = useState(false);
-
-  // Images
   const [receiptDataUrl, setReceiptDataUrl] = useState('');
   const [receiptFileName, setReceiptFileName] = useState('');
   const [receiptSizeNote, setReceiptSizeNote] = useState('');
   const [receiptBusy, setReceiptBusy] = useState(false);
+
+  // Returning student (Promoted / Repeated) verification state
+  const [enrInput, setEnrInput] = useState('');
+  const [verifyBusy, setVerifyBusy] = useState(false);
+  const [verifyError, setVerifyError] = useState('');
+  const [verifiedMatch, setVerifiedMatch] = useState<PublicVerifyMatch | null>(null);
+  const [qrDecodeBusy, setQrDecodeBusy] = useState(false);
+  const [cameraOpen, setCameraOpen] = useState(false);
+  const [cameraError, setCameraError] = useState('');
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const rafRef = useRef<number | null>(null);
+
+  // New Student canonical 4-step state
+  const [newStep, setNewStep] = useState(0);
+  const [fullName, setFullName] = useState('');
+  const [motherName, setMotherName] = useState('');
+  const [guardianName, setGuardianName] = useState('');
+  const [gender, setGender] = useState<'Male' | 'Female'>('Male');
+  const [dateOfBirth, setDateOfBirth] = useState('2010-01-01');
+  const [phone, setPhone] = useState('');
+  const [fin, setFin] = useState('');
+  const [fan, setFan] = useState('');
+  const [grade, setGrade] = useState<number>(9);
+  const [section, setSection] = useState('A');
+  const [stream, setStream] = useState<StreamType>('General');
+  const [previousSchool, setPreviousSchool] = useState('');
+  const [transferCertNo, setTransferCertNo] = useState('');
+  const [lastGradeCompleted, setLastGradeCompleted] = useState('');
+  const [previousStream, setPreviousStream] = useState('General');
+  const [pasteBox, setPasteBox] = useState('');
+  const [addressParts, setAddressParts] = useState<AddressInfo>(EMPTY_ADDR);
+  const [emergencyContactName, setEmergencyContactName] = useState('');
+  const [emergencyPhone, setEmergencyPhone] = useState('');
+  const [emergencyAddress, setEmergencyAddress] = useState<AddressInfo>(EMPTY_ADDR);
+
+  // Optional portal password (client-side fresh 16-byte salt + PBKDF2-SHA256)
+  const [portalPassword, setPortalPassword] = useState('');
+  const [showPortalPassword, setShowPortalPassword] = useState(false);
+
+  // Portrait upload (New students only)
   const [portraitDataUrl, setPortraitDataUrl] = useState('');
   const [portraitFileName, setPortraitFileName] = useState('');
   const [portraitSizeNote, setPortraitSizeNote] = useState('');
@@ -109,28 +487,54 @@ export const OnlineEnrollmentPage: React.FC = () => {
 
   const [submitError, setSubmitError] = useState('');
   const [submitting, setSubmitting] = useState(false);
-  const [copiedKey, setCopiedKey] = useState<'account' | 'code' | null>(null);
+  const [copiedKey, setCopiedKey] = useState<'account' | 'code' | 'enr' | null>(null);
   const [receiptResult, setReceiptResult] = useState<{
     applicationCode: string;
+    enrollmentNumber?: string;
     studentType: StudentAdmissionType;
     expectedFeeEtb: number;
     submittedAt: string;
   } | null>(null);
 
-  // Track Status tab
+  // Track Status tab (supports both APP-... and ENR-...)
   const [trackCode, setTrackCode] = useState('');
   const [trackBusy, setTrackBusy] = useState(false);
   const [trackError, setTrackError] = useState('');
   const [trackStatus, setTrackStatus] = useState<PublicEnrollmentStatus | null>(null);
 
   const isMountedRef = useRef(true);
+
+  const stopCamera = useCallback(() => {
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    if (isMountedRef.current) {
+      setCameraOpen(false);
+    }
+  }, []);
+
   useEffect(() => {
     isMountedRef.current = true;
+    const hidePwd = () => setShowPortalPassword(false);
+    window.addEventListener('blur', hidePwd);
+    document.addEventListener('visibilitychange', hidePwd);
     return () => {
       isMountedRef.current = false;
+      window.removeEventListener('blur', hidePwd);
+      document.removeEventListener('visibilitychange', hidePwd);
+      stopCamera();
       setShowPortalPassword(false);
+      setPortalPassword('');
     };
-  }, []);
+  }, [stopCamera]);
 
   useEffect(() => {
     const cached = readCachedSchoolLogo();
@@ -174,7 +578,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
     }
   }, [grade, stream]);
 
-  const copyText = async (value: string, key: 'account' | 'code') => {
+  const copyText = async (value: string, key: 'account' | 'code' | 'enr') => {
     if (!value) return;
     try {
       await navigator.clipboard.writeText(value);
@@ -185,8 +589,166 @@ export const OnlineEnrollmentPage: React.FC = () => {
         }
       }, 2000);
     } catch {
-      // ignore clipboard errors on restricted contexts
+      // ignore restricted clipboard contexts
     }
+  };
+
+  const handleVerifyEnr = useCallback(async (rawId: string) => {
+    const clean = rawId.trim().toUpperCase();
+    setVerifyError('');
+    setSubmitError('');
+    setVerifiedMatch(null);
+    if (!clean) {
+      setVerifyError('Enter or scan your Enrollment Number (e.g., ENR-2026-0001).');
+      return;
+    }
+    setEnrInput(clean);
+    setVerifyBusy(true);
+    const res = await verifyExistingStudentById(clean);
+    if (!isMountedRef.current) return;
+    setVerifyBusy(false);
+    if (!res.ok || !res.match) {
+      setVerifyError(res.error || 'Could not verify that Enrollment Number.');
+      return;
+    }
+    setVerifiedMatch(res.match);
+  }, []);
+
+  const handleDecodedQr = useCallback(
+    (rawText: string) => {
+      const extracted = extractEnrollmentIdFromQrText(rawText);
+      stopCamera();
+      if (!extracted) {
+        setVerifyError('QR code scanned, but no valid ENR-... Enrollment Number was found.');
+        return;
+      }
+      setEnrInput(extracted);
+      void handleVerifyEnr(extracted);
+    },
+    [handleVerifyEnr, stopCamera],
+  );
+
+  const startCameraScan = async () => {
+    setVerifyError('');
+    setCameraError('');
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setCameraError('Camera access is not available in this browser. Upload a QR photo instead.');
+      return;
+    }
+    try {
+      setCameraOpen(true);
+      const mediaStream = await navigator.mediaDevices.getUserMedia({
+        video: {facingMode: 'environment'},
+        audio: false,
+      });
+      if (!isMountedRef.current) {
+        mediaStream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      streamRef.current = mediaStream;
+      if (videoRef.current) {
+        videoRef.current.srcObject = mediaStream;
+        await videoRef.current.play();
+      }
+
+      const scanFrame = async () => {
+        const video = videoRef.current;
+        const canvas = canvasRef.current;
+        if (!isMountedRef.current || !streamRef.current) return;
+        if (!video || !canvas || video.readyState < 2) {
+          rafRef.current = requestAnimationFrame(scanFrame);
+          return;
+        }
+
+        const BarcodeDetectorCtor = (window as unknown as {
+          BarcodeDetector?: new (opts?: {formats: string[]}) => {
+            detect: (src: HTMLVideoElement) => Promise<Array<{rawValue?: string}>>;
+          };
+        }).BarcodeDetector;
+
+        if (BarcodeDetectorCtor) {
+          try {
+            const detector = new BarcodeDetectorCtor({formats: ['qr_code']});
+            const found = await detector.detect(video);
+            if (found[0]?.rawValue) {
+              handleDecodedQr(found[0].rawValue);
+              return;
+            }
+          } catch {
+            // fall through to jsQR
+          }
+        }
+
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+          const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+          const decoded = jsQR(imgData.data, imgData.width, imgData.height);
+          if (decoded?.data) {
+            handleDecodedQr(decoded.data);
+            return;
+          }
+        }
+        rafRef.current = requestAnimationFrame(scanFrame);
+      };
+
+      rafRef.current = requestAnimationFrame(scanFrame);
+    } catch {
+      stopCamera();
+      setCameraError('Could not open camera. Check permission or upload a QR photo instead.');
+    }
+  };
+
+  const handleQrPhotoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setVerifyError('');
+    setQrDecodeBusy(true);
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const canvas = document.createElement('canvas');
+          const maxSide = 1400;
+          const scale = Math.min(1, maxSide / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+          canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+          canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            setVerifyError('Could not read the selected QR image.');
+            return;
+          }
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+          const code = jsQR(imgData.data, imgData.width, imgData.height);
+          if (code?.data) {
+            handleDecodedQr(code.data);
+          } else {
+            setVerifyError('No QR code detected inside that photo. Try a clearer image or type your ENR ID.');
+          }
+        } finally {
+          if (isMountedRef.current) setQrDecodeBusy(false);
+        }
+      };
+      img.onerror = () => {
+        if (isMountedRef.current) {
+          setQrDecodeBusy(false);
+          setVerifyError('Could not decode the selected image file.');
+        }
+      };
+      img.src = String(reader.result || '');
+    };
+    reader.onerror = () => {
+      if (isMountedRef.current) {
+        setQrDecodeBusy(false);
+        setVerifyError('Failed to read the selected QR photo.');
+      }
+    };
+    reader.readAsDataURL(file);
   };
 
   const handleImageSelect = async (
@@ -226,17 +788,74 @@ export const OnlineEnrollmentPage: React.FC = () => {
     }
   };
 
+  const validateNewStudentStep = (stepIdx: number): boolean => {
+    setSubmitError('');
+    if (stepIdx === 0) {
+      if (fullName.trim().length < 2) {
+        setSubmitError('Please enter the student full name.');
+        return false;
+      }
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateOfBirth)) {
+        setSubmitError('Please select a valid date of birth.');
+        return false;
+      }
+      if (fin && fin.length !== 12) {
+        setSubmitError('FIN must be exactly 12 digits (or leave blank).');
+        return false;
+      }
+      if (fan && fan.length !== 16) {
+        setSubmitError('FAN must be exactly 16 digits (or leave blank).');
+        return false;
+      }
+    }
+    return true;
+  };
+
   const handleSubmitApplication = async (e: React.FormEvent) => {
     e.preventDefault();
     setSubmitError('');
     setShowPortalPassword(false);
 
-    if (fullName.trim().length < 2) {
-      setSubmitError('Please enter the student full name.');
+    if (studentType === 'Promoted' || studentType === 'Repeated') {
+      if (!verifiedMatch?.id) {
+        setSubmitError('Please verify your existing Enrollment Number first.');
+        return;
+      }
+      if (!receiptDataUrl) {
+        setSubmitError('Please upload a payment screenshot or bank receipt image.');
+        return;
+      }
+      setSubmitting(true);
+      try {
+        const res = await submitPublicEnrollment({
+          studentType,
+          enrollmentNumber: verifiedMatch.id,
+          paymentReference: paymentReference.trim(),
+          receiptDataUrl,
+        });
+        if (!isMountedRef.current) return;
+        if (!res.ok || !res.applicationCode) {
+          setSubmitError(res.error || 'Could not submit renewal application.');
+          return;
+        }
+        setReceiptResult({
+          applicationCode: res.applicationCode,
+          enrollmentNumber: res.enrollmentNumber || verifiedMatch.id,
+          studentType: res.studentType || studentType,
+          expectedFeeEtb: Number(res.expectedFeeEtb ?? config?.fees[studentType] ?? 0),
+          submittedAt: res.submittedAt || new Date().toISOString(),
+        });
+        setTrackCode(verifiedMatch.id);
+        window.scrollTo({top: 0, behavior: 'smooth'});
+      } finally {
+        if (isMountedRef.current) setSubmitting(false);
+      }
       return;
     }
-    if (!dateOfBirth) {
-      setSubmitError('Please enter the student date of birth.');
+
+    // New student submission
+    if (!validateNewStudentStep(0)) {
+      setNewStep(0);
       return;
     }
     if (!receiptDataUrl) {
@@ -249,6 +868,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
       return;
     }
 
+    setPortalPassword('');
     setSubmitting(true);
     try {
       let portalCredential: {passwordSalt: string; passwordHash: string} | undefined;
@@ -258,8 +878,9 @@ export const OnlineEnrollmentPage: React.FC = () => {
         portalCredential = {passwordSalt: salt, passwordHash: hash};
       }
 
+      const formattedAddr = formatAddressParts(addressParts);
       const res = await submitPublicEnrollment({
-        studentType,
+        studentType: 'New',
         fullName: fullName.trim(),
         gender,
         dateOfBirth,
@@ -268,12 +889,18 @@ export const OnlineEnrollmentPage: React.FC = () => {
         stream: grade <= 10 ? 'General' : stream,
         motherName: motherName.trim(),
         guardianName: guardianName.trim(),
-        phone: phone.trim(),
-        emergencyPhone: emergencyPhone.trim(),
+        phone: normalizePhone(phone),
+        emergencyContactName: emergencyContactName.trim(),
+        emergencyPhone: normalizePhone(emergencyPhone),
+        emergencyAddress,
+        fin: normalizeFin(fin),
+        fan: normalizeFan(fan),
         previousSchool: previousSchool.trim(),
-        fin: fin.trim(),
-        fan: fan.trim(),
-        address: address.trim(),
+        transferCertNo: transferCertNo.trim(),
+        lastGradeCompleted: lastGradeCompleted.trim(),
+        previousStream: previousStream.trim(),
+        address: formattedAddr,
+        addressParts,
         paymentReference: paymentReference.trim(),
         receiptDataUrl,
         ...(portraitDataUrl ? {portraitDataUrl} : {}),
@@ -285,12 +912,10 @@ export const OnlineEnrollmentPage: React.FC = () => {
         setSubmitError(res.error || 'Could not submit application.');
         return;
       }
-
-      setPortalPassword('');
       setReceiptResult({
         applicationCode: res.applicationCode,
-        studentType: res.studentType || studentType,
-        expectedFeeEtb: Number(res.expectedFeeEtb ?? config?.fees[studentType] ?? 0),
+        studentType: 'New',
+        expectedFeeEtb: Number(res.expectedFeeEtb ?? config?.fees.New ?? 0),
         submittedAt: res.submittedAt || new Date().toISOString(),
       });
       setTrackCode(res.applicationCode);
@@ -309,7 +934,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
     setTrackError('');
     setTrackStatus(null);
     if (!trackCode.trim()) {
-      setTrackError('Please enter your application code (e.g., APP-2026-0001).');
+      setTrackError('Enter your Enrollment Number (e.g., ENR-2026-0001) or Application Code (e.g., APP-2026-0001).');
       return;
     }
     setTrackBusy(true);
@@ -324,6 +949,182 @@ export const OnlineEnrollmentPage: React.FC = () => {
   };
 
   const activeFee = config?.fees[studentType] ?? 0;
+  const isReturningType = studentType === 'Promoted' || studentType === 'Repeated';
+
+  const paymentAccountCard = (
+    <div
+      className="rounded-xl p-4 border space-y-2.5"
+      style={{
+        backgroundColor: 'rgba(217, 155, 38, 0.08)',
+        borderColor: 'rgba(217, 155, 38, 0.45)',
+      }}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-xs font-bold uppercase tracking-wide" style={{color: '#0B2545'}}>
+          School Payment Account
+        </span>
+        <span className="text-sm font-extrabold tabular-data" style={{color: '#0B2545'}}>
+          Amount Due: {configLoading ? 'Loading...' : formatEtb(activeFee)}
+        </span>
+      </div>
+
+      {config?.configured ? (
+        <div className="space-y-2 text-sm">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <div>
+              <div className="text-[11px]" style={{color: 'var(--text-muted)'}}>
+                Bank / Mobile Money
+              </div>
+              <div className="font-semibold">{config.bankName}</div>
+            </div>
+            <div>
+              <div className="text-[11px]" style={{color: 'var(--text-muted)'}}>
+                Account Holder Name
+              </div>
+              <div className="font-semibold">{config.accountHolderName || '—'}</div>
+            </div>
+          </div>
+          <div
+            className="flex items-center justify-between gap-2 p-2.5 rounded-xl border"
+            style={{
+              backgroundColor: 'var(--surface-card)',
+              borderColor: 'var(--border-subtle)',
+            }}
+          >
+            <div className="min-w-0">
+              <div className="text-[11px]" style={{color: 'var(--text-muted)'}}>
+                Account Number
+              </div>
+              <div className="font-mono font-bold text-base break-all" style={{color: '#0B2545'}}>
+                {config.accountNumber}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => void copyText(config.accountNumber, 'account')}
+              className="min-h-[44px] px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 shrink-0"
+              style={{
+                backgroundColor: 'var(--brand-soft)',
+                borderColor: 'var(--border-strong)',
+                color: 'var(--brand-primary)',
+              }}
+            >
+              {copiedKey === 'account' ? (
+                <>
+                  <Check className="w-4 h-4 text-emerald-700" />
+                  <span>Copied</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-4 h-4" />
+                  <span>Copy</span>
+                </>
+              )}
+            </button>
+          </div>
+          {config.paymentInstruction && (
+            <p className="text-xs" style={{color: 'var(--text-secondary)'}}>
+              {config.paymentInstruction}
+            </p>
+          )}
+        </div>
+      ) : (
+        <p className="text-xs sm:text-sm" style={{color: 'var(--text-secondary)'}}>
+          {configLoading
+            ? 'Fetching school payment account details...'
+            : 'Payment account details have not been published yet. Please contact the school office or upload your official receipt below.'}
+        </p>
+      )}
+    </div>
+  );
+
+  const receiptUploadBlock = (
+    <div className="space-y-3">
+      <div>
+        <label className="block text-xs font-semibold mb-1">
+          Transaction / Reference Number (optional)
+        </label>
+        <input
+          type="text"
+          value={paymentReference}
+          onChange={(e) => setPaymentReference(e.target.value)}
+          placeholder="e.g., FT26354ABCD"
+          className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
+        />
+      </div>
+
+      <div
+        className="rounded-xl p-3.5 border space-y-2.5"
+        style={{
+          backgroundColor: 'var(--surface-elevated)',
+          borderColor: receiptDataUrl ? 'var(--status-success-border)' : 'var(--border-strong)',
+        }}
+      >
+        <div className="flex items-center gap-2">
+          <FileImage className="w-4 h-4 shrink-0" style={{color: 'var(--brand-primary)'}} />
+          <span className="text-xs font-bold">
+            Payment Screenshot / Receipt <span className="text-red-600">*</span>
+          </span>
+        </div>
+        {receiptDataUrl ? (
+          <div className="space-y-2">
+            <img
+              src={receiptDataUrl}
+              alt="Payment receipt preview"
+              className="w-full h-40 object-contain rounded-lg bg-black/5 border"
+              style={{borderColor: 'var(--border-subtle)'}}
+            />
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              <div className="min-w-0">
+                <span className="block truncate" style={{color: 'var(--text-muted)'}}>
+                  {receiptFileName || 'Receipt uploaded'}
+                </span>
+                {receiptSizeNote && (
+                  <span className="block font-semibold text-emerald-700">
+                    {receiptSizeNote}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setReceiptDataUrl('');
+                  setReceiptFileName('');
+                  setReceiptSizeNote('');
+                }}
+                className="font-semibold text-red-600 shrink-0 min-h-[36px] px-2"
+              >
+                Remove
+              </button>
+            </div>
+          </div>
+        ) : (
+          <label
+            className="min-h-[96px] rounded-xl border-2 border-dashed flex flex-col items-center justify-center gap-1 p-3 cursor-pointer text-center hover:bg-black/5 transition-colors"
+            style={{borderColor: 'var(--border-strong)'}}
+          >
+            {receiptBusy ? (
+              <Loader2 className="w-5 h-5 animate-spin" />
+            ) : (
+              <Upload className="w-5 h-5" style={{color: 'var(--brand-accent)'}} />
+            )}
+            <span className="text-xs font-semibold">
+              {receiptBusy ? 'Compressing...' : 'Tap to upload payment receipt'}
+            </span>
+            <span className="text-[11px]" style={{color: 'var(--text-muted)'}}>
+              PNG, JPEG, or WebP (auto-compressed under 5 MB, private review only)
+            </span>
+            <input
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              onChange={(e) => void handleImageSelect(e, 'receipt')}
+              className="hidden"
+            />
+          </label>
+        )}
+      </div>
+    </div>
+  );
 
   return (
     <div
@@ -340,7 +1141,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
             <img
               src={schoolLogo || SCHOOL_CREST_URL}
               alt="Biftu Bari Secondary School Crest"
-              className="w-10 h-10 rounded-xl object-contain bg-white/95 p-1 shrink-0"
+              className="w-10 h-10 rounded-full object-cover bg-white p-0.5 shrink-0"
             />
             <div className="min-w-0">
               <h1 className="text-sm sm:text-base font-bold text-white truncate">
@@ -417,44 +1218,67 @@ export const OnlineEnrollmentPage: React.FC = () => {
                   Application Submitted
                 </h2>
                 <p className="text-sm" style={{color: 'var(--text-secondary)'}}>
-                  Your online registration is awaiting Admin verification of your payment receipt. Save your application code below to track approval status.
+                  {receiptResult.enrollmentNumber
+                    ? `Your ${receiptResult.studentType} registration for ${receiptResult.enrollmentNumber} is awaiting Admin payment verification. Track status anytime using your Enrollment Number or Application Code.`
+                    : 'Your online registration is awaiting Admin verification of your payment receipt. Save your application code below to track approval status.'}
                 </p>
               </div>
 
               <div
-                className="max-w-sm mx-auto rounded-2xl p-4 border space-y-2"
+                className="max-w-sm mx-auto rounded-2xl p-4 border space-y-2.5"
                 style={{
                   backgroundColor: 'var(--surface-elevated)',
                   borderColor: 'var(--border-strong)',
                 }}
               >
-                <p className="text-xs font-semibold uppercase tracking-wide" style={{color: 'var(--text-muted)'}}>
-                  Application Reference Code
-                </p>
-                <div className="flex items-center justify-center gap-2">
-                  <span
-                    className="text-2xl font-extrabold tracking-wider tabular-data"
-                    style={{color: '#0B2545'}}
-                  >
-                    {receiptResult.applicationCode}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => void copyText(receiptResult.applicationCode, 'code')}
-                    aria-label="Copy application code"
-                    className="min-h-[44px] min-w-[44px] rounded-xl border inline-flex items-center justify-center"
-                    style={{
-                      backgroundColor: 'var(--surface-card)',
-                      borderColor: 'var(--border-subtle)',
-                      color: 'var(--brand-primary)',
-                    }}
-                  >
-                    {copiedKey === 'code' ? (
-                      <Check className="w-4 h-4 text-emerald-600" />
-                    ) : (
-                      <Copy className="w-4 h-4" />
-                    )}
-                  </button>
+                {receiptResult.enrollmentNumber && (
+                  <div className="pb-2 border-b" style={{borderColor: 'var(--border-subtle)'}}>
+                    <p className="text-[11px] font-semibold uppercase tracking-wide" style={{color: 'var(--text-muted)'}}>
+                      Linked Enrollment Number
+                    </p>
+                    <div className="flex items-center justify-center gap-2 mt-0.5">
+                      <span className="text-lg font-extrabold font-mono" style={{color: '#0B2545'}}>
+                        {receiptResult.enrollmentNumber}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void copyText(receiptResult.enrollmentNumber!, 'enr')}
+                        aria-label="Copy enrollment number"
+                        className="min-h-[36px] min-w-[36px] rounded-lg border inline-flex items-center justify-center"
+                        style={{backgroundColor: 'var(--surface-card)', borderColor: 'var(--border-subtle)'}}
+                      >
+                        {copiedKey === 'enr' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div>
+                  <p className="text-[11px] font-semibold uppercase tracking-wide" style={{color: 'var(--text-muted)'}}>
+                    Application Reference Code
+                  </p>
+                  <div className="flex items-center justify-center gap-2 mt-0.5">
+                    <span className="text-2xl font-extrabold tracking-wider tabular-data" style={{color: '#0B2545'}}>
+                      {receiptResult.applicationCode}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void copyText(receiptResult.applicationCode, 'code')}
+                      aria-label="Copy application code"
+                      className="min-h-[44px] min-w-[44px] rounded-xl border inline-flex items-center justify-center"
+                      style={{
+                        backgroundColor: 'var(--surface-card)',
+                        borderColor: 'var(--border-subtle)',
+                        color: 'var(--brand-primary)',
+                      }}
+                    >
+                      {copiedKey === 'code' ? (
+                        <Check className="w-4 h-4 text-emerald-600" />
+                      ) : (
+                        <Copy className="w-4 h-4" />
+                      )}
+                    </button>
+                  </div>
                 </div>
                 <p className="text-xs" style={{color: 'var(--text-muted)'}}>
                   Type: <strong>{receiptResult.studentType}</strong> · Expected Fee:{' '}
@@ -480,22 +1304,13 @@ export const OnlineEnrollmentPage: React.FC = () => {
                   type="button"
                   onClick={() => {
                     setReceiptResult(null);
-                    setFullName('');
-                    setDateOfBirth('');
-                    setMotherName('');
-                    setGuardianName('');
-                    setPhone('');
-                    setEmergencyPhone('');
-                    setPreviousSchool('');
-                    setFin('');
-                    setFan('');
-                    setAddress('');
                     setPaymentReference('');
                     setReceiptDataUrl('');
                     setReceiptFileName('');
-                    setPortraitDataUrl('');
-                    setPortraitFileName('');
-                    setPortalPassword('');
+                    setReceiptSizeNote('');
+                    setVerifiedMatch(null);
+                    setEnrInput('');
+                    setNewStep(0);
                     setSubmitError('');
                   }}
                   className="w-full sm:w-auto bb-btn-secondary min-h-[44px] px-5 text-sm font-semibold"
@@ -517,7 +1332,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
                       1. Registration Type &amp; Fee
                     </h2>
                     <p className="text-xs sm:text-sm" style={{color: 'var(--text-secondary)'}}>
-                      Select your enrollment category to view the required fee and school payment account.
+                      Choose your enrollment category. Continuing students only need their existing ID number or QR code.
                     </p>
                   </div>
                   {configLoading && <Loader2 className="w-4 h-4 animate-spin shrink-0 mt-1" />}
@@ -555,7 +1370,12 @@ export const OnlineEnrollmentPage: React.FC = () => {
                       <button
                         key={opt.type}
                         type="button"
-                        onClick={() => setStudentType(opt.type)}
+                        onClick={() => {
+                          stopCamera();
+                          setStudentType(opt.type);
+                          setSubmitError('');
+                          setVerifyError('');
+                        }}
                         className="min-h-[76px] p-3 rounded-xl border text-left transition-all flex flex-col justify-between gap-1"
                         style={
                           selected
@@ -592,519 +1412,746 @@ export const OnlineEnrollmentPage: React.FC = () => {
                   })}
                 </div>
 
-                {/* School payment account card */}
-                <div
-                  className="rounded-xl p-4 border space-y-2.5"
-                  style={{
-                    backgroundColor: 'rgba(217, 155, 38, 0.08)',
-                    borderColor: 'rgba(217, 155, 38, 0.45)',
-                  }}
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-bold uppercase tracking-wide" style={{color: '#0B2545'}}>
-                      School Payment Account
-                    </span>
-                    <span className="text-sm font-extrabold tabular-data" style={{color: '#0B2545'}}>
-                      Amount Due: {configLoading ? 'Loading...' : formatEtb(activeFee)}
-                    </span>
-                  </div>
+                {paymentAccountCard}
+              </section>
 
-                  {config?.configured ? (
-                    <div className="space-y-2 text-sm">
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        <div>
-                          <div className="text-[11px]" style={{color: 'var(--text-muted)'}}>
-                            Bank / Mobile Money
-                          </div>
-                          <div className="font-semibold">{config.bankName}</div>
-                        </div>
-                        <div>
-                          <div className="text-[11px]" style={{color: 'var(--text-muted)'}}>
-                            Account Holder Name
-                          </div>
-                          <div className="font-semibold">{config.accountHolderName || '—'}</div>
-                        </div>
-                      </div>
-                      <div
-                        className="flex items-center justify-between gap-2 p-2.5 rounded-xl border"
-                        style={{
-                          backgroundColor: 'var(--surface-card)',
-                          borderColor: 'var(--border-subtle)',
+              {/* ================= BRANCH A: PROMOTED / REPEATED ================= */}
+              {isReturningType ? (
+                <>
+                  <section
+                    className="bb-card rounded-2xl p-4 sm:p-6 space-y-4 border"
+                    style={{borderColor: 'var(--border-subtle)'}}
+                  >
+                    <div>
+                      <h2 className="text-base font-bold" style={{color: 'var(--brand-primary)'}}>
+                        2. Verify Existing Student ID
+                      </h2>
+                      <p className="text-xs sm:text-sm" style={{color: 'var(--text-secondary)'}}>
+                        Identify yourself using your Enrollment Number, camera QR scan, or a photo of your existing ID card QR code.
+                      </p>
+                    </div>
+
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="text"
+                        value={enrInput}
+                        onChange={(e) => {
+                          setEnrInput(e.target.value.toUpperCase());
+                          setVerifiedMatch(null);
+                          setVerifyError('');
                         }}
+                        placeholder="e.g., ENR-2026-0001"
+                        className="bb-input flex-1 text-[16px] font-mono placeholder:italic placeholder:font-sans placeholder:text-[var(--text-muted)]"
+                        autoCapitalize="characters"
+                        autoCorrect="off"
+                        spellCheck={false}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void handleVerifyEnr(enrInput)}
+                        disabled={verifyBusy}
+                        className="min-h-[46px] px-5 rounded-xl text-sm font-bold text-white inline-flex items-center justify-center gap-2 shrink-0 disabled:opacity-60"
+                        style={{backgroundColor: '#0B2545'}}
                       >
-                        <div className="min-w-0">
-                          <div className="text-[11px]" style={{color: 'var(--text-muted)'}}>
-                            Account Number
-                          </div>
-                          <div className="font-mono font-bold text-base break-all" style={{color: '#0B2545'}}>
-                            {config.accountNumber}
-                          </div>
-                        </div>
+                        {verifyBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
+                        <span>Verify ID</span>
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => (cameraOpen ? stopCamera() : void startCameraScan())}
+                        className="bb-btn-secondary min-h-[46px] px-4 text-xs font-semibold inline-flex items-center justify-center gap-2"
+                      >
+                        <Camera className="w-4 h-4" />
+                        <span>{cameraOpen ? 'Stop Camera Scan' : 'Scan ID Card QR (Camera)'}</span>
+                      </button>
+
+                      <label className="bb-btn-secondary min-h-[46px] px-4 text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer">
+                        {qrDecodeBusy ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <QrCode className="w-4 h-4" />
+                        )}
+                        <span>{qrDecodeBusy ? 'Reading QR...' : 'Upload QR Photo / Screenshot'}</span>
+                        <input
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp"
+                          onChange={handleQrPhotoUpload}
+                          className="hidden"
+                        />
+                      </label>
+                    </div>
+
+                    {cameraOpen && (
+                      <div className="relative rounded-xl overflow-hidden border bg-black aspect-[4/3] max-w-md mx-auto">
+                        <video ref={videoRef} playsInline muted className="w-full h-full object-cover" />
+                        <canvas ref={canvasRef} className="hidden" />
                         <button
                           type="button"
-                          onClick={() => void copyText(config.accountNumber, 'account')}
-                          className="min-h-[44px] px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 shrink-0"
-                          style={{
-                            backgroundColor: 'var(--brand-soft)',
-                            borderColor: 'var(--border-strong)',
-                            color: 'var(--brand-primary)',
-                          }}
+                          onClick={stopCamera}
+                          aria-label="Close camera scanner"
+                          className="absolute top-2 right-2 min-h-[40px] min-w-[40px] rounded-full bg-black/70 text-white inline-flex items-center justify-center"
                         >
-                          {copiedKey === 'account' ? (
-                            <>
-                              <Check className="w-4 h-4 text-emerald-700" />
-                              <span>Copied</span>
-                            </>
-                          ) : (
-                            <>
-                              <Copy className="w-4 h-4" />
-                              <span>Copy</span>
-                            </>
-                          )}
+                          <X className="w-4 h-4" />
                         </button>
                       </div>
-                      {config.paymentInstruction && (
-                        <p className="text-xs" style={{color: 'var(--text-secondary)'}}>
-                          {config.paymentInstruction}
+                    )}
+
+                    {cameraError && (
+                      <p className="text-xs font-medium text-red-600">{cameraError}</p>
+                    )}
+
+                    {verifyError && (
+                      <div
+                        role="alert"
+                        className="p-3 rounded-xl border text-xs font-medium flex items-center gap-2"
+                        style={{
+                          backgroundColor: 'var(--status-danger-bg)',
+                          borderColor: 'var(--status-danger-border)',
+                          color: 'var(--status-danger-text)',
+                        }}
+                      >
+                        <AlertCircle className="w-4 h-4 shrink-0" />
+                        <span>{verifyError}</span>
+                      </div>
+                    )}
+
+                    {verifiedMatch && (
+                      <div
+                        className="p-4 rounded-xl border space-y-2"
+                        style={{
+                          backgroundColor: 'var(--status-success-bg)',
+                          borderColor: 'var(--status-success-border)',
+                          color: 'var(--status-success-text)',
+                        }}
+                      >
+                        <div className="flex items-center gap-2 font-bold text-sm">
+                          <CheckCircle2 className="w-4 h-4 shrink-0" />
+                          <span>Student Record Matched</span>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+                          <div>
+                            <span className="block opacity-75">Student Name</span>
+                            <span className="font-bold">{verifiedMatch.fullName}</span>
+                          </div>
+                          <div>
+                            <span className="block opacity-75">Current Grade / Section</span>
+                            <span className="font-bold">{verifiedMatch.gradeOrTitle || verifiedMatch.section || '—'}</span>
+                          </div>
+                          <div>
+                            <span className="block opacity-75">ID Card Status</span>
+                            <span className="font-bold">{verifiedMatch.cardStatus || verifiedMatch.status || 'Active'}</span>
+                          </div>
+                        </div>
+                        <p className="text-[11px] opacity-85 font-mono">
+                          Linked ID: {verifiedMatch.id}
                         </p>
-                      )}
-                    </div>
-                  ) : (
-                    <p className="text-xs sm:text-sm" style={{color: 'var(--text-secondary)'}}>
-                      {configLoading
-                        ? 'Fetching school payment account details...'
-                        : 'Payment account details have not been published yet. Please contact the school office or upload your official receipt below.'}
-                    </p>
-                  )}
-                </div>
-              </section>
+                      </div>
+                    )}
+                  </section>
 
-              {/* Step 2: Student Details */}
-              <section
-                className="bb-card rounded-2xl p-4 sm:p-6 space-y-4 border"
-                style={{borderColor: 'var(--border-subtle)'}}
-              >
-                <h2 className="text-base font-bold" style={{color: 'var(--brand-primary)'}}>
-                  2. Student Information
-                </h2>
+                  <section
+                    className="bb-card rounded-2xl p-4 sm:p-6 space-y-4 border"
+                    style={{borderColor: 'var(--border-subtle)'}}
+                  >
+                    <h2 className="text-base font-bold" style={{color: 'var(--brand-primary)'}}>
+                      3. Payment Receipt ({studentType})
+                    </h2>
+                    {receiptUploadBlock}
+                  </section>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                  <div className="sm:col-span-2">
-                    <label className="block text-xs font-semibold mb-1">
-                      Full Name <span className="text-red-600">*</span>
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      value={fullName}
-                      onChange={(e) => setFullName(e.target.value)}
-                      placeholder="e.g., Abdi Chala Gemechu"
-                      className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold mb-1">
-                      Gender <span className="text-red-600">*</span>
-                    </label>
-                    <select
-                      value={gender}
-                      onChange={(e) => setGender(e.target.value as 'Male' | 'Female')}
-                      className="bb-input w-full text-[16px]"
+                  {submitError && (
+                    <div
+                      role="alert"
+                      className="p-3.5 rounded-xl border text-xs sm:text-sm font-medium flex items-center gap-2"
+                      style={{
+                        backgroundColor: 'var(--status-danger-bg)',
+                        borderColor: 'var(--status-danger-border)',
+                        color: 'var(--status-danger-text)',
+                      }}
                     >
-                      <option value="Male">Male</option>
-                      <option value="Female">Female</option>
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold mb-1">
-                      Date of Birth <span className="text-red-600">*</span>
-                    </label>
-                    <input
-                      type="date"
-                      required
-                      value={dateOfBirth}
-                      onChange={(e) => setDateOfBirth(e.target.value)}
-                      className="bb-input w-full text-[16px]"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold mb-1">Applying Grade</label>
-                    <select
-                      value={grade}
-                      onChange={(e) => setGrade(Number(e.target.value))}
-                      className="bb-input w-full text-[16px]"
-                    >
-                      <option value={9}>Grade 9</option>
-                      <option value={10}>Grade 10</option>
-                      <option value={11}>Grade 11</option>
-                      <option value={12}>Grade 12</option>
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold mb-1">Preferred Section</label>
-                    <select
-                      value={section}
-                      onChange={(e) => setSection(e.target.value)}
-                      className="bb-input w-full text-[16px]"
-                    >
-                      {SECTIONS.map((s) => (
-                        <option key={s} value={s}>
-                          Section {s}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  {grade >= 11 && (
-                    <div className="sm:col-span-2">
-                      <label className="block text-xs font-semibold mb-1">Academic Stream</label>
-                      <select
-                        value={stream}
-                        onChange={(e) => setStream(e.target.value as StreamType)}
-                        className="bb-input w-full text-[16px]"
-                      >
-                        <option value="Natural Science">Natural Science</option>
-                        <option value="Social Science">Social Science</option>
-                      </select>
+                      <AlertCircle className="w-4 h-4 shrink-0" />
+                      <span>{submitError}</span>
                     </div>
                   )}
 
-                  <div>
-                    <label className="block text-xs font-semibold mb-1">Mother&apos;s Full Name</label>
-                    <input
-                      type="text"
-                      value={motherName}
-                      onChange={(e) => setMotherName(e.target.value)}
-                      placeholder="e.g., Bontu Tolosa"
-                      className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold mb-1">Parent / Guardian Name</label>
-                    <input
-                      type="text"
-                      value={guardianName}
-                      onChange={(e) => setGuardianName(e.target.value)}
-                      placeholder="e.g., Chala Gemechu"
-                      className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold mb-1">Student / Parent Phone</label>
-                    <input
-                      type="tel"
-                      value={phone}
-                      onChange={(e) => setPhone(e.target.value)}
-                      placeholder="e.g., 0911223344"
-                      className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold mb-1">Emergency Phone</label>
-                    <input
-                      type="tel"
-                      value={emergencyPhone}
-                      onChange={(e) => setEmergencyPhone(e.target.value)}
-                      placeholder="e.g., 0922334455"
-                      className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold mb-1">FIN (National ID, optional)</label>
-                    <input
-                      type="text"
-                      value={fin}
-                      onChange={(e) => setFin(e.target.value)}
-                      placeholder="e.g., 123456789012"
-                      className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold mb-1">FAN (Fayda Alias, optional)</label>
-                    <input
-                      type="text"
-                      value={fan}
-                      onChange={(e) => setFan(e.target.value)}
-                      placeholder="e.g., 9876543210123456"
-                      className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold mb-1">Previous School (optional)</label>
-                    <input
-                      type="text"
-                      value={previousSchool}
-                      onChange={(e) => setPreviousSchool(e.target.value)}
-                      placeholder="e.g., Kore Primary School"
-                      className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold mb-1">Address / Kebele</label>
-                    <input
-                      type="text"
-                      value={address}
-                      onChange={(e) => setAddress(e.target.value)}
-                      placeholder="e.g., Kore Woreda, Kebele 01"
-                      className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
-                    />
-                  </div>
-                </div>
-              </section>
-
-              {/* Step 3: Payment Receipt & Optional Photo + Portal Password */}
-              <section
-                className="bb-card rounded-2xl p-4 sm:p-6 space-y-4 border"
-                style={{borderColor: 'var(--border-subtle)'}}
-              >
-                <h2 className="text-base font-bold" style={{color: 'var(--brand-primary)'}}>
-                  3. Payment Receipt &amp; Optional Portal Password
-                </h2>
-
-                <div>
-                  <label className="block text-xs font-semibold mb-1">
-                    Transaction / Reference Number (optional)
-                  </label>
-                  <input
-                    type="text"
-                    value={paymentReference}
-                    onChange={(e) => setPaymentReference(e.target.value)}
-                    placeholder="e.g., FT26354ABCD"
-                    className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
-                  />
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                  {/* Required Receipt Upload */}
-                  <div
-                    className="rounded-xl p-3.5 border space-y-2.5"
-                    style={{
-                      backgroundColor: 'var(--surface-elevated)',
-                      borderColor: receiptDataUrl ? 'var(--status-success-border)' : 'var(--border-strong)',
-                    }}
+                  <button
+                    type="submit"
+                    disabled={submitting || !verifiedMatch}
+                    className="w-full min-h-[50px] px-5 rounded-xl text-sm font-bold text-white inline-flex items-center justify-center gap-2 disabled:opacity-60"
+                    style={{backgroundColor: '#0B2545'}}
                   >
-                    <div className="flex items-center gap-2">
-                      <FileImage className="w-4 h-4 shrink-0" style={{color: 'var(--brand-primary)'}} />
-                      <span className="text-xs font-bold">
-                        Payment Screenshot / Receipt <span className="text-red-600">*</span>
-                      </span>
-                    </div>
-                    {receiptDataUrl ? (
-                      <div className="space-y-2">
-                        <img
-                          src={receiptDataUrl}
-                          alt="Payment receipt preview"
-                          className="w-full h-36 object-contain rounded-lg bg-black/5 border"
-                          style={{borderColor: 'var(--border-subtle)'}}
-                        />
-                        <div className="flex items-center justify-between gap-2 text-[11px]">
-                          <div className="min-w-0">
-                            <span className="block truncate" style={{color: 'var(--text-muted)'}}>
-                              {receiptFileName || 'Receipt uploaded'}
-                            </span>
-                            {receiptSizeNote && (
-                              <span className="block font-semibold text-emerald-700">
-                                {receiptSizeNote}
-                              </span>
-                            )}
+                    {submitting ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span>Submitting {studentType} Application...</span>
+                      </>
+                    ) : (
+                      <>
+                        <ShieldCheck className="w-4 h-4" />
+                        <span>Submit {studentType} Enrollment</span>
+                      </>
+                    )}
+                  </button>
+                </>
+              ) : (
+                /* ================= BRANCH B: NEW STUDENT (Canonical 4-Step Flow) ================= */
+                <section
+                  className="bb-card rounded-2xl p-4 sm:p-6 space-y-5 border"
+                  style={{borderColor: 'var(--border-subtle)'}}
+                >
+                  {/* Stepper */}
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {NEW_STUDENT_STEPS.map((s) => {
+                      const active = newStep === s.id;
+                      const done = s.id < newStep;
+                      return (
+                        <button
+                          key={s.id}
+                          type="button"
+                          onClick={() => {
+                            if (s.id <= newStep || validateNewStudentStep(newStep)) {
+                              setNewStep(s.id);
+                            }
+                          }}
+                          className="min-h-[42px] px-1.5 rounded-xl border text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1 transition-colors"
+                          style={
+                            active
+                              ? {backgroundColor: '#0B3B8C', borderColor: '#0B3B8C', color: '#FFFFFF'}
+                              : done
+                                ? {backgroundColor: 'var(--brand-soft)', borderColor: 'var(--border-subtle)', color: 'var(--brand-primary)'}
+                                : {backgroundColor: 'var(--surface-elevated)', borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)'}
+                          }
+                        >
+                          <span className="font-bold tabular-data">{done ? '✓' : s.id + 1}.</span>
+                          <span className="truncate">{s.short}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Step 0: Identity & Portrait */}
+                  {newStep === 0 && (
+                    <div className="space-y-4">
+                      <h2 className="text-base font-bold" style={{color: 'var(--brand-primary)'}}>
+                        2. Identity &amp; Portrait
+                      </h2>
+
+                      <div className="rounded-xl p-3.5 border space-y-2.5" style={{backgroundColor: 'var(--surface-elevated)', borderColor: 'var(--border-subtle)'}}>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold">Student Portrait (optional)</span>
+                          {portraitSizeNote && (
+                            <span className="text-[11px] font-semibold text-emerald-700">{portraitSizeNote}</span>
+                          )}
+                        </div>
+                        {portraitDataUrl ? (
+                          <div className="flex items-center gap-3">
+                            <img
+                              src={portraitDataUrl}
+                              alt="Student portrait preview"
+                              className="w-16 h-20 object-cover rounded-lg border bg-white"
+                              style={{borderColor: 'var(--border-subtle)'}}
+                            />
+                            <div className="min-w-0 flex-1 text-xs">
+                              <div className="truncate font-medium">{portraitFileName || 'Portrait attached'}</div>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setPortraitDataUrl('');
+                                  setPortraitFileName('');
+                                  setPortraitSizeNote('');
+                                }}
+                                className="mt-1 text-red-600 font-semibold"
+                              >
+                                Remove photo
+                              </button>
+                            </div>
                           </div>
+                        ) : (
+                          <label className="min-h-[68px] rounded-xl border-2 border-dashed flex items-center justify-center gap-2 p-3 cursor-pointer text-xs font-semibold hover:bg-black/5" style={{borderColor: 'var(--border-strong)'}}>
+                            {portraitBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" style={{color: 'var(--brand-accent)'}} />}
+                            <span>{portraitBusy ? 'Compressing photo...' : 'Upload Student Portrait (PNG/JPEG/WebP)'}</span>
+                            <input
+                              type="file"
+                              accept="image/png,image/jpeg,image/webp"
+                              onChange={(e) => void handleImageSelect(e, 'portrait')}
+                              className="hidden"
+                            />
+                          </label>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                        <div className="sm:col-span-2">
+                          <label className="block text-xs font-semibold mb-1">
+                            Full Name <span className="text-red-600">*</span>
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            value={fullName}
+                            onChange={(e) => setFullName(e.target.value)}
+                            placeholder="e.g., Chaltu Gemechu Tadesse"
+                            className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
+                          />
+                        </div>
+
+                        <div className="sm:col-span-2">
+                          <label className="block text-xs font-semibold mb-1">Mother&apos;s Full Name</label>
+                          <input
+                            type="text"
+                            value={motherName}
+                            onChange={(e) => setMotherName(e.target.value)}
+                            placeholder="e.g., Aster Bekele"
+                            className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-semibold mb-1">Gender</label>
+                          <select
+                            value={gender}
+                            onChange={(e) => setGender(e.target.value as 'Male' | 'Female')}
+                            className="bb-input w-full text-[16px]"
+                          >
+                            <option value="Male">Male</option>
+                            <option value="Female">Female</option>
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-semibold mb-1">Phone (09…/07… or +251…)</label>
+                          <input
+                            type="tel"
+                            value={phone}
+                            onChange={(e) => setPhone(e.target.value)}
+                            placeholder="e.g., 0911223344"
+                            className="bb-input w-full text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
+                          />
+                        </div>
+
+                        <DualDobPicker dob={dateOfBirth} onChange={setDateOfBirth} />
+
+                        <div className="sm:col-span-2">
+                          <label className="block text-xs font-semibold mb-1">Guardian Full Name</label>
+                          <input
+                            type="text"
+                            value={guardianName}
+                            onChange={(e) => setGuardianName(e.target.value)}
+                            placeholder="e.g., Gemechu Tadesse (parent or guardian)"
+                            className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
+                          />
+                        </div>
+
+                        <div>
+                          <div className="flex items-center justify-between mb-1">
+                            <label className="text-xs font-semibold">FIN (digits only)</label>
+                            <span className="text-[11px] font-bold tabular-data" style={{color: fin.length === 12 ? 'var(--status-success-text)' : 'var(--text-muted)'}}>
+                              {fin.length}/12
+                            </span>
+                          </div>
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            maxLength={12}
+                            value={fin}
+                            onChange={(e) => setFin(normalizeFin(e.target.value))}
+                            placeholder="e.g., 12 digits"
+                            className="bb-input w-full text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
+                          />
+                          <div className="mt-1 px-2.5 py-1 rounded-lg border text-[11px] font-semibold tabular-data" style={{backgroundColor: 'var(--surface-elevated)', borderColor: 'var(--border-subtle)', color: fin ? 'var(--brand-primary)' : 'var(--text-muted)'}}>
+                            {fin ? formatFinGrouped(fin) : 'XXXX XXXX XXXX'}
+                          </div>
+                        </div>
+
+                        <div>
+                          <div className="flex items-center justify-between mb-1">
+                            <label className="text-xs font-semibold">FAN (digits only)</label>
+                            <span className="text-[11px] font-bold tabular-data" style={{color: fan.length === 16 ? 'var(--status-success-text)' : 'var(--text-muted)'}}>
+                              {fan.length}/16
+                            </span>
+                          </div>
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            maxLength={16}
+                            value={fan}
+                            onChange={(e) => setFan(normalizeFan(e.target.value))}
+                            placeholder="e.g., 16 digits"
+                            className="bb-input w-full text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
+                          />
+                          <div className="mt-1 px-2.5 py-1 rounded-lg border text-[11px] font-semibold tabular-data" style={{backgroundColor: 'var(--surface-elevated)', borderColor: 'var(--border-subtle)', color: fan ? 'var(--brand-primary)' : 'var(--text-muted)'}}>
+                            {fan ? formatFanGrouped(fan) : 'XXXX XXXX XXXX XXXX'}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Step 1: Academic Placement & Origin */}
+                  {newStep === 1 && (
+                    <div className="space-y-4">
+                      <h2 className="text-base font-bold" style={{color: 'var(--brand-primary)'}}>
+                        3. Academic Placement &amp; Origin
+                      </h2>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                        <div>
+                          <label className="block text-xs font-semibold mb-1">Grade Level</label>
+                          <select
+                            value={grade}
+                            onChange={(e) => setGrade(Number(e.target.value))}
+                            className="bb-input w-full text-[16px]"
+                          >
+                            {[9, 10, 11, 12].map((g) => (
+                              <option key={g} value={g}>Grade {g}</option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-semibold mb-1">Preferred Section</label>
+                          <select
+                            value={section}
+                            onChange={(e) => setSection(e.target.value)}
+                            className="bb-input w-full text-[16px]"
+                          >
+                            {SECTIONS.map((s) => (
+                              <option key={s} value={s}>Section {s}</option>
+                            ))}
+                          </select>
+                        </div>
+
+                        {grade >= 11 && (
+                          <div className="sm:col-span-2">
+                            <label className="block text-xs font-semibold mb-1">Stream</label>
+                            <select
+                              value={stream}
+                              onChange={(e) => setStream(e.target.value as StreamType)}
+                              className="bb-input w-full text-[16px]"
+                            >
+                              <option value="Natural Science">Natural Science</option>
+                              <option value="Social Science">Social Science</option>
+                            </select>
+                          </div>
+                        )}
+
+                        <div className="sm:col-span-2">
+                          <label className="block text-xs font-semibold mb-1">Previous School Name</label>
+                          <input
+                            type="text"
+                            value={previousSchool}
+                            onChange={(e) => setPreviousSchool(e.target.value)}
+                            placeholder="e.g., Kore Secondary School"
+                            className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-semibold mb-1">Transfer Cert No (optional)</label>
+                          <input
+                            type="text"
+                            value={transferCertNo}
+                            onChange={(e) => setTransferCertNo(e.target.value)}
+                            placeholder="e.g., TR-2018-042"
+                            className="bb-input w-full text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-semibold mb-1">Last Grade Completed</label>
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            value={lastGradeCompleted}
+                            onChange={(e) => setLastGradeCompleted(e.target.value.replace(/\D/g, '').slice(0, 2))}
+                            placeholder="e.g., 8"
+                            className="bb-input w-full text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
+                          />
+                        </div>
+
+                        <div className="sm:col-span-2">
+                          <label className="block text-xs font-semibold mb-1">Previous Stream</label>
+                          <input
+                            type="text"
+                            value={previousStream}
+                            onChange={(e) => setPreviousStream(e.target.value)}
+                            placeholder="e.g., General"
+                            className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Step 2: Residential & Emergency Address */}
+                  {newStep === 2 && (
+                    <div className="space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h2 className="text-base font-bold flex items-center gap-1.5" style={{color: 'var(--brand-primary)'}}>
+                          <MapPin className="w-4 h-4" />
+                          <span>4. Residential &amp; Emergency Address</span>
+                        </h2>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPasteBox(LOCAL_PRESET);
+                            setAddressParts(parsePastedAddress(LOCAL_PRESET));
+                          }}
+                          className="min-h-[36px] px-2.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1 border"
+                          style={{borderColor: 'var(--border-subtle)', color: 'var(--brand-accent)'}}
+                        >
+                          <Sparkles className="w-3.5 h-3.5" />
+                          <span>Preset: Kore, West Arsi</span>
+                        </button>
+                      </div>
+
+                      <div className="space-y-2">
+                        <label className="block text-xs font-semibold">Full Address Paste Box (optional)</label>
+                        <textarea
+                          rows={2}
+                          value={pasteBox}
+                          onChange={(e) => setPasteBox(e.target.value)}
+                          placeholder={`e.g., ${LOCAL_PRESET}`}
+                          className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => pasteBox.trim() && setAddressParts(parsePastedAddress(pasteBox))}
+                          className="bb-btn-secondary min-h-[40px] px-4 text-xs font-semibold"
+                        >
+                          Fill Address Fields
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                        <div>
+                          <label className="block text-xs font-semibold mb-1">REGION</label>
+                          <input
+                            type="text"
+                            value={addressParts.region}
+                            onChange={(e) => setAddressParts({...addressParts, region: e.target.value})}
+                            placeholder="e.g., Oromia"
+                            className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold mb-1">ZONE</label>
+                          <input
+                            type="text"
+                            value={addressParts.zone}
+                            onChange={(e) => setAddressParts({...addressParts, zone: e.target.value})}
+                            placeholder="e.g., West Arsi Zone"
+                            className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold mb-1">WOREDA</label>
+                          <input
+                            type="text"
+                            value={addressParts.woreda}
+                            onChange={(e) => setAddressParts({...addressParts, woreda: e.target.value})}
+                            placeholder="e.g., Kore Woreda"
+                            className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold mb-1">TOWN</label>
+                          <input
+                            type="text"
+                            value={addressParts.town}
+                            onChange={(e) => setAddressParts({...addressParts, town: e.target.value})}
+                            placeholder="e.g., Kore Town"
+                            className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
+                          />
+                        </div>
+                        <div className="sm:col-span-2">
+                          <label className="block text-xs font-semibold mb-1">KEBELE</label>
+                          <input
+                            type="text"
+                            value={addressParts.kebele}
+                            onChange={(e) => setAddressParts({...addressParts, kebele: e.target.value})}
+                            placeholder="e.g., Kore 01 Kebele"
+                            className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="pt-3 border-t space-y-3" style={{borderColor: 'var(--border-subtle)'}}>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs font-bold uppercase tracking-wide" style={{color: 'var(--brand-primary)'}}>
+                            Emergency Contact
+                          </span>
                           <button
                             type="button"
-                            onClick={() => {
-                              setReceiptDataUrl('');
-                              setReceiptFileName('');
-                              setReceiptSizeNote('');
-                            }}
-                            className="font-semibold text-red-600 shrink-0"
+                            onClick={() => setEmergencyAddress({...addressParts})}
+                            className="min-h-[38px] px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 border"
+                            style={{borderColor: 'var(--border-subtle)', color: 'var(--brand-accent)'}}
                           >
-                            Remove
+                            <Copy className="w-3.5 h-3.5" />
+                            <span>Copy Residential Address</span>
+                          </button>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                          <div>
+                            <label className="block text-xs font-semibold mb-1">Emergency Contact Name</label>
+                            <input
+                              type="text"
+                              value={emergencyContactName}
+                              onChange={(e) => setEmergencyContactName(e.target.value)}
+                              placeholder="e.g., Aster Bekele"
+                              className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-semibold mb-1">Emergency Phone</label>
+                            <input
+                              type="tel"
+                              value={emergencyPhone}
+                              onChange={(e) => setEmergencyPhone(e.target.value)}
+                              placeholder="e.g., 0911223344"
+                              className="bb-input w-full text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
+                            />
+                          </div>
+                          <div className="sm:col-span-2">
+                            <label className="block text-xs font-semibold mb-1">Emergency Caller Address</label>
+                            <input
+                              type="text"
+                              value={formatAddressParts(emergencyAddress)}
+                              onChange={(e) => setEmergencyAddress(parsePastedAddress(e.target.value))}
+                              placeholder="e.g., Kore Town, 01 Kebele"
+                              className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Step 3: Payment Receipt & Optional Portal Password */}
+                  {newStep === 3 && (
+                    <div className="space-y-4">
+                      <h2 className="text-base font-bold" style={{color: 'var(--brand-primary)'}}>
+                        5. Payment Receipt &amp; Optional Portal Password
+                      </h2>
+
+                      {receiptUploadBlock}
+
+                      <div className="pt-3 border-t space-y-2" style={{borderColor: 'var(--border-subtle)'}}>
+                        <label htmlFor="enroll-portal-password" className="block text-xs font-semibold">
+                          Student Portal Password (optional)
+                        </label>
+                        <p className="text-[11px]" style={{color: 'var(--text-secondary)'}}>
+                          Set a password now to sign in and track grades after Admin approves your application. Hashed securely in your browser with a random 16-byte salt.
+                        </p>
+                        <div className="relative max-w-md">
+                          <input
+                            id="enroll-portal-password"
+                            type={showPortalPassword ? 'text' : 'password'}
+                            value={portalPassword}
+                            onChange={(e) => setPortalPassword(e.target.value)}
+                            onBlur={() => setShowPortalPassword(false)}
+                            placeholder="e.g., Min 6 characters"
+                            autoComplete="new-password"
+                            className="bb-input w-full text-[16px] pr-12 placeholder:italic placeholder:text-[var(--text-muted)]"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowPortalPassword((prev) => !prev)}
+                            aria-label={showPortalPassword ? 'Hide password' : 'Show password'}
+                            className="absolute right-0.5 top-1/2 -translate-y-1/2 h-[44px] w-[44px] inline-flex items-center justify-center rounded-lg"
+                            style={{color: 'var(--text-secondary)'}}
+                          >
+                            {showPortalPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                           </button>
                         </div>
                       </div>
-                    ) : (
-                      <label className="min-h-[84px] rounded-xl border-2 border-dashed flex flex-col items-center justify-center gap-1 p-3 cursor-pointer text-center hover:bg-black/5 transition-colors"
-                        style={{borderColor: 'var(--border-strong)'}}
-                      >
-                        {receiptBusy ? (
-                          <Loader2 className="w-5 h-5 animate-spin" />
-                        ) : (
-                          <Upload className="w-5 h-5" style={{color: 'var(--brand-accent)'}} />
-                        )}
-                        <span className="text-xs font-semibold">
-                          {receiptBusy ? 'Processing...' : 'Tap to upload receipt'}
-                        </span>
-                        <span className="text-[11px]" style={{color: 'var(--text-muted)'}}>
-                          PNG, JPEG, or WebP (private review only)
-                        </span>
-                        <input
-                          type="file"
-                          accept="image/png,image/jpeg,image/webp"
-                          onChange={(e) => void handleImageSelect(e, 'receipt')}
-                          className="hidden"
-                        />
-                      </label>
-                    )}
-                  </div>
-
-                  {/* Optional Portrait Photo */}
-                  <div
-                    className="rounded-xl p-3.5 border space-y-2.5"
-                    style={{
-                      backgroundColor: 'var(--surface-elevated)',
-                      borderColor: 'var(--border-subtle)',
-                    }}
-                  >
-                    <div className="flex items-center gap-2">
-                      <Upload className="w-4 h-4 shrink-0" style={{color: 'var(--brand-accent)'}} />
-                      <span className="text-xs font-bold">Student Photo (optional)</span>
                     </div>
-                    {portraitDataUrl ? (
-                      <div className="space-y-2">
-                        <img
-                          src={portraitDataUrl}
-                          alt="Student portrait preview"
-                          className="w-full h-36 object-contain rounded-lg bg-black/5 border"
-                          style={{borderColor: 'var(--border-subtle)'}}
-                        />
-                        <div className="flex items-center justify-between gap-2 text-[11px]">
-                          <div className="min-w-0">
-                            <span className="block truncate" style={{color: 'var(--text-muted)'}}>
-                              {portraitFileName || 'Portrait uploaded'}
-                            </span>
-                            {portraitSizeNote && (
-                              <span className="block font-semibold text-emerald-700">
-                                {portraitSizeNote}
-                              </span>
-                            )}
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setPortraitDataUrl('');
-                              setPortraitFileName('');
-                              setPortraitSizeNote('');
-                            }}
-                            className="font-semibold text-red-600 shrink-0"
-                          >
-                            Remove
-                          </button>
-                        </div>
-                      </div>
-                    ) : (
-                      <label className="min-h-[84px] rounded-xl border-2 border-dashed flex flex-col items-center justify-center gap-1 p-3 cursor-pointer text-center hover:bg-black/5 transition-colors"
-                        style={{borderColor: 'var(--border-subtle)'}}
-                      >
-                        {portraitBusy ? (
-                          <Loader2 className="w-5 h-5 animate-spin" />
-                        ) : (
-                          <Upload className="w-5 h-5" style={{color: 'var(--text-muted)'}} />
-                        )}
-                        <span className="text-xs font-semibold">
-                          {portraitBusy ? 'Processing...' : 'Tap to add portrait'}
-                        </span>
-                        <span className="text-[11px]" style={{color: 'var(--text-muted)'}}>
-                          Used for ID card if approved
-                        </span>
-                        <input
-                          type="file"
-                          accept="image/png,image/jpeg,image/webp"
-                          onChange={(e) => void handleImageSelect(e, 'portrait')}
-                          className="hidden"
-                        />
-                      </label>
-                    )}
-                  </div>
-                </div>
+                  )}
 
-                {/* Optional Portal Password */}
-                <div className="pt-1 space-y-1.5">
-                  <label className="block text-xs font-semibold">
-                    Student Portal Password (optional)
-                  </label>
-                  <div className="relative">
-                    <input
-                      type={showPortalPassword ? 'text' : 'password'}
-                      autoComplete="new-password"
-                      value={portalPassword}
-                      onChange={(e) => setPortalPassword(e.target.value)}
-                      onBlur={() => setShowPortalPassword(false)}
-                      placeholder="e.g., min 6 characters (optional)"
-                      className="bb-input w-full pr-12 text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
-                    />
+                  {submitError && (
+                    <div
+                      role="alert"
+                      className="p-3 rounded-xl border text-xs sm:text-sm font-medium flex items-center gap-2"
+                      style={{
+                        backgroundColor: 'var(--status-danger-bg)',
+                        borderColor: 'var(--status-danger-border)',
+                        color: 'var(--status-danger-text)',
+                      }}
+                    >
+                      <AlertCircle className="w-4 h-4 shrink-0" />
+                      <span>{submitError}</span>
+                    </div>
+                  )}
+
+                  {/* Stepper Navigation */}
+                  <div className="flex items-center justify-between gap-3 pt-2 border-t" style={{borderColor: 'var(--border-subtle)'}}>
                     <button
                       type="button"
-                      onClick={() => setShowPortalPassword((prev) => !prev)}
-                      aria-label={showPortalPassword ? 'Hide password' : 'Show password'}
-                      className="absolute right-0 top-0 h-full min-w-[44px] inline-flex items-center justify-center"
-                      style={{color: 'var(--text-secondary)'}}
+                      disabled={newStep === 0}
+                      onClick={() => {
+                        setSubmitError('');
+                        setNewStep((prev) => Math.max(0, prev - 1));
+                      }}
+                      className="bb-btn-secondary min-h-[46px] px-4 text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 disabled:opacity-45"
                     >
-                      {showPortalPassword ? (
-                        <EyeOff className="w-4 h-4" />
-                      ) : (
-                        <Eye className="w-4 h-4" />
-                      )}
+                      <ArrowLeft className="w-4 h-4" />
+                      <span>Back</span>
                     </button>
-                  </div>
-                  <p className="text-[11px] flex items-center gap-1.5" style={{color: 'var(--text-muted)'}}>
-                    <ShieldCheck className="w-3.5 h-3.5 shrink-0 text-emerald-600" />
-                    Secured on your device before sending. Activated only after Admin approval.
-                  </p>
-                </div>
 
-                {submitError && (
-                  <div
-                    className="p-3 rounded-xl border text-xs sm:text-sm flex items-start gap-2"
-                    style={{
-                      backgroundColor: 'var(--status-danger-bg)',
-                      borderColor: 'var(--status-danger-border)',
-                      color: 'var(--status-danger-text)',
-                    }}
-                  >
-                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                    <span>{submitError}</span>
+                    {newStep < 3 ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (validateNewStudentStep(newStep)) {
+                            setNewStep((prev) => Math.min(3, prev + 1));
+                          }
+                        }}
+                        className="min-h-[46px] px-5 rounded-xl text-xs sm:text-sm font-bold text-white inline-flex items-center gap-1.5"
+                        style={{backgroundColor: '#0B2545'}}
+                      >
+                        <span>Continue</span>
+                        <ArrowRight className="w-4 h-4" />
+                      </button>
+                    ) : (
+                      <button
+                        type="submit"
+                        disabled={submitting}
+                        className="min-h-[48px] px-5 rounded-xl text-xs sm:text-sm font-bold text-white inline-flex items-center gap-2 disabled:opacity-60"
+                        style={{backgroundColor: '#0B2545'}}
+                      >
+                        {submitting ? (
+                          <>
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                            <span>Submitting...</span>
+                          </>
+                        ) : (
+                          <>
+                            <ShieldCheck className="w-4 h-4" />
+                            <span>Submit Application</span>
+                          </>
+                        )}
+                      </button>
+                    )}
                   </div>
-                )}
-
-                <button
-                  type="submit"
-                  disabled={submitting || receiptBusy || portraitBusy}
-                  className="w-full min-h-[48px] rounded-xl text-sm font-bold text-white inline-flex items-center justify-center gap-2 disabled:opacity-60 transition-opacity"
-                  style={{backgroundColor: '#0B2545'}}
-                >
-                  {submitting ? (
-                    <>
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>Submitting Application...</span>
-                    </>
-                  ) : (
-                    <span>Submit Enrollment Application</span>
-                  )}
-                </button>
-              </section>
+                </section>
+              )}
             </form>
           )
         ) : (
+          /* ================= TRACK STATUS TAB (Supports ENR-... & APP-...) ================= */
           <section
-            className="bb-card rounded-2xl p-5 sm:p-6 space-y-5 border"
+            className="bb-card rounded-2xl p-5 sm:p-7 space-y-5 border"
             style={{borderColor: 'var(--border-subtle)'}}
           >
             <div className="space-y-1">
-              <h2 className="text-base font-bold" style={{color: 'var(--brand-primary)'}}>
-                Track Application Status
+              <h2 className="text-lg font-bold" style={{color: 'var(--brand-primary)'}}>
+                Track Enrollment Status
               </h2>
               <p className="text-xs sm:text-sm" style={{color: 'var(--text-secondary)'}}>
-                Enter the application code given when you submitted your registration form.
+                Check your approval decision and Admin feedback using your <strong>Enrollment Number</strong> (for Promoted/Repeated students) or <strong>Application Code</strong> (for New applicants).
               </p>
             </div>
 
@@ -1113,27 +2160,26 @@ export const OnlineEnrollmentPage: React.FC = () => {
                 type="text"
                 value={trackCode}
                 onChange={(e) => setTrackCode(e.target.value.toUpperCase())}
-                placeholder="e.g., APP-2026-0001"
-                className="bb-input flex-1 text-[16px] font-mono uppercase placeholder:normal-case placeholder:font-sans placeholder:italic placeholder:text-[var(--text-muted)]"
+                placeholder="e.g., ENR-2026-0001 or APP-2026-0001"
+                className="bb-input flex-1 text-[16px] font-mono placeholder:italic placeholder:font-sans placeholder:text-[var(--text-muted)]"
+                autoCapitalize="characters"
+                spellCheck={false}
               />
               <button
                 type="submit"
                 disabled={trackBusy}
-                className="min-h-[44px] px-5 rounded-xl text-sm font-semibold text-white inline-flex items-center justify-center gap-2 shrink-0 disabled:opacity-60"
+                className="min-h-[48px] px-5 rounded-xl text-sm font-bold text-white inline-flex items-center justify-center gap-2 shrink-0 disabled:opacity-60"
                 style={{backgroundColor: '#0B2545'}}
               >
-                {trackBusy ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <Search className="w-4 h-4" />
-                )}
+                {trackBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
                 <span>Check Status</span>
               </button>
             </form>
 
             {trackError && (
               <div
-                className="p-3 rounded-xl border text-xs sm:text-sm flex items-center gap-2"
+                role="alert"
+                className="p-3.5 rounded-xl border text-xs sm:text-sm font-medium flex items-center gap-2"
                 style={{
                   backgroundColor: 'var(--status-danger-bg)',
                   borderColor: 'var(--status-danger-border)',
@@ -1145,119 +2191,118 @@ export const OnlineEnrollmentPage: React.FC = () => {
               </div>
             )}
 
-            {trackStatus && !trackStatus.found && (
+            {trackStatus && (
               <div
-                className="p-5 rounded-2xl border text-center space-y-1.5"
+                className="rounded-2xl p-5 border space-y-3"
                 style={{
                   backgroundColor: 'var(--surface-elevated)',
-                  borderColor: 'var(--border-subtle)',
+                  borderColor:
+                    !trackStatus.found
+                      ? 'var(--border-subtle)'
+                      : trackStatus.decisionStatus === 'APPROVED'
+                        ? 'var(--status-success-border)'
+                        : trackStatus.decisionStatus === 'REJECTED'
+                          ? 'var(--status-danger-border)'
+                          : 'rgba(217, 155, 38, 0.5)',
                 }}
               >
-                <p className="text-sm font-semibold">No matching application found.</p>
-                <p className="text-xs" style={{color: 'var(--text-muted)'}}>
-                  Double-check the application code format (e.g., APP-2026-0001).
-                </p>
-              </div>
-            )}
-
-            {trackStatus && trackStatus.found && trackStatus.decisionStatus === 'PENDING_APPROVAL' && (
-              <div
-                className="p-5 rounded-2xl border space-y-2"
-                style={{
-                  backgroundColor: 'var(--status-warning-bg)',
-                  borderColor: 'var(--status-warning-border)',
-                  color: 'var(--status-warning-text)',
-                }}
-              >
-                <div className="flex items-center gap-2 font-bold text-sm sm:text-base">
-                  <Clock className="w-5 h-5 shrink-0" />
-                  <span>Pending Admin Review</span>
-                </div>
-                <p className="text-xs sm:text-sm">
-                  Application <strong>{trackStatus.applicationCode}</strong> ({trackStatus.studentType}) has been received and is awaiting payment receipt verification.
-                </p>
-              </div>
-            )}
-
-            {trackStatus && trackStatus.found && trackStatus.decisionStatus === 'APPROVED' && (
-              <div
-                className="p-5 rounded-2xl border space-y-3"
-                style={{
-                  backgroundColor: 'var(--status-success-bg)',
-                  borderColor: 'var(--status-success-border)',
-                  color: 'var(--status-success-text)',
-                }}
-              >
-                <div className="flex items-center gap-2 font-bold text-sm sm:text-base">
-                  <CheckCircle2 className="w-5 h-5 shrink-0" />
-                  <span>Approved &amp; Enrolled</span>
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-sm">
-                  <div>
-                    <span className="text-xs opacity-80 block">Official Enrollment ID</span>
-                    <strong className="font-mono text-base">
-                      {trackStatus.assignedEnrollmentId || '—'}
-                    </strong>
-                  </div>
-                  <div>
-                    <span className="text-xs opacity-80 block">Assigned Class</span>
-                    <strong>
-                      {trackStatus.assignedGrade
-                        ? `Grade ${trackStatus.assignedGrade}${trackStatus.assignedSection ? `-${trackStatus.assignedSection}` : ''}`
-                        : '—'}
-                    </strong>
-                  </div>
-                </div>
-                {trackStatus.decidedAt && (
-                  <p className="text-xs opacity-80">
-                    Approved on {new Date(trackStatus.decidedAt).toLocaleString()}
+                {!trackStatus.found ? (
+                  <p className="text-sm font-medium" style={{color: 'var(--text-secondary)'}}>
+                    {trackStatus.message || 'No matching application found.'}
                   </p>
-                )}
-                {trackStatus.adminFeedback && (
-                  <div className="p-3 rounded-xl bg-white/70 border border-emerald-300/60 text-xs sm:text-sm text-emerald-950">
-                    <span className="font-semibold block mb-0.5">School Note</span>
-                    {trackStatus.adminFeedback}
-                  </div>
-                )}
-              </div>
-            )}
+                ) : (
+                  <>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        {trackStatus.decisionStatus === 'APPROVED' ? (
+                          <CheckCircle2 className="w-5 h-5 text-emerald-600" />
+                        ) : trackStatus.decisionStatus === 'REJECTED' ? (
+                          <XCircle className="w-5 h-5 text-red-600" />
+                        ) : (
+                          <Clock className="w-5 h-5 text-amber-600" />
+                        )}
+                        <span className="text-base font-bold" style={{color: 'var(--brand-primary)'}}>
+                          {trackStatus.decisionStatus === 'APPROVED'
+                            ? 'Approved & Enrolled'
+                            : trackStatus.decisionStatus === 'REJECTED'
+                              ? 'Application Rejected'
+                              : 'Pending Admin Verification'}
+                        </span>
+                      </div>
+                      <span className="text-xs font-mono font-semibold" style={{color: 'var(--text-muted)'}}>
+                        {trackStatus.applicationCode}
+                      </span>
+                    </div>
 
-            {trackStatus && trackStatus.found && trackStatus.decisionStatus === 'REJECTED' && (
-              <div
-                className="p-5 rounded-2xl border space-y-3"
-                style={{
-                  backgroundColor: 'var(--status-danger-bg)',
-                  borderColor: 'var(--status-danger-border)',
-                  color: 'var(--status-danger-text)',
-                }}
-              >
-                <div className="flex items-center gap-2 font-bold text-sm sm:text-base">
-                  <XCircle className="w-5 h-5 shrink-0" />
-                  <span>Application Not Approved</span>
-                </div>
-                <p className="text-xs sm:text-sm">
-                  Application <strong>{trackStatus.applicationCode}</strong> ({trackStatus.studentType}) was not approved.
-                </p>
-                {trackStatus.decidedAt && (
-                  <p className="text-xs opacity-80">
-                    Reviewed on {new Date(trackStatus.decidedAt).toLocaleString()}
-                  </p>
-                )}
-                {trackStatus.adminFeedback && (
-                  <div className="p-3 rounded-xl bg-white/75 border border-red-300/60 text-xs sm:text-sm text-red-950">
-                    <span className="font-semibold block mb-0.5">Reason / Note from School</span>
-                    {trackStatus.adminFeedback}
-                  </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs sm:text-sm">
+                      <div>
+                        <span className="block text-[11px]" style={{color: 'var(--text-muted)'}}>
+                          Student Type
+                        </span>
+                        <span className="font-semibold">{trackStatus.studentType || '—'}</span>
+                      </div>
+                      {trackStatus.enrollmentNumber && (
+                        <div>
+                          <span className="block text-[11px]" style={{color: 'var(--text-muted)'}}>
+                            Enrollment Number
+                          </span>
+                          <span className="font-mono font-bold">{trackStatus.enrollmentNumber}</span>
+                        </div>
+                      )}
+                      {trackStatus.assignedEnrollmentId && (
+                        <div>
+                          <span className="block text-[11px]" style={{color: 'var(--text-muted)'}}>
+                            Assigned Official ID
+                          </span>
+                          <span className="font-mono font-bold" style={{color: '#0B2545'}}>
+                            {trackStatus.assignedEnrollmentId}
+                          </span>
+                        </div>
+                      )}
+                      {trackStatus.assignedGrade && (
+                        <div>
+                          <span className="block text-[11px]" style={{color: 'var(--text-muted)'}}>
+                            Assigned Class
+                          </span>
+                          <span className="font-semibold">
+                            Grade {trackStatus.assignedGrade}
+                            {trackStatus.assignedSection ? ` - Section ${trackStatus.assignedSection}` : ''}
+                          </span>
+                        </div>
+                      )}
+                      {trackStatus.decidedAt && (
+                        <div>
+                          <span className="block text-[11px]" style={{color: 'var(--text-muted)'}}>
+                            Decision Date
+                          </span>
+                          <span className="font-semibold">
+                            {new Date(trackStatus.decidedAt).toLocaleString()}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+
+                    {trackStatus.adminFeedback && (
+                      <div
+                        className="p-3 rounded-xl border text-xs sm:text-sm"
+                        style={{
+                          backgroundColor: 'var(--surface-card)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      >
+                        <span className="block text-[11px] font-semibold mb-0.5" style={{color: 'var(--text-muted)'}}>
+                          Admin Feedback
+                        </span>
+                        <p>{trackStatus.adminFeedback}</p>
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
             )}
           </section>
         )}
       </main>
-
-      <footer className="py-4 px-4 text-center text-[11px]" style={{color: 'var(--text-muted)'}}>
-        © Biftu Bari Secondary School • Kore Woreda
-      </footer>
     </div>
   );
 };

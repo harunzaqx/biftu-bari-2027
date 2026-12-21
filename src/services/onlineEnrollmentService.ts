@@ -6,6 +6,7 @@ import type {
   OnlineEnrollmentSummary,
   PublicEnrollmentConfig,
   PublicEnrollmentStatus,
+  PublicVerifyMatch,
   StudentAdmissionType,
 } from '../types/school';
 
@@ -20,6 +21,39 @@ export function resolveEnrollmentWorkerBaseUrl(
     return raw.replace(/\/+$/, '');
   }
   return DEFAULT_ENROLLMENT_WORKER_URL;
+}
+
+export function extractEnrollmentIdFromQrText(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  // Try parsing as URL first (?id=ENR-...)
+  try {
+    const parsedUrl = new URL(trimmed);
+    const idParam = parsedUrl.searchParams.get('id')?.trim().toUpperCase();
+    if (idParam && /^ENR-[A-Z0-9-]{3,48}$/.test(idParam)) {
+      return idParam;
+    }
+  } catch {
+    // not a URL — check raw text
+  }
+
+  // Try JSON payload {"id":"ENR-..."}
+  if (trimmed.startsWith('{')) {
+    try {
+      const obj = JSON.parse(trimmed) as {id?: unknown; enrollmentId?: unknown};
+      const candidate = String(obj.id || obj.enrollmentId || '').trim().toUpperCase();
+      if (/^ENR-[A-Z0-9-]{3,48}$/.test(candidate)) {
+        return candidate;
+      }
+    } catch {
+      // ignore invalid JSON
+    }
+  }
+
+  // Direct ENR-... regex extraction anywhere in text
+  const match = trimmed.toUpperCase().match(/\bENR-[A-Z0-9-]{3,48}\b/);
+  return match ? match[0] : null;
 }
 
 function buildAdminHeaders(
@@ -46,6 +80,54 @@ async function fetchWithTimeout(
     return await fetch(url, {...init, signal: controller.signal});
   } finally {
     window.clearTimeout(timer);
+  }
+}
+
+export async function verifyExistingStudentById(
+  enrollmentNumber: string,
+  baseUrl = DEFAULT_ENROLLMENT_WORKER_URL,
+  timeoutMs = 8000,
+): Promise<{ok: boolean; match?: PublicVerifyMatch; error?: string}> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {ok: false, error: 'Internet connection is required to verify your Enrollment Number.'};
+  }
+  const cleanId = enrollmentNumber.trim().toUpperCase();
+  if (!/^ENR-[A-Z0-9-]{3,48}$/.test(cleanId)) {
+    return {ok: false, error: 'Enter a valid Enrollment Number (e.g., ENR-2026-0001).'};
+  }
+  try {
+    const res = await fetchWithTimeout(
+      `${baseUrl.replace(/\/+$/, '')}/public/verify?id=${encodeURIComponent(cleanId)}`,
+      {method: 'GET', cache: 'no-store'},
+      timeoutMs,
+    );
+    const data = (await res.json()) as PublicVerifyMatch;
+    if (!res.ok || !data.ok) {
+      return {ok: false, error: 'Could not verify that Enrollment Number right now.'};
+    }
+    if (!data.exists || data.role === 'Teacher') {
+      return {ok: false, error: 'No active student record was found with that Enrollment Number.'};
+    }
+    return {
+      ok: true,
+      match: {
+        ok: true,
+        verified: Boolean(data.verified),
+        exists: true,
+        id: data.id || cleanId,
+        role: 'Student',
+        fullName: data.fullName || cleanId,
+        gradeOrTitle: data.gradeOrTitle || '',
+        section: data.section || '',
+        status: data.status || 'Active',
+        cardStatus: data.cardStatus || 'Active',
+      },
+    };
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      return {ok: false, error: 'Verification timed out. Please check your connection and try again.'};
+    }
+    return {ok: false, error: 'Unable to reach school verification service.'};
   }
 }
 
@@ -91,15 +173,22 @@ export async function fetchPublicEnrollmentConfig(
   }
 }
 
-export interface SubmitPublicEnrollmentPayload extends OnlineEnrollmentApplicantProfile {
-  studentType: StudentAdmissionType;
-  receiptDataUrl: string;
-  portraitDataUrl?: string;
-  portalCredential?: {
-    passwordSalt: string;
-    passwordHash: string;
-  };
-}
+export type SubmitPublicEnrollmentPayload =
+  | (OnlineEnrollmentApplicantProfile & {
+      studentType: 'New';
+      receiptDataUrl: string;
+      portraitDataUrl?: string;
+      portalCredential?: {
+        passwordSalt: string;
+        passwordHash: string;
+      };
+    })
+  | {
+      studentType: 'Promoted' | 'Repeated';
+      enrollmentNumber: string;
+      paymentReference?: string;
+      receiptDataUrl: string;
+    };
 
 export async function submitPublicEnrollment(
   payload: SubmitPublicEnrollmentPayload,
@@ -108,6 +197,7 @@ export async function submitPublicEnrollment(
 ): Promise<{
   ok: boolean;
   applicationCode?: string;
+  enrollmentNumber?: string;
   expectedFeeEtb?: number;
   studentType?: StudentAdmissionType;
   submittedAt?: string;
@@ -129,6 +219,7 @@ export async function submitPublicEnrollment(
     const data = (await res.json()) as {
       ok?: boolean;
       applicationCode?: string;
+      enrollmentNumber?: string;
       expectedFeeEtb?: number;
       studentType?: StudentAdmissionType;
       submittedAt?: string;
@@ -140,6 +231,7 @@ export async function submitPublicEnrollment(
     return {
       ok: true,
       applicationCode: data.applicationCode,
+      enrollmentNumber: data.enrollmentNumber,
       expectedFeeEtb: data.expectedFeeEtb,
       studentType: data.studentType,
       submittedAt: data.submittedAt,
@@ -153,16 +245,19 @@ export async function submitPublicEnrollment(
 }
 
 export async function fetchPublicEnrollmentStatus(
-  applicationCode: string,
+  codeOrEnrollmentId: string,
   baseUrl = DEFAULT_ENROLLMENT_WORKER_URL,
   timeoutMs = 8000,
 ): Promise<{ok: boolean; status?: PublicEnrollmentStatus; error?: string}> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return {ok: false, error: 'Internet connection is required to check application status.'};
   }
-  const cleanCode = applicationCode.trim().toUpperCase();
+  const cleanCode = codeOrEnrollmentId.trim().toUpperCase();
   if (!cleanCode) {
-    return {ok: false, error: 'Enter your application code (e.g., APP-2026-0001).'};
+    return {
+      ok: false,
+      error: 'Enter your Enrollment Number (e.g., ENR-2026-0001) or Application Code (e.g., APP-2026-0001).',
+    };
   }
   try {
     const res = await fetchWithTimeout(

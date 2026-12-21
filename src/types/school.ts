@@ -514,6 +514,7 @@ export interface PublicEnrollmentConfig {
 }
 
 export interface OnlineEnrollmentApplicantProfile {
+  enrollmentNumber?: string;
   fullName: string;
   gender: 'Male' | 'Female';
   dateOfBirth: string;
@@ -523,10 +524,15 @@ export interface OnlineEnrollmentApplicantProfile {
   motherName?: string;
   guardianName?: string;
   phone?: string;
+  emergencyContactName?: string;
   emergencyPhone?: string;
+  emergencyAddress?: AddressInfo;
   fin?: string;
   fan?: string;
   previousSchool?: string;
+  transferCertNo?: string;
+  lastGradeCompleted?: string;
+  previousStream?: string;
   address?: string;
   paymentReference?: string;
   addressParts?: AddressInfo;
@@ -534,6 +540,7 @@ export interface OnlineEnrollmentApplicantProfile {
 
 export interface OnlineEnrollmentApplication {
   applicationCode: string;
+  enrollmentNumber?: string | null;
   studentType: StudentAdmissionType;
   expectedFeeEtb: number;
   applicant: OnlineEnrollmentApplicantProfile;
@@ -560,6 +567,7 @@ export interface PublicEnrollmentStatus {
   found: boolean;
   message?: string;
   applicationCode?: string;
+  enrollmentNumber?: string | null;
   studentType?: StudentAdmissionType;
   decisionStatus?: OnlineEnrollmentDecisionStatus;
   decidedAt?: string | null;
@@ -567,6 +575,19 @@ export interface PublicEnrollmentStatus {
   assignedEnrollmentId?: string | null;
   assignedGrade?: number | null;
   assignedSection?: string | null;
+}
+
+export interface PublicVerifyMatch {
+  ok: boolean;
+  verified: boolean;
+  exists: boolean;
+  id: string;
+  role?: 'Student' | 'Teacher';
+  fullName?: string;
+  gradeOrTitle?: string;
+  section?: string;
+  status?: string;
+  cardStatus?: string;
 }
 
 export interface SchoolSettings {
