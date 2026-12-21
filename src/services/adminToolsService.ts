@@ -11,6 +11,29 @@ function adminHeaders(cloudSync: CloudSyncConfig, deviceId: string): Record<stri
   return headers;
 }
 
+function formatAdminEndpointError(
+  status: number,
+  data: {error?: string; code?: string} | null,
+  isAiRoute = true,
+): string {
+  const code = typeof data?.code === 'string' ? data.code : '';
+  if (status === 404) {
+    if (code === 'model_not_found') {
+      return 'Configured AI model was not found. Check GEMINI_MODEL on the Worker.';
+    }
+    if (code === 'receipt_not_found') {
+      return data?.error || 'Receipt image not found in storage.';
+    }
+    if (code === 'route_not_deployed' || isAiRoute) {
+      return 'This endpoint is not deployed on the Worker yet. Please redeploy cloudflare-worker.';
+    }
+  }
+  if (data?.error && typeof data.error === 'string') {
+    return data.error;
+  }
+  return `HTTP ${status}`;
+}
+
 export type CbeCheckStatus =
   | 'CBE SMS MATCHED'
   | 'AMOUNT MISMATCH'
@@ -91,9 +114,14 @@ export async function readReceiptWithAi(
       },
       body: JSON.stringify({applicationCode: applicationCode.trim().toUpperCase()}),
     });
-    const data = (await res.json()) as {ok?: boolean; hint?: ReceiptAiHint; error?: string};
-    if (!res.ok || !data.ok || !data.hint) {
-      return {ok: false, error: data.error || `HTTP ${res.status}`};
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      hint?: ReceiptAiHint;
+      error?: string;
+      code?: string;
+    } | null;
+    if (!res.ok || !data?.ok || !data.hint) {
+      return {ok: false, error: formatAdminEndpointError(res.status, data, true)};
     }
     return {ok: true, hint: data.hint};
   } catch {
@@ -225,9 +253,14 @@ export async function requestAdminAiAssist(
       },
       body: JSON.stringify(payload),
     });
-    const data = (await res.json()) as {ok?: boolean; text?: string; error?: string};
-    if (!res.ok || !data.ok) {
-      return {ok: false, error: data.error || `HTTP ${res.status}`};
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      text?: string;
+      error?: string;
+      code?: string;
+    } | null;
+    if (!res.ok || !data?.ok) {
+      return {ok: false, error: formatAdminEndpointError(res.status, data, true)};
     }
     return {ok: true, text: data.text || ''};
   } catch {
@@ -245,7 +278,7 @@ export async function streamAdminAiChat(
   },
   onChunk: (delta: string) => void,
   signal?: AbortSignal,
-): Promise<{ok: boolean; error?: string}> {
+): Promise<{ok: boolean; aborted?: boolean; error?: string}> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return {ok: false, error: 'Offline. Connect to chat with AI Assistant.'};
   }
@@ -264,12 +297,11 @@ export async function streamAdminAiChat(
       signal,
     });
     if (!res.ok) {
-      try {
-        const errData = (await res.json()) as {error?: string};
-        return {ok: false, error: errData.error || `HTTP ${res.status}`};
-      } catch {
-        return {ok: false, error: `HTTP ${res.status}`};
-      }
+      const errData = (await res.json().catch(() => null)) as {
+        error?: string;
+        code?: string;
+      } | null;
+      return {ok: false, error: formatAdminEndpointError(res.status, errData, true)};
     }
     if (!res.body) {
       return {ok: false, error: 'Streaming response unavailable.'};
@@ -302,7 +334,7 @@ export async function streamAdminAiChat(
     return {ok: true};
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') {
-      return {ok: false, error: 'Request cancelled.'};
+      return {ok: false, aborted: true};
     }
     return {ok: false, error: 'Could not reach AI Strategy Chat.'};
   }

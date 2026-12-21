@@ -3799,21 +3799,43 @@ async function handleGetCheckPayment(
   );
 }
 
-async function callGeminiApi(
-  env: Env,
-  path: string,
+const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
+
+function normalizeGeminiModel(raw: unknown): string {
+  if (typeof raw !== 'string') return DEFAULT_GEMINI_MODEL;
+  let model = raw.trim();
+  if (!model) return DEFAULT_GEMINI_MODEL;
+  model = model.replace(/^models\//i, '');
+  model = model.replace(/:(?:stream)?generateContent$/i, '');
+  model = model.trim().replace(/^\/+|\/+$/g, '');
+  if (!model || !/^[a-zA-Z0-9._-]+$/.test(model)) {
+    return DEFAULT_GEMINI_MODEL;
+  }
+  return model;
+}
+
+type GeminiErrorCode =
+  | 'missing_api_key'
+  | 'model_not_found'
+  | 'rate_limited'
+  | 'timeout'
+  | 'upstream_error';
+
+async function fetchGeminiOnce(
+  apiKey: string,
+  model: string,
+  methodPath: 'generateContent' | 'streamGenerateContent',
   payload: unknown,
   timeoutMs: number,
-  stream = false,
-): Promise<{ok: true; response: Response} | {ok: false; status: number; error: string}> {
-  const apiKey = typeof env.GEMINI_API_KEY === 'string' ? env.GEMINI_API_KEY.trim() : '';
-  if (!apiKey) {
-    return {ok: false, status: 503, error: 'AI service key is not configured on the Worker.'};
-  }
-  const model = (typeof env.GEMINI_MODEL === 'string' && env.GEMINI_MODEL.trim()) || 'gemini-2.5-flash';
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:${path}${stream ? '?alt=sse' : ''}`;
+  stream: boolean,
+): Promise<
+  | {ok: true; response: Response}
+  | {ok: false; status: number; code: GeminiErrorCode; error: string}
+> {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:${methodPath}${stream ? '?alt=sse' : ''}`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let keepTimerForStream = false;
   try {
     const res = await fetch(url, {
       method: 'POST',
@@ -3825,20 +3847,94 @@ async function callGeminiApi(
       signal: controller.signal,
     });
     if (res.status === 429) {
-      return {ok: false, status: 429, error: 'Quota limit reached. Try again after reset.'};
+      return {
+        ok: false,
+        status: 429,
+        code: 'rate_limited',
+        error: 'Quota limit reached. Try again after reset.',
+      };
+    }
+    if (res.status === 404) {
+      return {
+        ok: false,
+        status: 404,
+        code: 'model_not_found',
+        error: 'Configured AI model was not found.',
+      };
     }
     if (!res.ok) {
-      return {ok: false, status: res.status, error: `AI request failed (HTTP ${res.status}).`};
+      return {
+        ok: false,
+        status: res.status,
+        code: 'upstream_error',
+        error: `AI request failed (HTTP ${res.status}).`,
+      };
     }
+    keepTimerForStream = stream;
     return {ok: true, response: res};
   } catch (err) {
     if (err instanceof Error && err.name === 'AbortError') {
-      return {ok: false, status: 504, error: 'AI request timed out. Please try again.'};
+      return {
+        ok: false,
+        status: 504,
+        code: 'timeout',
+        error: 'AI request timed out. Please try again.',
+      };
     }
-    return {ok: false, status: 502, error: 'Could not reach AI service.'};
+    return {
+      ok: false,
+      status: 502,
+      code: 'upstream_error',
+      error: 'Could not reach AI service.',
+    };
   } finally {
-    if (!stream) clearTimeout(timer);
+    if (!keepTimerForStream) clearTimeout(timer);
   }
+}
+
+async function callGeminiApi(
+  env: Env,
+  path: 'generateContent' | 'streamGenerateContent',
+  payload: unknown,
+  timeoutMs: number,
+  stream = false,
+): Promise<
+  | {ok: true; response: Response}
+  | {ok: false; status: number; code: GeminiErrorCode; error: string}
+> {
+  const apiKey = typeof env.GEMINI_API_KEY === 'string' ? env.GEMINI_API_KEY.trim() : '';
+  if (!apiKey) {
+    return {
+      ok: false,
+      status: 503,
+      code: 'missing_api_key',
+      error: 'AI service key is not configured on the Worker.',
+    };
+  }
+  const normalizedModel = normalizeGeminiModel(env.GEMINI_MODEL);
+  const firstAttempt = await fetchGeminiOnce(
+    apiKey,
+    normalizedModel,
+    path,
+    payload,
+    timeoutMs,
+    stream,
+  );
+  if (
+    !firstAttempt.ok &&
+    firstAttempt.status === 404 &&
+    normalizedModel !== DEFAULT_GEMINI_MODEL
+  ) {
+    return fetchGeminiOnce(
+      apiKey,
+      DEFAULT_GEMINI_MODEL,
+      path,
+      payload,
+      timeoutMs,
+      stream,
+    );
+  }
+  return firstAttempt;
 }
 
 async function handlePostReadReceipt(
@@ -3859,7 +3955,11 @@ async function handlePostReadReceipt(
 
   const obj = await env.MEDIA.get(`media/enrollmentReceipt/${applicationCode}`);
   if (!obj) {
-    return jsonResponse({ok: false, error: 'Receipt image not found in storage.'}, 404, corsHeaders);
+    return jsonResponse(
+      {ok: false, code: 'receipt_not_found', error: 'Receipt image not found in storage.'},
+      404,
+      corsHeaders,
+    );
   }
   const buf = await obj.arrayBuffer();
   const base64 = bytesToBase64(new Uint8Array(buf));
@@ -3890,7 +3990,11 @@ async function handlePostReadReceipt(
     12000,
   );
   if (!aiResult.ok) {
-    return jsonResponse({ok: false, error: aiResult.error}, aiResult.status, corsHeaders);
+    return jsonResponse(
+      {ok: false, code: aiResult.code, error: aiResult.error},
+      aiResult.status,
+      corsHeaders,
+    );
   }
 
   const rawJson = (await aiResult.response.json()) as {
@@ -4173,7 +4277,11 @@ async function handlePostAdminAiAssist(
     12000,
   );
   if (!aiResult.ok) {
-    return jsonResponse({ok: false, error: aiResult.error}, aiResult.status, corsHeaders);
+    return jsonResponse(
+      {ok: false, code: aiResult.code, error: aiResult.error},
+      aiResult.status,
+      corsHeaders,
+    );
   }
 
   const data = (await aiResult.response.json()) as {
@@ -4215,6 +4323,10 @@ async function handlePostAdminAiChat(
     })
     .filter((x): x is {role: 'user' | 'model'; parts: Array<{text: string}>} => Boolean(x));
 
+  if (contents.length === 0) {
+    return jsonResponse({ok: false, error: 'At least one message is required.'}, 400, corsHeaders);
+  }
+
   const safeSnapshot = body.snapshot ? sanitizeAggregateMetrics(body.snapshot) : null;
   const systemInstruction = `You are a helpful school leadership strategy assistant for Biftu Bari Secondary School. Respond clearly and concisely in ${langName}. Never request or store student/teacher names, IDs, FIN/FAN, phone numbers, addresses, emergency contacts, or passwords.${safeSnapshot ? ` Anonymous aggregate snapshot: ${JSON.stringify(safeSnapshot)}` : ''}`;
 
@@ -4230,7 +4342,11 @@ async function handlePostAdminAiChat(
     true,
   );
   if (!aiResult.ok) {
-    return jsonResponse({ok: false, error: aiResult.error}, aiResult.status, corsHeaders);
+    return jsonResponse(
+      {ok: false, code: aiResult.code, error: aiResult.error},
+      aiResult.status,
+      corsHeaders,
+    );
   }
 
   return new Response(aiResult.response.body, {
@@ -4251,7 +4367,7 @@ export default {
     _ctx: ExecutionContext,
   ): Promise<Response> {
     const url = new URL(request.url);
-    const pathname = url.pathname.replace(/\/+$/, '') || '/';
+    const pathname = url.pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/';
 
     if (pathname === '/public/verify') {
       const publicCors = buildPublicVerifyCorsHeaders();
@@ -4592,7 +4708,11 @@ export default {
         return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
       }
 
-      return jsonResponse({error: 'Not found'}, 404, corsHeaders);
+      return jsonResponse(
+        {ok: false, code: 'route_not_deployed', error: 'This route is not deployed on the Worker.'},
+        404,
+        corsHeaders,
+      );
     } catch {
       return jsonResponse({error: 'Internal server error'}, 500, corsHeaders);
     }
