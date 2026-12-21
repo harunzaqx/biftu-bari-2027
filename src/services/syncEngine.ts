@@ -6,6 +6,7 @@ import type {
   DevicesOverviewResponse,
   SchoolCredential,
   SchoolDatabaseSnapshot,
+  SchoolMediaAssets,
   SchoolSettings,
   StudentRecord,
   StudentTrackData,
@@ -83,18 +84,128 @@ async function fetchWithTimeout(
   }
 }
 
+export const SETTINGS_MEDIA_KEYS = [
+  'schoolLogo',
+  'schoolStamp',
+  'directorStamp',
+  'directorSignature',
+  'campusPhoto',
+] as const;
+
+export type SettingsMediaKey = (typeof SETTINGS_MEDIA_KEYS)[number];
+
+/**
+ * Strips inline base64 data:image/* URLs from a school-settings payload so D1
+ * sync_records receives only lightweight metadata keys and timestamps while
+ * each binary asset uploads separately to R2 (env.MEDIA).
+ */
+export function stripInlineMediaFromSettings(
+  rawSettings: unknown,
+): {
+  sanitizedPayload: Record<string, unknown>;
+  inlineAssets: Array<{assetKey: SettingsMediaKey; dataUrl: string}>;
+} {
+  const src =
+    rawSettings && typeof rawSettings === 'object' && !Array.isArray(rawSettings)
+      ? (rawSettings as Record<string, unknown>)
+      : {};
+  const sanitizedPayload: Record<string, unknown> = {...src};
+
+  // Never persist sync key inside D1 settings JSON
+  if (src.cloudSync && typeof src.cloudSync === 'object' && !Array.isArray(src.cloudSync)) {
+    sanitizedPayload.cloudSync = {
+      ...(src.cloudSync as Record<string, unknown>),
+      publicKey: '',
+    };
+  }
+
+  const inlineAssets: Array<{assetKey: SettingsMediaKey; dataUrl: string}> = [];
+  const rawMedia =
+    src.media && typeof src.media === 'object' && !Array.isArray(src.media)
+      ? (src.media as Record<string, unknown>)
+      : null;
+
+  if (rawMedia) {
+    const sanitizedMedia: Record<string, unknown> = {...rawMedia};
+    const existingKeys =
+      src.mediaAssetKeys &&
+      typeof src.mediaAssetKeys === 'object' &&
+      !Array.isArray(src.mediaAssetKeys)
+        ? {...(src.mediaAssetKeys as Record<string, unknown>)}
+        : {};
+    const existingUpdatedAt =
+      src.mediaUpdatedAt &&
+      typeof src.mediaUpdatedAt === 'object' &&
+      !Array.isArray(src.mediaUpdatedAt)
+        ? {...(src.mediaUpdatedAt as Record<string, unknown>)}
+        : {};
+
+    const fallbackTs =
+      (typeof src.lastSavedAt === 'string' && src.lastSavedAt.trim()) ||
+      new Date().toISOString();
+
+    for (const key of SETTINGS_MEDIA_KEYS) {
+      const val = rawMedia[key];
+      if (typeof val === 'string' && /^data:image\//i.test(val.trim())) {
+        const trimmed = val.trim();
+        inlineAssets.push({assetKey: key, dataUrl: trimmed});
+        sanitizedMedia[key] = '';
+        existingKeys[key] = `media/${key}`;
+        if (!existingUpdatedAt[key]) {
+          existingUpdatedAt[key] =
+            key === 'schoolLogo' && typeof src.logoUpdatedAt === 'string' && src.logoUpdatedAt.trim()
+              ? src.logoUpdatedAt.trim()
+              : key === 'campusPhoto' &&
+                  typeof src.campusPhotoUpdatedAt === 'string' &&
+                  src.campusPhotoUpdatedAt.trim()
+                ? src.campusPhotoUpdatedAt.trim()
+                : fallbackTs;
+        }
+      } else if (typeof val === 'string' && val.trim() && !existingKeys[key]) {
+        existingKeys[key] = `media/${key}`;
+      }
+    }
+
+    sanitizedPayload.media = sanitizedMedia;
+    if (Object.keys(existingKeys).length > 0) {
+      sanitizedPayload.mediaAssetKeys = existingKeys;
+    }
+    if (Object.keys(existingUpdatedAt).length > 0) {
+      sanitizedPayload.mediaUpdatedAt = existingUpdatedAt;
+    }
+  }
+
+  return {sanitizedPayload, inlineAssets};
+}
+
 function formatSyncNetworkError(
   err: unknown,
   fallback: string,
   timeoutSec = Math.round(WORKER_REQUEST_TIMEOUT_MS / 1000),
+  workerBaseUrl?: string,
 ): string {
-  if (err instanceof DOMException && err.name === 'AbortError') {
-    return `Cloud request timed out after ${timeoutSec}s — tap Retry to sync again.`;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return 'Device is offline — reconnect to the internet and tap Retry.';
   }
-  if (err instanceof Error && err.name === 'AbortError') {
-    return `Cloud request timed out after ${timeoutSec}s — tap Retry to sync again.`;
+  if (workerBaseUrl !== undefined && !workerBaseUrl.trim()) {
+    return 'Worker URL is missing — configure Cloud Sync endpoint in Settings.';
   }
-  return err instanceof Error && err.message ? err.message : fallback;
+  if (
+    (err instanceof DOMException && err.name === 'AbortError') ||
+    (err instanceof Error && err.name === 'AbortError')
+  ) {
+    return `Timed out after ${timeoutSec}s — tap Retry to sync again.`;
+  }
+  if (err instanceof TypeError) {
+    return 'CORS or network error — verify ALLOWED_ORIGINS on the Worker and connection, then tap Retry.';
+  }
+  if (err instanceof Error && err.message) {
+    if (/failed to fetch|load failed|networkerror/i.test(err.message)) {
+      return 'CORS or network error — verify ALLOWED_ORIGINS on the Worker and connection, then tap Retry.';
+    }
+    return err.message;
+  }
+  return fallback;
 }
 
 export function getDevicePlatformSummary(): string {
@@ -442,13 +553,9 @@ export function buildFullSyncOutbox(
   }
 
   // Push non-secret school settings (explicitly omit publicKey secret from synced settings record)
-  const sanitizedSettings = {
-    ...snapshot.settings,
-    cloudSync: {
-      ...snapshot.settings.cloudSync,
-      publicKey: '',
-    },
-  };
+  const {sanitizedPayload: sanitizedSettings} = stripInlineMediaFromSettings(
+    snapshot.settings,
+  );
   addItem({
     id: 'settings:school-settings',
     collection: 'settings',
@@ -848,12 +955,17 @@ export async function pushSingleOutboxItem(
   timeoutMs = 15_000,
 ): Promise<SingleOutboxUploadResult> {
   const timeoutSec = Math.round(timeoutMs / 1000);
-  if (typeof navigator !== 'undefined' && !navigator.onLine) {
-    return {ok: false, reason: 'Offline — check internet connection.'};
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {ok: false, reason: 'Device is offline — reconnect to the internet and tap Retry.'};
   }
   const base = normalizeEndpoint(config.endpointUrl);
   if (!config.enabled || config.provider === 'none' || !base) {
-    return {ok: false, reason: 'Cloud sync is not configured.'};
+    return {
+      ok: false,
+      reason: !base
+        ? 'Worker URL is missing — configure Cloud Sync endpoint in Settings.'
+        : 'Cloud sync is not configured.',
+    };
   }
 
   try {
@@ -932,6 +1044,39 @@ export async function pushSingleOutboxItem(
         }
       }
 
+      // Handle school-settings cleanly: strip inline base64 media out of the JSON body,
+      // upload each binary asset via R2 PUT /media/{assetKey}, then sync lightweight metadata.
+      let outboundItem = item;
+      if (item.collection === 'settings' && item.recordId === 'school-settings') {
+        const sourcePayload =
+          item.payload && typeof item.payload === 'object'
+            ? item.payload
+            : snapshot.settings;
+        const {sanitizedPayload, inlineAssets} = stripInlineMediaFromSettings(sourcePayload);
+        for (const asset of inlineAssets) {
+          const mediaRes = await uploadMediaAssetBinary(
+            base,
+            config,
+            asset.assetKey,
+            asset.dataUrl,
+            deviceId,
+            timeoutMs,
+          );
+          if (!mediaRes.ok) {
+            return {
+              ok: false,
+              banned: mediaRes.banned,
+              banReason: mediaRes.banReason,
+              reason: mediaRes.error || `Failed to upload ${asset.assetKey} to media storage.`,
+            };
+          }
+        }
+        outboundItem = {
+          ...item,
+          payload: sanitizedPayload,
+        };
+      }
+
       // Standard single record sync via POST /sync
       const headers = buildAuthHeaders(config, deviceId);
       const res = await fetchWithTimeout(
@@ -942,7 +1087,7 @@ export async function pushSingleOutboxItem(
           body: JSON.stringify({
             deviceId: snapshot.settings.deviceId,
             since: null,
-            outbox: [item],
+            outbox: [outboundItem],
           }),
         },
         timeoutMs,
@@ -1002,6 +1147,7 @@ export async function pushSingleOutboxItem(
         err,
         'Network error uploading item.',
         timeoutSec,
+        base,
       ),
     };
   }
@@ -1323,10 +1469,17 @@ function mergeRemoteCollections(
       theme: _ignoredTheme,
       ...safeRemoteSettings
     } = remoteSettingsObj;
-    const mergedMedia = {
-      ...snapshot.settings.media,
-      ...(safeRemoteSettings.media || {}),
-    };
+    const mergedMediaRecord: Record<string, unknown> = {...snapshot.settings.media};
+    if (safeRemoteSettings.media && typeof safeRemoteSettings.media === 'object') {
+      for (const [k, v] of Object.entries(safeRemoteSettings.media)) {
+        // Never overwrite valid local base64 media with empty strings stripped for D1 storage
+        if (typeof v === 'string' && v.trim() === '') continue;
+        if (v !== undefined) {
+          mergedMediaRecord[k] = v;
+        }
+      }
+    }
+    const mergedMedia = mergedMediaRecord as unknown as SchoolMediaAssets;
     patch.settings = {
       ...snapshot.settings,
       ...safeRemoteSettings,
@@ -1920,8 +2073,28 @@ export async function pushAndPullCloudSync(
       if (chunks.length === 0) chunks.push([]);
 
       let remote: Partial<SchoolDatabaseSnapshot> = {};
+      const extractedSettingsAssets: Array<{assetKey: SettingsMediaKey; dataUrl: string}> = [];
       for (let i = 0; i < chunks.length; i++) {
-        const chunk = chunks[i];
+        const chunk = chunks[i].map((cItem) => {
+          if (cItem.collection === 'settings' && cItem.recordId === 'school-settings') {
+            const {sanitizedPayload, inlineAssets} = stripInlineMediaFromSettings(
+              cItem.payload || snapshot.settings,
+            );
+            extractedSettingsAssets.push(...inlineAssets);
+            return {...cItem, payload: sanitizedPayload};
+          }
+          return cItem;
+        });
+        for (const asset of extractedSettingsAssets.splice(0, extractedSettingsAssets.length)) {
+          const mediaRes = await uploadMediaAssetBinary(
+            base,
+            config,
+            asset.assetKey,
+            asset.dataUrl,
+            deviceId,
+          );
+          if (mediaRes.ok && mediaRes.uploaded) uploadedMediaCount++;
+        }
         const isLast = i === chunks.length - 1;
         const res = await fetchWithTimeout(`${base}/sync`, {
           method: 'POST',
@@ -2479,13 +2652,9 @@ export async function pushSanitizedSettingsRecord(
     return;
   }
   const now = snapshot.settings.demoDataPurgedAt || new Date().toISOString();
-  const sanitizedSettings = {
-    ...snapshot.settings,
-    cloudSync: {
-      ...snapshot.settings.cloudSync,
-      publicKey: '',
-    },
-  };
+  const {sanitizedPayload: sanitizedSettings} = stripInlineMediaFromSettings(
+    snapshot.settings,
+  );
   try {
     await fetchWithTimeout(`${base}/sync`, {
       method: 'POST',

@@ -41,6 +41,7 @@ import {
   pushSanitizedSettingsRecord,
   runFullInitialCloudSync,
   sendDeviceHeartbeat,
+  stripInlineMediaFromSettings,
   type SyncProgressInfo,
 } from '../services/syncEngine';
 import type {
@@ -2186,11 +2187,9 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         cloudSync: syncCfg,
         media: nextMedia,
       };
-      const sanitizedSettingsObj: SchoolSettings = {
-        ...nextSettingsObj,
-        cloudSync: {...nextSettingsObj.cloudSync, publicKey: ''},
-        media: {...nextSettingsObj.media, campusPhoto: ''},
-      };
+      const {sanitizedPayload: sanitizedSettingsObj} = stripInlineMediaFromSettings(
+        nextSettingsObj,
+      );
       setSnapshot((curr) => ({
         ...curr,
         syncOutbox: enqueueOutbox(

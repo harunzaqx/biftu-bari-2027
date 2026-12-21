@@ -144,19 +144,24 @@ interface DeviceSessionRow {
 
 const textEncoder = new TextEncoder();
 
+function normalizeOrigin(raw: string): string {
+  return raw.trim().replace(/\/+$/, '');
+}
+
 function parseAllowedOrigins(env: Env): Set<string> {
   const raw = env.ALLOWED_ORIGINS?.trim();
   const list = raw
     ? raw
         .split(',')
-        .map((item) => item.trim())
+        .map((item) => normalizeOrigin(item))
         .filter(Boolean)
-    : DEFAULT_ALLOWED_ORIGINS;
+    : DEFAULT_ALLOWED_ORIGINS.map((item) => normalizeOrigin(item));
   return new Set(list);
 }
 
 function buildCorsHeaders(request: Request, env: Env): Record<string, string> {
-  const origin = request.headers.get('Origin');
+  const rawOrigin = request.headers.get('Origin');
+  const origin = rawOrigin ? normalizeOrigin(rawOrigin) : '';
   const allowed = parseAllowedOrigins(env);
   const headers: Record<string, string> = {
     Vary: 'Origin',
@@ -164,7 +169,7 @@ function buildCorsHeaders(request: Request, env: Env): Record<string, string> {
     'Access-Control-Allow-Headers': 'Content-Type, X-School-Sync-Key, X-School-Device-Id',
     'Access-Control-Max-Age': '86400',
   };
-  if (origin && allowed.has(origin)) {
+  if (origin && (allowed.has(origin) || allowed.has('*'))) {
     headers['Access-Control-Allow-Origin'] = origin;
   }
   return headers;
@@ -870,6 +875,52 @@ async function handlePostSync(
     const basePayload: Record<string, unknown> = itemPayloadObj
       ? {...itemPayloadObj}
       : {id: recordId, value: item.payload ?? null};
+
+    // Strip any inline base64 data URLs from school-settings before persisting to D1
+    if (collection === 'settings' && recordId === 'school-settings') {
+      if (
+        basePayload.cloudSync &&
+        typeof basePayload.cloudSync === 'object' &&
+        !Array.isArray(basePayload.cloudSync)
+      ) {
+        basePayload.cloudSync = {
+          ...(basePayload.cloudSync as Record<string, unknown>),
+          publicKey: '',
+        };
+      }
+      if (
+        basePayload.media &&
+        typeof basePayload.media === 'object' &&
+        !Array.isArray(basePayload.media)
+      ) {
+        const sanitizedMedia: Record<string, unknown> = {
+          ...(basePayload.media as Record<string, unknown>),
+        };
+        const assetKeys: Record<string, string> =
+          basePayload.mediaAssetKeys &&
+          typeof basePayload.mediaAssetKeys === 'object' &&
+          !Array.isArray(basePayload.mediaAssetKeys)
+            ? {...(basePayload.mediaAssetKeys as Record<string, string>)}
+            : {};
+        for (const mediaKey of [
+          'schoolLogo',
+          'schoolStamp',
+          'directorStamp',
+          'directorSignature',
+          'campusPhoto',
+        ]) {
+          const val = sanitizedMedia[mediaKey];
+          if (typeof val === 'string' && /^data:image\//i.test(val.trim())) {
+            sanitizedMedia[mediaKey] = '';
+            assetKeys[mediaKey] = `media/${mediaKey}`;
+          }
+        }
+        basePayload.media = sanitizedMedia;
+        if (Object.keys(assetKeys).length > 0) {
+          basePayload.mediaAssetKeys = assetKeys;
+        }
+      }
+    }
 
     if (deletedAt) {
       basePayload.deletedAt = deletedAt;
