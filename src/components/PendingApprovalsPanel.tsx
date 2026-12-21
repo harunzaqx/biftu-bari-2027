@@ -758,19 +758,7 @@ export const PendingApprovalsPanel: React.FC = () => {
                         <span>View Transcript</span>
                       </button>
                     )}
-                    <button
-                      type="button"
-                      disabled={smsBusyCode === app.applicationCode}
-                      onClick={() => void handleCheckCbeSms(app)}
-                      className="bb-btn-secondary min-h-[44px] px-3 text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60"
-                    >
-                      {smsBusyCode === app.applicationCode ? (
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                      ) : (
-                        <ShieldCheck className="w-4 h-4" />
-                      )}
-                      <span>Check CBE SMS</span>
-                    </button>
+
                     <button
                       type="button"
                       disabled={aiBusyCode === app.applicationCode}

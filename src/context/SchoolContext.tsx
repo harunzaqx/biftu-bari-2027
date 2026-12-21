@@ -616,10 +616,11 @@ function buildInitialEmptySnapshot(deviceId: string): SchoolDatabaseSnapshot {
 }
 
 export const formatFolderLabel = (grade: number, section: string, stream: StreamType): string => {
-  if (grade >= 11 && stream !== 'General') {
-    return `Grade ${grade} — ${stream} — Section ${section}`;
+  if (grade >= 11 && stream && stream !== 'General') {
+    const shortStream = stream === 'Natural Science' ? 'Natural' : stream === 'Social Science' ? 'Social' : stream;
+    return `Grade ${grade} • ${shortStream} • ${section}`;
   }
-  return `Grade ${grade} — Section ${section}`;
+  return `Grade ${grade} • Section ${section}`;
 };
 
 export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({

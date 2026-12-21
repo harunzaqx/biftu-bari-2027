@@ -3590,6 +3590,30 @@ async function handlePostAdminEnrollmentDecide(
     assignedSection =
       sanitizeOptionalText(body.assignedSection ?? existing.assigned_section, 12).toUpperCase() || 'A';
 
+    if (!assignedEnrollmentId && existing.student_type === 'New') {
+      const settingsConfig = await readPublicEnrollmentConfigFromDb(env.DB);
+      const yearStr = settingsConfig.academicYear || '2019';
+      const existingEnrsRes = await env.DB.prepare(
+        `SELECT record_id FROM sync_records WHERE collection = 'students' AND record_id LIKE ?`,
+      )
+        .bind(`ENR-${yearStr}-%`)
+        .all<{record_id: string}>();
+      const existingIds = new Set((existingEnrsRes.results || []).map((r) => r.record_id));
+      let seq = 1;
+      while (true) {
+        const candidate = `ENR-${yearStr}-${String(seq).padStart(4, '0')}`;
+        if (!existingIds.has(candidate)) {
+          assignedEnrollmentId = candidate;
+          break;
+        }
+        seq++;
+        if (seq > 9999) {
+          assignedEnrollmentId = `ENR-${yearStr}-${Date.now().toString().slice(-4)}`;
+          break;
+        }
+      }
+    }
+
     if (!assignedEnrollmentId || !/^ENR-[A-Z0-9-]+$/.test(assignedEnrollmentId)) {
       return jsonResponse(
         {ok: false, error: 'A valid official enrollment ID (ENR-...) is required for approval.'},
@@ -4013,6 +4037,7 @@ async function handleGetCheckPayment(
 }
 
 const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
+let cachedResolvedGeminiModel: string | null = null;
 
 function normalizeGeminiModel(raw: unknown): string {
   if (typeof raw !== 'string') return DEFAULT_GEMINI_MODEL;
@@ -4025,6 +4050,62 @@ function normalizeGeminiModel(raw: unknown): string {
     return DEFAULT_GEMINI_MODEL;
   }
   return model;
+}
+
+async function resolveGeminiModel(apiKey: string, rawConfigModel?: string): Promise<string> {
+  const normalized = normalizeGeminiModel(rawConfigModel);
+  if (rawConfigModel && typeof rawConfigModel === 'string' && rawConfigModel.trim() && normalized !== DEFAULT_GEMINI_MODEL) {
+    return normalized;
+  }
+  if (cachedResolvedGeminiModel) {
+    return cachedResolvedGeminiModel;
+  }
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models', {
+      headers: {'x-goog-api-key': apiKey},
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (res.ok) {
+      const data = (await res.json()) as {
+        models?: Array<{
+          name?: string;
+          supportedGenerationMethods?: string[];
+        }>;
+      };
+      const modelsList = data.models || [];
+      const validModels: string[] = [];
+      for (const m of modelsList) {
+        const methods = m.supportedGenerationMethods || [];
+        if (!methods.includes('generateContent')) continue;
+        const slug = (m.name || '').replace(/^models\//i, '').toLowerCase();
+        if (!slug) continue;
+        if (
+          slug.includes('embed') ||
+          slug.includes('imagen') ||
+          slug.includes('veo') ||
+          slug.includes('tts') ||
+          slug.includes('audio') ||
+          slug.includes('bison')
+        ) {
+          continue;
+        }
+        validModels.push(slug);
+      }
+      const best35 =
+        validModels.find((s) => s.includes('3.5') && s.includes('flash')) ||
+        validModels.find((s) => s.includes('3.5'));
+      const bestFlash = validModels.find((s) => s.includes('flash')) || validModels[0];
+      const selected = best35 || bestFlash || normalized;
+      cachedResolvedGeminiModel = selected;
+      return selected;
+    }
+  } catch {
+    // fallback
+  }
+  return normalized;
 }
 
 type GeminiErrorCode =
@@ -4124,30 +4205,28 @@ async function callGeminiApi(
       error: 'AI service key is not configured on the Worker.',
     };
   }
-  const normalizedModel = normalizeGeminiModel(env.GEMINI_MODEL);
-  const firstAttempt = await fetchGeminiOnce(
+  const resolvedModel = await resolveGeminiModel(apiKey, env.GEMINI_MODEL);
+  let attempt = await fetchGeminiOnce(
     apiKey,
-    normalizedModel,
+    resolvedModel,
     path,
     payload,
     timeoutMs,
     stream,
   );
-  if (
-    !firstAttempt.ok &&
-    firstAttempt.status === 404 &&
-    normalizedModel !== DEFAULT_GEMINI_MODEL
-  ) {
-    return fetchGeminiOnce(
+  if (!attempt.ok && attempt.status === 404) {
+    cachedResolvedGeminiModel = null;
+    const fallbackModel = resolvedModel !== DEFAULT_GEMINI_MODEL ? DEFAULT_GEMINI_MODEL : 'gemini-1.5-flash';
+    attempt = await fetchGeminiOnce(
       apiKey,
-      DEFAULT_GEMINI_MODEL,
+      fallbackModel,
       path,
       payload,
       timeoutMs,
       stream,
     );
   }
-  return firstAttempt;
+  return attempt;
 }
 
 async function handlePostReadReceipt(
