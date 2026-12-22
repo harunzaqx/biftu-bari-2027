@@ -190,6 +190,17 @@ export const DashboardView: React.FC = () => {
   };
 
   const stats = useMemo(() => {
+    if (!isAdmin) {
+      return {
+        activeStudentsCount: 0,
+        femaleCount: 0,
+        activeTeachersCount: 0,
+        attendanceRate: null as number | null,
+        avgScore: '—',
+        pendingOutbox: 0,
+        conflictsCount: 0,
+      };
+    }
     const activeStudents = visibleStudents.filter(
       (s) => s.registrationStatus === 'Active',
     );
@@ -229,6 +240,7 @@ export const DashboardView: React.FC = () => {
       conflictsCount: snapshot.conflicts.length,
     };
   }, [
+    isAdmin,
     visibleStudents,
     snapshot.teachers,
     snapshot.attendance,
@@ -308,6 +320,7 @@ export const DashboardView: React.FC = () => {
   );
 
   const subjectSummary = useMemo(() => {
+    if (!isAdmin) return {activeCount: 0, unstaffedCount: 0};
     const activeSubjects = snapshot.subjects.filter((s) => s.status !== 'archived');
     let unstaffedCount = 0;
     visibleFolders.forEach((folder) => {
@@ -324,7 +337,7 @@ export const DashboardView: React.FC = () => {
       });
     });
     return {activeCount: activeSubjects.length, unstaffedCount};
-  }, [snapshot.subjects, snapshot.teachers, visibleFolders]);
+  }, [isAdmin, snapshot.subjects, snapshot.teachers, visibleFolders]);
 
   const honorRoll = useMemo(() => {
     const activeStudents = visibleStudents.filter((s) => s.registrationStatus === 'Active');

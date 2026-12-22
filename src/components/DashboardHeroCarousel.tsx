@@ -6,6 +6,7 @@ import {
   CalendarDays,
   ChevronLeft,
   ChevronRight,
+  ClipboardCheck,
   GraduationCap,
   QrCode,
   RefreshCw,
@@ -15,6 +16,7 @@ import {
 } from 'lucide-react';
 import {useSchool} from '../context/SchoolContext';
 import {SCHOOL_CAMPUS_URL} from '../data/defaults';
+import type {WelcomeLang} from './WelcomeBanner';
 import {formatDualDateWithWeekday, todayISO} from '../utils/ethiopianDate';
 import {getEffectiveSchoolLogo} from '../utils/schoolLogo';
 
@@ -75,7 +77,211 @@ function getAddisAbabaGreeting(lang: GreetingLang, displayName?: string | null):
   };
 }
 
-export const DashboardHeroCarousel: React.FC = () => {
+function getTeacherWelcomeHeading(lang: WelcomeLang, name: string): string {
+  if (lang === 'om') return `Baga Nagaan Deebitan, ${name}`;
+  if (lang === 'am') return `እንኳን በደህና ተመለሱ፣ ${name}`;
+  return `Welcome back, ${name}`;
+}
+
+/**
+ * Strictly personal Welcome hero for Teacher and Homeroom Teacher accounts.
+ * Never reads, computes, or renders whole-school counts, faculty totals,
+ * active ID card totals, or school-wide averages.
+ */
+const TeacherWelcomeHero: React.FC = () => {
+  const {
+    settings,
+    snapshot,
+    session,
+    isHomeroomTeacher,
+    isSubjectOnlyTeacher,
+    isSyncing,
+    checkForUpdateAndSync,
+    navigateAndScrollTo,
+  } = useSchool();
+
+  const [heroLang, setHeroLang] = useState<WelcomeLang>(() => settings.uiLanguage || 'en');
+
+  useEffect(() => {
+    setHeroLang(settings.uiLanguage || 'en');
+  }, [settings.uiLanguage]);
+
+  const effectiveLogo = getEffectiveSchoolLogo(settings);
+  const dualDate = useMemo(() => formatDualDateWithWeekday(new Date()), []);
+
+  const currentTeacher = useMemo(() => {
+    if (session.role !== 'Teacher' || !session.teacherId) return null;
+    return (
+      snapshot.teachers.find((t) => t.id === session.teacherId && !t.deletedAt) || null
+    );
+  }, [session.role, session.teacherId, snapshot.teachers]);
+
+  const teacherName = useMemo(() => {
+    const raw = (currentTeacher?.fullName || session.displayName || 'Teacher').trim();
+    return raw || 'Teacher';
+  }, [currentTeacher?.fullName, session.displayName]);
+
+  const homeroomSectionLabel = useMemo(() => {
+    if (!isHomeroomTeacher || !currentTeacher?.homeroomFolderId) return '';
+    const folder = snapshot.classFolders.find((f) => f.id === currentTeacher.homeroomFolderId);
+    if (!folder) return '';
+    return folder.label?.trim() || `Grade ${folder.grade} — Section ${folder.section}`;
+  }, [isHomeroomTeacher, currentTeacher?.homeroomFolderId, snapshot.classFolders]);
+
+  const roleBadgeLabel = isHomeroomTeacher
+    ? homeroomSectionLabel
+      ? `Homeroom Teacher • ${homeroomSectionLabel}`
+      : 'Homeroom Teacher'
+    : 'Subject Teacher';
+
+  const showMyTimetable = isSubjectOnlyTeacher || session.impersonatingRole === 'Teacher';
+  const ethiopicFont =
+    heroLang === 'am' ? "'Noto Sans Ethiopic', 'Inter', system-ui, sans-serif" : undefined;
+
+  return (
+    <section
+      aria-label="Personal welcome banner"
+      className="relative rounded-2xl overflow-hidden border shadow-md select-none"
+      style={{
+        borderColor: 'rgba(217, 155, 38, 0.55)',
+        background: 'linear-gradient(135deg, #0B2545 0%, #0F315B 62%, #163F73 100%)',
+        color: '#FFFFFF',
+      }}
+    >
+      {/* Top gold institutional trim */}
+      <div
+        aria-hidden="true"
+        className="h-[3px] w-full"
+        style={{
+          background: 'linear-gradient(90deg, #D99B26 0%, #FDE68A 50%, #D99B26 100%)',
+        }}
+      />
+
+      {/* Top metadata bar: compact school name, language pill, sync button */}
+      <div className="px-4 sm:px-6 pt-3 pb-2 flex flex-wrap items-center justify-between gap-2 border-b border-white/15">
+        <span className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#FDE68A] truncate">
+          {settings.schoolName || 'Biftu Bari Secondary School'}
+        </span>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          <div
+            role="group"
+            aria-label="Greeting language"
+            className="inline-flex items-center rounded-lg border border-white/25 bg-white/10 p-0.5"
+          >
+            {(['en', 'om', 'am'] as const).map((code) => {
+              const active = heroLang === code;
+              return (
+                <button
+                  key={code}
+                  type="button"
+                  onClick={() => setHeroLang(code)}
+                  aria-pressed={active}
+                  className={`min-h-[32px] px-2 rounded-md text-[11px] font-bold tracking-wide transition-colors ${
+                    active
+                      ? 'bg-[#D99B26] text-[#0B2545]'
+                      : 'text-white/85 hover:text-white hover:bg-white/10'
+                  }`}
+                >
+                  {code.toUpperCase()}
+                </button>
+              );
+            })}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => checkForUpdateAndSync()}
+            disabled={isSyncing}
+            className="min-h-[36px] px-3 rounded-lg bg-white text-[#0B2545] hover:bg-blue-50 text-xs font-bold inline-flex items-center gap-1.5 transition-transform active:scale-[0.98]"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${isSyncing ? 'animate-spin' : ''}`} />
+            <span className="hidden xs:inline">{isSyncing ? 'Syncing...' : 'Sync'}</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Personal Welcome Body */}
+      <div className="px-4 sm:px-6 py-4 sm:py-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div className="flex items-start sm:items-center gap-3.5 min-w-0">
+          <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-full p-[2.5px] bg-[#D99B26] shrink-0 shadow-md">
+            <img
+              src={effectiveLogo}
+              alt="Biftu Bari Secondary School Crest"
+              className="w-full h-full rounded-full object-cover bg-white"
+            />
+          </div>
+
+          <div className="min-w-0 space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold tracking-wide border"
+                style={{
+                  backgroundColor: 'rgba(217, 155, 38, 0.16)',
+                  borderColor: 'rgba(217, 155, 38, 0.65)',
+                  color: '#FDE68A',
+                }}
+              >
+                {roleBadgeLabel}
+              </span>
+            </div>
+
+            <h2
+              className="text-lg sm:text-2xl font-bold tracking-tight text-white break-words leading-snug"
+              style={{fontFamily: ethiopicFont}}
+            >
+              {getTeacherWelcomeHeading(heroLang, teacherName)}
+            </h2>
+
+            <p className="inline-flex items-center gap-1.5 text-xs sm:text-sm text-blue-100/90 tabular-data break-words">
+              <CalendarDays className="w-3.5 h-3.5 shrink-0 text-[#FDE68A]" aria-hidden="true" />
+              <span>{dualDate.dualDate}</span>
+            </p>
+          </div>
+        </div>
+
+        {/* Scoped quick-jump buttons strictly for this teacher's workflow */}
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => navigateAndScrollTo({route: 'attendance'})}
+            className="min-h-[44px] px-3.5 rounded-xl bg-[#D99B26] hover:bg-[#c58a1c] text-[#0B2545] text-xs font-bold inline-flex items-center gap-1.5 shadow-sm transition-transform active:scale-[0.985]"
+          >
+            <ClipboardCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>Record Attendance</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => navigateAndScrollTo({route: 'marks'})}
+            className="min-h-[44px] px-3.5 rounded-xl bg-white/15 hover:bg-white/25 border border-white/25 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-transform active:scale-[0.985]"
+          >
+            <BookOpenCheck className="w-4 h-4 shrink-0 text-[#FDE68A]" aria-hidden="true" />
+            <span>Enter Marks &amp; Ranks</span>
+          </button>
+
+          {showMyTimetable && (
+            <button
+              type="button"
+              onClick={() => navigateAndScrollTo({route: 'timetable'})}
+              className="min-h-[44px] px-3.5 rounded-xl bg-white/12 hover:bg-white/20 border border-[#D99B26]/55 text-[#FDE68A] text-xs font-semibold inline-flex items-center gap-1.5 transition-transform active:scale-[0.985]"
+            >
+              <CalendarClock className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>My Timetable</span>
+            </button>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+};
+
+/**
+ * Full 6-slide institutional operational carousel.
+ * Mounted exclusively for Admin and MASTER_ADMIN dashboards (never when previewing
+ * or signed in as Teacher, Homeroom Teacher, or Student).
+ */
+const AdminHeroCarousel: React.FC = () => {
   const {
     settings,
     snapshot,
@@ -552,4 +758,14 @@ export const DashboardHeroCarousel: React.FC = () => {
       </div>
     </section>
   );
+};
+
+export const DashboardHeroCarousel: React.FC = () => {
+  const {session} = useSchool();
+  const isTrueAdminOrMaster =
+    (session.role === 'Admin' || session.role === 'MASTER_ADMIN') &&
+    session.impersonatingRole !== 'Teacher' &&
+    session.impersonatingRole !== 'Student';
+
+  return isTrueAdminOrMaster ? <AdminHeroCarousel /> : <TeacherWelcomeHero />;
 };

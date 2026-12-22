@@ -2,6 +2,7 @@ import React, {useEffect, useMemo, useState} from 'react';
 import {
   Bell,
   BookOpen,
+  CalendarDays,
   CheckCircle2,
   ClipboardList,
   Download,
@@ -9,10 +10,10 @@ import {
   IdCard,
   Loader2,
   LogOut,
-  ShieldCheck,
   XCircle,
 } from 'lucide-react';
 import {SCHOOL_CREST_URL} from '../data/defaults';
+import {formatDualDateWithWeekday} from '../utils/ethiopianDate';
 import {
   downloadStudentMaterialAttachment,
   markNoticeRead,
@@ -88,6 +89,7 @@ export const StudentTrackView: React.FC<StudentTrackViewProps> = ({
   );
 
   const showDetailedMarks = Boolean(data.showDetailedStudentMarks);
+  const dualDate = useMemo(() => formatDualDateWithWeekday(new Date()), []);
 
   useEffect(() => {
     setDoneIds(readCompletedTaskIds(data.id));
@@ -322,6 +324,77 @@ export const StudentTrackView: React.FC<StudentTrackViewProps> = ({
             : 'w-full max-w-4xl mx-auto flex-1 px-3.5 sm:px-6 py-4 sm:py-5 space-y-4 sm:space-y-5'
         }
       >
+        {/* Personal Student Welcome Hero Banner */}
+        <section
+          aria-label="Student welcome banner"
+          className="relative rounded-2xl overflow-hidden border shadow-md select-none"
+          style={{
+            borderColor: 'rgba(217, 155, 38, 0.55)',
+            background: 'linear-gradient(135deg, #0B2545 0%, #0F315B 62%, #163F73 100%)',
+            color: '#FFFFFF',
+          }}
+        >
+          <div
+            aria-hidden="true"
+            className="h-[3px] w-full"
+            style={{
+              background: 'linear-gradient(90deg, #D99B26 0%, #FDE68A 50%, #D99B26 100%)',
+            }}
+          />
+
+          <div className="px-4 sm:px-6 py-4 sm:py-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex items-start sm:items-center gap-3.5 min-w-0">
+              <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-full p-[2.5px] bg-[#D99B26] shrink-0 shadow-md">
+                <img
+                  src={data.schoolLogo || SCHOOL_CREST_URL}
+                  alt="School Crest"
+                  className="w-full h-full rounded-full object-cover bg-white"
+                />
+              </div>
+
+              <div className="min-w-0 space-y-1.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold tracking-wide tabular-data bg-[#D99B26] text-[#0B2545]">
+                    {data.id}
+                  </span>
+                  <span
+                    className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold border"
+                    style={
+                      data.registrationStatus === 'Active' ||
+                      data.registrationStatus === 'Promoted'
+                        ? {
+                            backgroundColor: 'rgba(16, 185, 129, 0.16)',
+                            color: '#A7F3D0',
+                            borderColor: 'rgba(16, 185, 129, 0.45)',
+                          }
+                        : {
+                            backgroundColor: 'rgba(245, 158, 11, 0.18)',
+                            color: '#FDE68A',
+                            borderColor: 'rgba(245, 158, 11, 0.5)',
+                          }
+                    }
+                  >
+                    {data.registrationStatus}
+                  </span>
+                </div>
+
+                <h2 className="text-lg sm:text-2xl font-bold tracking-tight text-white break-words leading-snug">
+                  Welcome back, {data.fullName}
+                </h2>
+
+                <p className="text-xs sm:text-sm text-blue-100/95 font-medium break-words">
+                  Grade {data.grade} • {data.stream} • Section {data.section}
+                </p>
+
+                <p className="inline-flex items-center gap-1.5 text-xs text-[#FDE68A]/95 tabular-data break-words">
+                  <CalendarDays className="w-3.5 h-3.5 shrink-0 text-[#FDE68A]" aria-hidden="true" />
+                  <span>{dualDate.dualDate}</span>
+                </p>
+              </div>
+            </div>
+          </div>
+        </section>
+
         {/* Scoped Admin Notices Banner */}
         {unreadNotices.length > 0 && (
           <section className="space-y-2" aria-label="Admin Notices">
@@ -368,55 +441,6 @@ export const StudentTrackView: React.FC<StudentTrackViewProps> = ({
             ))}
           </section>
         )}
-
-        {/* Student Identity Banner */}
-        <section
-          className="bb-card rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-          aria-label="Student Summary"
-        >
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-base sm:text-xl font-bold break-words">{data.fullName}</h2>
-              <span
-                className="px-2.5 py-0.5 rounded-full text-xs font-semibold border"
-                style={{
-                  backgroundColor:
-                    data.registrationStatus === 'Active' ||
-                    data.registrationStatus === 'Promoted'
-                      ? 'var(--status-success-bg)'
-                      : 'var(--status-warning-bg)',
-                  color:
-                    data.registrationStatus === 'Active' ||
-                    data.registrationStatus === 'Promoted'
-                      ? 'var(--status-success-text)'
-                      : 'var(--status-warning-text)',
-                  borderColor:
-                    data.registrationStatus === 'Active' ||
-                    data.registrationStatus === 'Promoted'
-                      ? 'var(--status-success-border)'
-                      : 'var(--status-warning-border)',
-                }}
-              >
-                {data.registrationStatus}
-              </span>
-            </div>
-            <p
-              className="text-xs sm:text-sm mt-1 tabular-data break-words"
-              style={{color: 'var(--text-secondary)'}}
-            >
-              {data.id} · Grade {data.grade}
-              {data.section} · {data.stream} · {data.academicYear} E.C.
-            </p>
-          </div>
-
-          <div
-            className="flex items-center gap-1.5 text-xs font-medium shrink-0"
-            style={{color: 'var(--text-muted)'}}
-          >
-            <ShieldCheck className="w-4 h-4" style={{color: 'var(--brand-primary)'}} />
-            <span>Personal View</span>
-          </div>
-        </section>
 
         {/* Locked 3-Tab Navigation */}
         <div
