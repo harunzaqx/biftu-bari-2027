@@ -573,3 +573,114 @@ export async function provisionMasterBootstrapVerifier(
     return {ok: false, error: 'Could not provision Master Admin verifier.'};
   }
 }
+
+export interface MasterLoginSessionPayload {
+  accountId: string;
+  username: string;
+  displayName: string;
+  role: 'MASTER_ADMIN';
+  sessionEpoch: number;
+  isAnonymousMaster: boolean;
+}
+
+export async function authenticateMasterAdmin(
+  endpointUrl: string,
+  payload: {
+    username: string;
+    password: string;
+    deviceId: string;
+    deviceLabel?: string;
+    platformSummary?: string;
+  },
+  publicKey?: string,
+): Promise<{
+  ok: boolean;
+  session?: MasterLoginSessionPayload;
+  banned?: boolean;
+  banReason?: string | null;
+  rateLimited?: boolean;
+  error?: string;
+}> {
+  const cleanBase = (endpointUrl || '').trim().replace(/\/+$/, '');
+  if (!cleanBase) {
+    return {ok: false, error: 'Invalid credentials.'};
+  }
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'X-School-Device-Id': payload.deviceId,
+  };
+  if (publicKey?.trim()) {
+    headers['X-School-Sync-Key'] = publicKey.trim();
+  }
+  try {
+    const res = await fetch(`${cleanBase}/auth/master-login`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    });
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      session?: MasterLoginSessionPayload;
+      banned?: boolean;
+      banReason?: string | null;
+      error?: string;
+    } | null;
+    if (res.status === 429) {
+      return {
+        ok: false,
+        rateLimited: true,
+        error: data?.error || 'Too many login attempts. Please wait a minute and try again.',
+      };
+    }
+    if (res.status === 403 && data?.banned) {
+      return {
+        ok: false,
+        banned: true,
+        banReason: data.banReason ?? null,
+        error: data.error || 'This device has been banned by the school Admin.',
+      };
+    }
+    if (!res.ok || !data?.ok || !data.session) {
+      return {ok: false, error: data?.error || 'Invalid credentials.'};
+    }
+    return {ok: true, session: data.session};
+  } catch {
+    return {ok: false, error: 'Invalid credentials.'};
+  }
+}
+
+export async function changeMasterAdminPassword(
+  cloudSync: CloudSyncConfig,
+  deviceId: string,
+  payload: {
+    currentPassword: string;
+    newPassword: string;
+    newRecoveryPin?: string;
+    signOutOtherDevices?: boolean;
+  },
+): Promise<{ok: boolean; sessionEpoch?: number; error?: string}> {
+  const base = getBase(cloudSync);
+  if (!base) return {ok: false, error: 'Cloud sync is not configured.'};
+  try {
+    const res = await fetch(`${base}/master/change-password`, {
+      method: 'POST',
+      headers: masterHeaders(cloudSync, deviceId, true),
+      body: JSON.stringify({...payload, deviceId}),
+    });
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      sessionEpoch?: number;
+      error?: string;
+    } | null;
+    if (!res.ok || !data?.ok) {
+      return {ok: false, error: data?.error || `HTTP ${res.status}`};
+    }
+    return {
+      ok: true,
+      sessionEpoch: typeof data.sessionEpoch === 'number' ? data.sessionEpoch : undefined,
+    };
+  } catch {
+    return {ok: false, error: 'Could not reach server to update password.'};
+  }
+}
+

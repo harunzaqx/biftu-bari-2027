@@ -217,9 +217,10 @@ export const SignInPage: React.FC = () => {
   const [showBootstrapConfirm, setShowBootstrapConfirm] = useState(false);
   const [bootstrapSyncKey, setBootstrapSyncKey] = useState('');
   const [showBootstrapSyncKey, setShowBootstrapSyncKey] = useState(false);
+  const [useStandardSignInDuringBootstrap, setUseStandardSignInDuringBootstrap] = useState(false);
 
-    const showBootstrapAdminCard = Boolean(
-    isOnline && remoteNeedsBootstrap === true,
+  const showBootstrapAdminCard = Boolean(
+    isOnline && remoteNeedsBootstrap === true && !useStandardSignInDuringBootstrap,
   );
 
 
@@ -319,7 +320,11 @@ export const SignInPage: React.FC = () => {
     setSuccess('');
     setBusy(true);
     try {
-      const result = await signIn(username, password);
+      const effectiveEndpoint =
+        normalizeEndpoint(settings.cloudSync.endpointUrl) ||
+        normalizeEndpoint(resolveCloudflareSyncUrl()) ||
+        normalizeEndpoint(cloudUrlInput);
+      const result = await signIn(username, password, effectiveEndpoint || undefined);
       if (!result.ok) {
         setError(result.message);
       } else {
@@ -881,6 +886,19 @@ export const SignInPage: React.FC = () => {
                     )}
                     <span>Create Admin Account</span>
                   </button>
+                  <div className="pt-1 text-center">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setError('');
+                        setSuccess('');
+                        setUseStandardSignInDuringBootstrap(true);
+                      }}
+                      className="min-h-[44px] px-2 text-xs font-medium text-slate-600 hover:text-[#0B3B8C] underline underline-offset-2"
+                    >
+                      Already have portal credentials? Use Sign-In Form
+                    </button>
+                  </div>
                 </form>
               </div>
             ) : (
@@ -1053,6 +1071,21 @@ export const SignInPage: React.FC = () => {
                       <p role="status" className="text-[11px] text-center text-slate-500">
                         {visibleSyncNotice}
                       </p>
+                    )}
+                    {isOnline && remoteNeedsBootstrap === true && useStandardSignInDuringBootstrap && (
+                      <div className="pt-1 text-center">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setError('');
+                            setSuccess('');
+                            setUseStandardSignInDuringBootstrap(false);
+                          }}
+                          className="min-h-[44px] px-2 text-xs font-medium text-slate-600 hover:text-[#0B3B8C] underline underline-offset-2"
+                        >
+                          Return to One-Time Admin Setup
+                        </button>
+                      </div>
                     )}
                   </form>
                 ) : (

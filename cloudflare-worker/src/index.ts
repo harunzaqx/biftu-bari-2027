@@ -21,6 +21,7 @@ export interface Env {
   SMS_GATEWAY_URL?: string;
   SMS_GATEWAY_TOKEN?: string;
   MASTER_ADMIN_USERNAME?: string;
+  MASTER_ADMIN_BOOTSTRAP_PASSWORD?: string;
   MASTER_ADMIN_BOOTSTRAP_HASH?: string;
   MASTER_ADMIN_BOOTSTRAP_SALT?: string;
 }
@@ -1110,10 +1111,8 @@ async function handleGetCredentials(
     ...(row.deleted_at ? {deletedAt: row.deleted_at} : {}),
   }));
 
-  // Complete invisible zero-count isolation: standard Admins never see MASTER_ADMIN
-  const credentials = callerIsMaster
-    ? allCreds
-    : allCreds.filter((c) => c.role !== 'MASTER_ADMIN');
+  // Complete invisible zero-count isolation: standard Admins, Teachers, and local caches never list MASTER_ADMIN
+  const credentials = allCreds.filter((c) => c.role !== 'MASTER_ADMIN');
 
   // Harun_ZaqX remains Admin #0 (uncounted) in standard Admin counters
   const adminCount = allCreds.filter(
@@ -7099,9 +7098,109 @@ type AuditActionType =
 
 let part6TablesReady = false;
 
+async function ensureMasterRoleSchemaConstraints(db: D1Database): Promise<void> {
+  try {
+    const credMeta = await db
+      .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'school_credentials'`)
+      .first<{sql?: string}>();
+    if (credMeta?.sql && /CHECK/i.test(credMeta.sql) && !credMeta.sql.includes('MASTER_ADMIN')) {
+      await db.batch([
+        db.prepare(`DROP TABLE IF EXISTS school_credentials_m_tmp`),
+        db.prepare(
+          `CREATE TABLE school_credentials_m_tmp (
+            account_id TEXT PRIMARY KEY,
+            username TEXT NOT NULL UNIQUE,
+            display_name TEXT NOT NULL,
+            role TEXT NOT NULL CHECK (role IN ('MASTER_ADMIN', 'Admin', 'Teacher', 'Student')),
+            teacher_id TEXT,
+            student_id TEXT,
+            password_salt TEXT NOT NULL,
+            password_hash TEXT NOT NULL,
+            recovery_pin_hash TEXT NOT NULL,
+            disabled INTEGER NOT NULL DEFAULT 0,
+            can_enroll_students INTEGER NOT NULL DEFAULT 0,
+            session_epoch INTEGER NOT NULL DEFAULT 1,
+            password_updated_at TEXT NOT NULL,
+            device_id TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            deleted_at TEXT
+          )`,
+        ),
+        db.prepare(
+          `INSERT INTO school_credentials_m_tmp (
+             account_id, username, display_name, role, teacher_id, student_id,
+             password_salt, password_hash, recovery_pin_hash, disabled,
+             can_enroll_students, session_epoch, password_updated_at,
+             device_id, updated_at, deleted_at
+           )
+           SELECT account_id, username, display_name, role, teacher_id, student_id,
+                  password_salt, password_hash, recovery_pin_hash, disabled,
+                  COALESCE(can_enroll_students, 0), COALESCE(session_epoch, 1), password_updated_at,
+                  device_id, updated_at, deleted_at
+           FROM school_credentials`,
+        ),
+        db.prepare(`DROP TABLE school_credentials`),
+        db.prepare(`ALTER TABLE school_credentials_m_tmp RENAME TO school_credentials`),
+        db.prepare(`CREATE INDEX IF NOT EXISTS idx_school_credentials_username ON school_credentials (username)`),
+        db.prepare(`CREATE INDEX IF NOT EXISTS idx_school_credentials_student_id ON school_credentials (student_id)`),
+        db.prepare(`CREATE INDEX IF NOT EXISTS idx_school_credentials_updated_at ON school_credentials (updated_at)`),
+      ]);
+    }
+  } catch {
+    // non-fatal
+  }
+
+  try {
+    const devMeta = await db
+      .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'device_sessions'`)
+      .first<{sql?: string}>();
+    if (devMeta?.sql && /CHECK/i.test(devMeta.sql) && !devMeta.sql.includes('MASTER_ADMIN')) {
+      await db.batch([
+        db.prepare(`DROP TABLE IF EXISTS device_sessions_m_tmp`),
+        db.prepare(
+          `CREATE TABLE device_sessions_m_tmp (
+            device_id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            username TEXT NOT NULL,
+            role TEXT NOT NULL CHECK (role IN ('MASTER_ADMIN', 'Admin', 'Teacher')),
+            device_label TEXT NOT NULL,
+            platform_summary TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'logged_out', 'banned')),
+            session_epoch INTEGER NOT NULL DEFAULT 1,
+            ban_reason TEXT,
+            first_seen_at TEXT NOT NULL,
+            last_login_at TEXT NOT NULL,
+            last_sync_at TEXT,
+            app_version TEXT NOT NULL DEFAULT '1.0.0'
+          )`,
+        ),
+        db.prepare(
+          `INSERT INTO device_sessions_m_tmp (
+             device_id, account_id, username, role, device_label, platform_summary,
+             status, session_epoch, ban_reason, first_seen_at, last_login_at,
+             last_sync_at, app_version
+           )
+           SELECT device_id, account_id, username, role, device_label, platform_summary,
+                  status, session_epoch, ban_reason, first_seen_at, last_login_at,
+                  last_sync_at, app_version
+           FROM device_sessions`,
+        ),
+        db.prepare(`DROP TABLE device_sessions`),
+        db.prepare(`ALTER TABLE device_sessions_m_tmp RENAME TO device_sessions`),
+        db.prepare(`CREATE INDEX IF NOT EXISTS idx_device_sessions_last_login ON device_sessions (last_login_at DESC)`),
+        db.prepare(`CREATE INDEX IF NOT EXISTS idx_device_sessions_status ON device_sessions (status)`),
+      ]);
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
 async function ensurePart6Tables(env: Env): Promise<void> {
   if (part6TablesReady) return;
   try {
+    await ensureSchemaUpgrades(env.DB);
+    await ensureMasterRoleSchemaConstraints(env.DB);
     await env.DB.batch([
       env.DB.prepare(
         `CREATE TABLE IF NOT EXISTS audit_ledger (
@@ -7401,6 +7500,500 @@ async function handlePostMasterBootstrap(
   });
 
   return jsonResponse({ok: true, accountId, username: 'Harun_ZaqX', role: 'MASTER_ADMIN'}, 200, corsHeaders);
+}
+
+function generateSaltBase64Server(length = 16): string {
+  const bytes = new Uint8Array(length);
+  crypto.getRandomValues(bytes);
+  return bytesToBase64(bytes);
+}
+
+async function derivePbkdf2HashServer(
+  secret: string,
+  saltBase64: string,
+  iterations = 100000,
+): Promise<string> {
+  const saltBytes = decodeBase64ToBytes(saltBase64);
+  const keyMaterial = await crypto.subtle.importKey(
+    'raw',
+    textEncoder.encode(secret),
+    'PBKDF2',
+    false,
+    ['deriveBits'],
+  );
+  const saltBuffer = new Uint8Array(saltBytes.byteLength);
+  saltBuffer.set(saltBytes);
+  const derivedBits = await crypto.subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      salt: saltBuffer.buffer,
+      iterations,
+      hash: 'SHA-256',
+    },
+    keyMaterial,
+    256,
+  );
+  return bytesToBase64(new Uint8Array(derivedBits));
+}
+
+async function sha256HexServer(input: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', textEncoder.encode(input));
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+const MASTER_LOGIN_RATE_WINDOW_MS = 60 * 1000;
+const MASTER_LOGIN_RATE_MAX_REQUESTS = 8;
+const masterLoginRateLimitMap = new Map<string, number[]>();
+
+function checkMasterLoginRateLimit(clientKey: string, nowMs: number): boolean {
+  const cutoff = nowMs - MASTER_LOGIN_RATE_WINDOW_MS;
+  const existing = masterLoginRateLimitMap.get(clientKey) || [];
+  const recent = existing.filter((t) => t > cutoff);
+  if (recent.length >= MASTER_LOGIN_RATE_MAX_REQUESTS) {
+    masterLoginRateLimitMap.set(clientKey, recent);
+    return false;
+  }
+  recent.push(nowMs);
+  masterLoginRateLimitMap.set(clientKey, recent);
+  if (masterLoginRateLimitMap.size > 500) {
+    for (const [k, list] of masterLoginRateLimitMap.entries()) {
+      const kept = list.filter((t) => t > cutoff);
+      if (kept.length === 0) masterLoginRateLimitMap.delete(k);
+      else masterLoginRateLimitMap.set(k, kept);
+    }
+  }
+  return true;
+}
+
+function buildExactMasterLoginCors(
+  request: Request,
+  env: Env,
+): {allowed: boolean; headers: Record<string, string>} {
+  const rawOrigin = request.headers.get('Origin');
+  const origin = rawOrigin ? normalizeOrigin(rawOrigin) : '';
+  const allowedSet = parseAllowedOrigins(env);
+  const headers: Record<string, string> = {
+    Vary: 'Origin',
+    'Access-Control-Allow-Methods': 'POST, OPTIONS',
+    'Access-Control-Allow-Headers':
+      'Content-Type, X-School-Device-Id, X-School-Sync-Key, Cache-Control',
+    'Access-Control-Max-Age': '86400',
+    'Cache-Control': 'no-store',
+  };
+  if (!origin) {
+    return {allowed: true, headers};
+  }
+  if (origin !== '*' && allowedSet.has(origin)) {
+    headers['Access-Control-Allow-Origin'] = origin;
+    return {allowed: true, headers};
+  }
+  return {allowed: false, headers};
+}
+
+async function computeBootstrapSecretDigest(env: Env): Promise<string> {
+  const envHash = env.MASTER_ADMIN_BOOTSTRAP_HASH?.trim() || '';
+  const envSalt = env.MASTER_ADMIN_BOOTSTRAP_SALT?.trim() || '';
+  const envPass = env.MASTER_ADMIN_BOOTSTRAP_PASSWORD?.trim() || '';
+  const raw = envHash && envSalt ? `hash:${envSalt}:${envHash}` : envPass ? `pass:${envPass}` : '';
+  return raw ? sha256HexServer(raw) : '';
+}
+
+async function handlePostMasterLogin(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  const clientIp =
+    (request.headers.get('CF-Connecting-IP') || '').trim() ||
+    (request.headers.get('X-Forwarded-For') || '').split(',')[0].trim() ||
+    'unknown';
+  if (!checkMasterLoginRateLimit(clientIp, Date.now())) {
+    return jsonResponse(
+      {
+        ok: false,
+        error: 'Too many login attempts. Please wait a minute and try again.',
+      },
+      429,
+      {...corsHeaders, 'Retry-After': '60'},
+    );
+  }
+
+  const genericUnauthorized = () =>
+    jsonResponse({ok: false, error: 'Invalid credentials.'}, 401, corsHeaders);
+
+  let body: {
+    username?: unknown;
+    password?: unknown;
+    deviceId?: unknown;
+    deviceLabel?: unknown;
+    platformSummary?: unknown;
+  };
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return genericUnauthorized();
+  }
+
+  const rawUsername = typeof body?.username === 'string' ? body.username.trim() : '';
+  const password = typeof body?.password === 'string' ? body.password : '';
+  if (!rawUsername || rawUsername.length > 120 || !password || password.length > 200) {
+    return genericUnauthorized();
+  }
+
+  const configuredMasterName = env.MASTER_ADMIN_USERNAME?.trim() || 'Harun_ZaqX';
+  if (rawUsername.toLowerCase() !== configuredMasterName.toLowerCase()) {
+    return genericUnauthorized();
+  }
+
+  await ensureSchemaUpgrades(env.DB);
+  await ensurePart6Tables(env);
+
+  const existing = await env.DB.prepare(
+    `SELECT account_id, username, display_name, role, password_salt, password_hash,
+            recovery_pin_hash, disabled, session_epoch, password_updated_at,
+            device_id, updated_at, deleted_at
+     FROM school_credentials
+     WHERE role = 'MASTER_ADMIN'
+       AND deleted_at IS NULL
+     LIMIT 1`,
+  ).first<CredentialRow>();
+
+  if (existing && Boolean(existing.disabled)) {
+    return genericUnauthorized();
+  }
+
+  let authenticated = false;
+  let accountId = existing?.account_id || 'MASTER-HARUN-ZAQX-0';
+  let activeEpoch = Math.max(1, Number(existing?.session_epoch || 1));
+
+  if (existing) {
+    authenticated = await verifyPbkdf2Password(
+      password,
+      existing.password_salt,
+      existing.password_hash,
+    );
+  }
+
+  if (!authenticated) {
+    const envHash = env.MASTER_ADMIN_BOOTSTRAP_HASH?.trim() || '';
+    const envSalt = env.MASTER_ADMIN_BOOTSTRAP_SALT?.trim() || '';
+    const envPass = env.MASTER_ADMIN_BOOTSTRAP_PASSWORD?.trim() || '';
+    const currentDigest = await computeBootstrapSecretDigest(env);
+
+    if (currentDigest) {
+      let storedDigest = '';
+      try {
+        const stateRow = await env.DB.prepare(
+          `SELECT value_json FROM sovereign_state WHERE state_key = 'master_bootstrap_digest' LIMIT 1`,
+        ).first<{value_json: string}>();
+        if (stateRow?.value_json) {
+          const parsed = JSON.parse(stateRow.value_json) as {digest?: string};
+          storedDigest = typeof parsed.digest === 'string' ? parsed.digest : '';
+        }
+      } catch {
+        storedDigest = '';
+      }
+
+      const canApplyEnvBootstrap = !existing || storedDigest !== currentDigest;
+      if (canApplyEnvBootstrap) {
+        let envMatch = false;
+        let nextSalt = '';
+        let nextHash = '';
+
+        if (
+          envHash &&
+          envSalt &&
+          isValidBase64Range(envSalt, 20, 36) &&
+          isValidBase64Range(envHash, 40, 64)
+        ) {
+          envMatch = await verifyPbkdf2Password(password, envSalt, envHash);
+          if (envMatch) {
+            nextSalt = envSalt;
+            nextHash = envHash;
+          }
+        } else if (envPass) {
+          envMatch = await constantTimeEqual(password, envPass);
+          if (envMatch) {
+            nextSalt = generateSaltBase64Server(16);
+            nextHash = await derivePbkdf2HashServer(password, nextSalt);
+          }
+        }
+
+        if (envMatch && nextSalt && nextHash) {
+          const now = new Date().toISOString();
+          const devId = resolveRequestDeviceId(request, body.deviceId) || 'master-bootstrap';
+          await env.DB.prepare(
+            `INSERT INTO school_credentials (
+               account_id, username, display_name, role, teacher_id, student_id,
+               password_salt, password_hash, recovery_pin_hash, disabled, can_enroll_students,
+               session_epoch, password_updated_at, device_id, updated_at, deleted_at
+             ) VALUES (?, ?, 'System Registry', 'MASTER_ADMIN', NULL, NULL, ?, ?, 'NONE', 0, 0, ?, ?, ?, ?, NULL)
+             ON CONFLICT(account_id) DO UPDATE SET
+               username = excluded.username,
+               password_salt = excluded.password_salt,
+               password_hash = excluded.password_hash,
+               disabled = 0,
+               session_epoch = excluded.session_epoch,
+               password_updated_at = excluded.password_updated_at,
+               device_id = excluded.device_id,
+               updated_at = excluded.updated_at,
+               deleted_at = NULL`,
+          )
+            .bind(
+              accountId,
+              configuredMasterName.toLowerCase(),
+              nextSalt,
+              nextHash,
+              activeEpoch,
+              now,
+              devId,
+              now,
+            )
+            .run();
+
+          await env.DB.prepare(
+            `INSERT INTO sovereign_state (state_key, value_json, updated_at)
+             VALUES ('master_bootstrap_digest', ?, ?)
+             ON CONFLICT(state_key) DO UPDATE SET
+               value_json = excluded.value_json,
+               updated_at = excluded.updated_at`,
+          )
+            .bind(JSON.stringify({digest: currentDigest}), now)
+            .run();
+
+          authenticated = true;
+        }
+      }
+    }
+  }
+
+  if (!authenticated) {
+    return genericUnauthorized();
+  }
+
+  const reqDeviceId = resolveRequestDeviceId(request, body.deviceId);
+  if (reqDeviceId) {
+    const devRow = await getDeviceSessionRow(env.DB, reqDeviceId);
+    if (devRow && devRow.status === 'banned') {
+      return jsonResponse(
+        {
+          ok: false,
+          banned: true,
+          banReason: devRow.ban_reason,
+          error: 'This device has been banned by the school Admin.',
+        },
+        403,
+        corsHeaders,
+      );
+    }
+    const now = new Date().toISOString();
+    const deviceLabel = sanitizeShortText(body.deviceLabel, reqDeviceId, 80);
+    const platformSummary = sanitizeShortText(body.platformSummary, 'Web Browser', 120);
+    if (!devRow) {
+      await env.DB.prepare(
+        `INSERT INTO device_sessions (
+           device_id, account_id, username, role, device_label, platform_summary,
+           status, session_epoch, ban_reason, first_seen_at, last_login_at,
+           last_sync_at, app_version
+         ) VALUES (?, ?, ?, 'MASTER_ADMIN', ?, ?, 'active', ?, NULL, ?, ?, NULL, '2.0.0')`,
+      )
+        .bind(reqDeviceId, accountId, configuredMasterName, deviceLabel, platformSummary, activeEpoch, now, now)
+        .run();
+    } else {
+      await env.DB.prepare(
+        `UPDATE device_sessions
+         SET account_id = ?,
+             username = ?,
+             role = 'MASTER_ADMIN',
+             device_label = ?,
+             platform_summary = ?,
+             status = 'active',
+             session_epoch = ?,
+             last_login_at = ?
+         WHERE device_id = ?`,
+      )
+        .bind(accountId, configuredMasterName, deviceLabel, platformSummary, activeEpoch, now, reqDeviceId)
+        .run();
+    }
+  }
+
+  await recordAuditEvent(env, {
+    actionType: 'AUTH_EVENT',
+    collection: 'school_credentials',
+    recordId: accountId,
+    summary: 'Sovereign Master Admin authenticated',
+    actorId: accountId,
+    actorName: configuredMasterName,
+    actorRole: 'MASTER_ADMIN',
+    beforeJson: null,
+    afterJson: JSON.stringify({accountId, role: 'MASTER_ADMIN', sessionEpoch: activeEpoch}),
+  });
+
+  return jsonResponse(
+    {
+      ok: true,
+      session: {
+        accountId,
+        username: configuredMasterName,
+        displayName: 'System Registry',
+        role: 'MASTER_ADMIN',
+        sessionEpoch: activeEpoch,
+        isAnonymousMaster: true,
+      },
+    },
+    200,
+    corsHeaders,
+  );
+}
+
+async function handlePostMasterChangePassword(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  await ensureSchemaUpgrades(env.DB);
+  await ensurePart6Tables(env);
+
+  let body: {
+    currentPassword?: unknown;
+    newPassword?: unknown;
+    newRecoveryPin?: unknown;
+    signOutOtherDevices?: unknown;
+    deviceId?: unknown;
+  };
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return jsonResponse({ok: false, error: 'Invalid JSON request body.'}, 400, corsHeaders);
+  }
+
+  const currentPassword = typeof body?.currentPassword === 'string' ? body.currentPassword : '';
+  const newPassword = typeof body?.newPassword === 'string' ? body.newPassword : '';
+  const newRecoveryPin = typeof body?.newRecoveryPin === 'string' ? body.newRecoveryPin.trim() : '';
+  const signOutOtherDevices = Boolean(body?.signOutOtherDevices);
+  const reqDeviceId = resolveRequestDeviceId(request, body?.deviceId) || 'master-session';
+
+  if (!currentPassword || currentPassword.length > 200) {
+    return jsonResponse({ok: false, error: 'Invalid credentials.'}, 401, corsHeaders);
+  }
+  if (!newPassword || newPassword.trim().length < 8 || newPassword.length > 200) {
+    return jsonResponse(
+      {ok: false, error: 'New password must be at least 8 characters.'},
+      400,
+      corsHeaders,
+    );
+  }
+
+  const configuredMasterName = env.MASTER_ADMIN_USERNAME?.trim() || 'Harun_ZaqX';
+  const existing = await env.DB.prepare(
+    `SELECT account_id, username, display_name, role, password_salt, password_hash,
+            recovery_pin_hash, disabled, session_epoch, password_updated_at,
+            device_id, updated_at, deleted_at
+     FROM school_credentials
+     WHERE role = 'MASTER_ADMIN'
+       AND deleted_at IS NULL
+     LIMIT 1`,
+  ).first<CredentialRow>();
+
+  if (!existing || Boolean(existing.disabled)) {
+    return jsonResponse({ok: false, error: 'Invalid credentials.'}, 401, corsHeaders);
+  }
+
+  const currentValid = await verifyPbkdf2Password(
+    currentPassword,
+    existing.password_salt,
+    existing.password_hash,
+  );
+  if (!currentValid) {
+    return jsonResponse({ok: false, error: 'Invalid credentials.'}, 401, corsHeaders);
+  }
+
+  const nextSalt = generateSaltBase64Server(16);
+  const nextHash = await derivePbkdf2HashServer(newPassword, nextSalt);
+  let nextRecoveryPinHash = existing.recovery_pin_hash || 'NONE';
+  if (newRecoveryPin) {
+    const pinSalt = generateSaltBase64Server(16);
+    const pinHash = await derivePbkdf2HashServer(newRecoveryPin, pinSalt);
+    nextRecoveryPinHash = `${pinSalt}:${pinHash}`;
+  }
+
+  const nextEpoch = Math.max(1, Number(existing.session_epoch || 1)) + 1;
+  const now = new Date().toISOString();
+
+  await env.DB.prepare(
+    `UPDATE school_credentials
+     SET username = ?,
+         password_salt = ?,
+         password_hash = ?,
+         recovery_pin_hash = ?,
+         session_epoch = ?,
+         password_updated_at = ?,
+         device_id = ?,
+         updated_at = ?
+     WHERE account_id = ?`,
+  )
+    .bind(
+      configuredMasterName.toLowerCase(),
+      nextSalt,
+      nextHash,
+      nextRecoveryPinHash,
+      nextEpoch,
+      now,
+      reqDeviceId,
+      now,
+      existing.account_id,
+    )
+    .run();
+
+  // Prevent any existing env bootstrap secret from overwriting or co-validating the rotated password
+  const bootstrapDigest = await computeBootstrapSecretDigest(env);
+  if (bootstrapDigest) {
+    await env.DB.prepare(
+      `INSERT INTO sovereign_state (state_key, value_json, updated_at)
+       VALUES ('master_bootstrap_digest', ?, ?)
+       ON CONFLICT(state_key) DO UPDATE SET
+         value_json = excluded.value_json,
+         updated_at = excluded.updated_at`,
+    )
+      .bind(JSON.stringify({digest: bootstrapDigest}), now)
+      .run();
+  }
+
+  if (signOutOtherDevices) {
+    await env.DB.prepare(
+      `UPDATE device_sessions
+       SET status = 'logged_out',
+           session_epoch = session_epoch + 1
+       WHERE device_id != ? AND status = 'active'`,
+    )
+      .bind(reqDeviceId)
+      .run();
+  }
+
+  await env.DB.prepare(
+    `UPDATE device_sessions
+     SET session_epoch = ?,
+         last_login_at = ?
+     WHERE device_id = ?`,
+  )
+    .bind(nextEpoch, now, reqDeviceId)
+    .run();
+
+  await recordAuditEvent(env, {
+    actionType: 'AUTH_EVENT',
+    collection: 'school_credentials',
+    recordId: existing.account_id,
+    summary: 'Master Admin updated salted PBKDF2 password verifier in D1',
+    actorId: existing.account_id,
+    actorName: configuredMasterName,
+    actorRole: 'MASTER_ADMIN',
+    beforeJson: null,
+    afterJson: JSON.stringify({accountId: existing.account_id, sessionEpoch: nextEpoch}),
+  });
+
+  return jsonResponse({ok: true, sessionEpoch: nextEpoch}, 200, corsHeaders);
 }
 
 async function handleGetMasterAuditLedger(
@@ -8261,6 +8854,27 @@ export default {
       return jsonResponse({error: 'Method not allowed'}, 405, exactCors.headers);
     }
 
+    if (pathname === '/auth/master-login') {
+      const exactCors = buildExactMasterLoginCors(request, env);
+      if (request.method === 'OPTIONS') {
+        if (!exactCors.allowed) {
+          return jsonResponse({ok: false, error: 'Origin not allowed.'}, 403, exactCors.headers);
+        }
+        return new Response(null, {status: 204, headers: exactCors.headers});
+      }
+      if (request.method === 'POST') {
+        if (!exactCors.allowed) {
+          return jsonResponse({ok: false, error: 'Origin not allowed.'}, 403, exactCors.headers);
+        }
+        try {
+          return await handlePostMasterLogin(request, env, exactCors.headers);
+        } catch {
+          return jsonResponse({ok: false, error: 'Invalid credentials.'}, 401, exactCors.headers);
+        }
+      }
+      return jsonResponse({error: 'Method not allowed'}, 405, exactCors.headers);
+    }
+
     if (pathname === '/admin/payments/cbe-sms') {
       if (request.method === 'POST') {
         try {
@@ -8362,6 +8976,9 @@ export default {
         }
         if (pathname === '/master/records/repair' && request.method === 'POST') {
           return await handlePostMasterRecordRepair(request, env, corsHeaders);
+        }
+        if (pathname === '/master/change-password' && request.method === 'POST') {
+          return await handlePostMasterChangePassword(request, env, corsHeaders);
         }
         return jsonResponse({error: 'Not found'}, 404, corsHeaders);
       }

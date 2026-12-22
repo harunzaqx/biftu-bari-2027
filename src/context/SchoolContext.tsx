@@ -24,10 +24,16 @@ import {
 } from '../services/adminToolsService';
 import {fetchAdminEnrollmentSummary} from '../services/onlineEnrollmentService';
 import {
+  authenticateMasterAdmin,
+  changeMasterAdminPassword,
+} from '../services/sovereignService';
+import {
   buildLocalStudentTrackData,
   checkPublicAdminBootstrapStatus,
   fetchConnectedDevices,
   fetchStudentTrackData,
+  getDefaultDeviceLabel,
+  getDevicePlatformSummary,
   isCloudSyncConfigured,
   manageConnectedDevice,
   mergeCredentials,
@@ -398,7 +404,11 @@ interface SchoolContextValue {
   dismissUndoToast: () => void;
   performUndo: () => void;
   // Auth & RBAC
-  signIn: (username: string, password: string) => Promise<{ok: boolean; message: string}>;
+  signIn: (
+    username: string,
+    password: string,
+    endpointOverride?: string,
+  ) => Promise<{ok: boolean; message: string}>;
   lockSession: () => Promise<void>;
   signOut: () => Promise<void>;
   recoverPassword: (
@@ -1871,7 +1881,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
 
   // Auth
   const signIn = useCallback(
-    async (username: string, password: string) => {
+    async (username: string, password: string, endpointOverride?: string) => {
       const localBan = readLocalDeviceBan();
       if (localBan.banned && !navigator.onLine) {
         setIsDeviceBanned(true);
@@ -2029,6 +2039,70 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           persistSessionMeta(nextSession);
           setActiveRoute('dashboard');
           return {ok: true, message: 'Unlocked'};
+        }
+      }
+
+      // Remote Sovereign Master Admin fallback (kept out of GET /credentials & local caches)
+      const masterEndpoint = normalizeEndpoint(
+        endpointOverride ||
+          cloudCfg.endpointUrl ||
+          resolveCloudflareSyncUrl() ||
+          DEFAULT_CLOUDFLARE_SYNC_URL,
+      );
+      if (navigator.onLine && masterEndpoint && !/^enr-/i.test(username.trim())) {
+        const masterAuth = await authenticateMasterAdmin(
+          masterEndpoint,
+          {
+            username: username.trim(),
+            password,
+            deviceId: deviceIdRef.current,
+            deviceLabel: getDefaultDeviceLabel(),
+            platformSummary: getDevicePlatformSummary(),
+          },
+          cloudCfg.publicKey,
+        );
+        if (masterAuth.banned) {
+          await enforceDeviceBan(masterAuth.banReason);
+          return {
+            ok: false,
+            message: 'This device has been banned by the school Admin.',
+          };
+        }
+        if (masterAuth.ok && masterAuth.session) {
+          const nextEpoch = Math.max(1, Number(masterAuth.session.sessionEpoch || 1));
+          writeLocalSessionEpoch(nextEpoch);
+          activeAccountEpochRef.current = nextEpoch;
+          setSnapshot((curr) => ({
+            ...curr,
+            settings: {...curr.settings, theme: 'sovereign-crimson-emerald'},
+          }));
+          const nextSession: SessionState = {
+            isUnlocked: true,
+            accountId: masterAuth.session.accountId,
+            username: masterAuth.session.username,
+            displayName: masterAuth.session.displayName,
+            role: 'MASTER_ADMIN',
+            isAnonymousMaster: masterAuth.session.isAnonymousMaster !== false,
+            impersonatingRole: null,
+            sessionEpoch: nextEpoch,
+            lastActiveAt: Date.now(),
+            backgroundedAt: null,
+            lastRouteBeforeLock: 'sovereign',
+          };
+          setStudentTrackData(null);
+          setRemoteAuthNotice(null);
+          setSession(nextSession);
+          persistSessionMeta(nextSession);
+          setActiveRoute('sovereign');
+          return {ok: true, message: 'Unlocked'};
+        }
+        if (masterAuth.rateLimited) {
+          return {
+            ok: false,
+            message:
+              masterAuth.error ||
+              'Too many login attempts. Please wait a minute and try again.',
+          };
         }
       }
 
@@ -4825,6 +4899,48 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       newRecoveryPin?: string,
       signOutOtherDevices = false,
     ) => {
+      if (sessionRef.current.role === 'MASTER_ADMIN') {
+        if (!navigator.onLine) {
+          return {
+            ok: false,
+            message: 'Connect to the internet to update this account password.',
+          };
+        }
+        if (newPassword.trim().length < 8) {
+          return {ok: false, message: 'New password must be at least 8 characters.'};
+        }
+        const effectiveCfg = resolveEffectiveCloudSyncConfig(snapshotRef.current.settings.cloudSync);
+        if (!normalizeEndpoint(effectiveCfg.endpointUrl)) {
+          return {ok: false, message: 'Cloud Worker URL is not configured.'};
+        }
+        const res = await changeMasterAdminPassword(effectiveCfg, deviceIdRef.current, {
+          currentPassword,
+          newPassword,
+          newRecoveryPin: newRecoveryPin?.trim() ? newRecoveryPin.trim() : undefined,
+          signOutOtherDevices,
+        });
+        if (!res.ok) {
+          return {ok: false, message: res.error || 'Invalid credentials.'};
+        }
+        const nextEpoch = Math.max(
+          1,
+          Number(res.sessionEpoch || activeAccountEpochRef.current || 1),
+        );
+        activeAccountEpochRef.current = nextEpoch;
+        writeLocalSessionEpoch(nextEpoch);
+        setSession((prev) => {
+          const updated = {...prev, sessionEpoch: nextEpoch};
+          persistSessionMeta(updated);
+          return updated;
+        });
+        return {
+          ok: true,
+          message: signOutOtherDevices
+            ? 'Password updated securely on cloud • Other devices signed out.'
+            : 'Password updated securely on cloud.',
+        };
+      }
+
       const cred = snapshotRef.current.credentials.find(
         (c) => c.accountId === sessionRef.current.accountId,
       );
@@ -4889,7 +5005,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       }
       return {ok: true, message: `Password updated securely${cloudSuffix}.`};
     },
-    [enforceDeviceBan, flushSaveNow, isAdmin, refreshConnectedDevices],
+    [enforceDeviceBan, flushSaveNow, isAdmin, persistSessionMeta, refreshConnectedDevices],
   );
 
   const adminResetAccountPassword = useCallback(

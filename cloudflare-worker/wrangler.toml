@@ -24,6 +24,10 @@ bucket_name = "biftu-bari-media"
 #   npx wrangler secret put SCHOOL_SYNC_KEY
 #   npx wrangler secret put PAYMENT_WEBHOOK_SECRET
 #   npx wrangler secret put GEMINI_API_KEY
+# Optional Master Admin (Harun_ZaqX) secrets:
+#   npx wrangler secret put MASTER_ADMIN_BOOTSTRAP_PASSWORD
+#   npx wrangler secret put MASTER_ADMIN_BOOTSTRAP_HASH
+#   npx wrangler secret put MASTER_ADMIN_BOOTSTRAP_SALT
 # Optional notification secrets:
 #   npx wrangler secret put TELEGRAM_BOT_TOKEN
 #   npx wrangler secret put TELEGRAM_STAFF_CHAT_ID
