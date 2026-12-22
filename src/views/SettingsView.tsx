@@ -1348,6 +1348,7 @@ export const SettingsView: React.FC = () => {
                       cloudSync: {
                         ...settings.cloudSync,
                         autoSyncEnabled: e.target.checked,
+                        autoSyncUserEdited: true,
                       },
                     });
                   }}

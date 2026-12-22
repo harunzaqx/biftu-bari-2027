@@ -128,6 +128,7 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
     updateCheck,
     uploadSelectedOutboxItems,
     discardOutboxItems,
+    clearSyncOutbox,
     setOutboxItemsAutoSyncPaused,
     cloudSyncStatusLine,
     checkForUpdateAndSync,
@@ -2019,6 +2020,7 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
           onDiscardExcluded={async (keys) => {
             await discardOutboxItems(keys);
           }}
+          onClearQueue={clearSyncOutbox}
           onSetAutoSyncPaused={async (keys, paused) => {
             await setOutboxItemsAutoSyncPaused(keys, paused);
           }}

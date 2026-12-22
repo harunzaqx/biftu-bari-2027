@@ -12,6 +12,7 @@ import {useSchool} from '../context/SchoolContext';
 import type {OnlineEnrollmentConfig} from '../types/school';
 import {resolvePublicSiteOrigin} from '../utils/campusPhoto';
 import {resolveEffectiveCloudSyncConfig, stripTrailingSlash} from '../utils/cloudSyncConfig';
+import {ForwardedCbeSmsCard} from './ForwardedCbeSmsCard';
 import {NumericInput} from './NumericInput';
 
 type FeeKey =
@@ -481,6 +482,9 @@ export const OnlineEnrollmentSettingsPanel: React.FC = () => {
           ))}
         </div>
       </div>
+
+      {/* Collapsible Admin-Only Forwarded CBE SMS Alerts Log */}
+      <ForwardedCbeSmsCard />
 
       <div className="flex items-center justify-end">
         <button

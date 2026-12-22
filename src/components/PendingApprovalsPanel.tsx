@@ -26,6 +26,7 @@ import {
   fetchPrivateEnrollmentMediaBlob,
 } from '../services/onlineEnrollmentService';
 import type {OnlineEnrollmentApplication, StudentRecord} from '../types/school';
+import {ForwardedCbeSmsCard} from './ForwardedCbeSmsCard';
 
 function formatEtb(amount: number): string {
   const safe = Number.isFinite(amount) && amount >= 0 ? amount : 0;
@@ -942,72 +943,75 @@ export const PendingApprovalsPanel: React.FC = () => {
         </div>
       )}
 
-      {/* Collapsible Recent Decisions */}
-      {decidedApps.length > 0 && (
-        <div className="bb-card rounded-2xl overflow-hidden border" style={{borderColor: 'var(--border-subtle)'}}>
-          <button
-            type="button"
-            onClick={() => setShowDecided((prev) => !prev)}
-            className="w-full min-h-[48px] px-4 py-3 flex items-center justify-between text-left hover:bg-[var(--brand-soft)]/40 transition-colors"
-          >
-            <span className="text-sm font-bold flex items-center gap-2" style={{color: 'var(--brand-primary)'}}>
-              <Clock className="w-4 h-4" />
-              Recent Decisions ({decidedApps.length})
-            </span>
-            <span className="text-xs font-semibold" style={{color: 'var(--text-muted)'}}>
-              {showDecided ? 'Hide' : 'Show'}
-            </span>
-          </button>
-          {showDecided && (
-            <div className="divide-y border-t" style={{borderColor: 'var(--border-subtle)'}}>
-              {decidedApps.map((item) => (
-                <div key={item.applicationCode} className="p-3.5 sm:px-4 flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <div className="space-y-0.5">
-                    <div className="font-bold">
-                      {item.applicant.fullName}{' '}
-                      <span className="font-mono font-normal" style={{color: 'var(--text-muted)'}}>
-                        ({item.applicationCode})
-                      </span>
+      {/* Collapsible Recent Decisions & Forwarded CBE SMS Alerts */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+        {decidedApps.length > 0 && (
+          <div className="bb-card rounded-2xl overflow-hidden border" style={{borderColor: 'var(--border-subtle)'}}>
+            <button
+              type="button"
+              onClick={() => setShowDecided((prev) => !prev)}
+              className="w-full min-h-[48px] px-4 py-3 flex items-center justify-between text-left hover:bg-[var(--brand-soft)]/40 transition-colors"
+            >
+              <span className="text-sm font-bold flex items-center gap-2" style={{color: 'var(--brand-primary)'}}>
+                <Clock className="w-4 h-4" />
+                Recent Decisions ({decidedApps.length})
+              </span>
+              <span className="text-xs font-semibold" style={{color: 'var(--text-muted)'}}>
+                {showDecided ? 'Hide' : 'Show'}
+              </span>
+            </button>
+            {showDecided && (
+              <div className="divide-y border-t" style={{borderColor: 'var(--border-subtle)'}}>
+                {decidedApps.map((item) => (
+                  <div key={item.applicationCode} className="p-3.5 sm:px-4 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="space-y-0.5">
+                      <div className="font-bold">
+                        {item.applicant.fullName}{' '}
+                        <span className="font-mono font-normal" style={{color: 'var(--text-muted)'}}>
+                          ({item.applicationCode})
+                        </span>
+                      </div>
+                      {item.adminFeedback && (
+                        <div style={{color: 'var(--text-secondary)'}}>Note: {item.adminFeedback}</div>
+                      )}
                     </div>
-                    {item.adminFeedback && (
-                      <div style={{color: 'var(--text-secondary)'}}>Note: {item.adminFeedback}</div>
-                    )}
+                    <div className="flex items-center gap-2">
+                      <span
+                        className="px-2 py-0.5 rounded-md font-bold"
+                        style={
+                          item.decisionStatus === 'APPROVED'
+                            ? {
+                                backgroundColor: 'var(--status-success-bg)',
+                                color: 'var(--status-success-text)',
+                              }
+                            : {
+                                backgroundColor: 'var(--status-danger-bg)',
+                                color: 'var(--status-danger-text)',
+                              }
+                        }
+                      >
+                        {item.decisionStatus === 'APPROVED'
+                          ? `Approved${item.assignedEnrollmentId ? ` • ${item.assignedEnrollmentId}` : ''}`
+                          : 'Rejected'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleOpenReceipt(item)}
+                        className="min-h-[36px] px-2.5 rounded-lg border inline-flex items-center gap-1"
+                        style={{borderColor: 'var(--border-subtle)'}}
+                      >
+                        <FileImage className="w-3.5 h-3.5" />
+                        <span>Receipt</span>
+                      </button>
+                    </div>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <span
-                      className="px-2 py-0.5 rounded-md font-bold"
-                      style={
-                        item.decisionStatus === 'APPROVED'
-                          ? {
-                              backgroundColor: 'var(--status-success-bg)',
-                              color: 'var(--status-success-text)',
-                            }
-                          : {
-                              backgroundColor: 'var(--status-danger-bg)',
-                              color: 'var(--status-danger-text)',
-                            }
-                      }
-                    >
-                      {item.decisionStatus === 'APPROVED'
-                        ? `Approved${item.assignedEnrollmentId ? ` • ${item.assignedEnrollmentId}` : ''}`
-                        : 'Rejected'}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => void handleOpenReceipt(item)}
-                      className="min-h-[36px] px-2.5 rounded-lg border inline-flex items-center gap-1"
-                      style={{borderColor: 'var(--border-subtle)'}}
-                    >
-                      <FileImage className="w-3.5 h-3.5" />
-                      <span>Receipt</span>
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+        <ForwardedCbeSmsCard className={decidedApps.length === 0 ? 'lg:col-span-2' : ''} />
+      </div>
 
       {/* Authenticated Receipt Preview Modal */}
       {previewModal && (

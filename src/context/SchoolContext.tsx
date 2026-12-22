@@ -255,17 +255,180 @@ function dedupeSyncOutbox(items: SyncOutboxItem[]): SyncOutboxItem[] {
   return Array.from(map.values());
 }
 
+function isMasterAdminOutboxItem(item: SyncOutboxItem): boolean {
+  if (item.collection !== 'credentials') return false;
+  if (item.recordId.startsWith('MASTER-')) return true;
+  const payload =
+    item.payload && typeof item.payload === 'object'
+      ? (item.payload as {role?: string; username?: string})
+      : null;
+  if (payload?.role === 'MASTER_ADMIN') return true;
+  if (payload?.username?.trim().toLowerCase() === 'harun_zaqx') return true;
+  return false;
+}
+
+function stableComparableRecord(
+  collection: SyncCollectionName,
+  record: unknown,
+): string {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) {
+    return JSON.stringify(record ?? null);
+  }
+  const copy: Record<string, unknown> = {...(record as Record<string, unknown>)};
+  delete copy.updatedAt;
+  delete copy.lastSyncedAt;
+  delete copy.lastCloudSyncAt;
+  delete copy.lastSavedAt;
+  delete copy.lastSyncedEndpoint;
+  delete copy.lastCredentialPullAt;
+  if (collection === 'students' || collection === 'teachers') {
+    if (typeof copy.identityPhotoRaw === 'string' && copy.identityPhotoRaw.startsWith('data:')) {
+      delete copy.identityPhotoRaw;
+    }
+    if (
+      typeof copy.identityPhotoStamped === 'string' &&
+      copy.identityPhotoStamped.startsWith('data:')
+    ) {
+      delete copy.identityPhotoStamped;
+    }
+  }
+  if (collection === 'settings') {
+    delete copy.cloudSync;
+    delete copy.deviceId;
+    delete copy.media;
+  }
+  const sortedKeys = Object.keys(copy).sort();
+  const normalized: Record<string, unknown> = {};
+  for (const k of sortedKeys) {
+    normalized[k] = copy[k];
+  }
+  return JSON.stringify(normalized);
+}
+
 function removeFlushedOutboxItems(
   currentOutbox: SyncOutboxItem[],
   flushedVersions: Map<string, string>,
 ): SyncOutboxItem[] {
-  if (flushedVersions.size === 0) return currentOutbox || [];
   return (currentOutbox || []).filter((item) => {
+    if (!item?.collection || !item?.recordId || isMasterAdminOutboxItem(item)) {
+      return false;
+    }
+    if (flushedVersions.size === 0) return true;
     const key = `${item.collection}:${item.recordId}`;
     const pushedAt = flushedVersions.get(key);
     if (!pushedAt) return true;
     if (item.autoSyncPaused) return true;
+    const itemMs = Date.parse(item.updatedAt || '');
+    const pushedMs = Date.parse(pushedAt || '');
+    if (!Number.isNaN(itemMs) && !Number.isNaN(pushedMs)) {
+      return itemMs > pushedMs;
+    }
     return item.updatedAt !== pushedAt;
+  });
+}
+
+function reconcileAndPruneOutboxWithRemote(
+  currentOutbox: SyncOutboxItem[],
+  flushedVersions: Map<string, string>,
+  remoteSnapshot?: Partial<SchoolDatabaseSnapshot>,
+): SyncOutboxItem[] {
+  const afterFlush = removeFlushedOutboxItems(currentOutbox, flushedVersions);
+  if (!remoteSnapshot || afterFlush.length === 0) return afterFlush;
+
+  const remoteByKey = new Map<string, {record: unknown; updatedAt?: string; deletedAt?: string}>();
+  const indexArray = (
+    collection: SyncCollectionName,
+    list: unknown,
+    fallbackTimeKey?: string,
+  ) => {
+    if (!Array.isArray(list)) return;
+    for (const row of list) {
+      if (!row || typeof row !== 'object') continue;
+      const obj = row as Record<string, unknown>;
+      const id =
+        collection === 'credentials'
+          ? String(obj.accountId || '').trim()
+          : String(obj.id || '').trim();
+      if (!id) continue;
+      const ts =
+        (typeof obj.updatedAt === 'string' && obj.updatedAt) ||
+        (fallbackTimeKey && typeof obj[fallbackTimeKey] === 'string'
+          ? (obj[fallbackTimeKey] as string)
+          : undefined);
+      remoteByKey.set(`${collection}:${id}`, {
+        record: obj,
+        updatedAt: ts,
+        deletedAt: typeof obj.deletedAt === 'string' ? obj.deletedAt : undefined,
+      });
+    }
+  };
+
+  indexArray('students', remoteSnapshot.students);
+  indexArray('teachers', remoteSnapshot.teachers);
+  indexArray('classFolders', remoteSnapshot.classFolders);
+  indexArray('subjects', remoteSnapshot.subjects);
+  indexArray('marks', remoteSnapshot.marks);
+  indexArray('attendance', remoteSnapshot.attendance);
+  indexArray('timetable', remoteSnapshot.timetable);
+  indexArray('academicArchives', remoteSnapshot.academicArchives, 'closedAt');
+  indexArray('schoolYearHistory', remoteSnapshot.schoolYearHistory, 'date');
+  indexArray('previousTranscripts', remoteSnapshot.previousTranscripts);
+  indexArray('directorLogs', remoteSnapshot.directorLogs);
+  indexArray('credentials', remoteSnapshot.credentials);
+  const remoteWithLegacyDirector = remoteSnapshot as Partial<SchoolDatabaseSnapshot> & {
+    directorOffice?: unknown;
+  };
+  if (remoteWithLegacyDirector.directorOffice) {
+    indexArray('directorLogs', remoteWithLegacyDirector.directorOffice);
+  }
+  if (remoteSnapshot.settings) {
+    const rawSettings = Array.isArray(remoteSnapshot.settings)
+      ? remoteSnapshot.settings[0]
+      : remoteSnapshot.settings;
+    if (rawSettings && typeof rawSettings === 'object') {
+      const settingsObj = rawSettings as Record<string, unknown>;
+      remoteByKey.set('settings:school-settings', {
+        record: settingsObj,
+        updatedAt:
+          typeof settingsObj.updatedAt === 'string' ? settingsObj.updatedAt : undefined,
+      });
+    }
+  }
+
+  return afterFlush.filter((item) => {
+    if (item.autoSyncPaused) return true;
+    const key = `${item.collection}:${item.recordId}`;
+    const remoteEntry = remoteByKey.get(key);
+    if (!remoteEntry) return true;
+
+    if (item.op === 'delete') {
+      if (!remoteEntry.deletedAt) return true;
+      const itemMs = Date.parse(item.deletedAt || item.updatedAt || '');
+      const remoteDelMs = Date.parse(remoteEntry.deletedAt);
+      if (!Number.isNaN(itemMs) && !Number.isNaN(remoteDelMs) && itemMs <= remoteDelMs) {
+        return false;
+      }
+      return true;
+    }
+
+    const itemMs = Date.parse(item.updatedAt || '');
+    const remoteMs = Date.parse(remoteEntry.updatedAt || '');
+    if (!Number.isNaN(itemMs) && !Number.isNaN(remoteMs) && itemMs <= remoteMs) {
+      return false;
+    }
+    if (item.payload !== undefined) {
+      try {
+        if (
+          stableComparableRecord(item.collection, item.payload) ===
+          stableComparableRecord(item.collection, remoteEntry.record)
+        ) {
+          return false;
+        }
+      } catch {
+        // keep row if comparison fails
+      }
+    }
+    return true;
   });
 }
 
@@ -625,6 +788,7 @@ interface SchoolContextValue {
     results: Record<string, {key: string; ok: boolean; reason?: string}>;
   }>;
   discardOutboxItems: (excludedKeys: string[]) => Promise<void>;
+  clearSyncOutbox: () => Promise<void>;
   setOutboxItemsAutoSyncPaused: (keys: string[], paused: boolean) => Promise<void>;
   cloudSyncStatusLine: string;
   checkForUpdateAndSync: () => Promise<void>;
@@ -1221,32 +1385,10 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           working.attendance = dedupRes.attendance;
           working.timetable = dedupRes.timetable;
           working.teachers = dedupRes.teachers;
-          let nextOutbox = working.syncOutbox || [];
-          dedupRes.updatedSubjectIds.forEach((sid) => {
-            const sub = dedupRes.subjects.find((s) => s.id === sid);
-            if (sub) nextOutbox = enqueueOutbox(nextOutbox, 'subjects', sid, 'upsert', sub);
-          });
-          dedupRes.deletedSubjectIds.forEach((oldSid) => {
-            nextOutbox = enqueueOutbox(nextOutbox, 'subjects', oldSid, 'delete');
-          });
-          dedupRes.updatedMarkIds.forEach((mid) => {
-            const rec = dedupRes.marks.find((m) => m.id === mid);
-            if (rec) nextOutbox = enqueueOutbox(nextOutbox, 'marks', mid, 'upsert', rec);
-          });
-          dedupRes.updatedAttendanceIds.forEach((aid) => {
-            const rec = dedupRes.attendance.find((a) => a.id === aid);
-            if (rec) nextOutbox = enqueueOutbox(nextOutbox, 'attendance', aid, 'upsert', rec);
-          });
-          dedupRes.updatedTimetableIds.forEach((tid) => {
-            const rec = dedupRes.timetable.find((t) => t.id === tid);
-            if (rec) nextOutbox = enqueueOutbox(nextOutbox, 'timetable', tid, 'upsert', rec);
-          });
-          dedupRes.updatedTeacherIds.forEach((tcid) => {
-            const rec = dedupRes.teachers.find((t) => t.id === tcid);
-            if (rec) nextOutbox = enqueueOutbox(nextOutbox, 'teachers', tcid, 'upsert', rec);
-          });
-          working.syncOutbox = nextOutbox;
         }
+        working.syncOutbox = dedupeSyncOutbox(
+          (working.syncOutbox || []).filter((item) => !isMasterAdminOutboxItem(item)),
+        );
       } else {
         working = buildInitialEmptySnapshot(deviceId);
         const resolvedCloudSync = resolveEffectiveCloudSyncConfig(null);
@@ -1678,6 +1820,18 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     op: 'upsert' | 'delete',
     payload?: unknown,
   ): SyncOutboxItem[] => {
+    const cleanPrev = (prevOutbox || []).filter((i) => !isMasterAdminOutboxItem(i));
+    // Never enqueue Sovereign MASTER_ADMIN (Harun_ZaqX) into standard credentials / syncOutbox
+    if (
+      collection === 'credentials' &&
+      (recordId.startsWith('MASTER-') ||
+        (payload &&
+          typeof payload === 'object' &&
+          ((payload as {role?: string}).role === 'MASTER_ADMIN' ||
+            (payload as {username?: string}).username?.trim().toLowerCase() === 'harun_zaqx')))
+    ) {
+      return cleanPrev;
+    }
     const now = new Date().toISOString();
     let safePayload = payload;
     if (
@@ -1688,7 +1842,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     ) {
       safePayload = stripInlineMediaFromSettings(payload).sanitizedPayload;
     }
-    const filtered = (prevOutbox || []).filter(
+    const filtered = cleanPrev.filter(
       (i) => !(i.collection === collection && i.recordId === recordId),
     );
     return [
@@ -5865,6 +6019,23 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     [flushSaveNow, showToast],
   );
 
+  const clearSyncOutbox = useCallback(async () => {
+    const nextSnap: SchoolDatabaseSnapshot = {
+      ...snapshotRef.current,
+      syncOutbox: [],
+    };
+    snapshotRef.current = nextSnap;
+    setSnapshot(nextSnap);
+    syncFailureCountRef.current = 0;
+    nextRetryAllowedAtRef.current = 0;
+    if (backoffRetryTimerRef.current !== null) {
+      window.clearTimeout(backoffRetryTimerRef.current);
+      backoffRetryTimerRef.current = null;
+    }
+    await saveSnapshotToStorage(nextSnap);
+    showToast('Cleared stuck outbox queue.');
+  }, [showToast]);
+
   const setOutboxItemsAutoSyncPaused = useCallback(
     async (keys: string[], paused: boolean) => {
       if (keys.length === 0) return;
@@ -5929,6 +6100,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         cloudSync: {
           ...snapshotRef.current.settings.cloudSync,
           autoSyncEnabled: enabled,
+          autoSyncUserEdited: true,
         },
       });
     },
@@ -6023,8 +6195,14 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
               syncOutbox:
                 result.status === 'synced'
                   ? needsInitialFullSync
-                    ? (curr.syncOutbox || []).filter((item) => item.autoSyncPaused)
-                    : removeFlushedOutboxItems(curr.syncOutbox || [], confirmedFlushed)
+                    ? (curr.syncOutbox || []).filter(
+                        (item) => item.autoSyncPaused && !isMasterAdminOutboxItem(item),
+                      )
+                    : reconcileAndPruneOutboxWithRemote(
+                        curr.syncOutbox || [],
+                        confirmedFlushed,
+                        result.remoteRecordsSnapshot,
+                      )
                   : curr.syncOutbox,
               conflicts: [...curr.conflicts, ...result.newConflicts],
               settings: {
@@ -6050,10 +6228,14 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
             void refreshConnectedDevices();
             await refreshPendingEnrollmentSummary();
           }
-        } else if (confirmedFlushed.size > 0) {
+        } else if (confirmedFlushed.size > 0 || result.remoteRecordsSnapshot) {
           setSnapshot((curr) => ({
             ...curr,
-            syncOutbox: removeFlushedOutboxItems(curr.syncOutbox || [], confirmedFlushed),
+            syncOutbox: reconcileAndPruneOutboxWithRemote(
+              curr.syncOutbox || [],
+              confirmedFlushed,
+              result.remoteRecordsSnapshot,
+            ),
           }));
           await flushSaveNow();
         }
@@ -6273,7 +6455,11 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
                 ...(result.mergedSnapshotPatch || {}),
                 syncOutbox:
                   result.status === 'synced'
-                    ? removeFlushedOutboxItems(latestSnap.syncOutbox || [], confirmedFlushed)
+                    ? reconcileAndPruneOutboxWithRemote(
+                        latestSnap.syncOutbox || [],
+                        confirmedFlushed,
+                        result.remoteRecordsSnapshot,
+                      )
                     : latestSnap.syncOutbox,
                 conflicts: [...(latestSnap.conflicts || []), ...result.newConflicts],
                 settings: {
@@ -6333,12 +6519,13 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
                   failedKeys.add(key);
                 }
               }
-              if (confirmedFlushed.size > 0 || failedKeys.size > 0) {
+              if (confirmedFlushed.size > 0 || failedKeys.size > 0 || result.remoteRecordsSnapshot) {
                 setSnapshot((curr) => {
-                  const pruned =
-                    confirmedFlushed.size > 0
-                      ? removeFlushedOutboxItems(curr.syncOutbox || [], confirmedFlushed)
-                      : curr.syncOutbox || [];
+                  const pruned = reconcileAndPruneOutboxWithRemote(
+                    curr.syncOutbox || [],
+                    confirmedFlushed,
+                    result.remoteRecordsSnapshot,
+                  );
                   const updated =
                     failedKeys.size > 0
                       ? recordOutboxRetryFailure(pruned, failedKeys, result.message)
@@ -6617,6 +6804,11 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
             const nextSnap: SchoolDatabaseSnapshot = {
               ...currSnap,
               ...(result.mergedSnapshotPatch || {}),
+              syncOutbox: reconcileAndPruneOutboxWithRemote(
+                currSnap.syncOutbox || [],
+                new Map(),
+                result.remoteRecordsSnapshot,
+              ),
               conflicts: [...currSnap.conflicts, ...result.newConflicts],
               settings: {
                 ...baseSettings,
@@ -6869,6 +7061,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     uploadAllLocalDataToCloud,
     uploadSelectedOutboxItems,
     discardOutboxItems,
+    clearSyncOutbox,
     setOutboxItemsAutoSyncPaused,
     cloudSyncStatusLine,
     checkForUpdateAndSync,

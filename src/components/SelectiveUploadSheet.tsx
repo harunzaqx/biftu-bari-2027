@@ -31,6 +31,7 @@ interface SelectiveUploadSheetProps {
     onItemProgress?: (key: string, state: 'uploading' | 'uploaded' | 'failed', reason?: string) => void,
   ) => Promise<SelectiveUploadBatchOutcome>;
   onDiscardExcluded: (excludedKeys: string[]) => Promise<void>;
+  onClearQueue?: () => Promise<void>;
   onSetAutoSyncPaused?: (keys: string[], paused: boolean) => void | Promise<void>;
 }
 
@@ -117,6 +118,7 @@ export const SelectiveUploadSheet: React.FC<SelectiveUploadSheetProps> = ({
   onClose,
   onUploadSelected,
   onDiscardExcluded,
+  onClearQueue,
   onSetAutoSyncPaused,
 }) => {
   const liveDeduped = useMemo(() => deduplicateOutboxItems(outbox), [outbox]);
@@ -561,28 +563,59 @@ export const SelectiveUploadSheet: React.FC<SelectiveUploadSheetProps> = ({
         )}
 
         <div className="p-3.5 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 shrink-0">
-          {excludedKeys.length > 0 ? (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => setConfirmDiscardOpen(true)}
-              className="min-h-[44px] px-3 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 border border-red-200 text-red-700 bg-white hover:bg-red-50 disabled:opacity-50"
-            >
-              <Trash2 className="w-4 h-4" />
-              <span>Discard Excluded ({excludedKeys.length})</span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={onClose}
-              className="min-h-[44px] px-3 rounded-xl text-xs font-semibold text-slate-700 disabled:opacity-50"
-            >
-              {batchSummary ? 'Done' : 'Close'}
-            </button>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {excludedKeys.length > 0 ? (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setConfirmDiscardOpen(true)}
+                className="min-h-[44px] px-3 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 border border-red-200 text-red-700 bg-white hover:bg-red-50 disabled:opacity-50"
+              >
+                <Trash2 className="w-4 h-4" />
+                <span>Discard Excluded ({excludedKeys.length})</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={onClose}
+                className="min-h-[44px] px-3 rounded-xl text-xs font-semibold text-slate-700 disabled:opacity-50"
+              >
+                {batchSummary ? 'Done' : 'Close'}
+              </button>
+            )}
+            {onClearQueue && (liveDeduped.length > 0 || displayItems.length > 0) && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={async () => {
+                  if (busy) return;
+                  setLocalBusy(true);
+                  try {
+                    await onClearQueue();
+                    setSessionItems(null);
+                    setRowStatus({});
+                    setSelectedSet(new Set());
+                    setConfirmDiscardOpen(false);
+                    setBatchSummary({
+                      ok: true,
+                      message: 'Cleared stuck outbox queue.',
+                      succeededCount: 0,
+                      failedCount: 0,
+                    });
+                  } finally {
+                    setLocalBusy(false);
+                  }
+                }}
+                className="min-h-[44px] px-3 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 border border-amber-300 text-amber-900 bg-amber-50 hover:bg-amber-100 disabled:opacity-50"
+              >
+                <Trash2 className="w-4 h-4 shrink-0" />
+                <span>Clear Stuck Queue</span>
+              </button>
+            )}
+          </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {failedKeys.length > 0 && !busy && (
               <button
                 type="button"

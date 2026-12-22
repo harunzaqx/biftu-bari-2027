@@ -51,6 +51,8 @@ export const DashboardView: React.FC = () => {
     isOnline,
     isSyncing,
     isUploading,
+    isAutoSyncRunning,
+    autoSyncEnabled,
     syncProgress,
     lastSyncMessage,
     activeRoute,
@@ -236,7 +238,11 @@ export const DashboardView: React.FC = () => {
       activeTeachersCount: activeTeachers.length,
       attendanceRate,
       avgScore,
-      pendingOutbox: snapshot.syncOutbox.length,
+      pendingOutbox: new Set(
+        (snapshot.syncOutbox || [])
+          .filter((i) => !i.autoSyncPaused)
+          .map((i) => `${i.collection}:${i.recordId}`),
+      ).size,
       conflictsCount: snapshot.conflicts.length,
     };
   }, [
@@ -245,7 +251,7 @@ export const DashboardView: React.FC = () => {
     snapshot.teachers,
     snapshot.attendance,
     snapshot.marks,
-    snapshot.syncOutbox.length,
+    snapshot.syncOutbox,
     snapshot.conflicts.length,
     settings.academicYear,
     settings.activeSemester,
@@ -388,14 +394,17 @@ export const DashboardView: React.FC = () => {
 
   const lastCloudSyncIso = settings.cloudSync.lastCloudSyncAt || settings.cloudSync.lastSyncedAt;
   const lastCloudSyncLabel = lastCloudSyncIso ? formatShortTime(lastCloudSyncIso) : 'Never synced';
+  const cloudSyncBusy = isAutoSyncRunning || isSyncing || isUploading;
   const syncStatusText =
-    updateCheck.message ||
-    lastSyncMessage ||
-    (!isOnline
-      ? 'Offline • Saved locally'
-      : lastCloudSyncIso
-        ? `Up to date • Synced ${lastCloudSyncLabel}`
-        : 'Ready to sync with Cloud');
+    updateCheck.status === 'error'
+      ? updateCheck.message || lastSyncMessage || 'Cloud sync needs attention'
+      : !isOnline || updateCheck.status === 'offline'
+        ? 'Offline • queued locally'
+        : cloudSyncBusy
+          ? 'Checking & uploading...'
+          : lastCloudSyncIso
+            ? `${autoSyncEnabled ? 'Up to date • Auto-Sync Active' : 'Up to date • Auto-Sync Paused'} • Last synced: ${lastCloudSyncLabel}`
+            : updateCheck.message || lastSyncMessage || 'Ready to sync with Cloud';
 
   return (
     <div className="space-y-6 max-w-7xl mx-auto">
@@ -481,21 +490,54 @@ export const DashboardView: React.FC = () => {
         role="status"
       >
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-          <div className="min-w-0 space-y-0.5">
-            <div
-              className="text-xs sm:text-sm font-medium truncate"
-              style={{
-                color:
-                  updateCheck.status === 'error'
-                    ? 'var(--status-danger-text)'
-                    : updateCheck.status === 'offline'
-                      ? 'var(--status-warning-text)'
-                      : updateCheck.status === 'up-to-date'
-                        ? 'var(--status-success-text)'
-                        : 'var(--text-primary)',
-              }}
-            >
-              {syncStatusText}
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <span
+                className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold border shrink-0"
+                style={
+                  autoSyncEnabled && isOnline
+                    ? {
+                        backgroundColor: 'var(--status-success-bg)',
+                        borderColor: 'var(--status-success-border)',
+                        color: 'var(--status-success-text)',
+                      }
+                    : {
+                        backgroundColor: 'var(--status-warning-bg)',
+                        borderColor: 'var(--status-warning-border)',
+                        color: 'var(--status-warning-text)',
+                      }
+                }
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    cloudSyncBusy
+                      ? 'bg-emerald-500 animate-ping'
+                      : autoSyncEnabled && isOnline
+                        ? 'bg-emerald-600'
+                        : 'bg-amber-600'
+                  }`}
+                />
+                {autoSyncEnabled
+                  ? isOnline
+                    ? 'Auto-Sync Active (1m)'
+                    : 'Auto-Sync Active (Offline)'
+                  : 'Auto-Sync Paused'}
+              </span>
+              <span
+                className="text-xs sm:text-sm font-medium break-words min-w-0"
+                style={{
+                  color:
+                    updateCheck.status === 'error'
+                      ? 'var(--status-danger-text)'
+                      : !isOnline || updateCheck.status === 'offline'
+                        ? 'var(--status-warning-text)'
+                        : updateCheck.status === 'up-to-date' || lastCloudSyncIso
+                          ? 'var(--status-success-text)'
+                          : 'var(--text-primary)',
+                }}
+              >
+                {syncStatusText}
+              </span>
             </div>
             <div className="text-[11px] tabular-data" style={{color: 'var(--text-muted)'}}>
               {stats.pendingOutbox} pending outbox · Last synced: {lastCloudSyncLabel}
@@ -503,17 +545,15 @@ export const DashboardView: React.FC = () => {
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {(updateCheck.status === 'error' || updateCheck.status === 'offline') && (
-              <button
-                type="button"
-                onClick={() => void checkForUpdateAndSync()}
-                disabled={isSyncing}
-                className="bb-btn-secondary inline-flex items-center justify-center gap-1.5 text-xs min-h-[44px] whitespace-nowrap"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${isSyncing && !isUploading ? 'animate-spin' : ''}`} />
-                <span>Retry</span>
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => void checkForUpdateAndSync()}
+              disabled={cloudSyncBusy}
+              className="bb-btn-secondary inline-flex items-center justify-center gap-1.5 text-xs min-h-[44px] font-semibold whitespace-nowrap disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${cloudSyncBusy && !isUploading ? 'animate-spin' : ''}`} />
+              <span>{cloudSyncBusy && !isUploading ? 'Syncing...' : 'Sync Now'}</span>
+            </button>
             <button
               type="button"
               onClick={() => void uploadAllLocalDataToCloud()}

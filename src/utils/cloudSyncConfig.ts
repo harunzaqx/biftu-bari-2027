@@ -10,7 +10,21 @@ interface CloudSyncMirrorPayload {
   endpointUrl: string;
   publicKey: string;
   autoSyncEnabled?: boolean;
+  autoSyncUserEdited?: boolean;
   configuredByUser?: boolean;
+}
+
+function resolveMigratedAutoSyncEnabled(
+  primary?: {autoSyncEnabled?: boolean; autoSyncUserEdited?: boolean} | null,
+  fallback?: {autoSyncEnabled?: boolean; autoSyncUserEdited?: boolean} | null,
+): boolean {
+  if (primary?.autoSyncUserEdited) {
+    return primary.autoSyncEnabled !== false;
+  }
+  if (fallback?.autoSyncUserEdited) {
+    return fallback.autoSyncEnabled !== false;
+  }
+  return true;
 }
 
 export function stripTrailingSlash(url: string): string {
@@ -79,7 +93,8 @@ export function readCloudSyncMirror(): Partial<CloudSyncMirrorPayload> | null {
           ? stripTrailingSlash(parsed.endpointUrl)
           : undefined,
       publicKey: typeof parsed.publicKey === 'string' ? parsed.publicKey.trim() : '',
-      autoSyncEnabled: parsed.autoSyncEnabled !== false,
+      autoSyncEnabled: resolveMigratedAutoSyncEnabled(parsed),
+      autoSyncUserEdited: Boolean(parsed.autoSyncUserEdited),
       configuredByUser: Boolean(parsed.configuredByUser),
     };
   } catch {
@@ -94,7 +109,8 @@ export function saveCloudSyncMirror(config: CloudSyncConfig): void {
       provider: config.provider,
       endpointUrl: stripTrailingSlash(config.endpointUrl || DEFAULT_CLOUDFLARE_SYNC_URL),
       publicKey: (config.publicKey || '').trim(),
-      autoSyncEnabled: config.autoSyncEnabled !== false,
+      autoSyncEnabled: resolveMigratedAutoSyncEnabled(config),
+      autoSyncUserEdited: Boolean(config.autoSyncUserEdited),
       configuredByUser: Boolean(config.configuredByUser),
     };
     localStorage.setItem(CLOUD_SYNC_MIRROR_LS_KEY, JSON.stringify(payload));
@@ -139,7 +155,8 @@ export function getDefaultCloudSyncConfig(): CloudSyncConfig {
     endpointUrl: effectiveEndpoint,
     publicKey: finalKey,
     enabled,
-    autoSyncEnabled: mirror?.autoSyncEnabled ?? true,
+    autoSyncEnabled: resolveMigratedAutoSyncEnabled(mirror),
+    autoSyncUserEdited: Boolean(mirror?.autoSyncUserEdited),
     configuredByUser: Boolean(mirror?.configuredByUser),
   };
 }
@@ -184,7 +201,8 @@ export function resolveEffectiveCloudSyncConfig(
       publicKey: (saved.publicKey || mirror?.publicKey || '').trim(),
       firebaseProjectId: saved.firebaseProjectId,
       enabled: false,
-      autoSyncEnabled: saved.autoSyncEnabled ?? mirror?.autoSyncEnabled ?? true,
+      autoSyncEnabled: resolveMigratedAutoSyncEnabled(saved, mirror),
+      autoSyncUserEdited: Boolean(saved?.autoSyncUserEdited || mirror?.autoSyncUserEdited),
       configuredByUser: true,
       lastSyncedAt: saved.lastSyncedAt,
       lastCloudSyncAt: saved.lastCloudSyncAt,
@@ -200,7 +218,8 @@ export function resolveEffectiveCloudSyncConfig(
       endpointUrl: stripTrailingSlash(mirror.endpointUrl || envUrl),
       publicKey: (mirror.publicKey || '').trim(),
       enabled: false,
-      autoSyncEnabled: mirror.autoSyncEnabled ?? true,
+      autoSyncEnabled: resolveMigratedAutoSyncEnabled(mirror),
+      autoSyncUserEdited: Boolean(mirror.autoSyncUserEdited),
       configuredByUser: true,
     };
   }
@@ -242,7 +261,8 @@ export function resolveEffectiveCloudSyncConfig(
     publicKey,
     firebaseProjectId: saved?.firebaseProjectId,
     enabled,
-    autoSyncEnabled: saved?.autoSyncEnabled ?? mirror?.autoSyncEnabled ?? true,
+    autoSyncEnabled: resolveMigratedAutoSyncEnabled(saved, mirror),
+    autoSyncUserEdited: Boolean(saved?.autoSyncUserEdited || mirror?.autoSyncUserEdited),
     configuredByUser: Boolean(saved?.configuredByUser || mirror?.configuredByUser),
     lastSyncedAt: saved?.lastSyncedAt,
     lastCloudSyncAt: saved?.lastCloudSyncAt,

@@ -5775,6 +5775,62 @@ async function handlePostCbeSmsWebhook(
   return jsonResponse({ok: true, txRef, amountEtb}, 200, corsHeaders);
 }
 
+function buildExactAdminCbeSmsCors(
+  request: Request,
+  env: Env,
+): {allowed: boolean; headers: Record<string, string>} {
+  const rawOrigin = request.headers.get('Origin');
+  const origin = rawOrigin ? normalizeOrigin(rawOrigin) : '';
+  const allowedSet = parseAllowedOrigins(env);
+  const headers: Record<string, string> = {
+    Vary: 'Origin',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers':
+      'Content-Type, X-School-Sync-Key, X-School-Device-Id, X-School-Role, Cache-Control',
+    'Access-Control-Max-Age': '86400',
+    'Cache-Control': 'no-store',
+  };
+  if (!origin) {
+    return {allowed: true, headers};
+  }
+  if (origin !== '*' && allowedSet.has(origin)) {
+    headers['Access-Control-Allow-Origin'] = origin;
+    return {allowed: true, headers};
+  }
+  return {allowed: false, headers};
+}
+
+async function handleGetAdminCbeSms(
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  await ensureSchemaUpgrades(env.DB);
+  const res = await env.DB.prepare(
+    `SELECT tx_ref, amount_etb, paid_at, raw_sender, matched_application_code, received_at
+     FROM cbe_payment_sms
+     ORDER BY received_at DESC
+     LIMIT 50`,
+  ).all<{
+    tx_ref: string;
+    amount_etb: number;
+    paid_at: string | null;
+    raw_sender: string | null;
+    matched_application_code: string | null;
+    received_at: string;
+  }>();
+
+  const items = (res.results || []).map((row) => ({
+    txRef: row.tx_ref,
+    amountEtb: Number(row.amount_etb || 0),
+    paidAt: row.paid_at ?? null,
+    rawSender: row.raw_sender ?? null,
+    matchedApplicationCode: row.matched_application_code ?? null,
+    receivedAt: row.received_at,
+  }));
+
+  return jsonResponse({ok: true, items}, 200, corsHeaders);
+}
+
 async function handleGetCheckPayment(
   request: Request,
   env: Env,
@@ -8883,7 +8939,37 @@ export default {
           return jsonResponse({ok: false, error: 'Internal server error'}, 500, {'Cache-Control': 'no-store'});
         }
       }
-      return jsonResponse({error: 'Method not allowed'}, 405, {'Cache-Control': 'no-store'});
+      const exactCors = buildExactAdminCbeSmsCors(request, env);
+      if (request.method === 'OPTIONS') {
+        if (!exactCors.allowed) {
+          return jsonResponse({ok: false, error: 'Origin not allowed.'}, 403, exactCors.headers);
+        }
+        return new Response(null, {status: 204, headers: exactCors.headers});
+      }
+      if (request.method === 'GET') {
+        if (!exactCors.allowed) {
+          return jsonResponse({ok: false, error: 'Origin not allowed.'}, 403, exactCors.headers);
+        }
+        if (!(await isAuthorized(request, env))) {
+          return jsonResponse({ok: false, error: 'Unauthorized'}, 401, exactCors.headers);
+        }
+        const headerRole = request.headers.get('X-School-Role')?.trim();
+        if (headerRole !== 'Admin' && headerRole !== 'MASTER_ADMIN') {
+          return jsonResponse(
+            {ok: false, error: 'Admin access required.'},
+            403,
+            exactCors.headers,
+          );
+        }
+        const denied = await enforceAdminOnlyRequest(request, env, exactCors.headers);
+        if (denied) return denied;
+        try {
+          return await handleGetAdminCbeSms(env, exactCors.headers);
+        } catch {
+          return jsonResponse({ok: false, error: 'Internal server error'}, 500, exactCors.headers);
+        }
+      }
+      return jsonResponse({error: 'Method not allowed'}, 405, exactCors.headers);
     }
 
     const corsHeaders = buildCorsHeaders(request, env);

@@ -44,6 +44,7 @@ export interface SyncResult {
   pulledCount: number;
   newConflicts: SyncConflict[];
   mergedSnapshotPatch?: Partial<SchoolDatabaseSnapshot>;
+  remoteRecordsSnapshot?: Partial<SchoolDatabaseSnapshot>;
   syncedAt?: string;
   banned?: boolean;
   banReason?: string | null;
@@ -845,8 +846,18 @@ export async function pushRemoteCredentials(
   }
 
   // Strictly serialize salted PBKDF2 verifier records only (never plaintext passwords)
+  // Never enqueue or push Sovereign MASTER_ADMIN into standard credential syncs
   const safeCredentials: SchoolCredential[] = credentials
-    .filter((c) => c && c.accountId && c.username && c.passwordSalt && c.passwordHash)
+    .filter(
+      (c) =>
+        c &&
+        c.accountId &&
+        c.username &&
+        c.passwordSalt &&
+        c.passwordHash &&
+        c.role !== 'MASTER_ADMIN' &&
+        !c.accountId.startsWith('MASTER-'),
+    )
     .map((c) => ({
       accountId: c.accountId,
       username: c.username.trim().toLowerCase(),
@@ -1849,6 +1860,10 @@ export async function pullInitialCloudDataForNewDevice(
       pulledCount: merged.pulledCount + mediaResult.downloadedCount,
       newConflicts: merged.newConflicts,
       mergedSnapshotPatch: mediaResult.patch,
+      remoteRecordsSnapshot: {
+        ...remoteJson,
+        ...(credPull.ok ? {credentials: credPull.credentials} : {}),
+      },
       syncedAt,
     };
   } catch (err) {
@@ -2461,6 +2476,7 @@ export async function pushAndPullCloudSync(
             pulledCount,
             newConflicts,
             mergedSnapshotPatch: patch,
+            remoteRecordsSnapshot: remote,
             flushedItems,
           };
         }
@@ -2469,8 +2485,23 @@ export async function pushAndPullCloudSync(
             snapshot.credentials,
             credPull.credentials,
           );
+          remote.credentials = credPull.credentials;
         }
       }
+
+      return {
+        ok: true,
+        status: 'synced',
+        message: `Synced ${new Date(now).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'})}`,
+        pushedCount,
+        uploadedMediaCount,
+        pulledCount,
+        newConflicts,
+        mergedSnapshotPatch: patch,
+        remoteRecordsSnapshot: remote,
+        syncedAt: now,
+        flushedItems,
+      };
     } else if (config.provider === 'supabase') {
       const res = await fetchWithTimeout(`${base}/rest/v1/school_sync_events`, {
         method: 'POST',
