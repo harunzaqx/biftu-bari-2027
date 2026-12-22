@@ -1,8 +1,10 @@
 import React, {useEffect, useMemo, useState} from 'react';
 import {
+  AlertCircle,
   ArrowRight,
   Award,
   BarChart3,
+  Bell,
   BookOpen,
   BookOpenCheck,
   CalendarClock,
@@ -14,15 +16,25 @@ import {
   GraduationCap,
   Layers,
   Loader2,
+  Megaphone,
   Plus,
   Printer,
   RefreshCw,
+  Sparkles,
   Users,
 } from 'lucide-react';
+import {AnnouncementsHubModal} from '../components/AnnouncementsHubModal';
 import {DashboardHeroCarousel} from '../components/DashboardHeroCarousel';
+import {LearningHubPanel} from '../components/LearningHubPanel';
 import {useSchool} from '../context/SchoolContext';
 import {subjectAppliesToFolder} from '../data/subjectPresets';
-import type {ClassFolder} from '../types/school';
+import {
+  fetchStaffAnnouncements,
+  markNoticeRead,
+  readAcknowledgedNoticeIds,
+} from '../services/learningHubService';
+import type {AdminAnnouncementItem, ClassFolder} from '../types/school';
+import {OPEN_ASSISTANT_EVENT} from '../utils/assistantContext';
 import {formatDateByMode, formatShortTime, todayISO} from '../utils/ethiopianDate';
 import {buildClassFolderHierarchy} from '../utils/folderHierarchy';
 import {formatOrdinalRank} from '../utils/transcriptPdf';
@@ -31,6 +43,7 @@ export const DashboardView: React.FC = () => {
   const {
     settings,
     snapshot,
+    session,
     visibleStudents,
     visibleFolders,
     isAdmin,
@@ -51,6 +64,110 @@ export const DashboardView: React.FC = () => {
   // Shared non-persisted exclusive accordion state (starts collapsed & resets on leave)
   const [expandedGrade, setExpandedGrade] = useState<number | null>(null);
   const [expandedStream, setExpandedStream] = useState<string | null>(null);
+  const [learningHubOpen, setLearningHubOpen] = useState(false);
+  const [announcementsOpen, setAnnouncementsOpen] = useState(false);
+  const [staffNotices, setStaffNotices] = useState<AdminAnnouncementItem[]>([]);
+  const noticeScopeKey = session.teacherId || session.accountId || 'STAFF';
+  const [readNoticeIds, setReadNoticeIds] = useState<Set<string>>(() =>
+    readAcknowledgedNoticeIds(noticeScopeKey),
+  );
+
+  useEffect(() => {
+    setReadNoticeIds(readAcknowledgedNoticeIds(noticeScopeKey));
+  }, [noticeScopeKey]);
+
+  useEffect(() => {
+    if (isAdmin || !session.teacherId || !isOnline) return;
+    let cancelled = false;
+    void fetchStaffAnnouncements(settings.cloudSync, settings.deviceId, session.teacherId).then(
+      (res) => {
+        if (!cancelled && res.ok) setStaffNotices(res.announcements);
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [isAdmin, session.teacherId, isOnline, settings.cloudSync, settings.deviceId]);
+
+  const unreadStaffNotices = useMemo(
+    () => staffNotices.filter((n) => !readNoticeIds.has(n.announcementId)),
+    [staffNotices, readNoticeIds],
+  );
+
+  // Strictly scoped Teacher "My Pending Tasks" (zero whole-school counts)
+  const myPendingTasks = useMemo(() => {
+    if (isAdmin || !session.teacherId) return [];
+    const teacher = snapshot.teachers.find((t) => t.id === session.teacherId && !t.deletedAt);
+    if (!teacher) return [];
+    const tasks: Array<{id: string; label: string; folderId: string; route: 'marks' | 'attendance'}> = [];
+    const assignedFolders = snapshot.classFolders.filter(
+      (f) =>
+        teacher.assignedFolderIds.includes(f.id) ||
+        teacher.homeroomFolderId === f.id,
+    );
+    const activeStudents = snapshot.students.filter(
+      (s) => !s.deletedAt && s.registrationStatus === 'Active',
+    );
+    const today = todayISO();
+
+    assignedFolders.forEach((folder) => {
+      const stList = activeStudents.filter((s) => s.folderId === folder.id);
+      if (stList.length === 0) return;
+
+      if (teacher.homeroomFolderId === folder.id) {
+        const tookToday = snapshot.attendance.some(
+          (a) => !a.deletedAt && a.date === today && a.folderId === folder.id && a.subjectId === 'homeroom',
+        );
+        if (!tookToday) {
+          tasks.push({
+            id: `att-${folder.id}`,
+            label: `${folder.label}: Homeroom roll call not recorded today`,
+            folderId: folder.id,
+            route: 'attendance',
+          });
+        }
+      }
+
+      const mySubjects = snapshot.subjects.filter(
+        (sub) =>
+          sub.status !== 'archived' &&
+          teacher.subjects.includes(sub.id) &&
+          subjectAppliesToFolder(sub, folder.grade, folder.stream, folder.id),
+      );
+      mySubjects.forEach((sub) => {
+        const recorded = snapshot.marks.filter(
+          (m) =>
+            !m.deletedAt &&
+            m.folderId === folder.id &&
+            m.subjectId === sub.id &&
+            m.academicYear === settings.academicYear &&
+            m.semester === settings.activeSemester,
+        ).length;
+        const missing = Math.max(0, stList.length - recorded);
+        if (missing > 0) {
+          tasks.push({
+            id: `mk-${folder.id}-${sub.id}`,
+            label: `${folder.label} · ${sub.name}: ${missing} missing mark(s)`,
+            folderId: folder.id,
+            route: 'marks',
+          });
+        }
+      });
+    });
+
+    return tasks.slice(0, 6);
+  }, [
+    isAdmin,
+    session.teacherId,
+    snapshot.teachers,
+    snapshot.classFolders,
+    snapshot.students,
+    snapshot.attendance,
+    snapshot.subjects,
+    snapshot.marks,
+    settings.academicYear,
+    settings.activeSemester,
+  ]);
 
   useEffect(() => {
     if (activeRoute !== 'dashboard') {
@@ -270,6 +387,79 @@ export const DashboardView: React.FC = () => {
   return (
     <div className="space-y-6 max-w-7xl mx-auto">
       <DashboardHeroCarousel />
+
+      {/* Scoped Admin Notices banner for Teacher / Homeroom accounts */}
+      {!isAdmin && unreadStaffNotices.length > 0 && (
+        <section className="space-y-2" aria-label="Admin Notices">
+          {unreadStaffNotices.slice(0, 3).map((notice) => (
+            <div
+              key={notice.announcementId}
+              className="rounded-2xl border p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+              style={{
+                backgroundColor:
+                  notice.priority === 'URGENT' ? 'var(--status-danger-bg)' : 'var(--brand-soft)',
+                borderColor:
+                  notice.priority === 'URGENT'
+                    ? 'var(--status-danger-border)'
+                    : 'var(--brand-primary)',
+              }}
+            >
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex items-center gap-1.5 text-xs sm:text-sm font-bold">
+                  <Bell
+                    className="w-4 h-4 shrink-0"
+                    style={{
+                      color:
+                        notice.priority === 'URGENT'
+                          ? 'var(--status-danger-text)'
+                          : 'var(--brand-primary)',
+                    }}
+                  />
+                  <span className="break-words">{notice.title}</span>
+                </div>
+                <p className="text-xs leading-snug" style={{color: 'var(--text-secondary)'}}>
+                  {notice.bodyText}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  setReadNoticeIds(markNoticeRead(noticeScopeKey, notice.announcementId))
+                }
+                className="bb-btn-secondary min-h-[40px] px-3 text-xs font-semibold shrink-0 self-start sm:self-center"
+              >
+                Mark Read
+              </button>
+            </div>
+          ))}
+        </section>
+      )}
+
+      {/* Strictly scoped My Pending Tasks card for Teacher / Homeroom accounts */}
+      {!isAdmin && myPendingTasks.length > 0 && (
+        <section
+          className="bb-card rounded-2xl p-4 sm:p-5 space-y-3"
+          aria-label="My Pending Tasks"
+        >
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0" style={{color: 'var(--brand-accent)'}} />
+            <h3 className="text-sm font-bold">My Pending Tasks</h3>
+          </div>
+          <div className="divide-y" style={{borderColor: 'var(--border-subtle)'}}>
+            {myPendingTasks.map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => navigateAndScrollTo({route: t.route, folderId: t.folderId})}
+                className="w-full py-2.5 flex items-center justify-between gap-2 text-left text-xs hover:bg-[var(--brand-soft)] rounded-lg px-2 -mx-2"
+              >
+                <span className="min-w-0 truncate">{t.label}</span>
+                <ArrowRight className="w-3.5 h-3.5 shrink-0" style={{color: 'var(--brand-primary)'}} />
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
 
       {isAdmin && (
       <section
@@ -767,6 +957,43 @@ export const DashboardView: React.FC = () => {
               );
             })}
           </div>
+          <div className="flex flex-wrap gap-2 pt-2 border-t" style={{borderColor: 'var(--border-subtle)'}}>
+            <button
+              type="button"
+              onClick={() => setLearningHubOpen(true)}
+              className="bb-btn-secondary min-h-[42px] px-4 inline-flex items-center gap-2 text-xs font-semibold"
+            >
+              <BookOpen className="w-4 h-4" />
+              <span>Section Learning Hub</span>
+            </button>
+            {isAdmin && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setAnnouncementsOpen(true)}
+                  className="bb-btn-secondary min-h-[44px] px-4 inline-flex items-center gap-2 text-xs font-semibold"
+                >
+                  <Megaphone className="w-4 h-4" />
+                  <span>Announcements &amp; Broadcasts</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => window.dispatchEvent(new CustomEvent(OPEN_ASSISTANT_EVENT))}
+                  className="min-h-[44px] px-4 rounded-xl text-white inline-flex items-center gap-2 text-xs font-bold shadow-sm hover:bg-[#0F315B] transition-colors"
+                  style={{
+                    backgroundColor: '#0B2545',
+                    borderBottom: '2px solid #D99B26',
+                  }}
+                >
+                  <Sparkles className="w-4 h-4" style={{color: '#F6C453'}} />
+                  <span>Assistant</span>
+                  <span className="text-[10px] font-medium text-white/75 hidden sm:inline">
+                    Admin Work Partner
+                  </span>
+                </button>
+              </>
+            )}
+          </div>
         </section>
       </div>
 
@@ -888,6 +1115,13 @@ export const DashboardView: React.FC = () => {
           )}
         </section>
       </div>
+
+      {learningHubOpen && (
+        <LearningHubPanel onClose={() => setLearningHubOpen(false)} />
+      )}
+      {isAdmin && announcementsOpen && (
+        <AnnouncementsHubModal onClose={() => setAnnouncementsOpen(false)} />
+      )}
     </div>
   );
 };

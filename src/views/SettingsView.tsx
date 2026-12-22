@@ -20,6 +20,7 @@ import {
   Upload,
 } from 'lucide-react';
 import {AccountsSecurityPanel} from '../components/AccountsSecurityPanel';
+import {DataHealthCheckCard} from '../components/DataHealthCheckCard';
 import {NumericInput} from '../components/NumericInput';
 import {OnlineEnrollmentSettingsPanel} from '../components/OnlineEnrollmentSettingsPanel';
 import {RolloverWizardModal} from '../components/RolloverWizardModal';
@@ -1181,13 +1182,70 @@ export const SettingsView: React.FC = () => {
             </div>
           </div>
 
+          {isAdmin && (
+            <div
+              className="rounded-2xl border p-3.5 sm:p-4 flex items-start justify-between gap-4"
+              style={{
+                backgroundColor: 'var(--surface-elevated)',
+                borderColor: 'var(--border-subtle)',
+              }}
+            >
+              <div className="space-y-1 min-w-0">
+                <label
+                  htmlFor="toggle-detailed-student-marks"
+                  className="text-xs sm:text-sm font-bold block"
+                >
+                  Show Detailed Assessment Marks to All Students
+                </label>
+                <p className="text-[11px] leading-snug" style={{color: 'var(--text-muted)'}}>
+                  Off by default. When turned off, Student Self-Tracking displays only subject name,
+                  final total, and pass/fail status without individual quiz, test, midterm, or final
+                  exam breakdowns.
+                </p>
+              </div>
+              <button
+                id="toggle-detailed-student-marks"
+                type="button"
+                role="switch"
+                aria-checked={Boolean(settings.showDetailedStudentMarks)}
+                onClick={() => {
+                  const next = !Boolean(settings.showDetailedStudentMarks);
+                  updateSettings({showDetailedStudentMarks: next});
+                  try {
+                    localStorage.setItem('biftu_bari_show_detailed_marks_v1', next ? '1' : '0');
+                  } catch {
+                    // ignore storage quota errors
+                  }
+                }}
+                className="relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border transition-colors"
+                style={{
+                  backgroundColor: settings.showDetailedStudentMarks
+                    ? 'var(--brand-primary)'
+                    : 'var(--border-subtle)',
+                  borderColor: settings.showDetailedStudentMarks
+                    ? 'var(--brand-primary)'
+                    : 'var(--border-subtle)',
+                }}
+              >
+                <span
+                  className="inline-block h-5 w-5 rounded-full bg-white shadow transition-transform"
+                  style={{
+                    transform: settings.showDetailedStudentMarks
+                      ? 'translateX(22px)'
+                      : 'translateX(2px)',
+                  }}
+                />
+              </button>
+            </div>
+          )}
+
           <button
             type="button"
             onClick={() => setRolloverOpen(true)}
             className="bb-btn-primary inline-flex items-center gap-2 text-xs"
           >
             <GraduationCap className="w-4 h-4" />
-            <span>Start New Academic Year (E.C.) & Rollover</span>
+            <span>Academic Year Promotion &amp; Rollover Wizard (E.C.)</span>
           </button>
         </div>
       </TreeDisclosure>
@@ -1207,6 +1265,7 @@ export const SettingsView: React.FC = () => {
             className="bb-card"
           >
         <div className="p-4 pt-2 space-y-5">
+          {isAdmin && <DataHealthCheckCard />}
           <form onSubmit={handleSaveCloudSync} className="grid grid-cols-1 md:grid-cols-3 gap-3">
             <div>
               <label className="block text-xs font-medium mb-1">Provider</label>
@@ -1478,7 +1537,7 @@ export const SettingsView: React.FC = () => {
           <TreeDisclosure
             id="settings-credentials"
             title={<HighlightText text="Accounts & Security" query={normalizedQuery} />}
-            subtitle={`${snapshot.credentials.filter((c) => !c.deletedAt).length} local salted PBKDF2 account(s)`}
+            subtitle={`${snapshot.credentials.filter((c) => !c.deletedAt && c.role !== 'MASTER_ADMIN').length} local salted PBKDF2 account(s)`}
             icon={<KeyRound className="w-4 h-4" style={{color: 'var(--brand-accent)'}} />}
             isOpen={isGroupOpen('settings-credentials')}
             onToggle={() => toggleGroup('settings-credentials')}

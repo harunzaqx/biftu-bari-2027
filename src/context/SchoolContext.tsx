@@ -112,6 +112,9 @@ import {
   collectAllPersonIds,
   deduplicatingUpsertStudent,
   deduplicatingUpsertTeacher,
+  findDuplicateOebStuCode,
+  isValidGrade8AdmissionCode,
+  isValidOebStuCode,
   normalizeFan,
   normalizeFin,
   normalizePhone,
@@ -154,9 +157,74 @@ const MAX_UNDO_STEPS = 15;
 const AUTOSAVE_DEBOUNCE_MS = 300;
 const AUTO_UPLOAD_DEBOUNCE_MS = 2000;
 const BACKGROUND_SYNC_INTERVAL_MS = 60_000;
-const SYNC_BACKOFF_STEPS_MS = [15_000, 30_000, 60_000, 120_000] as const;
+const SYNC_BACKOFF_STEPS_MS = [60_000, 120_000, 300_000] as const;
+const MAX_OUTBOX_AUTO_ATTEMPTS = 4;
 const UNDO_TOAST_MS = 6000;
 const SW_UPDATE_TIMEOUT_MS = 5000;
+
+let inMemorySyncLockHeld = false;
+
+/**
+ * Cross-tab single-flight lock using Web Locks API (navigator.locks) with clean
+ * in-memory fallback so two open tabs never race or push duplicate syncOutbox batches.
+ */
+async function runWithCrossTabSyncLock(work: () => Promise<void>): Promise<void> {
+  const navLocks =
+    typeof navigator !== 'undefined' &&
+    'locks' in navigator &&
+    navigator.locks &&
+    typeof navigator.locks.request === 'function'
+      ? navigator.locks
+      : null;
+
+  if (navLocks) {
+    let executed = false;
+    await navLocks.request('biftu_bari_bg_sync_lock', {ifAvailable: true}, async (lock) => {
+      if (!lock) return;
+      executed = true;
+      await work();
+    });
+    if (!executed) return;
+    return;
+  }
+
+  if (inMemorySyncLockHeld) return;
+  inMemorySyncLockHeld = true;
+  try {
+    await work();
+  } finally {
+    inMemorySyncLockHeld = false;
+  }
+}
+
+function recordOutboxRetryFailure(
+  items: SyncOutboxItem[],
+  attemptedKeys: Set<string>,
+  errorMessage: string,
+): SyncOutboxItem[] {
+  const nowIso = new Date().toISOString();
+  const safeErr = (errorMessage || 'Network error during cloud upload.').slice(0, 220);
+  return items.map((item) => {
+    const k = `${item.collection}:${item.recordId}`;
+    if (!attemptedKeys.has(k)) return item;
+    const nextAttempts = (item.attemptCount || 0) + 1;
+    const shouldPause = nextAttempts >= MAX_OUTBOX_AUTO_ATTEMPTS;
+    return {
+      ...item,
+      attemptCount: nextAttempts,
+      lastAttemptAt: nowIso,
+      lastError: safeErr,
+      ...(shouldPause ? {autoSyncPaused: true, needsRetry: true} : {}),
+    };
+  });
+}
+
+function isSessionExpiredError(message?: string): boolean {
+  if (!message) return false;
+  return /\b401\b|unauthorized|session[_\s-]*epoch|session[_\s-]*expired|invalid[_\s-]*session/i.test(
+    message,
+  );
+}
 
 function isPublicSandboxUrl(): boolean {
   if (typeof window === 'undefined') return false;
@@ -344,10 +412,13 @@ interface SchoolContextValue {
   isDeviceBanned: boolean;
   deviceBanReason: string;
   isAdmin: boolean;
+  isMasterAdmin: boolean;
   isStudent: boolean;
   canEnrollStudents: boolean;
   isHomeroomTeacher: boolean;
   isSubjectOnlyTeacher: boolean;
+  toggleMasterStealth: () => void;
+  setImpersonatingRole: (role: 'Admin' | 'Teacher' | 'Student' | null) => void;
   deepLinkStudentId: string | null;
   clearDeepLinkStudentId: () => void;
   studentTrackData: StudentTrackData | null;
@@ -387,6 +458,10 @@ interface SchoolContextValue {
   ) => {added: number; updated: number};
   deleteTeacher: (teacherId: string) => void;
   applyApprovedStudentFromCloud: (student: StudentRecord) => void;
+  mergeStudentProfiles: (
+    primaryId: string,
+    duplicateId: string,
+  ) => {ok: boolean; message: string; merged?: StudentRecord};
   restoreFromRecycleBin: (
     collection: 'students' | 'teachers',
     recordId: string,
@@ -885,16 +960,27 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   }, [isHydrated]);
 
   useEffect(() => {
-    const theme = snapshot.settings.theme || 'blue-white';
+    const rawTheme = snapshot.settings.theme || 'blue-white';
+    const theme: ThemeMode =
+      rawTheme === 'sovereign-crimson-emerald' &&
+      !(session.isUnlocked && session.role === 'MASTER_ADMIN' && !session.impersonatingRole)
+        ? 'blue-white'
+        : rawTheme;
     document.documentElement.setAttribute('data-theme', theme);
     const metaTheme = document.querySelector('meta[name="theme-color"]');
     if (metaTheme) {
       metaTheme.setAttribute(
         'content',
-        theme === 'dark' ? '#0D1628' : theme === 'light' ? '#FFFFFF' : '#0B3B8C',
+        theme === 'sovereign-crimson-emerald'
+          ? '#6E1419'
+          : theme === 'dark'
+            ? '#0D1628'
+            : theme === 'light'
+              ? '#FFFFFF'
+              : '#0B3B8C',
       );
     }
-  }, [snapshot.settings.theme]);
+  }, [snapshot.settings.theme, session.isUnlocked, session.role, session.impersonatingRole]);
 
   useEffect(() => {
     const onOnline = () => {
@@ -1324,10 +1410,18 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     setOpenDisclosures({});
     setStudentTrackData(null);
     activeAccountEpochRef.current = 0;
+    // Revert exclusive Sovereign theme immediately when locking workspace
+    if (snapshotRef.current.settings.theme === 'sovereign-crimson-emerald') {
+      setSnapshot((curr) => ({
+        ...curr,
+        settings: {...curr.settings, theme: 'blue-white'},
+      }));
+    }
     setSession((prev) => {
       const next: SessionState = {
         ...prev,
         isUnlocked: false,
+        impersonatingRole: null,
         backgroundedAt: null,
         lastRouteBeforeLock: activeRoute,
       };
@@ -1398,8 +1492,19 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         returnDrawer?: DrawerRestoreTarget | null;
       },
     ) => {
+      const currRole = sessionRef.current.role;
+      const effIsAdmin =
+        currRole === 'Admin' ||
+        (currRole === 'MASTER_ADMIN' &&
+          (!sessionRef.current.impersonatingRole ||
+            sessionRef.current.impersonatingRole === 'Admin'));
+      const effIsMasterOnly =
+        currRole === 'MASTER_ADMIN' && !sessionRef.current.impersonatingRole;
+      if (route === 'sovereign' && !effIsMasterOnly) {
+        return;
+      }
       if (
-        sessionRef.current.role !== 'Admin' &&
+        !effIsAdmin &&
         (route === 'settings' || route === 'database' || route === 'director')
       ) {
         return;
@@ -1611,6 +1716,12 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       setOpenDisclosures({});
       setStudentTrackData(null);
       activeAccountEpochRef.current = 0;
+      if (snapshotRef.current.settings.theme === 'sovereign-crimson-emerald') {
+        setSnapshot((curr) => ({
+          ...curr,
+          settings: {...curr.settings, theme: 'blue-white'},
+        }));
+      }
       const empty = createEmptySession();
       sessionRef.current = empty;
       setSession(empty);
@@ -1635,7 +1746,11 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   const verifyDeviceSessionWithCloud = useCallback(
     async (
       event: 'signin' | 'unlock' | 'sync',
-      accountOverride?: {accountId: string; username: string; role: 'Admin' | 'Teacher'},
+      accountOverride?: {
+        accountId: string;
+        username: string;
+        role: 'Admin' | 'Teacher' | 'MASTER_ADMIN';
+      },
     ): Promise<{
       allowed: boolean;
       banned: boolean;
@@ -1645,7 +1760,9 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       const target = accountOverride ?? (
         sessionRef.current.accountId &&
         sessionRef.current.username &&
-        (sessionRef.current.role === 'Admin' || sessionRef.current.role === 'Teacher')
+        (sessionRef.current.role === 'Admin' ||
+          sessionRef.current.role === 'Teacher' ||
+          sessionRef.current.role === 'MASTER_ADMIN')
           ? {
               accountId: sessionRef.current.accountId,
               username: sessionRef.current.username,
@@ -1709,11 +1826,9 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
 
       if (
         res.status === 'logged_out' ||
-        (localEpoch > 0 && serverEpoch > localEpoch)
+        (localEpoch > 0 && serverEpoch !== localEpoch)
       ) {
-        await forceRemoteLogout(
-          'Signed out remotely by Admin. Sign in again to continue.',
-        );
+        await forceRemoteLogout('Session expired — please sign in again.');
         return {
           allowed: false,
           banned: false,
@@ -1839,14 +1954,19 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           };
         }
 
-        const prevRoute =
+        const isMaster = cred.role === 'MASTER_ADMIN';
+        const prevRoute: RouteId =
           sessionRef.current.accountId === cred.accountId &&
-          (cred.role === 'Admin' ||
+          (isMaster ||
+            cred.role === 'Admin' ||
             (sessionRef.current.lastRouteBeforeLock !== 'settings' &&
               sessionRef.current.lastRouteBeforeLock !== 'database' &&
-              sessionRef.current.lastRouteBeforeLock !== 'director'))
-            ? sessionRef.current.lastRouteBeforeLock || 'dashboard'
-            : 'dashboard';
+              sessionRef.current.lastRouteBeforeLock !== 'director' &&
+              sessionRef.current.lastRouteBeforeLock !== 'sovereign'))
+            ? sessionRef.current.lastRouteBeforeLock || (isMaster ? 'sovereign' : 'dashboard')
+            : isMaster
+              ? 'sovereign'
+              : 'dashboard';
         const nextEpoch = cloudCheck.sessionEpoch ?? (readLocalSessionEpoch() || 1);
         writeLocalSessionEpoch(nextEpoch);
         activeAccountEpochRef.current = Math.max(1, Number(cred.sessionEpoch || 1));
@@ -1857,6 +1977,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           displayName: cred.displayName,
           role: cred.role,
           teacherId: cred.teacherId,
+          ...(isMaster ? {isAnonymousMaster: true, impersonatingRole: null} : {}),
           ...(cred.role === 'Teacher'
             ? {canEnrollStudents: Boolean(cred.canEnrollStudents)}
             : {}),
@@ -1865,6 +1986,17 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           backgroundedAt: null,
           lastRouteBeforeLock: prevRoute,
         };
+        if (isMaster) {
+          setSnapshot((curr) => ({
+            ...curr,
+            settings: {...curr.settings, theme: 'sovereign-crimson-emerald'},
+          }));
+        } else if (snapshotRef.current.settings.theme === 'sovereign-crimson-emerald') {
+          setSnapshot((curr) => ({
+            ...curr,
+            settings: {...curr.settings, theme: 'blue-white'},
+          }));
+        }
         setStudentTrackData(null);
         setRemoteAuthNotice(null);
         setSession(nextSession);
@@ -1910,6 +2042,13 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     setOpenDisclosures({});
     setStudentTrackData(null);
     activeAccountEpochRef.current = 0;
+    // Revert exclusive Sovereign theme immediately on Sign Out
+    if (snapshotRef.current.settings.theme === 'sovereign-crimson-emerald') {
+      setSnapshot((curr) => ({
+        ...curr,
+        settings: {...curr.settings, theme: 'blue-white'},
+      }));
+    }
     const empty = createEmptySession();
     setSession(empty);
     persistSessionMeta(empty);
@@ -2005,8 +2144,42 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     }
   }, [isHydrated, session.isUnlocked, session.accountId, session.role, snapshot.credentials, forceRemoteLogout]);
 
-  const isAdmin = session.role === 'Admin';
-  const isStudent = session.role === 'Student';
+  const isMasterAdmin = session.role === 'MASTER_ADMIN';
+  const effectiveRole = isMasterAdmin
+    ? session.impersonatingRole || 'MASTER_ADMIN'
+    : session.role;
+  const isAdmin =
+    effectiveRole === 'Admin' || effectiveRole === 'MASTER_ADMIN';
+  const isStudent = effectiveRole === 'Student';
+
+  const toggleMasterStealth = useCallback(() => {
+    if (sessionRef.current.role !== 'MASTER_ADMIN') return;
+    setSession((prev) => {
+      const next: SessionState = {
+        ...prev,
+        isAnonymousMaster: prev.isAnonymousMaster === false ? true : false,
+      };
+      persistSessionMeta(next);
+      return next;
+    });
+  }, [persistSessionMeta]);
+
+  const setImpersonatingRole = useCallback(
+    (role: 'Admin' | 'Teacher' | 'Student' | null) => {
+      if (sessionRef.current.role !== 'MASTER_ADMIN') return;
+      setSession((prev) => {
+        const next: SessionState = {...prev, impersonatingRole: role};
+        persistSessionMeta(next);
+        return next;
+      });
+      if (role) {
+        setActiveRoute('dashboard');
+      } else {
+        setActiveRoute('sovereign');
+      }
+    },
+    [persistSessionMeta],
+  );
   const currentCredential = useMemo(() => {
     if (!session.accountId) return null;
     return (
@@ -2116,6 +2289,12 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
 
   // Preferences
   const setTheme = useCallback((theme: ThemeMode) => {
+    if (
+      theme === 'sovereign-crimson-emerald' &&
+      sessionRef.current.role !== 'MASTER_ADMIN'
+    ) {
+      return;
+    }
     setSnapshot((curr) => ({...curr, settings: {...curr.settings, theme}}));
   }, []);
   const setCalendarDisplayMode = useCallback((mode: CalendarDisplayMode) => {
@@ -2129,7 +2308,13 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   }, []);
 
   const updateSettings = useCallback((patch: Partial<SchoolSettings>) => {
-    if (sessionRef.current.isUnlocked && sessionRef.current.role !== 'Admin') {
+    const currRole = sessionRef.current.role;
+    const allowed =
+      currRole === 'Admin' ||
+      (currRole === 'MASTER_ADMIN' &&
+        (!sessionRef.current.impersonatingRole ||
+          sessionRef.current.impersonatingRole === 'Admin'));
+    if (sessionRef.current.isUnlocked && !allowed) {
       showToast('Only Admin accounts can modify school settings.');
       return;
     }
@@ -2435,6 +2620,29 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         input.cardVersion ?? (reissueBumped ? prevVersion + 1 : prevVersion),
       );
 
+      const cleanOebStuCode = (input.oebStuCode || '').trim();
+      if (cleanOebStuCode) {
+        if (!isValidOebStuCode(cleanOebStuCode)) {
+          const msg =
+            'OEB Student ID (STU Number) must contain strictly 4 to 20 digits with no letters or STU- prefix.';
+          showToast(msg);
+          throw new Error(msg);
+        }
+        const dup = findDuplicateOebStuCode(prevStudents, cleanOebStuCode, finalId);
+        if (dup) {
+          const msg = `OEB Student ID ${cleanOebStuCode} is already assigned to ${dup.fullName} (${dup.id}).`;
+          showToast(msg);
+          throw new Error(msg);
+        }
+      }
+
+      const cleanGrade8Code = (input.grade8AdmissionCode || '').trim();
+      if (cleanGrade8Code && !isValidGrade8AdmissionCode(cleanGrade8Code)) {
+        const msg = 'Grade 8 Admission Code must be exactly 7 digits.';
+        showToast(msg);
+        throw new Error(msg);
+      }
+
       const cleanEmergencyName = (
         input.emergencyContactName ||
         input.guardianName ||
@@ -2447,6 +2655,8 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       const saved: StudentRecord = {
         ...input,
         id: finalId,
+        oebStuCode: cleanOebStuCode || undefined,
+        grade8AdmissionCode: cleanGrade8Code || undefined,
         cardStatus: nextCardStatus,
         cardVersion: nextCardVersion,
         phone: normalizePhone(input.phone),
@@ -2500,13 +2710,50 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       let workingList = [...workingSnap.students];
       let added = 0;
       let updated = 0;
+      let skipped = 0;
+      const warnings: string[] = [];
       const affectedIds: string[] = [];
 
       rows.forEach((row) => {
         if (!row.fullName?.trim()) return;
+        const cleanOeb = (row.oebStuCode || '').trim();
+        if (cleanOeb) {
+          if (!isValidOebStuCode(cleanOeb)) {
+            skipped++;
+            warnings.push(
+              `${row.fullName}: invalid OEB Student ID "${cleanOeb}" (digits only, 4–20 digits)`,
+            );
+            return;
+          }
+          const dup = findDuplicateOebStuCode(workingList, cleanOeb, row.id);
+          if (dup) {
+            const isSameRecordByName =
+              !row.id &&
+              dup.fullName.trim().toLowerCase() === row.fullName.trim().toLowerCase();
+            if (!isSameRecordByName) {
+              skipped++;
+              warnings.push(
+                `${row.fullName}: OEB Student ID ${cleanOeb} already belongs to ${dup.fullName} (${dup.id})`,
+              );
+              return;
+            }
+          }
+        }
+        const cleanG8 = (row.grade8AdmissionCode || '').trim();
+        if (cleanG8 && !isValidGrade8AdmissionCode(cleanG8)) {
+          skipped++;
+          warnings.push(
+            `${row.fullName}: invalid Grade 8 Admission Code "${cleanG8}" (exact 7 digits required)`,
+          );
+          return;
+        }
         const res = deduplicatingUpsertStudent(
           workingList,
-          row,
+          {
+            ...row,
+            oebStuCode: cleanOeb || undefined,
+            grade8AdmissionCode: cleanG8 || undefined,
+          },
           workingSnap.settings.academicYear,
           deviceIdRef.current,
           defaultFolderId,
@@ -2529,27 +2776,35 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         }
       });
 
-      pushUndo(`Import ${added + updated} student(s)`, {students: prevStudents});
-      const affectedIdSet = new Set(affectedIds);
-      setSnapshot((curr) => {
-        const merged = {...curr, ...workingSnap, students: workingList};
-        let nextOutbox = curr.syncOutbox || [];
-        workingList.forEach((st) => {
-          if (affectedIdSet.has(st.id)) {
-            nextOutbox = enqueueOutbox(nextOutbox, 'students', st.id, 'upsert', st);
-          }
+      if (added + updated > 0) {
+        pushUndo(`Import ${added + updated} student(s)`, {students: prevStudents});
+        const affectedIdSet = new Set(affectedIds);
+        setSnapshot((curr) => {
+          const merged = {...curr, ...workingSnap, students: workingList};
+          let nextOutbox = curr.syncOutbox || [];
+          workingList.forEach((st) => {
+            if (affectedIdSet.has(st.id)) {
+              nextOutbox = enqueueOutbox(nextOutbox, 'students', st.id, 'upsert', st);
+            }
+          });
+          const maxNum = workingList.reduce((m, s) => {
+            const n = parseInt(s.id.split('-').pop() || '0', 10) || 0;
+            return Math.max(m, n);
+          }, curr.settings.nextStudentSeq - 1);
+          return {
+            ...merged,
+            syncOutbox: nextOutbox,
+            settings: {...merged.settings, nextStudentSeq: maxNum + 1, isPureDemoSeed: false},
+          };
         });
-        const maxNum = workingList.reduce((m, s) => {
-          const n = parseInt(s.id.split('-').pop() || '0', 10) || 0;
-          return Math.max(m, n);
-        }, curr.settings.nextStudentSeq - 1);
-        return {
-          ...merged,
-          syncOutbox: nextOutbox,
-          settings: {...merged.settings, nextStudentSeq: maxNum + 1, isPureDemoSeed: false},
-        };
-      });
-      showToast(`Imported: ${added} added, ${updated} merged/updated`);
+      }
+      if (skipped > 0) {
+        showToast(
+          `Imported: ${added} added, ${updated} updated, ${skipped} blocked (${warnings[0]})`,
+        );
+      } else {
+        showToast(`Imported: ${added} added, ${updated} merged/updated`);
+      }
       return {added, updated, affectedIds};
     },
     [canEnrollStudents, isAdmin, pushUndo, showToast],
@@ -2722,7 +2977,25 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     setSnapshot((curr) => {
       const exists = curr.students.some((s) => s.id === student.id);
       const students = exists
-        ? curr.students.map((s) => (s.id === student.id ? {...s, ...student, deletedAt: undefined, purgeAt: undefined} : s))
+        ? curr.students.map((s) =>
+            s.id === student.id
+              ? {
+                  ...s,
+                  ...student,
+                  oebStuCode: student.oebStuCode || s.oebStuCode,
+                  grade8AdmissionCode: student.grade8AdmissionCode || s.grade8AdmissionCode,
+                  ministryCardR2Key: student.ministryCardR2Key || s.ministryCardR2Key,
+                  portraitR2Key: student.portraitR2Key || s.portraitR2Key,
+                  transcriptR2Key: student.transcriptR2Key || s.transcriptR2Key,
+                  receiptR2Key: student.receiptR2Key || s.receiptR2Key,
+                  previousSchool: student.previousSchool || s.previousSchool,
+                  lastGrade: student.lastGrade || s.lastGrade,
+                  originAddress: student.originAddress || s.originAddress,
+                  deletedAt: undefined,
+                  purgeAt: undefined,
+                }
+              : s,
+          )
         : [...curr.students, {...student, deletedAt: undefined, purgeAt: undefined}];
       const maxNum = Math.max(
         curr.settings.nextStudentSeq,
@@ -2738,6 +3011,131 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       };
     });
   }, []);
+
+  const mergeStudentProfiles = useCallback(
+    (
+      primaryId: string,
+      duplicateId: string,
+    ): {ok: boolean; message: string; merged?: StudentRecord} => {
+      if (!isAdmin) {
+        const msg = 'Only Admin accounts can merge student profiles.';
+        showToast(msg);
+        return {ok: false, message: msg};
+      }
+      if (!primaryId || !duplicateId || primaryId === duplicateId) {
+        const msg = 'Select two different student profiles to merge.';
+        showToast(msg);
+        return {ok: false, message: msg};
+      }
+      const currSnap = snapshotRef.current;
+      const primary = currSnap.students.find((s) => s.id === primaryId && !s.deletedAt);
+      const duplicate = currSnap.students.find((s) => s.id === duplicateId && !s.deletedAt);
+      if (!primary || !duplicate) {
+        const msg = 'Both student profiles must be active to merge.';
+        showToast(msg);
+        return {ok: false, message: msg};
+      }
+
+      const nowMs = Date.now();
+      const now = new Date(nowMs).toISOString();
+      const purgeAt = new Date(nowMs + 7 * 24 * 60 * 60 * 1000).toISOString();
+      const mergedYearHistory =
+        duplicate.schoolYearHistory || primary.schoolYearHistory
+          ? {
+              ...(duplicate.schoolYearHistory || {}),
+              ...(primary.schoolYearHistory || {}),
+            }
+          : undefined;
+      const mergedEnrollmentHistory = [
+        ...(primary.onlineEnrollmentHistory || []),
+        ...(duplicate.onlineEnrollmentHistory || []).filter(
+          (dh) =>
+            !(primary.onlineEnrollmentHistory || []).some(
+              (ph) => ph.applicationCode === dh.applicationCode,
+            ),
+        ),
+      ];
+      const mergedRecord: StudentRecord = {
+        ...primary,
+        oebStuCode: primary.oebStuCode || duplicate.oebStuCode,
+        grade8AdmissionCode: primary.grade8AdmissionCode || duplicate.grade8AdmissionCode,
+        fin: primary.fin || duplicate.fin,
+        fan: primary.fan || duplicate.fan,
+        motherName: primary.motherName || duplicate.motherName,
+        phone: primary.phone || duplicate.phone,
+        emergencyContactName: primary.emergencyContactName || duplicate.emergencyContactName,
+        emergencyContactNumber:
+          primary.emergencyContactNumber || duplicate.emergencyContactNumber,
+        emergencyPhone: primary.emergencyPhone || duplicate.emergencyPhone,
+        address: primary.address || duplicate.address,
+        addressParts: primary.addressParts || duplicate.addressParts,
+        emergencyAddress: primary.emergencyAddress || duplicate.emergencyAddress,
+        identityPhotoRaw: primary.identityPhotoRaw || duplicate.identityPhotoRaw,
+        identityPhotoStamped: primary.identityPhotoStamped || duplicate.identityPhotoStamped,
+        portraitR2Key: primary.portraitR2Key || duplicate.portraitR2Key,
+        transcriptR2Key: primary.transcriptR2Key || duplicate.transcriptR2Key,
+        ministryCardR2Key: primary.ministryCardR2Key || duplicate.ministryCardR2Key,
+        receiptR2Key: primary.receiptR2Key || duplicate.receiptR2Key,
+        previousSchool: primary.previousSchool || duplicate.previousSchool,
+        lastGrade: primary.lastGrade || duplicate.lastGrade,
+        originAddress: primary.originAddress || duplicate.originAddress,
+        origin: primary.origin || duplicate.origin,
+        schoolYearHistory: mergedYearHistory,
+        onlineEnrollmentHistory:
+          mergedEnrollmentHistory.length > 0
+            ? mergedEnrollmentHistory
+            : primary.onlineEnrollmentHistory,
+        updatedAt: now,
+        deviceId: deviceIdRef.current,
+      };
+      const archivedDuplicate: StudentRecord = {
+        ...duplicate,
+        deletedAt: now,
+        purgeAt,
+        updatedAt: now,
+        deviceId: deviceIdRef.current,
+      };
+
+      pushUndo(`Merge ${duplicate.id} into ${primary.id}`, {students: currSnap.students});
+      setSnapshot((curr) => {
+        const relinked = relinkPersonReferences(
+          {
+            ...curr,
+            students: curr.students.map((s) => {
+              if (s.id === primary.id) return mergedRecord;
+              if (s.id === duplicate.id) return archivedDuplicate;
+              return s;
+            }),
+          },
+          duplicate.id,
+          primary.id,
+          'Student',
+        );
+        let nextOutbox = enqueueOutbox(
+          relinked.syncOutbox,
+          'students',
+          mergedRecord.id,
+          'upsert',
+          mergedRecord,
+        );
+        nextOutbox = enqueueOutbox(
+          nextOutbox,
+          'students',
+          archivedDuplicate.id,
+          'delete',
+          archivedDuplicate,
+        );
+        return {
+          ...relinked,
+          syncOutbox: nextOutbox,
+        };
+      });
+      const msg = `Merged ${duplicate.fullName} (${duplicate.id}) into ${primary.fullName} (${primary.id}).`;
+      showToast(msg);
+      return {ok: true, message: msg, merged: mergedRecord};
+    },
+    [isAdmin, pushUndo, showToast],
+  );
 
   const restoreFromRecycleBin = useCallback(
     async (
@@ -3930,7 +4328,11 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   }, []);
 
   const refreshPendingEnrollmentSummary = useCallback(async () => {
-    if (!sessionRef.current.isUnlocked || sessionRef.current.role !== 'Admin') {
+    const roleNow = sessionRef.current.role;
+    if (
+      !sessionRef.current.isUnlocked ||
+      (roleNow !== 'Admin' && roleNow !== 'MASTER_ADMIN')
+    ) {
       return;
     }
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -3950,7 +4352,12 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       15_000,
     );
     if (!res.ok || !res.summary) return;
-    if (!sessionRef.current.isUnlocked || sessionRef.current.role !== 'Admin') return;
+    if (
+      !sessionRef.current.isUnlocked ||
+      (sessionRef.current.role !== 'Admin' &&
+        sessionRef.current.role !== 'MASTER_ADMIN')
+    )
+      return;
 
     const nextCount = Math.max(0, Number(res.summary.pendingCount || 0));
     const latestCode = res.summary.latestApplicationCode || null;
@@ -3995,7 +4402,10 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   }, []);
 
   useEffect(() => {
-    if (!session.isUnlocked || session.role !== 'Admin') {
+    if (
+      !session.isUnlocked ||
+      (session.role !== 'Admin' && session.role !== 'MASTER_ADMIN')
+    ) {
       prevPendingEnrollmentCountRef.current = null;
       setPendingEnrollmentCount(0);
       setLatestPendingEnrollmentCode(null);
@@ -4009,7 +4419,12 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
 
     const handleEnrollmentFocus = () => {
       if (document.hidden) return;
-      if (!sessionRef.current.isUnlocked || sessionRef.current.role !== 'Admin') return;
+      if (
+        !sessionRef.current.isUnlocked ||
+        (sessionRef.current.role !== 'Admin' &&
+          sessionRef.current.role !== 'MASTER_ADMIN')
+      )
+        return;
       if (Date.now() - lastEnrollmentPollAtRef.current < 15000) return;
       void refreshPendingEnrollmentSummary();
     };
@@ -5433,7 +5848,9 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         const currentEndpoint = normalizeEndpoint(cloudCfg.endpointUrl);
         const isCloudConfigured =
           cloudCfg.enabled && cloudCfg.provider !== 'none' && Boolean(currentEndpoint);
-        const isAdminRole = sessionRef.current.role === 'Admin';
+        const isAdminRole =
+          sessionRef.current.role === 'Admin' ||
+          sessionRef.current.role === 'MASTER_ADMIN';
         const needsInitialFullSync =
           isAdminRole &&
           isCloudConfigured &&
@@ -5608,7 +6025,8 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         return;
       }
 
-      const isAdminSession = sess.role === 'Admin';
+      const isAdminSession =
+        sess.role === 'Admin' || sess.role === 'MASTER_ADMIN';
       const cloudReadyPre = isCloudSyncConfigured(snapshotRef.current.settings.cloudSync);
       const preOutbox = isAdminSession
         ? dedupeSyncOutbox(snapshotRef.current.syncOutbox || []).filter((i) => !i.autoSyncPaused)
@@ -5629,7 +6047,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         const currSess = sessionRef.current;
         const hasActiveAdminWork =
           currSess.isUnlocked &&
-          currSess.role === 'Admin' &&
+          (currSess.role === 'Admin' || currSess.role === 'MASTER_ADMIN') &&
           autoSyncEnabledRef.current &&
           dedupeSyncOutbox(snapshotRef.current.syncOutbox || []).some((i) => !i.autoSyncPaused);
         if (hasActiveAdminWork && typeof navigator !== 'undefined' && navigator.onLine !== false) {
@@ -5643,10 +6061,12 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       isAutoSyncRunningRef.current = true;
       setIsAutoSyncRunning(true);
       try {
+        await runWithCrossTabSyncLock(async () => {
         await runSyncWithSingleFlight('sync', async () => {
           const liveSess = sessionRef.current;
           if (!liveSess.isUnlocked || liveSess.role === 'Student') return;
-          const liveIsAdmin = liveSess.role === 'Admin';
+          const liveIsAdmin =
+            liveSess.role === 'Admin' || liveSess.role === 'MASTER_ADMIN';
           if (trigger === 'debounce' && !liveIsAdmin) return;
 
           try {
@@ -5786,11 +6206,29 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
                 checkedAt: new Date().toISOString(),
               });
             } else {
-              if (confirmedFlushed.size > 0) {
-                setSnapshot((curr) => ({
-                  ...curr,
-                  syncOutbox: removeFlushedOutboxItems(curr.syncOutbox || [], confirmedFlushed),
-                }));
+              if (isSessionExpiredError(result.message)) {
+                await forceRemoteLogout('Session expired — please sign in again.');
+                return;
+              }
+              const failedKeys = new Set<string>();
+              for (const item of flightOutbox) {
+                const key = `${item.collection}:${item.recordId}`;
+                if (!confirmedFlushed.has(key)) {
+                  failedKeys.add(key);
+                }
+              }
+              if (confirmedFlushed.size > 0 || failedKeys.size > 0) {
+                setSnapshot((curr) => {
+                  const pruned =
+                    confirmedFlushed.size > 0
+                      ? removeFlushedOutboxItems(curr.syncOutbox || [], confirmedFlushed)
+                      : curr.syncOutbox || [];
+                  const updated =
+                    failedKeys.size > 0
+                      ? recordOutboxRetryFailure(pruned, failedKeys, result.message)
+                      : pruned;
+                  return {...curr, syncOutbox: updated};
+                });
                 await flushSaveNow();
               }
               scheduleDebounceBackoffRetry();
@@ -5802,11 +6240,15 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
               setLastSyncMessage(result.message);
             }
           } catch (err) {
-            scheduleDebounceBackoffRetry();
             const msg =
               err instanceof Error && err.message
                 ? err.message
                 : 'Auto-sync paused briefly after network error.';
+            if (isSessionExpiredError(msg)) {
+              await forceRemoteLogout('Session expired — please sign in again.');
+              return;
+            }
+            scheduleDebounceBackoffRetry();
             setUpdateCheck({
               status: 'error',
               message: msg,
@@ -5814,6 +6256,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
             });
             setLastSyncMessage(msg);
           }
+        });
         });
       } finally {
         isAutoSyncRunningRef.current = false;
@@ -5824,6 +6267,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       checkServiceWorkerUpdateSafe,
       enforceDeviceBan,
       flushSaveNow,
+      forceRemoteLogout,
       isHydrated,
       refreshPendingEnrollmentSummary,
       resetSyncBackoff,
@@ -5834,7 +6278,12 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
 
   // Automatic 2-second debounced upload flush whenever Admin modifies synced records or media
   const activeAdminOutboxSignature = useMemo(() => {
-    if (!session.isUnlocked || session.role !== 'Admin' || !autoSyncEnabled) return '';
+    if (
+      !session.isUnlocked ||
+      (session.role !== 'Admin' && session.role !== 'MASTER_ADMIN') ||
+      !autoSyncEnabled
+    )
+      return '';
     const active = dedupeSyncOutbox(snapshot.syncOutbox || []).filter(
       (item) => !item.autoSyncPaused,
     );
@@ -5851,7 +6300,11 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       autoUploadTimerRef.current = null;
     }
     if (isPublicSandboxUrl() || !isHydrated || !autoSyncEnabled) return;
-    if (!session.isUnlocked || session.role !== 'Admin') return;
+    if (
+      !session.isUnlocked ||
+      (session.role !== 'Admin' && session.role !== 'MASTER_ADMIN')
+    )
+      return;
     if (!isOnline || (typeof navigator !== 'undefined' && navigator.onLine === false)) return;
     if (!activeAdminOutboxSignature) return;
     if (!isCloudSyncConfigured(snapshot.settings.cloudSync)) return;
@@ -6210,10 +6663,13 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     isDeviceBanned,
     deviceBanReason,
     isAdmin,
+    isMasterAdmin,
     isStudent,
     canEnrollStudents,
     isHomeroomTeacher,
     isSubjectOnlyTeacher,
+    toggleMasterStealth,
+    setImpersonatingRole,
     deepLinkStudentId,
     clearDeepLinkStudentId,
     studentTrackData,
@@ -6241,6 +6697,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     bulkUpsertTeachers,
     deleteTeacher,
     applyApprovedStudentFromCloud,
+    mergeStudentProfiles,
     restoreFromRecycleBin,
     permanentlyDeleteFromRecycleBin,
     upsertSubject,

@@ -14,10 +14,12 @@ import {
 import {EnrollmentModal} from '../components/EnrollmentWorkspace';
 import {QrScannerModal} from '../components/QrScannerModal';
 import {HighlightText, SearchBox} from '../components/SearchBox';
+import {TermReadinessBanner} from '../components/TermReadinessBanner';
 import {useSchool} from '../context/SchoolContext';
 import type {StudentRecord, TeacherRecord} from '../types/school';
 import {
   buildIsoIdCardPdfBlob,
+  buildSectionBatchIdCardsPdfBlob,
   exportDossierPdf,
   exportFailingStudentsPdf,
   renderIdCardFaces,
@@ -217,12 +219,41 @@ export const PrintCenterView: React.FC = () => {
     showToast(`Exported ${list.length} ISO ID-1 PDF card(s)`);
   };
 
+  const handleBatchSinglePdf = async () => {
+    if (!isAdmin || list.length === 0) return;
+    setBatchProgress({done: 0, total: list.length});
+    try {
+      const people: IdCardPersonInput[] = list.map((p) =>
+        mode === 'students'
+          ? {kind: 'Student', student: p as StudentRecord}
+          : {kind: 'Teacher', teacher: p as TeacherRecord},
+      );
+      const secLabel =
+        mode === 'students'
+          ? visibleFolders.find((f) => f.id === folderId)?.label || folderId
+          : 'Teachers';
+      const {blob, filename} = await buildSectionBatchIdCardsPdfBlob(
+        people,
+        snapshot,
+        secLabel,
+        (done, total) => setBatchProgress({done, total}),
+      );
+      await savePdfCrossPlatform(blob, filename);
+      showToast(`Saved ${filename} (${list.length} page${list.length === 1 ? '' : 's'})`);
+    } catch {
+      showToast('Could not generate combined batch PDF.');
+    } finally {
+      setBatchProgress(null);
+    }
+  };
+
   const canShareFiles =
     typeof navigator !== 'undefined' && typeof navigator.canShare === 'function';
   const hasDirPicker = typeof window !== 'undefined' && 'showDirectoryPicker' in window;
 
   return (
     <div className="space-y-6 max-w-7xl mx-auto">
+      <TermReadinessBanner compact />
       {/* Top Controls */}
       <div className="no-print bb-card rounded-2xl p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -311,14 +342,25 @@ export const PrintCenterView: React.FC = () => {
           }`}
           style={{borderColor: 'var(--border-subtle)'}}
         >
+          {isAdmin && (
+            <button
+              type="button"
+              disabled={Boolean(batchProgress) || list.length === 0}
+              onClick={() => void handleBatchSinglePdf()}
+              className="bb-btn-primary inline-flex items-center gap-1.5 text-xs"
+            >
+              <Printer className="w-4 h-4" />
+              <span>Batch Print Section IDs (1 PDF · {list.length})</span>
+            </button>
+          )}
           <button
             type="button"
             disabled={Boolean(batchProgress) || list.length === 0}
             onClick={() => handleBatchDownload(false)}
-            className="bb-btn-primary inline-flex items-center gap-1.5 text-xs"
+            className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs"
           >
             <Download className="w-4 h-4" />
-            <span>Batch Download A4 PDFs ({list.length})</span>
+            <span>Download Separate PDFs ({list.length})</span>
           </button>
           {hasDirPicker && (
             <button

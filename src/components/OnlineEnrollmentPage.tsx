@@ -2,17 +2,22 @@ import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import jsQR from 'jsqr';
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
+  BookOpen,
   Camera,
   Check,
   CheckCircle2,
   Clock,
   Copy,
+  Crop,
   Eye,
   EyeOff,
   FileImage,
   FileText,
+  GraduationCap,
+  HelpCircle,
   Loader2,
   MapPin,
   QrCode,
@@ -22,6 +27,7 @@ import {
   Sparkles,
   Upload,
   UserCheck,
+  UserPlus,
   X,
   XCircle,
 } from 'lucide-react';
@@ -31,11 +37,13 @@ import {
   extractEnrollmentIdFromQrText,
   fetchPublicEnrollmentConfig,
   fetchPublicEnrollmentStatus,
+  findReturningEnrollmentId,
   submitPublicEnrollment,
   verifyExistingStudentById,
 } from '../services/onlineEnrollmentService';
 import type {
   AddressInfo,
+  NewAdmissionSubtype,
   PublicEnrollmentConfig,
   PublicEnrollmentStatus,
   PublicVerifyMatch,
@@ -53,8 +61,12 @@ import {
   formatAddressParts,
   formatFanGrouped,
   formatFinGrouped,
+  isValidGrade8AdmissionCode,
+  isValidOebStuCode,
   normalizeFan,
   normalizeFin,
+  normalizeGrade8AdmissionCode,
+  normalizeOebStuCode,
   normalizePhone,
   parsePastedAddress,
 } from '../utils/identity';
@@ -63,10 +75,36 @@ import {
   prepareTranscriptPdfForUpload,
 } from '../utils/imageCompression';
 import {
+  INVALID_PORTRAIT_MESSAGE,
+  processUploadedPortrait,
+  type PortraitBoundingBox,
+} from '../utils/portraitProcessor';
+import {
   applyFaviconFromLogo,
   readCachedSchoolLogo,
   refreshPublicLogoFromWorker,
 } from '../utils/schoolLogo';
+import {PortraitAdjusterSheet} from './PortraitAdjusterSheet';
+
+type PortalLang = 'om' | 'am' | 'en';
+
+const RETURNING_BANNER_COPY: Record<PortalLang, {title: string; body: string; guideLabel: string}> = {
+  om: {
+    title: 'Barataa/ttuu Mana Barumsaa Biftuu Barii turtee?',
+    body: 'Barataa/ttuu Mana Barumsaa Sad. 2ffaa Biftuu Bariitti barachaa jirtu yoo taate, "Promoted" ykn "Repeated" filadhuatii lakkoofsa ENR-... kee galchi — gonkumaa "New" hin filatin.',
+    guideLabel: 'Qajeelfama dubbisi',
+  },
+  am: {
+    title: 'ቀደም ሲል የቢፍቱ ባሪ ሁለተኛ ደረጃ ት/ቤት ተማሪ ነዎት?',
+    body: 'ቀደም ብለው በቢፍቱ ባሪ ሁለተኛ ደረጃ ት/ቤት የሚማሩ ከሆነ "Promoted" ወይም "Repeated" ይምረጡ እና የENR-... መለያዎን ያስገቡ — በጭራሽ "New" አይምረጡ።',
+    guideLabel: 'መመሪያውን ያንብቡ',
+  },
+  en: {
+    title: 'Returning Student?',
+    body: 'Already studying at Biftu Bari Secondary School? Choose Promoted or Repeated and enter your ENR-... ID—never choose New.',
+    guideLabel: 'Read guide',
+  },
+};
 
 type PortalTab = 'apply' | 'track';
 
@@ -435,8 +473,12 @@ export const OnlineEnrollmentPage: React.FC = () => {
   const [configLoading, setConfigLoading] = useState(true);
   const [configError, setConfigError] = useState('');
 
+  // Portal language for prominent returning-student warning (OM default, AM, EN)
+  const [portalLang, setPortalLang] = useState<PortalLang>('om');
+
   // Shared type & payment fields
   const [studentType, setStudentType] = useState<StudentAdmissionType>('New');
+  const [newAdmissionSubtype, setNewAdmissionSubtype] = useState<NewAdmissionSubtype>('GRADE_9');
   const [paymentReference, setPaymentReference] = useState('');
   const [receiptDataUrl, setReceiptDataUrl] = useState('');
   const [receiptBlob, setReceiptBlob] = useState<Blob | null>(null);
@@ -446,6 +488,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
 
   // Returning student (Promoted / Repeated) verification state
   const [enrInput, setEnrInput] = useState('');
+  const [returningOebStuCode, setReturningOebStuCode] = useState('');
   const [verifyBusy, setVerifyBusy] = useState(false);
   const [verifyError, setVerifyError] = useState('');
   const [verifiedMatch, setVerifiedMatch] = useState<PublicVerifyMatch | null>(null);
@@ -457,6 +500,15 @@ export const OnlineEnrollmentPage: React.FC = () => {
   const streamRef = useRef<MediaStream | null>(null);
   const rafRef = useRef<number | null>(null);
 
+  // Forgot ENR ID bottom sheet state
+  const [findIdOpen, setFindIdOpen] = useState(false);
+  const [findFullName, setFindFullName] = useState('');
+  const [findDobEc, setFindDobEc] = useState('');
+  const [findEmergencyPhone, setFindEmergencyPhone] = useState('');
+  const [findBusy, setFindBusy] = useState(false);
+  const [findError, setFindError] = useState('');
+  const [findSuccess, setFindSuccess] = useState('');
+
   // New Student canonical 4-step state
   const [newStep, setNewStep] = useState(0);
   const [fullName, setFullName] = useState('');
@@ -466,6 +518,8 @@ export const OnlineEnrollmentPage: React.FC = () => {
   const [phone, setPhone] = useState('');
   const [fin, setFin] = useState('');
   const [fan, setFan] = useState('');
+  const [oebStuCode, setOebStuCode] = useState('');
+  const [grade8AdmissionCode, setGrade8AdmissionCode] = useState('');
   const [grade, setGrade] = useState<number>(9);
   const [section, setSection] = useState('A');
   const [stream, setStream] = useState<StreamType>('General');
@@ -478,7 +532,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
   const [emergencyContactName, setEmergencyContactName] = useState('');
   const [emergencyContactNumber, setEmergencyContactNumber] = useState('');
 
-  // Required Previous Transcript upload (New students only: image <= 450 KB or PDF <= 2.5 MB)
+  // Required Previous Transcript upload (Transferred students: image <= 450 KB or PDF <= 2.5 MB)
   const [transcriptDataUrl, setTranscriptDataUrl] = useState('');
   const [transcriptBlob, setTranscriptBlob] = useState<Blob | null>(null);
   const [transcriptMimeType, setTranscriptMimeType] = useState('');
@@ -486,16 +540,32 @@ export const OnlineEnrollmentPage: React.FC = () => {
   const [transcriptSizeNote, setTranscriptSizeNote] = useState('');
   const [transcriptBusy, setTranscriptBusy] = useState(false);
 
+  // Required Grade 8 Ministry Card upload (Grade 9 New students: image <= 450 KB or PDF <= 2.5 MB)
+  const [ministryCardDataUrl, setMinistryCardDataUrl] = useState('');
+  const [ministryCardBlob, setMinistryCardBlob] = useState<Blob | null>(null);
+  const [ministryCardMimeType, setMinistryCardMimeType] = useState('');
+  const [ministryCardFileName, setMinistryCardFileName] = useState('');
+  const [ministryCardSizeNote, setMinistryCardSizeNote] = useState('');
+  const [ministryCardBusy, setMinistryCardBusy] = useState(false);
+
   // Optional portal password (client-side fresh 16-byte salt + PBKDF2-SHA256)
   const [portalPassword, setPortalPassword] = useState('');
   const [showPortalPassword, setShowPortalPassword] = useState(false);
 
-  // Portrait upload (New students only)
+  // Mandatory Portrait upload + smart adjuster (New students)
   const [portraitDataUrl, setPortraitDataUrl] = useState('');
   const [portraitBlob, setPortraitBlob] = useState<Blob | null>(null);
   const [portraitFileName, setPortraitFileName] = useState('');
   const [portraitSizeNote, setPortraitSizeNote] = useState('');
   const [portraitBusy, setPortraitBusy] = useState(false);
+  const [portraitError, setPortraitError] = useState('');
+  const [portraitAdjuster, setPortraitAdjuster] = useState<{
+    sourceDataUrl: string;
+    suggestedBox?: PortraitBoundingBox;
+    autoTone?: {brightness: number; contrast: number};
+    fileName: string;
+  } | null>(null);
+  const portraitInputRef = useRef<HTMLInputElement | null>(null);
 
   const [submitError, setSubmitError] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -771,34 +841,49 @@ export const OnlineEnrollmentPage: React.FC = () => {
     e.target.value = '';
     if (!file) return;
     setSubmitError('');
-    if (kind === 'receipt') setReceiptBusy(true);
-    else setPortraitBusy(true);
-    try {
-      const result = await compressImageForUpload(file, {
-        kind: kind === 'receipt' ? 'receipt' : 'portrait',
-        preserveAlpha: false,
-      });
-      if (!isMountedRef.current) return;
-      if (kind === 'receipt') {
+    if (kind === 'receipt') {
+      setReceiptBusy(true);
+      try {
+        const result = await compressImageForUpload(file, {
+          kind: 'receipt',
+          preserveAlpha: false,
+        });
+        if (!isMountedRef.current) return;
         setReceiptBlob(result.blob);
         setReceiptDataUrl(result.dataUrl);
         setReceiptFileName(result.fileName);
         setReceiptSizeNote(result.sizeDeltaLabel);
-      } else {
-        setPortraitBlob(result.blob);
-        setPortraitDataUrl(result.dataUrl);
-        setPortraitFileName(result.fileName);
-        setPortraitSizeNote(result.sizeDeltaLabel);
+      } catch (err) {
+        if (isMountedRef.current) {
+          setSubmitError(err instanceof Error ? err.message : 'Could not process selected receipt image.');
+        }
+      } finally {
+        if (isMountedRef.current) setReceiptBusy(false);
       }
-    } catch (err) {
+      return;
+    }
+
+    setPortraitError('');
+    setPortraitBusy(true);
+    try {
+      const analysis = await processUploadedPortrait(file, '3:4');
+      if (!isMountedRef.current) return;
+      if (!analysis.ok || !analysis.sourceDataUrl) {
+        setPortraitError(analysis.error || INVALID_PORTRAIT_MESSAGE);
+        return;
+      }
+      setPortraitAdjuster({
+        sourceDataUrl: analysis.sourceDataUrl,
+        suggestedBox: analysis.suggestedBox,
+        autoTone: analysis.autoTone,
+        fileName: `${file.name.replace(/\.[^.]+$/, '') || 'portrait'}.webp`,
+      });
+    } catch {
       if (isMountedRef.current) {
-        setSubmitError(err instanceof Error ? err.message : 'Could not process selected image.');
+        setPortraitError(INVALID_PORTRAIT_MESSAGE);
       }
     } finally {
-      if (isMountedRef.current) {
-        if (kind === 'receipt') setReceiptBusy(false);
-        else setPortraitBusy(false);
-      }
+      if (isMountedRef.current) setPortraitBusy(false);
     }
   };
 
@@ -839,15 +924,118 @@ export const OnlineEnrollmentPage: React.FC = () => {
     }
   };
 
+  const handleMinistryCardSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setSubmitError('');
+    setMinistryCardBusy(true);
+    try {
+      const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
+      if (isPdf) {
+        const prepared = prepareTranscriptPdfForUpload(file);
+        if (!isMountedRef.current) return;
+        setMinistryCardBlob(prepared.blob);
+        setMinistryCardDataUrl('');
+        setMinistryCardMimeType(prepared.mimeType);
+        setMinistryCardFileName(prepared.fileName);
+        setMinistryCardSizeNote(prepared.sizeDeltaLabel);
+      } else {
+        const result = await compressImageForUpload(file, {
+          kind: 'transcript',
+          preserveAlpha: false,
+        });
+        if (!isMountedRef.current) return;
+        setMinistryCardBlob(result.blob);
+        setMinistryCardDataUrl(result.dataUrl);
+        setMinistryCardMimeType(result.mimeType);
+        setMinistryCardFileName(result.fileName);
+        setMinistryCardSizeNote(result.sizeDeltaLabel);
+      }
+    } catch (err) {
+      if (isMountedRef.current) {
+        setSubmitError(err instanceof Error ? err.message : 'Could not process Grade 8 Ministry Card file.');
+      }
+    } finally {
+      if (isMountedRef.current) setMinistryCardBusy(false);
+    }
+  };
+
+  const handleFindEnrollmentId = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFindError('');
+    setFindSuccess('');
+    const cleanName = findFullName.trim();
+    const cleanPhone = findEmergencyPhone.trim();
+    const dobMatch = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(findDobEc.trim());
+    if (cleanName.length < 3) {
+      setFindError('Enter your exact full name as shown on your school record.');
+      return;
+    }
+    if (!dobMatch) {
+      setFindError('Enter your Ethiopian date of birth as DD/MM/YYYY (e.g., 14/05/2003).');
+      return;
+    }
+    const ecDay = Number(dobMatch[1]);
+    const ecMonth = Number(dobMatch[2]);
+    const ecYear = Number(dobMatch[3]);
+    if (ecYear < 1980 || ecYear > 2020 || ecMonth < 1 || ecMonth > 13 || ecDay < 1 || ecDay > getEcMonthMaxDays(ecYear, ecMonth)) {
+      setFindError('Enter a valid Ethiopian calendar date (DD/MM/YYYY E.C.).');
+      return;
+    }
+    if (cleanPhone.replace(/\D/g, '').length < 9) {
+      setFindError('Enter a valid emergency contact phone number.');
+      return;
+    }
+    const gcDate = ecToGc(ecYear, ecMonth, ecDay);
+    const isoDob = toIsoDate(gcDate);
+
+    setFindBusy(true);
+    const res = await findReturningEnrollmentId({
+      fullName: cleanName,
+      dateOfBirth: isoDob,
+      emergencyContactNumber: cleanPhone,
+    });
+    if (!isMountedRef.current) return;
+    setFindBusy(false);
+    if (!res.ok || !res.enrollmentId) {
+      setFindError(res.error || 'No matching active student record found. Check spelling, Ethiopian DOB, and emergency phone.');
+      return;
+    }
+    setFindSuccess(`Found ${res.enrollmentId}! Auto-filling and verifying...`);
+    setEnrInput(res.enrollmentId);
+    window.setTimeout(() => {
+      if (!isMountedRef.current) return;
+      setFindIdOpen(false);
+      setFindSuccess('');
+      void handleVerifyEnr(res.enrollmentId!);
+    }, 650);
+  };
+
   const validateNewStudentStep = (stepIdx: number): boolean => {
     setSubmitError('');
     if (stepIdx === 0) {
+      if (!portraitBlob && !portraitDataUrl) {
+        setSubmitError('Please upload a clear front-facing Student Portrait photo before continuing.');
+        setPortraitError(INVALID_PORTRAIT_MESSAGE);
+        return false;
+      }
       if (fullName.trim().length < 2) {
         setSubmitError('Please enter the student full name.');
         return false;
       }
       if (!/^\d{4}-\d{2}-\d{2}$/.test(dateOfBirth)) {
         setSubmitError('Please select a valid date of birth.');
+        return false;
+      }
+      if (newAdmissionSubtype === 'TRANSFERRED') {
+        const cleanStu = normalizeOebStuCode(oebStuCode);
+        if (!isValidOebStuCode(cleanStu)) {
+          setSubmitError('OEB Student ID (STU Number) is required for Transferred students (4–20 digits only, no letters).');
+          return false;
+        }
+      } else if (oebStuCode && !isValidOebStuCode(oebStuCode)) {
+        setSubmitError('OEB Student ID (STU Number) must be 4–20 digits only, with no letters.');
         return false;
       }
       if (fin && fin.length !== 12) {
@@ -859,9 +1047,45 @@ export const OnlineEnrollmentPage: React.FC = () => {
         return false;
       }
     }
-    if (stepIdx === 1 && !transcriptBlob && !transcriptDataUrl) {
-      setSubmitError('Please upload your Previous Transcript (PNG, JPEG, WebP, or PDF up to 2.5 MB).');
-      return false;
+    if (stepIdx === 1) {
+      if (newAdmissionSubtype === 'GRADE_9') {
+        const cleanG8 = normalizeGrade8AdmissionCode(grade8AdmissionCode);
+        if (!isValidGrade8AdmissionCode(cleanG8)) {
+          setSubmitError('Please enter your exact 7-digit Grade 8 Ministry admission code (including leading zeros).');
+          return false;
+        }
+        if (!ministryCardBlob && !ministryCardDataUrl) {
+          setSubmitError('Please upload your Grade 8 Ministry Card (PNG, JPEG, WebP, or PDF up to 2.5 MB).');
+          return false;
+        }
+      } else {
+        if (!previousSchool.trim()) {
+          setSubmitError('Please enter your Previous School Name.');
+          return false;
+        }
+        if (!lastGradeCompleted.trim()) {
+          setSubmitError('Please enter your Last Grade Completed.');
+          return false;
+        }
+        if (!transcriptBlob && !transcriptDataUrl) {
+          setSubmitError('Please upload your Previous School Transcript (PNG, JPEG, WebP, or PDF up to 2.5 MB).');
+          return false;
+        }
+      }
+    }
+    if (stepIdx === 2) {
+      if (!addressParts.region.trim() || !addressParts.zone.trim() || !addressParts.woreda.trim() || !addressParts.kebele.trim()) {
+        setSubmitError('Please fill in Region, Zone, Woreda, and Kebele.');
+        return false;
+      }
+      if (emergencyContactName.trim().length < 2) {
+        setSubmitError('Please enter an Emergency Contact Name.');
+        return false;
+      }
+      if (emergencyContactNumber.replace(/\D/g, '').length < 9) {
+        setSubmitError('Please enter a valid Emergency Contact Phone Number.');
+        return false;
+      }
     }
     return true;
   };
@@ -883,6 +1107,11 @@ export const OnlineEnrollmentPage: React.FC = () => {
         setSubmitError('Please verify your existing Enrollment Number first.');
         return;
       }
+      const cleanReturningStu = normalizeOebStuCode(returningOebStuCode);
+      if (returningOebStuCode && !isValidOebStuCode(cleanReturningStu)) {
+        setSubmitError('OEB Student ID (STU Number) must be 4–20 digits only, with no letters.');
+        return;
+      }
       if (!receiptBlob && !receiptDataUrl) {
         setSubmitError('Please upload a payment screenshot or bank receipt image.');
         return;
@@ -892,6 +1121,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
         const res = await submitPublicEnrollment({
           studentType,
           enrollmentNumber: verifiedMatch.id,
+          ...(cleanReturningStu ? {oebStuCode: cleanReturningStu} : {}),
           paymentReference: cleanTxRef,
           paymentTxRef: cleanTxRef,
           receiptBlob: receiptBlob || undefined,
@@ -906,11 +1136,15 @@ export const OnlineEnrollmentPage: React.FC = () => {
           );
           return;
         }
+        const expectedReturningFee =
+          studentType === 'Promoted'
+            ? Number(res.expectedFeeEtb ?? config?.promotedFeeEtb ?? config?.fees.Promoted ?? 0)
+            : Number(res.expectedFeeEtb ?? config?.repeatedFeeEtb ?? config?.fees.Repeated ?? 0);
         setReceiptResult({
           applicationCode: res.applicationCode,
           enrollmentNumber: res.enrollmentNumber || verifiedMatch.id,
           studentType: res.studentType || studentType,
-          expectedFeeEtb: Number(res.expectedFeeEtb ?? config?.fees[studentType] ?? 0),
+          expectedFeeEtb: expectedReturningFee,
           submittedAt: res.submittedAt || new Date().toISOString(),
         });
         setTrackCode(verifiedMatch.id);
@@ -921,14 +1155,17 @@ export const OnlineEnrollmentPage: React.FC = () => {
       return;
     }
 
-    // New student submission
+    // New student submission — validate all steps
     if (!validateNewStudentStep(0)) {
       setNewStep(0);
       return;
     }
-    if (!transcriptBlob && !transcriptDataUrl) {
+    if (!validateNewStudentStep(1)) {
       setNewStep(1);
-      setSubmitError('Please upload your Previous Transcript (PNG, JPEG, WebP, or PDF up to 2.5 MB).');
+      return;
+    }
+    if (!validateNewStudentStep(2)) {
+      setNewStep(2);
       return;
     }
     if (!receiptBlob && !receiptDataUrl) {
@@ -951,20 +1188,25 @@ export const OnlineEnrollmentPage: React.FC = () => {
       }
 
       const formattedAddr = formatAddressParts(addressParts);
+      const cleanStu = normalizeOebStuCode(oebStuCode);
+      const cleanG8 = normalizeGrade8AdmissionCode(grade8AdmissionCode);
       const res = await submitPublicEnrollment({
         studentType: 'New',
+        newAdmissionSubtype,
         fullName: fullName.trim(),
         gender,
         dateOfBirth,
-        grade,
+        grade: newAdmissionSubtype === 'GRADE_9' ? 9 : grade,
         section,
-        stream: grade <= 10 ? 'General' : stream,
+        stream: newAdmissionSubtype === 'GRADE_9' || grade <= 10 ? 'General' : stream,
         motherName: motherName.trim(),
         phone: normalizePhone(phone),
         emergencyContactName: emergencyContactName.trim(),
         emergencyContactNumber: normalizePhone(emergencyContactNumber),
         fin: normalizeFin(fin),
         fan: normalizeFan(fan),
+        ...(cleanStu ? {oebStuCode: cleanStu} : {}),
+        ...(newAdmissionSubtype === 'GRADE_9' && cleanG8 ? {grade8AdmissionCode: cleanG8} : {}),
         previousSchool: previousSchool.trim(),
         transferCertNo: transferCertNo.trim(),
         lastGradeCompleted: lastGradeCompleted.trim(),
@@ -976,9 +1218,17 @@ export const OnlineEnrollmentPage: React.FC = () => {
         receiptBlob: receiptBlob || undefined,
         receiptFileName: receiptFileName || undefined,
         ...(receiptBlob ? {} : {receiptDataUrl}),
-        transcriptBlob: transcriptBlob || undefined,
-        transcriptFileName: transcriptFileName || undefined,
-        ...(transcriptBlob ? {} : {transcriptDataUrl}),
+        ...(newAdmissionSubtype === 'TRANSFERRED'
+          ? {
+              transcriptBlob: transcriptBlob || undefined,
+              transcriptFileName: transcriptFileName || undefined,
+              ...(transcriptBlob ? {} : {transcriptDataUrl}),
+            }
+          : {
+              ministryCardBlob: ministryCardBlob || undefined,
+              ministryCardFileName: ministryCardFileName || undefined,
+              ...(ministryCardBlob ? {} : {ministryCardDataUrl}),
+            }),
         ...(portraitBlob
           ? {portraitBlob, portraitFileName: portraitFileName || undefined}
           : portraitDataUrl
@@ -996,10 +1246,14 @@ export const OnlineEnrollmentPage: React.FC = () => {
         return;
       }
       setPortalPassword('');
+      const expectedNewFee =
+        newAdmissionSubtype === 'GRADE_9'
+          ? Number(res.expectedFeeEtb ?? config?.newGrade9FeeEtb ?? config?.fees.New ?? 0)
+          : Number(res.expectedFeeEtb ?? config?.newTransferredFeeEtb ?? config?.fees.New ?? 0);
       setReceiptResult({
         applicationCode: res.applicationCode,
         studentType: 'New',
-        expectedFeeEtb: Number(res.expectedFeeEtb ?? config?.fees.New ?? 0),
+        expectedFeeEtb: expectedNewFee,
         submittedAt: res.submittedAt || new Date().toISOString(),
       });
       setTrackCode(res.applicationCode);
@@ -1032,7 +1286,18 @@ export const OnlineEnrollmentPage: React.FC = () => {
     setTrackStatus(res.status);
   };
 
-  const activeFee = config?.fees[studentType] ?? 0;
+  const grade9Fee = config?.newGrade9FeeEtb ?? config?.fees.New ?? 0;
+  const transferredFee = config?.newTransferredFeeEtb ?? config?.fees.New ?? 0;
+  const promotedFee = config?.promotedFeeEtb ?? config?.fees.Promoted ?? 0;
+  const repeatedFee = config?.repeatedFeeEtb ?? config?.fees.Repeated ?? 0;
+  const activeFee =
+    studentType === 'New'
+      ? newAdmissionSubtype === 'GRADE_9'
+        ? grade9Fee
+        : transferredFee
+      : studentType === 'Promoted'
+        ? promotedFee
+        : repeatedFee;
   const isReturningType = studentType === 'Promoted' || studentType === 'Repeated';
 
   const paymentAccountCard = (
@@ -1240,13 +1505,24 @@ export const OnlineEnrollmentPage: React.FC = () => {
             </div>
           </div>
 
-          <a
-            href="/"
-            className="min-h-[44px] px-3 rounded-xl inline-flex items-center gap-1.5 text-xs font-semibold text-white/95 border border-white/25 hover:bg-white/10 transition-colors shrink-0"
-          >
-            <ArrowLeft className="w-4 h-4" aria-hidden="true" />
-            <span className="hidden sm:inline">Sign In</span>
-          </a>
+          <div className="flex items-center gap-2 shrink-0">
+            <a
+              href="/?guide=1"
+              target="_blank"
+              rel="noreferrer"
+              className="min-h-[44px] px-3 rounded-xl inline-flex items-center gap-1.5 text-xs font-semibold text-white/95 border border-[#D99B26]/55 bg-[#D99B26]/15 hover:bg-[#D99B26]/25 transition-colors"
+            >
+              <BookOpen className="w-4 h-4 shrink-0" style={{color: '#F6D383'}} aria-hidden="true" />
+              <span>Guide</span>
+            </a>
+            <a
+              href="/"
+              className="min-h-[44px] px-3 rounded-xl inline-flex items-center gap-1.5 text-xs font-semibold text-white/95 border border-white/25 hover:bg-white/10 transition-colors"
+            >
+              <ArrowLeft className="w-4 h-4" aria-hidden="true" />
+              <span className="hidden sm:inline">Sign In</span>
+            </a>
+          </div>
         </div>
       </header>
 
@@ -1286,6 +1562,55 @@ export const OnlineEnrollmentPage: React.FC = () => {
             <span>Track Status</span>
           </button>
         </div>
+
+        {/* Trilingual returning-student warning banner (OM default, AM, EN) */}
+        {activeTab === 'apply' && !receiptResult && (
+          <div
+            role="note"
+            className="rounded-2xl p-4 border space-y-2.5"
+            style={{
+              backgroundColor: 'rgba(217, 155, 38, 0.12)',
+              borderColor: 'rgba(217, 155, 38, 0.55)',
+            }}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs sm:text-sm font-bold" style={{color: '#0B2545'}}>
+                <AlertTriangle className="w-4 h-4 shrink-0" style={{color: '#B45309'}} aria-hidden="true" />
+                <span>{RETURNING_BANNER_COPY[portalLang].title}</span>
+              </div>
+              <div className="inline-flex rounded-lg border overflow-hidden" style={{borderColor: 'rgba(11, 37, 69, 0.2)'}}>
+                {(['om', 'am', 'en'] as const).map((code) => (
+                  <button
+                    key={code}
+                    type="button"
+                    onClick={() => setPortalLang(code)}
+                    className="min-h-[34px] px-2.5 text-[11px] font-bold uppercase transition-colors"
+                    style={
+                      portalLang === code
+                        ? {backgroundColor: '#0B2545', color: '#FFFFFF'}
+                        : {backgroundColor: '#FFFFFF', color: '#0B2545'}
+                    }
+                  >
+                    {code === 'om' ? 'OM' : code === 'am' ? 'AM' : 'EN'}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <p className="text-xs sm:text-sm leading-relaxed" style={{color: '#0B2545'}}>
+              {RETURNING_BANNER_COPY[portalLang].body}
+            </p>
+            <a
+              href="/?guide=1"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1.5 text-xs font-bold underline underline-offset-2"
+              style={{color: '#0B2545'}}
+            >
+              <BookOpen className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>{RETURNING_BANNER_COPY[portalLang].guideLabel}</span>
+            </a>
+          </div>
+        )}
 
         {activeTab === 'apply' ? (
           receiptResult ? (
@@ -1401,10 +1726,19 @@ export const OnlineEnrollmentPage: React.FC = () => {
                     setTranscriptMimeType('');
                     setTranscriptFileName('');
                     setTranscriptSizeNote('');
+                    setMinistryCardBlob(null);
+                    setMinistryCardDataUrl('');
+                    setMinistryCardMimeType('');
+                    setMinistryCardFileName('');
+                    setMinistryCardSizeNote('');
                     setPortraitBlob(null);
                     setPortraitDataUrl('');
                     setPortraitFileName('');
                     setPortraitSizeNote('');
+                    setPortraitError('');
+                    setOebStuCode('');
+                    setGrade8AdmissionCode('');
+                    setReturningOebStuCode('');
                     setVerifiedMatch(null);
                     setEnrInput('');
                     setNewStep(0);
@@ -1462,7 +1796,16 @@ export const OnlineEnrollmentPage: React.FC = () => {
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   {STUDENT_TYPES.map((opt) => {
                     const selected = studentType === opt.type;
-                    const fee = config?.fees[opt.type] ?? 0;
+                    const feeLabel =
+                      opt.type === 'New'
+                        ? configLoading
+                          ? '—'
+                          : grade9Fee === transferredFee
+                            ? formatEtb(grade9Fee)
+                            : `From ${formatEtb(Math.min(grade9Fee, transferredFee))}`
+                        : configLoading
+                          ? '—'
+                          : formatEtb(opt.type === 'Promoted' ? promotedFee : repeatedFee);
                     return (
                       <button
                         key={opt.type}
@@ -1492,13 +1835,13 @@ export const OnlineEnrollmentPage: React.FC = () => {
                             {opt.label}
                           </span>
                           <span
-                            className="text-xs font-extrabold px-2 py-0.5 rounded-md tabular-data"
+                            className="text-xs font-extrabold px-2 py-0.5 rounded-md tabular-data shrink-0"
                             style={{
                               backgroundColor: selected ? '#D99B26' : 'var(--brand-soft)',
                               color: selected ? '#0B2545' : 'var(--brand-primary)',
                             }}
                           >
-                            {configLoading ? '—' : formatEtb(fee)}
+                            {feeLabel}
                           </span>
                         </div>
                         <span className="text-[11px]" style={{color: 'var(--text-muted)'}}>
@@ -1508,6 +1851,98 @@ export const OnlineEnrollmentPage: React.FC = () => {
                     );
                   })}
                 </div>
+
+                {/* Hierarchical Sub-Cards when New Student is selected */}
+                {studentType === 'New' && (
+                  <div className="space-y-2 pt-1">
+                    <p className="text-xs font-bold uppercase tracking-wide" style={{color: 'var(--brand-primary)'}}>
+                      Choose New Admission Track <span className="text-red-600">*</span>
+                    </p>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setNewAdmissionSubtype('GRADE_9');
+                          setGrade(9);
+                          setStream('General');
+                          setSubmitError('');
+                        }}
+                        className="min-h-[82px] p-3.5 rounded-xl border text-left transition-all flex flex-col justify-between gap-1.5"
+                        style={
+                          newAdmissionSubtype === 'GRADE_9'
+                            ? {
+                                backgroundColor: 'rgba(11, 37, 69, 0.08)',
+                                borderColor: '#0B2545',
+                                boxShadow: '0 0 0 1px #0B2545',
+                              }
+                            : {
+                                backgroundColor: 'var(--surface-elevated)',
+                                borderColor: 'var(--border-subtle)',
+                              }
+                        }
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1.5 text-sm font-bold" style={{color: '#0B2545'}}>
+                            <GraduationCap className="w-4 h-4 shrink-0" />
+                            <span>Grade 9 Admission</span>
+                          </span>
+                          <span
+                            className="text-xs font-extrabold px-2 py-0.5 rounded-md tabular-data shrink-0"
+                            style={{
+                              backgroundColor: newAdmissionSubtype === 'GRADE_9' ? '#D99B26' : 'var(--brand-soft)',
+                              color: '#0B2545',
+                            }}
+                          >
+                            {configLoading ? '—' : formatEtb(grade9Fee)}
+                          </span>
+                        </div>
+                        <span className="text-[11px]" style={{color: 'var(--text-secondary)'}}>
+                          Requires 7-digit Grade 8 Ministry admission code &amp; Ministry Card upload.
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setNewAdmissionSubtype('TRANSFERRED');
+                          setSubmitError('');
+                        }}
+                        className="min-h-[82px] p-3.5 rounded-xl border text-left transition-all flex flex-col justify-between gap-1.5"
+                        style={
+                          newAdmissionSubtype === 'TRANSFERRED'
+                            ? {
+                                backgroundColor: 'rgba(11, 37, 69, 0.08)',
+                                borderColor: '#0B2545',
+                                boxShadow: '0 0 0 1px #0B2545',
+                              }
+                            : {
+                                backgroundColor: 'var(--surface-elevated)',
+                                borderColor: 'var(--border-subtle)',
+                              }
+                        }
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1.5 text-sm font-bold" style={{color: '#0B2545'}}>
+                            <UserPlus className="w-4 h-4 shrink-0" />
+                            <span>Transferred Student</span>
+                          </span>
+                          <span
+                            className="text-xs font-extrabold px-2 py-0.5 rounded-md tabular-data shrink-0"
+                            style={{
+                              backgroundColor: newAdmissionSubtype === 'TRANSFERRED' ? '#D99B26' : 'var(--brand-soft)',
+                              color: '#0B2545',
+                            }}
+                          >
+                            {configLoading ? '—' : formatEtb(transferredFee)}
+                          </span>
+                        </div>
+                        <span className="text-[11px]" style={{color: 'var(--text-secondary)'}}>
+                          Transferring from another secondary school. Requires numeric OEB STU ID &amp; transcript.
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {paymentAccountCard}
               </section>
@@ -1615,6 +2050,22 @@ export const OnlineEnrollmentPage: React.FC = () => {
                       </div>
                     )}
 
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFindError('');
+                          setFindSuccess('');
+                          setFindIdOpen(true);
+                        }}
+                        className="min-h-[44px] px-3 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 border transition-colors hover:bg-black/5"
+                        style={{borderColor: 'rgba(217, 155, 38, 0.6)', color: '#0B2545', backgroundColor: 'rgba(217, 155, 38, 0.1)'}}
+                      >
+                        <HelpCircle className="w-4 h-4 shrink-0" style={{color: '#B45309'}} />
+                        <span>Forgot your ENR ID?</span>
+                      </button>
+                    </div>
+
                     {verifiedMatch && (
                       <div
                         className="p-4 rounded-xl border space-y-2"
@@ -1647,6 +2098,25 @@ export const OnlineEnrollmentPage: React.FC = () => {
                         </p>
                       </div>
                     )}
+
+                    <div className="pt-2 border-t space-y-1.5" style={{borderColor: 'var(--border-subtle)'}}>
+                      <label htmlFor="returning-oeb-stu" className="block text-xs font-semibold">
+                        OEB Student ID (STU Number) (optional)
+                      </label>
+                      <input
+                        id="returning-oeb-stu"
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={20}
+                        value={returningOebStuCode}
+                        onChange={(e) => setReturningOebStuCode(normalizeOebStuCode(e.target.value))}
+                        placeholder="e.g., 104829537"
+                        className="bb-input w-full sm:max-w-xs text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
+                      />
+                      <p className="text-[11px]" style={{color: 'var(--text-muted)'}}>
+                        Digits only (no letters or STU- prefix). Enter if you have your permanent Oromia Education Bureau STU ID.
+                      </p>
+                    </div>
                   </section>
 
                   <section
@@ -1736,9 +2206,24 @@ export const OnlineEnrollmentPage: React.FC = () => {
                         2. Identity &amp; Portrait
                       </h2>
 
-                      <div className="rounded-xl p-3.5 border space-y-2.5" style={{backgroundColor: 'var(--surface-elevated)', borderColor: 'var(--border-subtle)'}}>
+                      <div
+                        className="rounded-xl p-3.5 border space-y-2.5"
+                        style={{
+                          backgroundColor: 'var(--surface-elevated)',
+                          borderColor: portraitDataUrl
+                            ? 'var(--status-success-border)'
+                            : portraitError
+                              ? 'var(--status-danger-border)'
+                              : 'var(--border-strong)',
+                        }}
+                      >
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-bold">Student Portrait (optional)</span>
+                          <span className="text-xs font-bold">
+                            Student Portrait <span className="text-red-600">*</span>
+                          </span>
+                          <span className="text-[11px]" style={{color: 'var(--text-muted)'}}>
+                            Front-facing ID photo required
+                          </span>
                         </div>
                         {portraitDataUrl ? (
                           <div className="space-y-2">
@@ -1746,10 +2231,12 @@ export const OnlineEnrollmentPage: React.FC = () => {
                               <img
                                 src={portraitDataUrl}
                                 alt="Student portrait preview"
+                                loading="lazy"
+                                decoding="async"
                                 className="w-16 h-20 object-cover rounded-lg border bg-white shrink-0"
                                 style={{borderColor: 'var(--border-subtle)'}}
                               />
-                              <div className="min-w-0 flex-1 text-xs space-y-0.5">
+                              <div className="min-w-0 flex-1 text-xs space-y-1">
                                 <div className="truncate font-medium" style={{color: 'var(--text-primary)'}}>
                                   {portraitFileName || 'portrait.webp'}
                                 </div>
@@ -1758,37 +2245,69 @@ export const OnlineEnrollmentPage: React.FC = () => {
                                     {portraitSizeNote}
                                   </div>
                                 )}
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setPortraitBlob(null);
-                                    setPortraitDataUrl('');
-                                    setPortraitFileName('');
-                                    setPortraitSizeNote('');
-                                  }}
-                                  className="mt-1 text-red-600 font-semibold"
-                                >
-                                  Remove photo
-                                </button>
+                                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setPortraitAdjuster({
+                                        sourceDataUrl: portraitDataUrl,
+                                        fileName: portraitFileName || 'portrait.webp',
+                                      })
+                                    }
+                                    className="min-h-[36px] px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1"
+                                    style={{borderColor: 'var(--border-strong)', color: 'var(--brand-primary)'}}
+                                  >
+                                    <Crop className="w-3.5 h-3.5" />
+                                    <span>Adjust</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setPortraitBlob(null);
+                                      setPortraitDataUrl('');
+                                      setPortraitFileName('');
+                                      setPortraitSizeNote('');
+                                      setPortraitError('');
+                                    }}
+                                    className="min-h-[36px] px-2 text-xs text-red-600 font-semibold"
+                                  >
+                                    Remove photo
+                                  </button>
+                                </div>
                               </div>
                             </div>
                           </div>
                         ) : (
-                          <label className="min-h-[68px] rounded-xl border-2 border-dashed flex flex-col items-center justify-center gap-1 p-3 cursor-pointer text-xs font-semibold hover:bg-black/5" style={{borderColor: 'var(--border-strong)'}}>
+                          <label className="min-h-[76px] rounded-xl border-2 border-dashed flex flex-col items-center justify-center gap-1 p-3 cursor-pointer text-xs font-semibold hover:bg-black/5" style={{borderColor: portraitError ? 'var(--status-danger-border)' : 'var(--border-strong)'}}>
                             <div className="flex items-center gap-2">
                               {portraitBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" style={{color: 'var(--brand-accent)'}} />}
-                              <span>{portraitBusy ? 'Compressing portrait...' : 'Upload Student Portrait (PNG/JPEG/WebP)'}</span>
+                              <span>{portraitBusy ? 'Checking & auto-cropping portrait...' : 'Upload Student Portrait (PNG/JPEG/WebP)'}</span>
                             </div>
-                            <span className="text-[11px] font-normal" style={{color: 'var(--text-muted)'}}>
-                              Auto-compressed to compact WebP (≤ 640px, target ≤ 70 KB)
+                            <span className="text-[11px] font-normal text-center" style={{color: 'var(--text-muted)'}}>
+                              Auto-cropped &amp; compressed to compact WebP (≤ 640px, target ≤ 70 KB)
                             </span>
                             <input
+                              ref={portraitInputRef}
                               type="file"
                               accept="image/png,image/jpeg,image/webp"
                               onChange={(e) => void handleImageSelect(e, 'portrait')}
                               className="hidden"
                             />
                           </label>
+                        )}
+                        {portraitError && (
+                          <div
+                            role="alert"
+                            className="p-2.5 rounded-lg border text-xs font-medium flex items-start gap-2"
+                            style={{
+                              backgroundColor: 'var(--status-danger-bg)',
+                              borderColor: 'var(--status-danger-border)',
+                              color: 'var(--status-danger-text)',
+                            }}
+                          >
+                            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                            <span>{portraitError}</span>
+                          </div>
                         )}
                       </div>
 
@@ -1884,27 +2403,55 @@ export const OnlineEnrollmentPage: React.FC = () => {
                             {fan ? formatFanGrouped(fan) : 'XXXX XXXX XXXX XXXX'}
                           </div>
                         </div>
+                        <div className="sm:col-span-2">
+                          <label className="block text-xs font-semibold mb-1">
+                            OEB Student ID (STU Number){' '}
+                            {newAdmissionSubtype === 'TRANSFERRED' ? (
+                              <span className="text-red-600">*</span>
+                            ) : (
+                              <span className="font-normal" style={{color: 'var(--text-muted)'}}>(optional)</span>
+                            )}
+                          </label>
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            maxLength={20}
+                            required={newAdmissionSubtype === 'TRANSFERRED'}
+                            value={oebStuCode}
+                            onChange={(e) => setOebStuCode(normalizeOebStuCode(e.target.value))}
+                            placeholder="e.g., 104829537"
+                            className="bb-input w-full text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
+                          />
+                          <p className="mt-1 text-[11px]" style={{color: 'var(--text-muted)'}}>
+                            Enter your permanent Oromia Education Bureau numeric STU ID (digits only, no letters or STU- prefix).
+                          </p>
+                        </div>
                       </div>
                     </div>
                   )}
 
-                  {/* Step 1: Academic Placement & Origin */}
+                  {/* Step 1: Academic Placement & Required Documents */}
                   {newStep === 1 && (
                     <div className="space-y-4">
                       <h2 className="text-base font-bold" style={{color: 'var(--brand-primary)'}}>
-                        3. Academic Placement &amp; Origin
+                        3. {newAdmissionSubtype === 'GRADE_9' ? 'Grade 9 Placement & Ministry Card' : 'Transfer Placement & Transcript'}
                       </h2>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                         <div>
                           <label className="block text-xs font-semibold mb-1">Grade Level</label>
                           <select
-                            value={grade}
+                            value={newAdmissionSubtype === 'GRADE_9' ? 9 : grade}
+                            disabled={newAdmissionSubtype === 'GRADE_9'}
                             onChange={(e) => setGrade(Number(e.target.value))}
-                            className="bb-input w-full text-[16px]"
+                            className="bb-input w-full text-[16px] disabled:opacity-75"
                           >
-                            {[9, 10, 11, 12].map((g) => (
-                              <option key={g} value={g}>Grade {g}</option>
-                            ))}
+                            {newAdmissionSubtype === 'GRADE_9' ? (
+                              <option value={9}>Grade 9</option>
+                            ) : (
+                              [9, 10, 11, 12].map((g) => (
+                                <option key={g} value={g}>Grade {g}</option>
+                              ))
+                            )}
                           </select>
                         </div>
 
@@ -1921,7 +2468,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
                           </select>
                         </div>
 
-                        {grade >= 11 && (
+                        {newAdmissionSubtype === 'TRANSFERRED' && grade >= 11 && (
                           <div className="sm:col-span-2">
                             <label className="block text-xs font-semibold mb-1">Stream</label>
                             <select
@@ -1935,136 +2482,276 @@ export const OnlineEnrollmentPage: React.FC = () => {
                           </div>
                         )}
 
-                        <div className="sm:col-span-2">
-                          <label className="block text-xs font-semibold mb-1">Previous School Name</label>
-                          <input
-                            type="text"
-                            value={previousSchool}
-                            onChange={(e) => setPreviousSchool(e.target.value)}
-                            placeholder="e.g., Kore Secondary School"
-                            className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
-                          />
-                        </div>
-
-                        <div>
-                          <label className="block text-xs font-semibold mb-1">Transfer Cert No (optional)</label>
-                          <input
-                            type="text"
-                            value={transferCertNo}
-                            onChange={(e) => setTransferCertNo(e.target.value)}
-                            placeholder="e.g., TR-2018-042"
-                            className="bb-input w-full text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
-                          />
-                        </div>
-
-                        <div>
-                          <label className="block text-xs font-semibold mb-1">Last Grade Completed</label>
-                          <input
-                            type="text"
-                            inputMode="numeric"
-                            value={lastGradeCompleted}
-                            onChange={(e) => setLastGradeCompleted(e.target.value.replace(/\D/g, '').slice(0, 2))}
-                            placeholder="e.g., 8"
-                            className="bb-input w-full text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
-                          />
-                        </div>
-
-                        <div className="sm:col-span-2">
-                          <label className="block text-xs font-semibold mb-1">Previous Stream</label>
-                          <input
-                            type="text"
-                            value={previousStream}
-                            onChange={(e) => setPreviousStream(e.target.value)}
-                            placeholder="e.g., General"
-                            className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
-                          />
-                        </div>
-
-                        <div
-                          className="sm:col-span-2 rounded-xl p-3.5 border space-y-2.5"
-                          style={{
-                            backgroundColor: 'var(--surface-elevated)',
-                            borderColor: transcriptBlob || transcriptDataUrl
-                              ? 'var(--status-success-border)'
-                              : 'var(--border-strong)',
-                          }}
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-xs font-bold">
-                              Previous Transcript <span className="text-red-600">*</span>
-                            </span>
-                          </div>
-                          {transcriptBlob || transcriptDataUrl ? (
-                            <div className="space-y-2">
-                              {transcriptDataUrl && transcriptMimeType !== 'application/pdf' ? (
-                                <img
-                                  src={transcriptDataUrl}
-                                  alt="Previous transcript preview"
-                                  className="w-full h-36 object-contain rounded-lg bg-black/5 border"
-                                  style={{borderColor: 'var(--border-subtle)'}}
-                                />
-                              ) : (
-                                <div
-                                  className="rounded-lg border p-3 flex items-center gap-2.5 bg-white/70"
-                                  style={{borderColor: 'var(--border-subtle)'}}
+                        {newAdmissionSubtype === 'GRADE_9' ? (
+                          <>
+                            <div className="sm:col-span-2">
+                              <div className="flex items-center justify-between mb-1">
+                                <label className="text-xs font-semibold">
+                                  Grade 8 Ministry Admission Code <span className="text-red-600">*</span>
+                                </label>
+                                <span
+                                  className="text-[11px] font-bold tabular-data"
+                                  style={{color: grade8AdmissionCode.length === 7 ? 'var(--status-success-text)' : 'var(--text-muted)'}}
                                 >
-                                  <FileText className="w-5 h-5 shrink-0" style={{color: 'var(--brand-primary)'}} />
-                                  <span className="text-xs font-semibold">PDF Document Ready for Upload</span>
-                                </div>
-                              )}
-                              <div className="flex items-center justify-between gap-3 text-[11px]">
-                                <div className="min-w-0">
-                                  <span className="block font-medium truncate" style={{color: 'var(--text-primary)'}}>
-                                    {transcriptFileName || 'transcript.webp'}
-                                  </span>
-                                  {transcriptSizeNote && (
-                                    <span className="block font-semibold text-emerald-700">
-                                      {transcriptSizeNote}
-                                    </span>
-                                  )}
-                                </div>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setTranscriptBlob(null);
-                                    setTranscriptDataUrl('');
-                                    setTranscriptMimeType('');
-                                    setTranscriptFileName('');
-                                    setTranscriptSizeNote('');
-                                  }}
-                                  className="min-h-[36px] px-2 font-semibold text-red-600 shrink-0"
-                                >
-                                  Remove
-                                </button>
+                                  {grade8AdmissionCode.length}/7
+                                </span>
                               </div>
-                            </div>
-                          ) : (
-                            <label
-                              className="min-h-[82px] rounded-xl border-2 border-dashed flex flex-col items-center justify-center gap-1 p-3 cursor-pointer text-center hover:bg-black/5 transition-colors"
-                              style={{borderColor: 'var(--border-strong)'}}
-                            >
-                              {transcriptBusy ? (
-                                <Loader2 className="w-5 h-5 animate-spin" />
-                              ) : (
-                                <Upload className="w-5 h-5" style={{color: 'var(--brand-accent)'}} />
-                              )}
-                              <span className="text-xs font-semibold">
-                                {transcriptBusy
-                                  ? 'Processing transcript...'
-                                  : 'Upload Previous Transcript (Required for New Students)'}
-                              </span>
-                              <span className="text-[11px]" style={{color: 'var(--text-muted)'}}>
-                                PNG, JPEG, WebP (auto-compressed under 450 KB) or PDF (up to 2.5 MB)
-                              </span>
                               <input
-                                type="file"
-                                accept="image/png,image/jpeg,image/webp,application/pdf"
-                                onChange={(e) => void handleTranscriptSelect(e)}
-                                className="hidden"
+                                type="text"
+                                inputMode="numeric"
+                                maxLength={7}
+                                required
+                                value={grade8AdmissionCode}
+                                onChange={(e) => setGrade8AdmissionCode(normalizeGrade8AdmissionCode(e.target.value))}
+                                placeholder="e.g., 0054391"
+                                className="bb-input w-full text-[16px] tabular-data font-mono placeholder:italic placeholder:font-sans placeholder:text-[var(--text-muted)]"
                               />
-                            </label>
-                          )}
-                        </div>
+                              <p className="mt-1 text-[11px]" style={{color: 'var(--text-muted)'}}>
+                                Enter your 7-digit Grade 8 Ministry admission number including leading zeros.
+                              </p>
+                            </div>
+
+                            <div className="sm:col-span-2">
+                              <label className="block text-xs font-semibold mb-1">Previous School Name (optional)</label>
+                              <input
+                                type="text"
+                                value={previousSchool}
+                                onChange={(e) => setPreviousSchool(e.target.value)}
+                                placeholder="e.g., Kore Primary School"
+                                className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
+                              />
+                            </div>
+
+                            <div
+                              className="sm:col-span-2 rounded-xl p-3.5 border space-y-2.5"
+                              style={{
+                                backgroundColor: 'var(--surface-elevated)',
+                                borderColor: ministryCardBlob || ministryCardDataUrl
+                                  ? 'var(--status-success-border)'
+                                  : 'var(--border-strong)',
+                              }}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-xs font-bold">
+                                  Grade 8 Ministry Card <span className="text-red-600">*</span>
+                                </span>
+                              </div>
+                              {ministryCardBlob || ministryCardDataUrl ? (
+                                <div className="space-y-2">
+                                  {ministryCardDataUrl && ministryCardMimeType !== 'application/pdf' ? (
+                                    <img
+                                      src={ministryCardDataUrl}
+                                      alt="Grade 8 Ministry Card preview"
+                                      loading="lazy"
+                                      decoding="async"
+                                      className="w-full h-36 object-contain rounded-lg bg-black/5 border"
+                                      style={{borderColor: 'var(--border-subtle)'}}
+                                    />
+                                  ) : (
+                                    <div
+                                      className="rounded-lg border p-3 flex items-center gap-2.5 bg-white/70"
+                                      style={{borderColor: 'var(--border-subtle)'}}
+                                    >
+                                      <FileText className="w-5 h-5 shrink-0" style={{color: 'var(--brand-primary)'}} />
+                                      <span className="text-xs font-semibold">PDF Document Ready for Upload</span>
+                                    </div>
+                                  )}
+                                  <div className="flex items-center justify-between gap-3 text-[11px]">
+                                    <div className="min-w-0">
+                                      <span className="block font-medium truncate" style={{color: 'var(--text-primary)'}}>
+                                        {ministryCardFileName || 'ministry-card.webp'}
+                                      </span>
+                                      {ministryCardSizeNote && (
+                                        <span className="block font-semibold text-emerald-700">
+                                          {ministryCardSizeNote}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setMinistryCardBlob(null);
+                                        setMinistryCardDataUrl('');
+                                        setMinistryCardMimeType('');
+                                        setMinistryCardFileName('');
+                                        setMinistryCardSizeNote('');
+                                      }}
+                                      className="min-h-[36px] px-2 font-semibold text-red-600 shrink-0"
+                                    >
+                                      Remove
+                                    </button>
+                                  </div>
+                                </div>
+                              ) : (
+                                <label
+                                  className="min-h-[82px] rounded-xl border-2 border-dashed flex flex-col items-center justify-center gap-1 p-3 cursor-pointer text-center hover:bg-black/5 transition-colors"
+                                  style={{borderColor: 'var(--border-strong)'}}
+                                >
+                                  {ministryCardBusy ? (
+                                    <Loader2 className="w-5 h-5 animate-spin" />
+                                  ) : (
+                                    <Upload className="w-5 h-5" style={{color: 'var(--brand-accent)'}} />
+                                  )}
+                                  <span className="text-xs font-semibold">
+                                    {ministryCardBusy
+                                      ? 'Processing Ministry Card...'
+                                      : 'Upload Grade 8 Ministry Card (Required)'}
+                                  </span>
+                                  <span className="text-[11px]" style={{color: 'var(--text-muted)'}}>
+                                    PNG, JPEG, WebP (auto-compressed ≤ 220 KB target) or PDF (up to 2.5 MB)
+                                  </span>
+                                  <input
+                                    type="file"
+                                    accept="image/png,image/jpeg,image/webp,application/pdf"
+                                    onChange={(e) => void handleMinistryCardSelect(e)}
+                                    className="hidden"
+                                  />
+                                </label>
+                              )}
+                            </div>
+                          </>
+                        ) : (
+                          <>
+                            <div className="sm:col-span-2">
+                              <label className="block text-xs font-semibold mb-1">
+                                Previous School Name <span className="text-red-600">*</span>
+                              </label>
+                              <input
+                                type="text"
+                                required
+                                value={previousSchool}
+                                onChange={(e) => setPreviousSchool(e.target.value)}
+                                placeholder="e.g., Kore Secondary School"
+                                className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
+                              />
+                            </div>
+
+                            <div>
+                              <label className="block text-xs font-semibold mb-1">Transfer Cert No (optional)</label>
+                              <input
+                                type="text"
+                                value={transferCertNo}
+                                onChange={(e) => setTransferCertNo(e.target.value)}
+                                placeholder="e.g., TR-2018-042"
+                                className="bb-input w-full text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
+                              />
+                            </div>
+
+                            <div>
+                              <label className="block text-xs font-semibold mb-1">
+                                Last Grade Completed <span className="text-red-600">*</span>
+                              </label>
+                              <input
+                                type="text"
+                                inputMode="numeric"
+                                required
+                                value={lastGradeCompleted}
+                                onChange={(e) => setLastGradeCompleted(e.target.value.replace(/\D/g, '').slice(0, 2))}
+                                placeholder="e.g., 9"
+                                className="bb-input w-full text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
+                              />
+                            </div>
+
+                            <div className="sm:col-span-2">
+                              <label className="block text-xs font-semibold mb-1">Previous Stream</label>
+                              <input
+                                type="text"
+                                value={previousStream}
+                                onChange={(e) => setPreviousStream(e.target.value)}
+                                placeholder="e.g., General"
+                                className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
+                              />
+                            </div>
+
+                            <div
+                              className="sm:col-span-2 rounded-xl p-3.5 border space-y-2.5"
+                              style={{
+                                backgroundColor: 'var(--surface-elevated)',
+                                borderColor: transcriptBlob || transcriptDataUrl
+                                  ? 'var(--status-success-border)'
+                                  : 'var(--border-strong)',
+                              }}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-xs font-bold">
+                                  Previous School Transcript <span className="text-red-600">*</span>
+                                </span>
+                              </div>
+                              {transcriptBlob || transcriptDataUrl ? (
+                                <div className="space-y-2">
+                                  {transcriptDataUrl && transcriptMimeType !== 'application/pdf' ? (
+                                    <img
+                                      src={transcriptDataUrl}
+                                      alt="Previous transcript preview"
+                                      loading="lazy"
+                                      decoding="async"
+                                      className="w-full h-36 object-contain rounded-lg bg-black/5 border"
+                                      style={{borderColor: 'var(--border-subtle)'}}
+                                    />
+                                  ) : (
+                                    <div
+                                      className="rounded-lg border p-3 flex items-center gap-2.5 bg-white/70"
+                                      style={{borderColor: 'var(--border-subtle)'}}
+                                    >
+                                      <FileText className="w-5 h-5 shrink-0" style={{color: 'var(--brand-primary)'}} />
+                                      <span className="text-xs font-semibold">PDF Document Ready for Upload</span>
+                                    </div>
+                                  )}
+                                  <div className="flex items-center justify-between gap-3 text-[11px]">
+                                    <div className="min-w-0">
+                                      <span className="block font-medium truncate" style={{color: 'var(--text-primary)'}}>
+                                        {transcriptFileName || 'transcript.webp'}
+                                      </span>
+                                      {transcriptSizeNote && (
+                                        <span className="block font-semibold text-emerald-700">
+                                          {transcriptSizeNote}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setTranscriptBlob(null);
+                                        setTranscriptDataUrl('');
+                                        setTranscriptMimeType('');
+                                        setTranscriptFileName('');
+                                        setTranscriptSizeNote('');
+                                      }}
+                                      className="min-h-[36px] px-2 font-semibold text-red-600 shrink-0"
+                                    >
+                                      Remove
+                                    </button>
+                                  </div>
+                                </div>
+                              ) : (
+                                <label
+                                  className="min-h-[82px] rounded-xl border-2 border-dashed flex flex-col items-center justify-center gap-1 p-3 cursor-pointer text-center hover:bg-black/5 transition-colors"
+                                  style={{borderColor: 'var(--border-strong)'}}
+                                >
+                                  {transcriptBusy ? (
+                                    <Loader2 className="w-5 h-5 animate-spin" />
+                                  ) : (
+                                    <Upload className="w-5 h-5" style={{color: 'var(--brand-accent)'}} />
+                                  )}
+                                  <span className="text-xs font-semibold">
+                                    {transcriptBusy
+                                      ? 'Processing transcript...'
+                                      : 'Upload Previous Transcript (Required for Transferred Students)'}
+                                  </span>
+                                  <span className="text-[11px]" style={{color: 'var(--text-muted)'}}>
+                                    PNG, JPEG, WebP (auto-compressed under 450 KB) or PDF (up to 2.5 MB)
+                                  </span>
+                                  <input
+                                    type="file"
+                                    accept="image/png,image/jpeg,image/webp,application/pdf"
+                                    onChange={(e) => void handleTranscriptSelect(e)}
+                                    className="hidden"
+                                  />
+                                </label>
+                              )}
+                            </div>
+                          </>
+                        )}
                       </div>
                     </div>
                   )}
@@ -2111,9 +2798,12 @@ export const OnlineEnrollmentPage: React.FC = () => {
 
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                         <div>
-                          <label className="block text-xs font-semibold mb-1">REGION</label>
+                          <label className="block text-xs font-semibold mb-1">
+                            REGION <span className="text-red-600">*</span>
+                          </label>
                           <input
                             type="text"
+                            required
                             value={addressParts.region}
                             onChange={(e) => setAddressParts({...addressParts, region: e.target.value})}
                             placeholder="e.g., Oromia"
@@ -2121,9 +2811,12 @@ export const OnlineEnrollmentPage: React.FC = () => {
                           />
                         </div>
                         <div>
-                          <label className="block text-xs font-semibold mb-1">ZONE</label>
+                          <label className="block text-xs font-semibold mb-1">
+                            ZONE <span className="text-red-600">*</span>
+                          </label>
                           <input
                             type="text"
+                            required
                             value={addressParts.zone}
                             onChange={(e) => setAddressParts({...addressParts, zone: e.target.value})}
                             placeholder="e.g., West Arsi Zone"
@@ -2131,9 +2824,12 @@ export const OnlineEnrollmentPage: React.FC = () => {
                           />
                         </div>
                         <div>
-                          <label className="block text-xs font-semibold mb-1">WOREDA</label>
+                          <label className="block text-xs font-semibold mb-1">
+                            WOREDA <span className="text-red-600">*</span>
+                          </label>
                           <input
                             type="text"
+                            required
                             value={addressParts.woreda}
                             onChange={(e) => setAddressParts({...addressParts, woreda: e.target.value})}
                             placeholder="e.g., Kore Woreda"
@@ -2151,9 +2847,12 @@ export const OnlineEnrollmentPage: React.FC = () => {
                           />
                         </div>
                         <div className="sm:col-span-2">
-                          <label className="block text-xs font-semibold mb-1">KEBELE</label>
+                          <label className="block text-xs font-semibold mb-1">
+                            KEBELE <span className="text-red-600">*</span>
+                          </label>
                           <input
                             type="text"
+                            required
                             value={addressParts.kebele}
                             onChange={(e) => setAddressParts({...addressParts, kebele: e.target.value})}
                             placeholder="e.g., Kore 01 Kebele"
@@ -2169,9 +2868,12 @@ export const OnlineEnrollmentPage: React.FC = () => {
 
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                           <div>
-                            <label className="block text-xs font-semibold mb-1">Emergency Contact Name</label>
+                            <label className="block text-xs font-semibold mb-1">
+                              Emergency Contact Name <span className="text-red-600">*</span>
+                            </label>
                             <input
                               type="text"
+                              required
                               value={emergencyContactName}
                               onChange={(e) => setEmergencyContactName(e.target.value)}
                               placeholder="e.g., Abebe Tadesse"
@@ -2179,10 +2881,13 @@ export const OnlineEnrollmentPage: React.FC = () => {
                             />
                           </div>
                           <div>
-                            <label className="block text-xs font-semibold mb-1">Emergency Contact Number</label>
+                            <label className="block text-xs font-semibold mb-1">
+                              Emergency Contact Number <span className="text-red-600">*</span>
+                            </label>
                             <input
                               type="text"
                               inputMode="tel"
+                              required
                               value={emergencyContactNumber}
                               onChange={(e) => setEmergencyContactNumber(e.target.value)}
                               placeholder="e.g., 0911223344"
@@ -2467,6 +3172,165 @@ export const OnlineEnrollmentPage: React.FC = () => {
           </section>
         )}
       </main>
+
+      {/* Forgot your ENR ID? Bottom Sheet */}
+      {findIdOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/55 flex items-end sm:items-center justify-center p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Find Returning Student Enrollment ID"
+          onClick={() => !findBusy && setFindIdOpen(false)}
+        >
+          <div
+            className="bb-card w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl p-5 sm:p-6 space-y-4 border max-h-[90dvh] overflow-y-auto"
+            style={{borderColor: 'var(--border-subtle)'}}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="text-base font-bold" style={{color: '#0B2545'}}>
+                  Find Your ENR ID
+                </h3>
+                <p className="text-xs mt-0.5" style={{color: 'var(--text-secondary)'}}>
+                  Enter your exact name, Ethiopian date of birth, and emergency contact phone number.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFindIdOpen(false)}
+                aria-label="Close"
+                className="min-h-[44px] min-w-[44px] rounded-xl border inline-flex items-center justify-center shrink-0"
+                style={{borderColor: 'var(--border-subtle)'}}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={(e) => void handleFindEnrollmentId(e)} className="space-y-3.5">
+              <div>
+                <label htmlFor="find-full-name" className="block text-xs font-semibold mb-1">
+                  Exact Full Name <span className="text-red-600">*</span>
+                </label>
+                <input
+                  id="find-full-name"
+                  type="text"
+                  required
+                  value={findFullName}
+                  onChange={(e) => setFindFullName(e.target.value)}
+                  placeholder="e.g., Chaltu Gemechu Tadesse"
+                  className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="find-dob-ec" className="block text-xs font-semibold mb-1">
+                  Ethiopian Date of Birth (DD/MM/YYYY E.C.) <span className="text-red-600">*</span>
+                </label>
+                <input
+                  id="find-dob-ec"
+                  type="text"
+                  inputMode="numeric"
+                  required
+                  maxLength={10}
+                  value={findDobEc}
+                  onChange={(e) => setFindDobEc(formatMaskedDateInput(e.target.value))}
+                  placeholder="e.g., 14/05/2003"
+                  className="bb-input w-full text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="find-emergency-phone" className="block text-xs font-semibold mb-1">
+                  Emergency Contact Number <span className="text-red-600">*</span>
+                </label>
+                <input
+                  id="find-emergency-phone"
+                  type="text"
+                  inputMode="tel"
+                  required
+                  value={findEmergencyPhone}
+                  onChange={(e) => setFindEmergencyPhone(e.target.value)}
+                  placeholder="e.g., 0911223344"
+                  className="bb-input w-full text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
+                />
+              </div>
+
+              {findError && (
+                <div
+                  role="alert"
+                  className="p-3 rounded-xl border text-xs font-medium flex items-start gap-2"
+                  style={{
+                    backgroundColor: 'var(--status-danger-bg)',
+                    borderColor: 'var(--status-danger-border)',
+                    color: 'var(--status-danger-text)',
+                  }}
+                >
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{findError}</span>
+                </div>
+              )}
+
+              {findSuccess && (
+                <div
+                  className="p-3 rounded-xl border text-xs font-semibold flex items-center gap-2"
+                  style={{
+                    backgroundColor: 'var(--status-success-bg)',
+                    borderColor: 'var(--status-success-border)',
+                    color: 'var(--status-success-text)',
+                  }}
+                >
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>{findSuccess}</span>
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={findBusy}
+                className="w-full min-h-[48px] px-5 rounded-xl text-sm font-bold text-white inline-flex items-center justify-center gap-2 disabled:opacity-60"
+                style={{backgroundColor: '#0B2545'}}
+              >
+                {findBusy ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Searching...</span>
+                  </>
+                ) : (
+                  <>
+                    <Search className="w-4 h-4" />
+                    <span>Find My ENR ID</span>
+                  </>
+                )}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Smart Portrait Crop/Rotate Adjuster Sheet */}
+      {portraitAdjuster && (
+        <PortraitAdjusterSheet
+          sourceDataUrl={portraitAdjuster.sourceDataUrl}
+          initialAspect="3:4"
+          suggestedBox={portraitAdjuster.suggestedBox}
+          autoTone={portraitAdjuster.autoTone}
+          title="Adjust Student Portrait"
+          onCancel={() => setPortraitAdjuster(null)}
+          onReplace={() => {
+            setPortraitAdjuster(null);
+            window.setTimeout(() => portraitInputRef.current?.click(), 50);
+          }}
+          onConfirm={(result) => {
+            setPortraitBlob(result.blob);
+            setPortraitDataUrl(result.dataUrl);
+            setPortraitFileName(portraitAdjuster.fileName);
+            setPortraitSizeNote(result.summary);
+            setPortraitError('');
+            setPortraitAdjuster(null);
+          }}
+        />
+      )}
     </div>
   );
 };

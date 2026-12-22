@@ -2999,7 +2999,11 @@ export function buildLocalStudentTrackData(
       ? snapshot.settings.passMark
       : 50;
 
-  const subjectMap = new Map<string, {name: string; code: string; passThreshold: number}>();
+  const showDetailedMarks = snapshot.settings.showDetailedStudentMarks === true;
+  const subjectMap = new Map<
+    string,
+    {name: string; code: string; passThreshold: number; weights: {continuous: number; midterm: number; finalExam: number}}
+  >();
   for (const sub of snapshot.subjects) {
     if (sub.status === 'archived') continue;
     subjectMap.set(sub.id, {
@@ -3009,6 +3013,7 @@ export function buildLocalStudentTrackData(
         typeof sub.passThreshold === 'number' && Number.isFinite(sub.passThreshold)
           ? sub.passThreshold
           : defaultPassMark,
+      weights: sub.assessmentWeights || {continuous: 40, midterm: 20, finalExam: 40},
     });
   }
 
@@ -3029,6 +3034,26 @@ export function buildLocalStudentTrackData(
         const passThreshold = meta?.passThreshold ?? defaultPassMark;
         const total = Number(m.total ?? m.continuous + m.midterm + m.finalExam);
         const absentSkip = Boolean(m.absentSkip);
+        if (!showDetailedMarks) {
+          return {
+            subjectId: m.subjectId,
+            subjectName: meta?.name || m.subjectId,
+            subjectCode: meta?.code || '',
+            total,
+            absentSkip,
+            passThreshold,
+            passed: !absentSkip && total >= passThreshold,
+          };
+        }
+        const weights = meta?.weights || {continuous: 40, midterm: 20, finalExam: 40};
+        const components =
+          Array.isArray(m.components) && m.components.length > 0
+            ? m.components
+            : [
+                {label: 'Continuous Assessment', score: Number(m.continuous ?? 0), maxWeight: weights.continuous},
+                {label: 'Midterm Exam', score: Number(m.midterm ?? 0), maxWeight: weights.midterm},
+                {label: 'Final Exam', score: Number(m.finalExam ?? 0), maxWeight: weights.finalExam},
+              ];
         return {
           subjectId: m.subjectId,
           subjectName: meta?.name || m.subjectId,
@@ -3036,6 +3061,7 @@ export function buildLocalStudentTrackData(
           continuous: Number(m.continuous ?? 0),
           midterm: Number(m.midterm ?? 0),
           finalExam: Number(m.finalExam ?? 0),
+          components,
           total,
           absentSkip,
           passThreshold,
@@ -3071,22 +3097,33 @@ export function buildLocalStudentTrackData(
   return {
     id: student.id,
     fullName: student.fullName,
+    gender: student.gender,
     grade: student.grade,
     section: student.section,
     stream: student.stream,
+    folderId: student.folderId,
     folderLabel,
     academicYear,
     activeSemester,
     registrationStatus: student.registrationStatus,
     cardStatus: student.cardStatus,
     cardVersion: student.cardVersion ?? 1,
+    cardIssuedAt: student.cardIssuedAt,
     cardValidUntil: student.cardValidUntil,
     identityPhotoStamped: student.identityPhotoStamped,
     identityPhotoRaw: student.identityPhotoRaw,
     schoolName: snapshot.settings.schoolName,
     locationLine: snapshot.settings.locationLine,
     regionLine: snapshot.settings.regionLine,
+    schoolPhone: snapshot.settings.schoolPhone,
+    directorName: snapshot.settings.directorName,
+    directorTitle: snapshot.settings.directorTitle,
+    schoolLogo: snapshot.settings.media?.schoolLogo,
+    schoolStamp: snapshot.settings.media?.schoolStamp,
+    directorStamp: snapshot.settings.media?.directorStamp,
+    directorSignature: snapshot.settings.media?.directorSignature,
     passMark: defaultPassMark,
+    showDetailedStudentMarks: showDetailedMarks,
     subjects: active.subjects,
     s1Subjects: s1.subjects,
     s2Subjects: s2.subjects,
@@ -3095,6 +3132,8 @@ export function buildLocalStudentTrackData(
     semesterAverage: active.average,
     yearlyAverage,
     promotionStatus,
+    sectionMaterials: [],
+    adminNotices: [],
   };
 }
 

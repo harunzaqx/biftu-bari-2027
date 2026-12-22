@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   ArrowLeft,
   Calendar,
-  ChevronDown,
   ChevronRight,
   Cloud,
   CloudDownload,
@@ -58,6 +57,7 @@ const SIGNIN_COPY: Record<
     forgotBtn: string;
     refreshBtn: string;
     enrollBtn: string;
+    enrollSub: string;
     guideTitle: string;
     guideBody: string;
     aboutTitle: string;
@@ -73,13 +73,12 @@ const SIGNIN_COPY: Record<
     signInBtn: 'Sign In to Portal',
     forgotBtn: 'Forgot password?',
     refreshBtn: 'Refresh Login Credentials',
-    enrollBtn: 'Online Enrollment',
+    enrollBtn: 'Student Online Registration (New & Returning)',
+    enrollSub: 'New Grade 9, Transferred, Promoted & Repeated students',
     guideTitle: 'Online Self-Registration Guide',
-    guideBody:
-      'New, Promoted, and Repeated students can submit their admission form, view the school bank account and ETB fee, upload a clear payment receipt, and track approval status directly at Online Enrollment.',
+    guideBody: 'Step-by-step instructions, required codes, portrait & receipt rules',
     aboutTitle: 'About Biftu Bari Secondary School',
-    aboutBody:
-      'Serving Grades 9–12 (General, Natural Science, and Social Science) in Kore Woreda. Offline-first academic records, verified QR ID cards, and transparent digital administration.',
+    aboutBody: 'Grades 9–12 streams, Kore Woreda campus & digital services',
     footerLine: 'Quality Education • Academic Excellence • Bright Future',
   },
   om: {
@@ -90,13 +89,12 @@ const SIGNIN_COPY: Record<
     signInBtn: 'Gara Poortaaliitti Seeni',
     forgotBtn: 'Jecha icciitii irraanfattee?',
     refreshBtn: 'Ragaa Seensaa Haaromsi',
-    enrollBtn: 'Galmee Toora Interneetii',
+    enrollBtn: 'Galmee Barattootaa Toora Interneetii (Haaraa & Kan Deebi\'an)',
+    enrollSub: 'Barattoota Kutaa 9ffaa, Jijjiirraa, Kan Darban & Kan Irra Deebi\'an',
     guideTitle: 'Qajeelfama Galmee Toora Interneetii',
-    guideBody:
-      'Barattoonni Haaraan, Kan Darbanii fi Kan Irra Deebi\'an unka galmee guutuun, herrega baankii fi kaffaltii ETB ilaaluun, nagahee kaffaltii fe\'uu fi haala hayyamaa hordofuu ni danda\'u.',
+    guideBody: 'Tarkaanfiiwwan galmee, koodii barbaachisu, suuraa & nagahee',
     aboutTitle: 'Waa\'ee M.B. Sad. 2ffaa Biiftuu Barii',
-    aboutBody:
-      'Kutaa 9–12 (Waliigalaa, Saayinsii Uumamaa fi Saayinsii Hawaasaa) Aanaa Koreetti tajaajila kenna. Ragaa qulqulluu, kaardii QR mirkanaa\'aa fi bulchiinsa ammayyaa.',
+    aboutBody: 'Kutaa 9–12, Aanaa Koree fi tajaajila dijitaalaa mana barumsaa',
     footerLine: 'Barnoota Qulqullina Qabu • Caalmaa Barnootaa • Egeree Ifa',
   },
   am: {
@@ -107,13 +105,12 @@ const SIGNIN_COPY: Record<
     signInBtn: 'ወደ ፖርታል ይግቡ',
     forgotBtn: 'የይለፍ ቃል ረስተዋል?',
     refreshBtn: 'የመግቢያ መረጃ አድስ',
-    enrollBtn: 'የመስመር ላይ ምዝገባ',
+    enrollBtn: 'የተማሪ የመስመር ላይ ምዝገባ (አዲስና ነባር)',
+    enrollSub: 'አዲስ 9ኛ ክፍል፣ ዝውውር፣ የታለፉ እና የሚደግሙ ተማሪዎች',
     guideTitle: 'የመስመር ላይ ምዝገባ መመሪያ',
-    guideBody:
-      'አዲስ፣ የታለፉ እና የሚደግሙ ተማሪዎች ቅጹን መሙላት፣ የትምህርት ቤቱን ባንክ አካውንትና ክፍያ (ETB) ማየት፣ ደረሰኝ መጫን እና የምዝገባ ሁኔታቸውን መከታተል ይችላሉ።',
+    guideBody: 'የደረጃ በደረጃ መመሪያ፣ የሚያስፈልጉ ኮዶች፣ ፎቶና ደረሰኝ',
     aboutTitle: 'ስለ ቢፍቱ ባሪ ሁለተኛ ደረጃ ትምህርት ቤት',
-    aboutBody:
-      'ከ9ኛ–12ኛ ክፍል (አጠቃላይ፣ የተፈጥሮ ሳይንስ እና ማህበራዊ ሳይንስ) በኮሬ ወረዳ ያገለግላል። አስተማማኝ ዲጂታል መዝገቦች እና በQR የተረጋገጠ መታወቂያ።',
+    aboutBody: 'ከ9ኛ–12ኛ ክፍል፣ ኮሬ ወረዳ እና ዲጂታል አገልግሎቶች',
     footerLine: 'ጥራት ያለው ትምህርት • የትምህርት ልህቀት • ብሩህ ተስፋ',
   },
 };
@@ -151,8 +148,6 @@ export const SignInPage: React.FC = () => {
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [uiLang, setUiLang] = useState<SignInLang>(() => settings.uiLanguage || 'en');
-  const [enrollGuideOpen, setEnrollGuideOpen] = useState(false);
-  const [aboutOpen, setAboutOpen] = useState(false);
 
   const t = SIGNIN_COPY[uiLang];
   const mirror = useMemo(() => readCampusPhotoMirror(), [settings.campusPhotoUpdatedAt, settings.campusPhotoOnMobile, settings.campusPhotoScrimOpacity]);
@@ -1358,15 +1353,25 @@ export const SignInPage: React.FC = () => {
             <footer className="mt-4 pt-3.5 border-t border-slate-100 flex flex-col items-center gap-2.5">
               <a
                 href="/?enroll=1"
-                className="w-full min-h-[44px] px-4 rounded-xl border text-xs font-bold transition-colors hover:opacity-95 inline-flex items-center justify-center gap-2"
+                className="w-full min-h-[56px] px-4 py-2.5 rounded-xl border text-left transition-colors hover:opacity-95 flex items-center gap-3"
                 style={{
-                  backgroundColor: 'rgba(217, 155, 38, 0.12)',
-                  borderColor: 'rgba(217, 155, 38, 0.55)',
+                  backgroundColor: 'rgba(217, 155, 38, 0.14)',
+                  borderColor: 'rgba(217, 155, 38, 0.6)',
                   color: '#0B2545',
                 }}
               >
-                <UserPlus className="w-4 h-4 shrink-0 text-[#0B3B8C]" aria-hidden="true" />
-                <span>{t.enrollBtn}</span>
+                <span className="w-9 h-9 rounded-lg bg-[#0B2545] text-[#F6C453] inline-flex items-center justify-center shrink-0">
+                  <UserPlus className="w-4 h-4" aria-hidden="true" />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block text-xs font-extrabold leading-tight">
+                    {t.enrollBtn}
+                  </span>
+                  <span className="block text-[11px] font-medium text-slate-700 leading-snug mt-0.5">
+                    {t.enrollSub}
+                  </span>
+                </span>
+                <ChevronRight className="w-4 h-4 shrink-0 text-[#0B2545]" aria-hidden="true" />
               </a>
 
               <div className="flex flex-wrap items-center justify-center gap-2 text-[11px]">
@@ -1412,49 +1417,29 @@ export const SignInPage: React.FC = () => {
           </div>
           </div>
 
-          {/* Collapsed-by-default Public Guides */}
+          {/* Standalone Public Links (?guide=1 & ?about=1) */}
           <div className="space-y-2">
-            <div className="rounded-xl border border-slate-200 bg-white/95 overflow-hidden shadow-sm">
-              <button
-                type="button"
-                onClick={() => setEnrollGuideOpen((prev) => !prev)}
-                aria-expanded={enrollGuideOpen}
-                className="w-full min-h-[44px] px-4 py-2 flex items-center justify-between text-xs font-semibold text-[#0B2545] hover:bg-slate-50"
-              >
-                <span>{t.guideTitle}</span>
-                {enrollGuideOpen ? (
-                  <ChevronDown className="w-4 h-4 shrink-0 text-[#D99B26]" />
-                ) : (
-                  <ChevronRight className="w-4 h-4 shrink-0 text-slate-400" />
-                )}
-              </button>
-              {enrollGuideOpen && (
-                <div className="px-4 pb-3.5 text-xs leading-relaxed text-slate-600 border-t border-slate-100 pt-2.5">
-                  {t.guideBody}
-                </div>
-              )}
-            </div>
+            <a
+              href="/?guide=1"
+              className="w-full min-h-[52px] px-4 py-2.5 rounded-xl border border-slate-200 bg-white/95 shadow-sm flex items-center justify-between gap-3 hover:bg-slate-50 transition-colors"
+            >
+              <span className="min-w-0">
+                <span className="block text-xs font-bold text-[#0B2545]">{t.guideTitle}</span>
+                <span className="block text-[11px] text-slate-600 truncate">{t.guideBody}</span>
+              </span>
+              <ChevronRight className="w-4 h-4 shrink-0 text-[#D99B26]" aria-hidden="true" />
+            </a>
 
-            <div className="rounded-xl border border-slate-200 bg-white/95 overflow-hidden shadow-sm">
-              <button
-                type="button"
-                onClick={() => setAboutOpen((prev) => !prev)}
-                aria-expanded={aboutOpen}
-                className="w-full min-h-[44px] px-4 py-2 flex items-center justify-between text-xs font-semibold text-[#0B2545] hover:bg-slate-50"
-              >
-                <span>{t.aboutTitle}</span>
-                {aboutOpen ? (
-                  <ChevronDown className="w-4 h-4 shrink-0 text-[#D99B26]" />
-                ) : (
-                  <ChevronRight className="w-4 h-4 shrink-0 text-slate-400" />
-                )}
-              </button>
-              {aboutOpen && (
-                <div className="px-4 pb-3.5 text-xs leading-relaxed text-slate-600 border-t border-slate-100 pt-2.5">
-                  {t.aboutBody}
-                </div>
-              )}
-            </div>
+            <a
+              href="/?about=1"
+              className="w-full min-h-[52px] px-4 py-2.5 rounded-xl border border-slate-200 bg-white/95 shadow-sm flex items-center justify-between gap-3 hover:bg-slate-50 transition-colors"
+            >
+              <span className="min-w-0">
+                <span className="block text-xs font-bold text-[#0B2545]">{t.aboutTitle}</span>
+                <span className="block text-[11px] text-slate-600 truncate">{t.aboutBody}</span>
+              </span>
+              <ChevronRight className="w-4 h-4 shrink-0 text-[#D99B26]" aria-hidden="true" />
+            </a>
           </div>
         </section>
       </div>

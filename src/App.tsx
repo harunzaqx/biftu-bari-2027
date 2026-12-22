@@ -6,21 +6,32 @@ import {StudentTrackView} from './components/StudentTrackView';
 import {WelcomeBanner} from './components/WelcomeBanner';
 import {SchoolProvider, useSchool} from './context/SchoolContext';
 import {getEffectiveSchoolLogo} from './utils/schoolLogo';
-import {AttendanceView} from './views/AttendanceView';
 import {DashboardView} from './views/DashboardView';
-import {MarksView} from './views/MarksView';
-import {SettingsView} from './views/SettingsView';
-import {StudentsView} from './views/StudentsView';
-import {SubjectsView} from './views/SubjectsView';
-import {TeachersView} from './views/TeachersView';
 
-// Lazy-load heavy views for crisp mobile performance
+// Lazy-load secondary workspace views for fast mobile initial load
+const AttendanceView = lazy(() =>
+  import('./views/AttendanceView').then((m) => ({default: m.AttendanceView})),
+);
+const StudentsView = lazy(() =>
+  import('./views/StudentsView').then((m) => ({default: m.StudentsView})),
+);
+const MarksView = lazy(() =>
+  import('./views/MarksView').then((m) => ({default: m.MarksView})),
+);
+const SettingsView = lazy(() =>
+  import('./views/SettingsView').then((m) => ({default: m.SettingsView})),
+);
+const SubjectsView = lazy(() => import('./views/SubjectsView'));
+const TeachersView = lazy(() =>
+  import('./views/TeachersView').then((m) => ({default: m.TeachersView})),
+);
 const DirectorOfficeView = lazy(() => import('./views/DirectorOfficeView'));
 const PrintCenterView = lazy(() => import('./views/PrintCenterView'));
 const DatabaseView = lazy(() => import('./views/DatabaseView'));
 const RecycleBinView = lazy(() => import('./views/RecycleBinView'));
 const AnalyticsView = lazy(() => import('./views/AnalyticsView'));
 const TimetableView = lazy(() => import('./views/TimetableView'));
+const SovereignCommandView = lazy(() => import('./views/SovereignCommandView'));
 
 const ViewFallback: React.FC = () => (
   <div className="bb-card rounded-2xl p-8 text-center text-sm" style={{color: 'var(--text-muted)'}}>
@@ -33,6 +44,7 @@ const WorkspaceRouter: React.FC = () => {
     session,
     isHydrated,
     isAdmin,
+    isMasterAdmin,
     isStudent,
     isHomeroomTeacher,
     isSubjectOnlyTeacher,
@@ -103,6 +115,9 @@ const WorkspaceRouter: React.FC = () => {
   // Strictly non-sensitive, role-scoped single line built from in-memory session data only
   const welcomeRoleLine = useMemo(() => {
     if (!session.isUnlocked) return '';
+    if (session.role === 'MASTER_ADMIN') {
+      return 'Sovereign Master Command';
+    }
     if (session.role === 'Admin') {
       return 'School Administrator';
     }
@@ -184,17 +199,49 @@ const WorkspaceRouter: React.FC = () => {
         case 'dashboard':
           return <DashboardView />;
         case 'students':
-          return isSubjectOnlyTeacher ? <DashboardView /> : <StudentsView />;
+          return isSubjectOnlyTeacher ? (
+            <DashboardView />
+          ) : (
+            <Suspense fallback={<ViewFallback />}>
+              <StudentsView />
+            </Suspense>
+          );
         case 'teachers':
-          return isAdmin ? <TeachersView /> : <DashboardView />;
+          return isAdmin ? (
+            <Suspense fallback={<ViewFallback />}>
+              <TeachersView />
+            </Suspense>
+          ) : (
+            <DashboardView />
+          );
         case 'subjects':
-          return isAdmin ? <SubjectsView /> : <DashboardView />;
+          return isAdmin ? (
+            <Suspense fallback={<ViewFallback />}>
+              <SubjectsView />
+            </Suspense>
+          ) : (
+            <DashboardView />
+          );
         case 'attendance':
-          return <AttendanceView />;
+          return (
+            <Suspense fallback={<ViewFallback />}>
+              <AttendanceView />
+            </Suspense>
+          );
         case 'marks':
-          return <MarksView />;
+          return (
+            <Suspense fallback={<ViewFallback />}>
+              <MarksView />
+            </Suspense>
+          );
         case 'settings':
-          return isAdmin ? <SettingsView /> : <DashboardView />;
+          return isAdmin ? (
+            <Suspense fallback={<ViewFallback />}>
+              <SettingsView />
+            </Suspense>
+          ) : (
+            <DashboardView />
+          );
         case 'timetable':
           return (
             <Suspense fallback={<ViewFallback />}>
@@ -237,6 +284,14 @@ const WorkspaceRouter: React.FC = () => {
           return isAdmin ? (
             <Suspense fallback={<ViewFallback />}>
               <RecycleBinView />
+            </Suspense>
+          ) : (
+            <DashboardView />
+          );
+        case 'sovereign':
+          return isMasterAdmin && !session.impersonatingRole ? (
+            <Suspense fallback={<ViewFallback />}>
+              <SovereignCommandView />
             </Suspense>
           ) : (
             <DashboardView />

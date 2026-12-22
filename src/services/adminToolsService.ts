@@ -1,9 +1,19 @@
-import type {CloudSyncConfig} from '../types/school';
+import type {
+  AssistantMemoryCategory,
+  AssistantMemoryItem,
+  AssistantProposedAction,
+  CloudSyncConfig,
+} from '../types/school';
 import {resolveEnrollmentWorkerBaseUrl} from './onlineEnrollmentService';
 
-function adminHeaders(cloudSync: CloudSyncConfig, deviceId: string): Record<string, string> {
+function adminHeaders(
+  cloudSync: CloudSyncConfig,
+  deviceId: string,
+  role: 'Admin' | 'MASTER_ADMIN' = 'Admin',
+): Record<string, string> {
   const headers: Record<string, string> = {
     'X-School-Device-Id': deviceId,
+    'X-School-Role': role,
   };
   if (cloudSync.publicKey?.trim()) {
     headers['X-School-Sync-Key'] = cloudSync.publicKey.trim();
@@ -275,12 +285,16 @@ export async function streamAdminAiChat(
     language: AdminAiLanguage;
     messages: Array<{role: 'user' | 'model'; text: string}>;
     snapshot?: Record<string, unknown>;
+    liveContext?: Record<string, unknown>;
+    memoryRules?: Array<{category: AssistantMemoryCategory; content: string}>;
   },
   onChunk: (delta: string) => void,
   signal?: AbortSignal,
+  onActions?: (actions: AssistantProposedAction[]) => void,
+  role: 'Admin' | 'MASTER_ADMIN' = 'Admin',
 ): Promise<{ok: boolean; aborted?: boolean; error?: string}> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    return {ok: false, error: 'Offline. Connect to chat with AI Assistant.'};
+    return {ok: false, error: 'Offline. Connect to chat with Assistant.'};
   }
   const baseUrl = resolveEnrollmentWorkerBaseUrl(cloudSync);
   if (!baseUrl || !cloudSync.publicKey?.trim()) {
@@ -290,7 +304,7 @@ export async function streamAdminAiChat(
     const res = await fetch(`${baseUrl}/admin/ai-chat`, {
       method: 'POST',
       headers: {
-        ...adminHeaders(cloudSync, deviceId),
+        ...adminHeaders(cloudSync, deviceId, role),
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(payload),
@@ -323,7 +337,11 @@ export async function streamAdminAiChat(
         try {
           const parsed = JSON.parse(raw) as {
             candidates?: Array<{content?: {parts?: Array<{text?: string}>}}>;
+            assistantActions?: AssistantProposedAction[];
           };
+          if (Array.isArray(parsed.assistantActions) && parsed.assistantActions.length > 0) {
+            onActions?.(parsed.assistantActions);
+          }
           const text = parsed.candidates?.[0]?.content?.parts?.[0]?.text;
           if (text) onChunk(text);
         } catch {
@@ -336,6 +354,150 @@ export async function streamAdminAiChat(
     if (err instanceof DOMException && err.name === 'AbortError') {
       return {ok: false, aborted: true};
     }
-    return {ok: false, error: 'Could not reach AI Strategy Chat.'};
+    return {ok: false, error: 'Could not reach Assistant right now.'};
   }
 }
+
+export async function fetchAssistantMemory(
+  cloudSync: CloudSyncConfig,
+  deviceId: string,
+): Promise<{ok: boolean; items: AssistantMemoryItem[]; error?: string}> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {ok: false, items: [], error: 'Offline'};
+  }
+  const baseUrl = resolveEnrollmentWorkerBaseUrl(cloudSync);
+  if (!baseUrl || !cloudSync.publicKey?.trim()) {
+    return {ok: false, items: [], error: 'Cloud sync is not configured.'};
+  }
+  try {
+    const res = await fetch(`${baseUrl}/admin/assistant-memory`, {
+      method: 'GET',
+      headers: adminHeaders(cloudSync, deviceId),
+      cache: 'no-store',
+    });
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      items?: AssistantMemoryItem[];
+      error?: string;
+    } | null;
+    if (!res.ok || !data?.ok) {
+      return {ok: false, items: [], error: data?.error || `HTTP ${res.status}`};
+    }
+    return {ok: true, items: Array.isArray(data.items) ? data.items : []};
+  } catch {
+    return {ok: false, items: [], error: 'Could not load Assistant memory.'};
+  }
+}
+
+export async function saveAssistantMemory(
+  cloudSync: CloudSyncConfig,
+  deviceId: string,
+  payload: {
+    memoryId?: string;
+    category: AssistantMemoryCategory;
+    content: string;
+    isActive?: boolean;
+  },
+): Promise<{ok: boolean; item?: AssistantMemoryItem; error?: string}> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {ok: false, error: 'Offline — saved locally only until reconnected.'};
+  }
+  const baseUrl = resolveEnrollmentWorkerBaseUrl(cloudSync);
+  if (!baseUrl || !cloudSync.publicKey?.trim()) {
+    return {ok: false, error: 'Cloud sync is not configured.'};
+  }
+  try {
+    const res = await fetch(`${baseUrl}/admin/assistant-memory`, {
+      method: 'POST',
+      headers: {
+        ...adminHeaders(cloudSync, deviceId),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      item?: AssistantMemoryItem;
+      error?: string;
+    } | null;
+    if (!res.ok || !data?.ok || !data.item) {
+      return {ok: false, error: data?.error || `HTTP ${res.status}`};
+    }
+    return {ok: true, item: data.item};
+  } catch {
+    return {ok: false, error: 'Could not save memory rule to cloud.'};
+  }
+}
+
+export async function updateAssistantMemory(
+  cloudSync: CloudSyncConfig,
+  deviceId: string,
+  memoryId: string,
+  patch: {category?: AssistantMemoryCategory; content?: string; isActive?: boolean},
+): Promise<{ok: boolean; item?: AssistantMemoryItem; error?: string}> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {ok: false, error: 'Offline'};
+  }
+  const baseUrl = resolveEnrollmentWorkerBaseUrl(cloudSync);
+  if (!baseUrl || !cloudSync.publicKey?.trim()) {
+    return {ok: false, error: 'Cloud sync is not configured.'};
+  }
+  try {
+    const res = await fetch(
+      `${baseUrl}/admin/assistant-memory/${encodeURIComponent(memoryId)}`,
+      {
+        method: 'PATCH',
+        headers: {
+          ...adminHeaders(cloudSync, deviceId),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(patch),
+      },
+    );
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      item?: AssistantMemoryItem;
+      error?: string;
+    } | null;
+    if (!res.ok || !data?.ok || !data.item) {
+      return {ok: false, error: data?.error || `HTTP ${res.status}`};
+    }
+    return {ok: true, item: data.item};
+  } catch {
+    return {ok: false, error: 'Could not update memory rule.'};
+  }
+}
+
+export async function deleteAssistantMemory(
+  cloudSync: CloudSyncConfig,
+  deviceId: string,
+  memoryId: string,
+): Promise<{ok: boolean; error?: string}> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {ok: false, error: 'Offline'};
+  }
+  const baseUrl = resolveEnrollmentWorkerBaseUrl(cloudSync);
+  if (!baseUrl || !cloudSync.publicKey?.trim()) {
+    return {ok: false, error: 'Cloud sync is not configured.'};
+  }
+  try {
+    const res = await fetch(
+      `${baseUrl}/admin/assistant-memory/${encodeURIComponent(memoryId)}`,
+      {
+        method: 'DELETE',
+        headers: adminHeaders(cloudSync, deviceId),
+      },
+    );
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      error?: string;
+    } | null;
+    if (!res.ok || !data?.ok) {
+      return {ok: false, error: data?.error || `HTTP ${res.status}`};
+    }
+    return {ok: true};
+  } catch {
+    return {ok: false, error: 'Could not delete memory rule.'};
+  }
+}
+

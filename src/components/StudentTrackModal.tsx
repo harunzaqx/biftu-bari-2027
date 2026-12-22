@@ -13,6 +13,7 @@ interface StudentTrackModalProps {
    * QrScannerModal ONLY. Never pass this from standalone ?verify=1 pages.
    */
   offlineSnapshot?: SchoolDatabaseSnapshot;
+  onAuthenticatedChange?: (authenticated: boolean) => void;
   onClose: () => void;
 }
 
@@ -24,14 +25,20 @@ export const StudentTrackModal: React.FC<StudentTrackModalProps> = ({
   initialEnrollmentCode,
   endpointUrl,
   offlineSnapshot,
+  onAuthenticatedChange,
   onClose,
 }) => {
   const [enrollmentCode, setEnrollmentCode] = useState(initialEnrollmentCode);
   const [password, setPassword] = useState('');
+  const [verifiedPassword, setVerifiedPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [studentData, setStudentData] = useState<StudentTrackData | null>(null);
+
+  useEffect(() => {
+    onAuthenticatedChange?.(Boolean(studentData));
+  }, [studentData, onAuthenticatedChange]);
 
   useEffect(() => {
     const hide = () => setShowPassword(false);
@@ -45,8 +52,18 @@ export const StudentTrackModal: React.FC<StudentTrackModalProps> = ({
       document.removeEventListener('visibilitychange', onVisibility);
       setShowPassword(false);
       setPassword('');
+      setVerifiedPassword('');
+      onAuthenticatedChange?.(false);
     };
-  }, []);
+  }, [onAuthenticatedChange]);
+
+  const handleClose = () => {
+    setPassword('');
+    setVerifiedPassword('');
+    setStudentData(null);
+    onAuthenticatedChange?.(false);
+    onClose();
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -65,6 +82,7 @@ export const StudentTrackModal: React.FC<StudentTrackModalProps> = ({
       const remote = await fetchStudentTrackData(endpointUrl, cleanCode, submittedPwd);
       if (remote.ok && remote.student) {
         setPassword('');
+        setVerifiedPassword(submittedPwd);
         setStudentData(remote.student);
         return;
       }
@@ -86,6 +104,7 @@ export const StudentTrackModal: React.FC<StudentTrackModalProps> = ({
           );
           if (localData) {
             setPassword('');
+            setVerifiedPassword('');
             setStudentData(localData);
             return;
           }
@@ -117,7 +136,9 @@ export const StudentTrackModal: React.FC<StudentTrackModalProps> = ({
         <div className="max-w-4xl mx-auto">
           <StudentTrackView
             data={studentData}
-            onExit={onClose}
+            endpointUrl={endpointUrl}
+            studentPassword={verifiedPassword}
+            onExit={handleClose}
             exitLabel="Back to Verification"
             isModal
           />

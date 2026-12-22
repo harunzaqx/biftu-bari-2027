@@ -480,13 +480,24 @@ export const SelectiveUploadSheet: React.FC<SelectiveUploadSheetProps> = ({
                                 </div>
                                 <div className="text-[10px] text-slate-500 uppercase tracking-wide tabular-data">
                                   {item.op === 'delete' ? 'Soft Delete' : 'Update / Create'}
-                                  {isPending && (item.autoSyncPaused || !checked) && !status?.state && (
+                                  {isPending && item.needsRetry && !status?.state && (
+                                    <span className="ml-1.5 font-semibold text-amber-800 normal-case">
+                                      · Needs Retry ({item.attemptCount || 0}/4)
+                                    </span>
+                                  )}
+                                  {isPending && !item.needsRetry && (item.autoSyncPaused || !checked) && !status?.state && (
                                     <span className="ml-1.5 font-semibold text-amber-700 normal-case">
                                       · Auto-sync paused
                                     </span>
                                   )}
                                 </div>
                               </div>
+                              {isPending && item.needsRetry && !status?.state && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-900 shrink-0">
+                                  <AlertCircle className="w-3 h-3" />
+                                  <span>Needs Retry</span>
+                                </span>
+                              )}
                               {status?.state === 'uploading' && (
                                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-[#0B2545] shrink-0">
                                   <Loader2 className="w-3 h-3 animate-spin" />
@@ -506,9 +517,9 @@ export const SelectiveUploadSheet: React.FC<SelectiveUploadSheetProps> = ({
                                 </span>
                               )}
                             </label>
-                            {status?.state === 'failed' && status.reason && (
+                            {((status?.state === 'failed' && status.reason) || (!status?.state && item.needsRetry && item.lastError)) && (
                               <p className="pl-7 text-[11px] font-medium text-red-700 leading-snug break-words">
-                                {status.reason}
+                                {status?.reason || item.lastError}
                               </p>
                             )}
                           </div>

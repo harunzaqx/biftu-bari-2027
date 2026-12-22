@@ -71,6 +71,13 @@ export const StudentsView: React.FC = () => {
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [scannerOpen, setScannerOpen] = useState(false);
   const [missingReport, setMissingReport] = useState<Array<{id: string; name: string; missing: string[]}>>([]);
+  const [importPreview, setImportPreview] = useState<{
+    targetFolderId: string;
+    fileName: string;
+    readyRows: Array<Partial<StudentRecord> & {fullName: string}>;
+    duplicateCount: number;
+    invalidRows: Array<{rowNumber: number; name: string; reason: string}>;
+  } | null>(null);
 
   useEffect(() => {
     if (activeTab === 'enroll' && (isAdmin || canEnrollStudents)) {
@@ -158,7 +165,9 @@ export const StudentsView: React.FC = () => {
       return (
         s.fullName.toLowerCase().includes(q) ||
         s.id.toLowerCase().includes(q) ||
-        (s.fin || '').includes(q) ||
+        (isAdmin && (s.oebStuCode || '').includes(q)) ||
+        (isAdmin && (s.grade8AdmissionCode || '').includes(q)) ||
+        (isAdmin && (s.fin || '').includes(q)) ||
         (s.phone || '').includes(q)
       );
     });
@@ -170,7 +179,7 @@ export const StudentsView: React.FC = () => {
       const tb = Date.parse(b.createdAt || b.enrolledAt || '0');
       return sortMode === 'oldest' ? ta - tb : tb - ta;
     });
-  }, [visibleStudents, activeFolderId, statusFilter, query, sortMode]);
+  }, [visibleStudents, activeFolderId, statusFilter, query, sortMode, isAdmin]);
 
   const groupedByFolder = useMemo(() => {
     const groups = new Map<string, StudentRecord[]>();
@@ -207,58 +216,136 @@ export const StudentsView: React.FC = () => {
       try {
         const wb = XLSX.read(new Uint8Array(ev.target?.result as ArrayBuffer), {type: 'array'});
         const ws = wb.Sheets[wb.SheetNames[0]];
-        const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, {defval: ''});
+        const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, {
+          defval: '',
+          raw: false,
+        });
         const folder = visibleFolders.find((f) => f.id === targetFolderId) || visibleFolders[0];
-        const mapped = rows
-          .map((row) => {
-            const fullName = pickColumn(row, ['fullName', 'full name', 'student name', 'name']);
-            if (!fullName) return null;
-            const rawGender = pickColumn(row, ['gender', 'sex']);
-            const rawStream = pickColumn(row, ['stream']);
-            const stream: StreamType = /natural/i.test(rawStream)
-              ? 'Natural Science'
-              : /social/i.test(rawStream)
-                ? 'Social Science'
-                : folder?.stream || 'General';
-            const addrStr = pickColumn(row, ['address']);
-            return {
-              id: pickColumn(row, ['student id', 'enr', 'id']) || undefined,
-              fullName,
-              gender: (/^f/i.test(rawGender) ? 'Female' : 'Male') as 'Male' | 'Female',
-              dateOfBirth: pickColumn(row, ['dob', 'birth', 'date of birth']) || '2010-01-01',
-              grade: parseInt(pickColumn(row, ['grade', 'class']) || String(folder?.grade || 9), 10) || (folder?.grade || 9),
-              section: pickColumn(row, ['section']) || folder?.section || 'A',
-              stream,
-              folderId: targetFolderId,
-              motherName: pickColumn(row, ['mother', 'mother name']),
-              emergencyContactName: pickColumn(row, ['emergency contact name', 'emergency contact', 'emergency name', 'contact name', 'guardian', 'parent']) || '',
-              phone: pickColumn(row, ['phone', 'tel', 'mobile']),
-              emergencyContactNumber: pickColumn(row, ['emergency contact number', 'emergency phone', 'emergency number', 'emergency']),
-              fin: pickColumn(row, ['fin']),
-              fan: pickColumn(row, ['fan']),
-              address: addrStr,
-              addressParts: addrStr ? parsePastedAddress(addrStr) : undefined,
-            };
-          })
-          .filter((x): x is NonNullable<typeof x> => Boolean(x));
+        const existingIdSet = new Set(snapshot.students.filter((s) => !s.deletedAt).map((s) => s.id.trim().toUpperCase()));
+        const existingOebSet = new Set(
+          snapshot.students
+            .filter((s) => !s.deletedAt && s.oebStuCode)
+            .map((s) => s.oebStuCode!.trim()),
+        );
+        const readyRows: Array<Partial<StudentRecord> & {fullName: string}> = [];
+        const invalidRows: Array<{rowNumber: number; name: string; reason: string}> = [];
+        let duplicateCount = 0;
 
-        const res = bulkUpsertStudents(mapped, targetFolderId);
-        // Post-import Missing Info summary
-        const check = mapped
-          .map((m, idx) => {
-            const id = res.affectedIds[idx] || m.id || 'NEW';
-            const fake = {...m, id, academicYear: settings.academicYear, registrationStatus: 'Active' as const, cardStatus: 'Active' as const, enrolledAt: '', updatedAt: '', deviceId: ''} as StudentRecord;
-            const missing = getMissingProfileFields(fake, 'Student');
-            return missing.length > 0 ? {id, name: m.fullName, missing} : null;
-          })
-          .filter((x): x is NonNullable<typeof x> => Boolean(x));
-        setMissingReport(check.slice(0, 8));
+        rows.forEach((row, idx) => {
+          const rowNumber = idx + 2;
+          const fullName = pickColumn(row, ['fullName', 'full name', 'student name', 'name']);
+          if (!fullName) {
+            invalidRows.push({rowNumber, name: '(blank)', reason: 'Missing student full name'});
+            return;
+          }
+          const rawGender = pickColumn(row, ['gender', 'sex']);
+          const rawStream = pickColumn(row, ['stream']);
+          const stream: StreamType = /natural/i.test(rawStream)
+            ? 'Natural Science'
+            : /social/i.test(rawStream)
+              ? 'Social Science'
+              : folder?.stream || 'General';
+          const addrStr = pickColumn(row, ['address']);
+          const rawOeb = pickColumn(row, [
+            'oeb student id (stu number)',
+            'oeb student id',
+            'oebstucode',
+            'oeb stu',
+            'stu number',
+            'stu id',
+          ]).replace(/\D/g, '').trim();
+          const rawG8 = pickColumn(row, [
+            'grade 8 admission code',
+            'grade8admissioncode',
+            'grade 8 code',
+            'ministry code',
+          ]).replace(/\D/g, '').trim();
+
+          if (rawOeb && !/^\d{4,20}$/.test(rawOeb)) {
+            invalidRows.push({rowNumber, name: fullName, reason: 'OEB STU ID must be 4–20 digits'});
+            return;
+          }
+          if (rawG8 && !/^\d{7}$/.test(rawG8)) {
+            invalidRows.push({rowNumber, name: fullName, reason: 'Grade 8 Admission Code must be exactly 7 digits'});
+            return;
+          }
+
+          const rawId = pickColumn(row, ['student id', 'enr', 'id']).trim();
+          if ((rawId && existingIdSet.has(rawId.toUpperCase())) || (rawOeb && existingOebSet.has(rawOeb))) {
+            duplicateCount += 1;
+          }
+
+          readyRows.push({
+            id: rawId || undefined,
+            oebStuCode: rawOeb || undefined,
+            grade8AdmissionCode: rawG8 || undefined,
+            previousSchool: pickColumn(row, ['previous school']) || undefined,
+            lastGrade: pickColumn(row, ['last grade']) || undefined,
+            fullName,
+            gender: (/^f/i.test(rawGender) ? 'Female' : 'Male') as 'Male' | 'Female',
+            dateOfBirth: pickColumn(row, ['dob', 'birth', 'date of birth']) || '2010-01-01',
+            grade:
+              parseInt(pickColumn(row, ['grade', 'class']) || String(folder?.grade || 9), 10) ||
+              (folder?.grade || 9),
+            section: pickColumn(row, ['section']) || folder?.section || 'A',
+            stream,
+            folderId: targetFolderId,
+            motherName: pickColumn(row, ['mother', 'mother name']),
+            emergencyContactName:
+              pickColumn(row, [
+                'emergency contact name',
+                'emergency contact',
+                'emergency name',
+                'contact name',
+                'guardian',
+                'parent',
+              ]) || '',
+            phone: pickColumn(row, ['phone', 'tel', 'mobile']),
+            emergencyContactNumber: pickColumn(row, [
+              'emergency contact number',
+              'emergency phone',
+              'emergency number',
+              'emergency',
+            ]),
+            fin: pickColumn(row, ['fin']),
+            fan: pickColumn(row, ['fan']),
+            address: addrStr,
+            addressParts: addrStr ? parsePastedAddress(addrStr) : undefined,
+          });
+        });
+
+        setImportPreview({
+          targetFolderId,
+          fileName: file.name,
+          readyRows,
+          duplicateCount,
+          invalidRows,
+        });
       } catch {
         showToast('Could not read Excel/CSV file.');
       }
     };
     reader.readAsArrayBuffer(file);
     e.target.value = '';
+  };
+
+  const confirmStudentImport = () => {
+    if (!importPreview || importPreview.readyRows.length === 0) {
+      setImportPreview(null);
+      return;
+    }
+    const {readyRows, targetFolderId} = importPreview;
+    const res = bulkUpsertStudents(readyRows, targetFolderId);
+    const check = readyRows
+      .map((m, idx) => {
+        const id = res.affectedIds[idx] || m.id || 'NEW';
+        const fake = {...m, id, academicYear: settings.academicYear, registrationStatus: 'Active' as const, cardStatus: 'Active' as const, enrolledAt: '', updatedAt: '', deviceId: ''} as StudentRecord;
+        const missing = getMissingProfileFields(fake, 'Student');
+        return missing.length > 0 ? {id, name: m.fullName, missing} : null;
+      })
+      .filter((x): x is NonNullable<typeof x> => Boolean(x));
+    setMissingReport(check.slice(0, 8));
+    setImportPreview(null);
   };
 
   const isPendingTab = isAdmin && activeTab === 'pending-approvals';
@@ -575,7 +662,13 @@ export const StudentsView: React.FC = () => {
                                   }}
                                 >
                                   {s.identityPhotoRaw ? (
-                                    <img src={s.identityPhotoRaw} alt="" className="w-full h-full object-cover" />
+                                    <img
+                                      src={s.identityPhotoRaw}
+                                      alt=""
+                                      loading="lazy"
+                                      decoding="async"
+                                      className="w-full h-full object-cover"
+                                    />
                                   ) : (
                                     s.fullName.slice(0, 2).toUpperCase()
                                   )}
@@ -797,6 +890,86 @@ export const StudentsView: React.FC = () => {
               : undefined
           }
         />
+      )}
+
+      {/* Pre-import CSV/XLSX Validation Preview Modal */}
+      {importPreview && (
+        <div
+          className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Import Validation Preview"
+          onClick={() => setImportPreview(null)}
+        >
+          <div
+            className="bb-card w-full max-w-lg rounded-2xl p-5 space-y-4 max-h-[85dvh] overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div>
+              <h3 className="text-base font-bold">Pre-Import Validation Preview</h3>
+              <p className="text-xs truncate" style={{color: 'var(--text-muted)'}}>
+                {importPreview.fileName}
+              </p>
+            </div>
+            <div className="grid grid-cols-3 gap-2 text-center text-xs">
+              <div className="rounded-xl p-3 border" style={{backgroundColor: 'var(--status-success-bg)', borderColor: 'var(--status-success-border)'}}>
+                <div className="text-xl font-bold tabular-data" style={{color: 'var(--status-success-text)'}}>
+                  {importPreview.readyRows.length}
+                </div>
+                <div className="text-[10px] font-semibold" style={{color: 'var(--status-success-text)'}}>
+                  Ready to Import
+                </div>
+              </div>
+              <div className="rounded-xl p-3 border" style={{backgroundColor: 'var(--brand-soft)', borderColor: 'var(--border-subtle)'}}>
+                <div className="text-xl font-bold tabular-data" style={{color: 'var(--brand-primary)'}}>
+                  {importPreview.duplicateCount}
+                </div>
+                <div className="text-[10px] font-semibold" style={{color: 'var(--brand-primary)'}}>
+                  Duplicates Merged
+                </div>
+              </div>
+              <div className="rounded-xl p-3 border" style={{backgroundColor: importPreview.invalidRows.length > 0 ? 'var(--status-danger-bg)' : 'var(--surface-elevated)', borderColor: importPreview.invalidRows.length > 0 ? 'var(--status-danger-border)' : 'var(--border-subtle)'}}>
+                <div className="text-xl font-bold tabular-data" style={{color: importPreview.invalidRows.length > 0 ? 'var(--status-danger-text)' : 'var(--text-muted)'}}>
+                  {importPreview.invalidRows.length}
+                </div>
+                <div className="text-[10px] font-semibold" style={{color: importPreview.invalidRows.length > 0 ? 'var(--status-danger-text)' : 'var(--text-muted)'}}>
+                  Invalid Skipped
+                </div>
+              </div>
+            </div>
+
+            {importPreview.invalidRows.length > 0 && (
+              <div className="rounded-xl border p-3 space-y-1 max-h-40 overflow-y-auto text-xs" style={{backgroundColor: 'var(--status-danger-bg)', borderColor: 'var(--status-danger-border)'}}>
+                <div className="font-bold" style={{color: 'var(--status-danger-text)'}}>
+                  Invalid Rows (will be skipped):
+                </div>
+                {importPreview.invalidRows.slice(0, 12).map((row) => (
+                  <div key={`${row.rowNumber}-${row.name}`} style={{color: 'var(--status-danger-text)'}}>
+                    Row {row.rowNumber} ({row.name}): {row.reason}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="flex gap-2 justify-end pt-1">
+              <button
+                type="button"
+                onClick={() => setImportPreview(null)}
+                className="bb-btn-secondary min-h-[44px] px-4 text-xs font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={importPreview.readyRows.length === 0}
+                onClick={confirmStudentImport}
+                className="bb-btn-primary min-h-[44px] px-4 text-xs font-bold"
+              >
+                Confirm &amp; Import ({importPreview.readyRows.length})
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

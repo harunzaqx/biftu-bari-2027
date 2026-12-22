@@ -1,4 +1,4 @@
-import React, {useMemo, useState} from 'react';
+import React, {useEffect, useMemo, useState} from 'react';
 import {
   CalendarDays,
   CheckCircle2,
@@ -29,6 +29,11 @@ import type {AcademicCalendarEvent, DirectorLog, TeacherAttendanceLog} from '../
 import {formatDateByMode, formatEcDdMmYyyy, gcToEc, todayISO} from '../utils/ethiopianDate';
 import {getEffectiveSchoolLogo} from '../utils/schoolLogo';
 import {compressImageForUpload} from '../utils/imageCompression';
+import {
+  APPLY_LETTER_DRAFT_EVENT,
+  PENDING_LETTER_DRAFT_SS_KEY,
+  type PendingLetterDraft,
+} from '../utils/assistantContext';
 
 type LetterTemplateKey =
   | 'official'
@@ -251,6 +256,37 @@ export const DirectorOfficeView: React.FC = () => {
   const [assetSizeNotes, setAssetSizeNotes] = useState<
     Partial<Record<'schoolLogo' | 'schoolStamp' | 'directorStamp' | 'directorSignature', string>>
   >({});
+
+  // Consume one-shot Official Letter drafts prepared by Assistant (Admin Work Partner)
+  useEffect(() => {
+    const consumeDraft = () => {
+      try {
+        const raw = sessionStorage.getItem(PENDING_LETTER_DRAFT_SS_KEY);
+        if (!raw) return;
+        const draft = JSON.parse(raw) as PendingLetterDraft;
+        sessionStorage.removeItem(PENDING_LETTER_DRAFT_SS_KEY);
+        setTab('letters');
+        if (draft.language) setLetterLang(draft.language);
+        if (draft.letterType) {
+          setLetterType(
+            draft.letterType === 'cooperation'
+              ? 'official'
+              : (draft.letterType as LetterTemplateKey),
+          );
+        }
+        if (draft.recipient) setLetterRecipient(draft.recipient);
+        if (draft.subject) setLetterSubject(draft.subject);
+        if (draft.body) setLetterBody(draft.body);
+        if (draft.cc) setLetterCc(draft.cc);
+        showToast('Assistant letter draft applied to composer');
+      } catch {
+        // ignore invalid draft payload
+      }
+    };
+    consumeDraft();
+    window.addEventListener(APPLY_LETTER_DRAFT_EVENT, consumeDraft);
+    return () => window.removeEventListener(APPLY_LETTER_DRAFT_EVENT, consumeDraft);
+  }, [showToast]);
 
   const readinessMatrix = useMemo(() => {
     const activeSubjects = snapshot.subjects.filter((s) => s.status !== 'archived');

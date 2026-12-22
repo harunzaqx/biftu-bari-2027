@@ -49,7 +49,7 @@ CREATE TABLE IF NOT EXISTS school_credentials (
   account_id TEXT PRIMARY KEY,
   username TEXT NOT NULL UNIQUE,
   display_name TEXT NOT NULL,
-  role TEXT NOT NULL CHECK (role IN ('Admin', 'Teacher', 'Student')),
+  role TEXT NOT NULL CHECK (role IN ('MASTER_ADMIN', 'Admin', 'Teacher', 'Student')),
   teacher_id TEXT,
   student_id TEXT,
   password_salt TEXT NOT NULL,
@@ -78,7 +78,7 @@ CREATE TABLE IF NOT EXISTS device_sessions (
   device_id TEXT PRIMARY KEY,
   account_id TEXT NOT NULL,
   username TEXT NOT NULL,
-  role TEXT NOT NULL CHECK (role IN ('Admin', 'Teacher')),
+  role TEXT NOT NULL CHECK (role IN ('MASTER_ADMIN', 'Admin', 'Teacher')),
   device_label TEXT NOT NULL,
   platform_summary TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'logged_out', 'banned')),
@@ -101,12 +101,14 @@ CREATE INDEX IF NOT EXISTS idx_device_sessions_status
 CREATE TABLE IF NOT EXISTS online_enrollments (
   application_code TEXT PRIMARY KEY,
   student_type TEXT NOT NULL CHECK (student_type IN ('New', 'Promoted', 'Repeated')),
+  new_admission_subtype TEXT CHECK (new_admission_subtype IS NULL OR new_admission_subtype IN ('GRADE_9', 'TRANSFERRED')),
   expected_fee_etb REAL NOT NULL DEFAULT 0,
   applicant_json TEXT NOT NULL,
   portal_cred_salt TEXT,
   portal_cred_hash TEXT,
   receipt_r2_key TEXT NOT NULL,
   transcript_r2_key TEXT,
+  ministry_card_r2_key TEXT,
   portrait_r2_key TEXT,
   payment_tx_ref TEXT,
   decision_status TEXT NOT NULL DEFAULT 'PENDING_APPROVAL' CHECK (
@@ -143,3 +145,98 @@ CREATE TABLE IF NOT EXISTS cbe_payment_sms (
 
 CREATE INDEX IF NOT EXISTS idx_cbe_payment_sms_matched
   ON cbe_payment_sms (matched_application_code);
+
+-- Section Learning Hub materials (notes, worksheets, assignments, class notices).
+-- Optional attachments live once in private R2 under media/sectionMaterials/{batchOrMaterialId}.
+CREATE TABLE IF NOT EXISTS section_materials (
+  material_id TEXT PRIMARY KEY,
+  batch_id TEXT,
+  section_id TEXT NOT NULL,
+  subject_id TEXT,
+  author_account_id TEXT NOT NULL,
+  author_name TEXT NOT NULL,
+  author_role TEXT NOT NULL,
+  category TEXT NOT NULL CHECK (category IN ('SHORT_NOTE', 'WORKSHEET', 'ASSIGNMENT', 'ANNOUNCEMENT')),
+  title TEXT NOT NULL,
+  body_text TEXT NOT NULL,
+  due_date_ec TEXT,
+  due_date_gc TEXT,
+  attachment_r2_key TEXT,
+  attachment_name TEXT,
+  attachment_mime TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  deleted_at TEXT,
+  purge_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_section_materials_section_updated
+  ON section_materials (section_id, deleted_at, updated_at DESC);
+
+-- Multi-audience Admin Announcements (Staff, Class Monitors, Students).
+CREATE TABLE IF NOT EXISTS admin_announcements (
+  announcement_id TEXT PRIMARY KEY,
+  author_account_id TEXT NOT NULL,
+  author_name TEXT NOT NULL,
+  audience_group TEXT NOT NULL CHECK (audience_group IN ('STAFF', 'STUDENTS', 'BOTH')),
+  staff_scope TEXT,
+  target_teacher_ids_json TEXT,
+  student_scope TEXT,
+  target_section_ids_json TEXT,
+  target_student_ids_json TEXT,
+  priority TEXT NOT NULL DEFAULT 'NORMAL',
+  title TEXT NOT NULL,
+  body_text TEXT NOT NULL,
+  channels_sent_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  deleted_at TEXT,
+  purge_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_admin_announcements_updated
+  ON admin_announcements (deleted_at, updated_at DESC);
+
+-- Persistent Admin Assistant (Work Partner) school rules, goals, preferences, and notes.
+-- Strictly non-PII, non-secret instructions only.
+CREATE TABLE IF NOT EXISTS admin_assistant_memory (
+  memory_id TEXT PRIMARY KEY,
+  category TEXT NOT NULL CHECK (category IN ('RULE', 'GOAL', 'PREFERENCE', 'NOTE')),
+  content TEXT NOT NULL,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_admin_assistant_memory_active_updated
+  ON admin_assistant_memory (is_active, updated_at DESC);
+
+-- Complete Sovereign Master Admin real-time Audit Ledger.
+-- Secrets, passwords, PINs, salts, and PBKDF2 hashes are stripped before insert.
+CREATE TABLE IF NOT EXISTS audit_ledger (
+  audit_id TEXT PRIMARY KEY,
+  action_type TEXT NOT NULL CHECK (action_type IN ('CREATED', 'UPDATED', 'STORED_MEDIA', 'SOFT_DELETED', 'RESTORED', 'PERMANENT_PURGED', 'APPROVED', 'REJECTED', 'AUTH_EVENT', 'SETTINGS_CHANGED')),
+  collection TEXT NOT NULL,
+  record_id TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  actor_id TEXT NOT NULL,
+  actor_name TEXT NOT NULL,
+  actor_role TEXT NOT NULL,
+  before_json TEXT,
+  after_json TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_ledger_created
+  ON audit_ledger (created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_audit_ledger_action_created
+  ON audit_ledger (action_type, created_at DESC);
+
+-- Sovereign Master Emergency Lockdown state (single row key = 'lockdown').
+CREATE TABLE IF NOT EXISTS sovereign_state (
+  state_key TEXT PRIMARY KEY,
+  value_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+

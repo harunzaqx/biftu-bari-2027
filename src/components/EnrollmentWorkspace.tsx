@@ -66,6 +66,8 @@ import {
   isValidEthiopianPhone,
   normalizeFan,
   normalizeFin,
+  normalizeGrade8AdmissionCode,
+  normalizeOebStuCode,
   normalizePhone,
   parsePastedAddress,
   resolvePersonId,
@@ -707,6 +709,8 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
   const [stPhone, setStPhone] = useState(initialStudent?.phone || '');
   const [stFin, setStFin] = useState(initialStudent?.fin || '');
   const [stFan, setStFan] = useState(initialStudent?.fan || '');
+  const [stOebStuCode, setStOebStuCode] = useState(initialStudent?.oebStuCode || '');
+  const [stGrade8Code, setStGrade8Code] = useState(initialStudent?.grade8AdmissionCode || '');
   const [stPhotoRaw, setStPhotoRaw] = useState(initialStudent?.identityPhotoRaw || '');
   const [stPhotoStamped, setStPhotoStamped] = useState(initialStudent?.identityPhotoStamped || '');
 
@@ -1335,6 +1339,8 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
       emergencyPhone: normalizePhone(stEmPhone),
       fin: normalizeFin(stFin),
       fan: normalizeFan(stFan),
+      oebStuCode: normalizeOebStuCode(stOebStuCode) || undefined,
+      grade8AdmissionCode: normalizeGrade8AdmissionCode(stGrade8Code) || undefined,
       identityPhotoRaw: stPhotoRaw || mergeTarget?.identityPhotoRaw || undefined,
       identityPhotoStamped: stPhotoStamped || mergeTarget?.identityPhotoStamped || undefined,
       address: formatAddressParts(stAddr),
@@ -2412,6 +2418,62 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
                         >
                           {stFan ? formatFanGrouped(stFan) : 'XXXX XXXX XXXX XXXX'}
                         </div>
+                      </div>
+
+                      <div className="min-w-0">
+                        <div className="flex items-center justify-between gap-2 mb-1.5">
+                          <label htmlFor="enroll-oeb-stu" className="text-xs font-semibold">
+                            OEB Student ID (STU Number)
+                          </label>
+                          <span className="text-[11px] font-medium" style={{color: 'var(--text-muted)'}}>
+                            Digits only
+                          </span>
+                        </div>
+                        <input
+                          id="enroll-oeb-stu"
+                          type="text"
+                          inputMode="numeric"
+                          maxLength={20}
+                          value={stOebStuCode}
+                          onChange={(e) => setStOebStuCode(normalizeOebStuCode(e.target.value))}
+                          placeholder="e.g., 104829537"
+                          className="enroll-field w-full text-[16px] tabular-data font-mono placeholder:italic placeholder:font-sans placeholder:text-[var(--text-muted)]"
+                        />
+                        <p className="mt-1 text-[11px]" style={{color: 'var(--text-muted)'}}>
+                          Leading zeros are preserved. No letters or STU- prefix.
+                        </p>
+                      </div>
+
+                      <div className="min-w-0">
+                        <div className="flex items-center justify-between gap-2 mb-1.5">
+                          <label htmlFor="enroll-g8-code" className="text-xs font-semibold">
+                            Grade 8 Admission Code
+                          </label>
+                          <span
+                            className="text-[11px] font-bold tabular-data"
+                            style={{
+                              color:
+                                stGrade8Code.length === 7
+                                  ? 'var(--status-success-text)'
+                                  : 'var(--text-muted)',
+                            }}
+                          >
+                            {stGrade8Code.length}/7
+                          </span>
+                        </div>
+                        <input
+                          id="enroll-g8-code"
+                          type="text"
+                          inputMode="numeric"
+                          maxLength={7}
+                          value={stGrade8Code}
+                          onChange={(e) => setStGrade8Code(normalizeGrade8AdmissionCode(e.target.value))}
+                          placeholder="e.g., 0054391"
+                          className="enroll-field w-full text-[16px] tabular-data font-mono placeholder:italic placeholder:font-sans placeholder:text-[var(--text-muted)]"
+                        />
+                        <p className="mt-1 text-[11px]" style={{color: 'var(--text-muted)'}}>
+                          Exact 7-digit Ministry code including leading zeros.
+                        </p>
                       </div>
                     </div>
                   </div>

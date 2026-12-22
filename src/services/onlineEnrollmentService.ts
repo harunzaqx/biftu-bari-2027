@@ -1,5 +1,7 @@
 import type {
   CloudSyncConfig,
+  DuplicateStudentMatch,
+  NewAdmissionSubtype,
   OnlineEnrollmentApplicantProfile,
   OnlineEnrollmentApplication,
   OnlineEnrollmentDecisionStatus,
@@ -149,6 +151,18 @@ export async function fetchPublicEnrollmentConfig(
     if (!res.ok || !data.ok) {
       return {ok: false, error: data.error || 'Could not load enrollment fee details.'};
     }
+    const legacyNew = Number(data.fees?.New || 0);
+    const legacyPromoted = Number(data.fees?.Promoted || 0);
+    const legacyRepeated = Number(data.fees?.Repeated || 0);
+    const newGrade9FeeEtb =
+      data.newGrade9FeeEtb !== undefined ? Number(data.newGrade9FeeEtb || 0) : legacyNew;
+    const newTransferredFeeEtb =
+      data.newTransferredFeeEtb !== undefined ? Number(data.newTransferredFeeEtb || 0) : legacyNew;
+    const promotedFeeEtb =
+      data.promotedFeeEtb !== undefined ? Number(data.promotedFeeEtb || 0) : legacyPromoted;
+    const repeatedFeeEtb =
+      data.repeatedFeeEtb !== undefined ? Number(data.repeatedFeeEtb || 0) : legacyRepeated;
+
     return {
       ok: true,
       config: {
@@ -159,10 +173,14 @@ export async function fetchPublicEnrollmentConfig(
         accountNumber: data.accountNumber || '',
         paymentInstruction: data.paymentInstruction || '',
         fees: {
-          New: Number(data.fees?.New || 0),
-          Promoted: Number(data.fees?.Promoted || 0),
-          Repeated: Number(data.fees?.Repeated || 0),
+          New: newGrade9FeeEtb,
+          Promoted: promotedFeeEtb,
+          Repeated: repeatedFeeEtb,
         },
+        newGrade9FeeEtb,
+        newTransferredFeeEtb,
+        promotedFeeEtb,
+        repeatedFeeEtb,
         configured: Boolean(data.configured),
       },
     };
@@ -192,12 +210,16 @@ function dataUrlToBlobFallback(dataUrl: string): Blob | null {
 export type SubmitPublicEnrollmentPayload =
   | (OnlineEnrollmentApplicantProfile & {
       studentType: 'New';
+      newAdmissionSubtype: NewAdmissionSubtype;
       receiptBlob?: Blob;
       receiptFileName?: string;
       receiptDataUrl?: string;
       transcriptBlob?: Blob;
       transcriptFileName?: string;
       transcriptDataUrl?: string;
+      ministryCardBlob?: Blob;
+      ministryCardFileName?: string;
+      ministryCardDataUrl?: string;
       portraitBlob?: Blob;
       portraitFileName?: string;
       portraitDataUrl?: string;
@@ -210,6 +232,7 @@ export type SubmitPublicEnrollmentPayload =
   | {
       studentType: 'Promoted' | 'Repeated';
       enrollmentNumber: string;
+      oebStuCode?: string;
       paymentReference?: string;
       paymentTxRef?: string;
       receiptBlob?: Blob;
@@ -227,6 +250,7 @@ export async function submitPublicEnrollment(
   enrollmentNumber?: string;
   expectedFeeEtb?: number;
   studentType?: StudentAdmissionType;
+  newAdmissionSubtype?: NewAdmissionSubtype;
   submittedAt?: string;
   error?: string;
 }> {
@@ -246,6 +270,9 @@ export async function submitPublicEnrollment(
         transcriptBlob,
         transcriptFileName,
         transcriptDataUrl,
+        ministryCardBlob,
+        ministryCardFileName,
+        ministryCardDataUrl,
         portraitBlob,
         portraitFileName,
         portraitDataUrl,
@@ -267,6 +294,19 @@ export async function submitPublicEnrollment(
           finalTranscript,
           transcriptFileName ||
             (finalTranscript.type === 'application/pdf' ? 'transcript.pdf' : 'transcript.webp'),
+        );
+      }
+
+      const finalMinistryCard =
+        ministryCardBlob || (ministryCardDataUrl ? dataUrlToBlobFallback(ministryCardDataUrl) : null);
+      if (finalMinistryCard) {
+        formData.append(
+          'ministryCard',
+          finalMinistryCard,
+          ministryCardFileName ||
+            (finalMinistryCard.type === 'application/pdf'
+              ? 'ministry-card.pdf'
+              : 'ministry-card.webp'),
         );
       }
 
@@ -299,6 +339,7 @@ export async function submitPublicEnrollment(
       enrollmentNumber?: string;
       expectedFeeEtb?: number;
       studentType?: StudentAdmissionType;
+      newAdmissionSubtype?: NewAdmissionSubtype;
       submittedAt?: string;
       error?: string;
     };
@@ -311,6 +352,7 @@ export async function submitPublicEnrollment(
       enrollmentNumber: data.enrollmentNumber,
       expectedFeeEtb: data.expectedFeeEtb,
       studentType: data.studentType,
+      newAdmissionSubtype: data.newAdmissionSubtype,
       submittedAt: data.submittedAt,
     };
   } catch (err) {
@@ -468,6 +510,82 @@ export async function fetchAdminEnrollments(
   }
 }
 
+export async function findReturningEnrollmentId(
+  params: {
+    fullName: string;
+    dateOfBirth: string;
+    emergencyContactNumber: string;
+  },
+  baseUrl = DEFAULT_ENROLLMENT_WORKER_URL,
+  timeoutMs = 10000,
+): Promise<{
+  ok: boolean;
+  enrollmentId?: string;
+  grade?: number;
+  section?: string;
+  stream?: string;
+  rateLimited?: boolean;
+  error?: string;
+}> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {ok: false, error: 'Internet connection is required to find your Enrollment ID.'};
+  }
+  const cleanName = params.fullName.trim();
+  const cleanDob = params.dateOfBirth.trim();
+  const cleanEmergency = params.emergencyContactNumber.trim();
+  if (!cleanName || !cleanDob || !cleanEmergency) {
+    return {
+      ok: false,
+      error: 'Enter your exact full name, Ethiopian date of birth, and emergency contact number.',
+    };
+  }
+  try {
+    const res = await fetchWithTimeout(
+      `${baseUrl.replace(/\/+$/, '')}/public/find-enrollment-id`,
+      {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          fullName: cleanName,
+          dateOfBirth: cleanDob,
+          emergencyContactNumber: cleanEmergency,
+        }),
+      },
+      timeoutMs,
+    );
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      enrollmentId?: string;
+      grade?: number;
+      section?: string;
+      stream?: string;
+      error?: string;
+    };
+    if (res.status === 429) {
+      return {
+        ok: false,
+        rateLimited: true,
+        error: data.error || 'Too many requests. Please wait a minute and try again.',
+      };
+    }
+    if (!res.ok || !data.ok || !data.enrollmentId) {
+      return {ok: false, error: data.error || 'No matching active student record found.'};
+    }
+    return {
+      ok: true,
+      enrollmentId: data.enrollmentId,
+      grade: Number(data.grade || 9),
+      section: data.section || 'A',
+      stream: data.stream || 'General',
+    };
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      return {ok: false, error: 'Request timed out. Please try again.'};
+    }
+    return {ok: false, error: 'Unable to reach school lookup service.'};
+  }
+}
+
 export async function decideAdminEnrollment(
   cloudSync: CloudSyncConfig,
   deviceId: string,
@@ -476,6 +594,8 @@ export async function decideAdminEnrollment(
     decision: Exclude<OnlineEnrollmentDecisionStatus, 'PENDING_APPROVAL'>;
     adminFeedback?: string;
     assignedEnrollmentId?: string;
+    mergeIntoEnrollmentId?: string;
+    allowSeparate?: boolean;
     assignedGrade?: number;
     assignedSection?: string;
     folderId?: string;
@@ -487,6 +607,8 @@ export async function decideAdminEnrollment(
   decidedAt?: string;
   portalCredentialProvisioned?: boolean;
   student?: Record<string, unknown>;
+  duplicateCode?: 'DUPLICATE_STUDENT_FOUND' | 'DUPLICATE_OEB_STU_CODE';
+  existingStudent?: DuplicateStudentMatch;
   error?: string;
 }> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -508,16 +630,26 @@ export async function decideAdminEnrollment(
     );
     const data = (await res.json()) as {
       ok?: boolean;
+      code?: string;
       error?: string;
       decidedAt?: string;
       portalCredentialProvisioned?: boolean;
       student?: Record<string, unknown>;
+      existingStudent?: DuplicateStudentMatch;
       pendingCount?: number;
       latestPendingAt?: string | null;
       latestApplicationCode?: string | null;
     };
     if (!res.ok || !data.ok) {
-      return {ok: false, error: data.error || `Could not save decision (HTTP ${res.status}).`};
+      return {
+        ok: false,
+        duplicateCode:
+          data.code === 'DUPLICATE_STUDENT_FOUND' || data.code === 'DUPLICATE_OEB_STU_CODE'
+            ? data.code
+            : undefined,
+        existingStudent: data.existingStudent,
+        error: data.error || `Could not save decision (HTTP ${res.status}).`,
+      };
     }
     return {
       ok: true,
@@ -547,7 +679,7 @@ export async function fetchPrivateEnrollmentMediaBlob(
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return {ok: false, error: 'Offline'};
   }
-  if (!/^enrollment(?:Receipt|Portrait|Transcript)\/APP-\d{4}-\d{4,6}$/.test(mediaKey)) {
+  if (!/^enrollment(?:Receipt|Portrait|Transcript|MinistryCard)\/APP-\d{4}-\d{4,6}$/.test(mediaKey)) {
     return {ok: false, error: 'Invalid media key'};
   }
   const baseUrl = resolveEnrollmentWorkerBaseUrl(cloudSync);

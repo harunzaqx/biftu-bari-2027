@@ -393,3 +393,98 @@ export async function lookupPersonReadOnlyById(
   if (!res.exists || !res.record || !res.role) return null;
   return {record: res.record, role: res.role, logo: res.logo};
 }
+
+const ASSISTANT_MEMORY_KEY = 'assistant_memory_v1';
+const ASSISTANT_MEMORY_LS_KEY = 'biftu_bari_assistant_memory_v1';
+
+export async function loadAssistantMemoryFromCache(): Promise<
+  Array<{
+    memoryId: string;
+    category: 'RULE' | 'GOAL' | 'PREFERENCE' | 'NOTE';
+    content: string;
+    isActive: boolean;
+    createdAt: string;
+    updatedAt: string;
+  }>
+> {
+  if (typeof indexedDB !== 'undefined') {
+    let db: IDBDatabase | null = null;
+    try {
+      db = await openDB(1500);
+      const cached = await new Promise<unknown>((resolve, reject) => {
+        const tx = db!.transaction(STORE_NAME, 'readonly');
+        const req = tx.objectStore(STORE_NAME).get(ASSISTANT_MEMORY_KEY);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      if (Array.isArray(cached)) {
+        return cached as Array<{
+          memoryId: string;
+          category: 'RULE' | 'GOAL' | 'PREFERENCE' | 'NOTE';
+          content: string;
+          isActive: boolean;
+          createdAt: string;
+          updatedAt: string;
+        }>;
+      }
+    } catch {
+      // fall back to LocalStorage mirror
+    } finally {
+      if (db) {
+        try {
+          db.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+  try {
+    const raw = localStorage.getItem(ASSISTANT_MEMORY_LS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function saveAssistantMemoryToCache(
+  items: Array<{
+    memoryId: string;
+    category: 'RULE' | 'GOAL' | 'PREFERENCE' | 'NOTE';
+    content: string;
+    isActive: boolean;
+    createdAt: string;
+    updatedAt: string;
+  }>,
+): Promise<void> {
+  if (typeof indexedDB !== 'undefined') {
+    let db: IDBDatabase | null = null;
+    try {
+      db = await openDB(2000);
+      await new Promise<void>((resolve, reject) => {
+        const tx = db!.transaction(STORE_NAME, 'readwrite');
+        tx.objectStore(STORE_NAME).put(items, ASSISTANT_MEMORY_KEY);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    } catch {
+      // ignore idb errors
+    } finally {
+      if (db) {
+        try {
+          db.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+  try {
+    localStorage.setItem(ASSISTANT_MEMORY_LS_KEY, JSON.stringify(items));
+  } catch {
+    // ignore quota errors
+  }
+}
+

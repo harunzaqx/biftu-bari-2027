@@ -4,6 +4,7 @@ compatibility_date = "2025-11-01"
 
 [vars]
 ALLOWED_ORIGINS = "https://biftu-bar.vercel.app,http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173"
+GEMINI_MODEL = ""
 
 # Provision with:
 #   npx wrangler d1 create biftu-bari-db
@@ -19,12 +20,16 @@ database_id = "96a02be0-93f4-4003-8942-fa5f013c7459"
 binding = "MEDIA"
 bucket_name = "biftu-bari-media"
 
-# Set secrets before deploying:
+# Set ALL secrets strictly via Cloudflare Dashboard Secrets / wrangler secret put (never plaintext in repo):
 #   npx wrangler secret put SCHOOL_SYNC_KEY
 #   npx wrangler secret put PAYMENT_WEBHOOK_SECRET
 #   npx wrangler secret put GEMINI_API_KEY
-# Optional vars:
-#   GEMINI_MODEL = "gemini-2.5-flash"
+# Optional notification secrets:
+#   npx wrangler secret put TELEGRAM_BOT_TOKEN
+#   npx wrangler secret put TELEGRAM_STAFF_CHAT_ID
+#   npx wrangler secret put TELEGRAM_STUDENT_CHAT_ID
+#   npx wrangler secret put SMS_GATEWAY_URL
+#   npx wrangler secret put SMS_GATEWAY_TOKEN
 
 [triggers]
-crons = ["0 3 * * *"]
+crons = ["0 2 * * *"]

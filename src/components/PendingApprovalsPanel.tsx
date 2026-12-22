@@ -170,6 +170,16 @@ export const PendingApprovalsPanel: React.FC = () => {
     void handleOpenMedia(app, app.transcriptKey, 'Previous Transcript');
   };
 
+  const handleOpenMinistryCard = (app: OnlineEnrollmentApplication) => {
+    if (!app.ministryCardKey) return;
+    void handleOpenMedia(app, app.ministryCardKey, 'Grade 8 Ministry Card');
+  };
+
+  const handleOpenPortrait = (app: OnlineEnrollmentApplication) => {
+    if (!app.portraitKey) return;
+    void handleOpenMedia(app, app.portraitKey, 'Student Portrait');
+  };
+
   const handleCheckCbeSms = async (app: OnlineEnrollmentApplication) => {
     const ref = (
       manualRefMap[app.applicationCode] ??
@@ -225,7 +235,17 @@ export const PendingApprovalsPanel: React.FC = () => {
     setPreviewModal(null);
   };
 
-  const handleApprove = async (app: OnlineEnrollmentApplication) => {
+  const [duplicateConflict, setDuplicateConflict] = useState<{
+    app: OnlineEnrollmentApplication;
+    existingId: string;
+    existingName: string;
+    reason: string;
+  } | null>(null);
+
+  const handleApprove = async (
+    app: OnlineEnrollmentApplication,
+    opts?: {mergeIntoEnrollmentId?: string; allowSeparate?: boolean},
+  ) => {
     if (!isAdmin) return;
     if (inFlightCodesRef.current.has(app.applicationCode)) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -256,12 +276,24 @@ export const PendingApprovalsPanel: React.FC = () => {
         assignedGrade,
         assignedSection,
         ...(linkedEnrId ? {assignedEnrollmentId: linkedEnrId} : {}),
+        ...(opts?.mergeIntoEnrollmentId ? {mergeIntoEnrollmentId: opts.mergeIntoEnrollmentId} : {}),
+        ...(opts?.allowSeparate ? {allowSeparate: true} : {}),
       });
 
       if (!decisionRes.ok) {
+        if (decisionRes.duplicateCode === 'DUPLICATE_STUDENT_FOUND' && decisionRes.existingStudent) {
+          setDuplicateConflict({
+            app,
+            existingId: decisionRes.existingStudent.id,
+            existingName: decisionRes.existingStudent.fullName,
+            reason: decisionRes.error || 'Matching active student record found.',
+          });
+          return;
+        }
         showToast(decisionRes.error || 'Approval failed on server; please retry.');
         return;
       }
+      setDuplicateConflict(null);
 
       if (decisionRes.student) {
         applyApprovedStudentFromCloud(decisionRes.student as unknown as StudentRecord);
@@ -436,7 +468,15 @@ export const PendingApprovalsPanel: React.FC = () => {
                                 : 'var(--status-warning-text)',
                         }}
                       >
-                        {app.studentType}
+                        {app.studentType === 'New'
+                          ? app.newAdmissionSubtype === 'GRADE_9' ||
+                            app.applicant.newAdmissionSubtype === 'GRADE_9'
+                            ? 'New · Grade 9'
+                            : app.newAdmissionSubtype === 'TRANSFERRED' ||
+                                app.applicant.newAdmissionSubtype === 'TRANSFERRED'
+                              ? 'New · Transferred'
+                              : 'New'
+                          : app.studentType}
                       </span>
                       {app.hasPortalCredential && (
                         <span
@@ -538,6 +578,30 @@ export const PendingApprovalsPanel: React.FC = () => {
                       </span>
                       <span className="font-semibold">{app.applicant.previousSchool}</span>
                     </div>
+                  )}
+                  {(app.applicant.grade8AdmissionCode || app.applicant.oebStuCode) && (
+                    <>
+                      {app.applicant.grade8AdmissionCode && (
+                        <div>
+                          <span className="block text-[11px]" style={{color: 'var(--text-muted)'}}>
+                            Grade 8 Admission Code
+                          </span>
+                          <span className="font-mono font-bold tabular-data">
+                            {app.applicant.grade8AdmissionCode}
+                          </span>
+                        </div>
+                      )}
+                      {app.applicant.oebStuCode && (
+                        <div>
+                          <span className="block text-[11px]" style={{color: 'var(--text-muted)'}}>
+                            OEB Student ID (STU)
+                          </span>
+                          <span className="font-mono font-bold tabular-data">
+                            {app.applicant.oebStuCode}
+                          </span>
+                        </div>
+                      )}
+                    </>
                   )}
                   {app.applicant.address && (
                     <div>
@@ -748,6 +812,26 @@ export const PendingApprovalsPanel: React.FC = () => {
                       <Eye className="w-4 h-4" />
                       <span>View Receipt</span>
                     </button>
+                    {app.portraitKey && (
+                      <button
+                        type="button"
+                        onClick={() => handleOpenPortrait(app)}
+                        className="bb-btn-secondary min-h-[44px] px-3 text-xs font-semibold inline-flex items-center gap-1.5"
+                      >
+                        <FileImage className="w-4 h-4" />
+                        <span>View Portrait</span>
+                      </button>
+                    )}
+                    {app.ministryCardKey && (
+                      <button
+                        type="button"
+                        onClick={() => handleOpenMinistryCard(app)}
+                        className="bb-btn-secondary min-h-[44px] px-3 text-xs font-semibold inline-flex items-center gap-1.5"
+                      >
+                        <FileText className="w-4 h-4" />
+                        <span>View Ministry Card</span>
+                      </button>
+                    )}
                     {app.transcriptKey && (
                       <button
                         type="button"
@@ -807,6 +891,51 @@ export const PendingApprovalsPanel: React.FC = () => {
                     </button>
                   </div>
                 </div>
+                {duplicateConflict?.app.applicationCode === app.applicationCode && (
+                  <div
+                    role="alert"
+                    className="rounded-xl p-3.5 border space-y-2.5 text-xs"
+                    style={{
+                      backgroundColor: 'var(--status-warning-bg)',
+                      borderColor: 'var(--status-warning-border)',
+                      color: 'var(--status-warning-text)',
+                    }}
+                  >
+                    <p className="font-bold">
+                      Possible duplicate active student: {duplicateConflict.existingName} ({duplicateConflict.existingId})
+                    </p>
+                    <p className="opacity-90">{duplicateConflict.reason}</p>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() =>
+                          void handleApprove(app, {
+                            mergeIntoEnrollmentId: duplicateConflict.existingId,
+                          })
+                        }
+                        className="min-h-[40px] px-3 rounded-lg bg-[#0B2545] text-white font-semibold"
+                      >
+                        Merge into {duplicateConflict.existingId}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleApprove(app, {allowSeparate: true})}
+                        className="min-h-[40px] px-3 rounded-lg border border-current font-semibold bg-white/70"
+                      >
+                        Create Separate Record
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDuplicateConflict(null)}
+                        className="min-h-[40px] px-3 rounded-lg font-semibold"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             );
           })}

@@ -51,10 +51,101 @@ export function formatFanGrouped(raw?: string): string {
   return digits.replace(/(.{4})/g, '$1 ').trim();
 }
 
+/** OEB Student ID (STU Number): strictly digits only (4–20 digits), string preserving leading zeros */
+export function normalizeOebStuCode(raw?: string): string {
+  return (raw || '').replace(/\D/g, '').slice(0, 20);
+}
+
+export function isValidOebStuCode(raw?: string): boolean {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return false;
+  return /^\d{4,20}$/.test(trimmed);
+}
+
+/** Grade 8 Admission Code: strictly exact 7 digits preserving leading zeros */
+export function normalizeGrade8AdmissionCode(raw?: string): string {
+  return (raw || '').replace(/\D/g, '').slice(0, 7);
+}
+
+export function isValidGrade8AdmissionCode(raw?: string): boolean {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return false;
+  return /^\d{7}$/.test(trimmed);
+}
+
+export function findDuplicateOebStuCode(
+  existingList: StudentRecord[],
+  oebStuCode?: string,
+  excludeId?: string,
+): StudentRecord | null {
+  const trimmed = (oebStuCode || '').trim();
+  if (!trimmed || !/^\d{4,20}$/.test(trimmed)) return null;
+  return (
+    existingList.find(
+      (s) =>
+        !s.deletedAt &&
+        s.registrationStatus !== 'Withdrawn' &&
+        (!excludeId || s.id !== excludeId) &&
+        (s.oebStuCode || '').trim() === trimmed,
+    ) || null
+  );
+}
+
+export function findDuplicateAdmissionMatch(
+  existingList: StudentRecord[],
+  incoming: {
+    oebStuCode?: string;
+    grade8AdmissionCode?: string;
+    fin?: string;
+    fan?: string;
+    fullName?: string;
+    dateOfBirth?: string;
+  },
+  excludeId?: string,
+): {record: StudentRecord; reason: string} | null {
+  const pool = existingList.filter(
+    (s) => !s.deletedAt && s.registrationStatus !== 'Withdrawn' && (!excludeId || s.id !== excludeId),
+  );
+  const oeb = (incoming.oebStuCode || '').trim();
+  const g8 = (incoming.grade8AdmissionCode || '').trim();
+  const fin = normalizeFin(incoming.fin);
+  const fan = normalizeFan(incoming.fan);
+  const nameN = (incoming.fullName || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  const dob = (incoming.dateOfBirth || '').trim();
+
+  if (oeb && /^\d{4,20}$/.test(oeb)) {
+    const m = pool.find((s) => (s.oebStuCode || '').trim() === oeb);
+    if (m) return {record: m, reason: 'OEB Student ID (STU Number)'};
+  }
+  if (g8 && /^\d{7}$/.test(g8)) {
+    const m = pool.find((s) => (s.grade8AdmissionCode || '').trim() === g8);
+    if (m) return {record: m, reason: 'Grade 8 Admission Code'};
+  }
+  if (fin.length >= 6) {
+    const m = pool.find((s) => normalizeFin(s.fin) === fin);
+    if (m) return {record: m, reason: 'FIN'};
+  }
+  if (fan.length >= 6) {
+    const m = pool.find((s) => normalizeFan(s.fan) === fan);
+    if (m) return {record: m, reason: 'FAN'};
+  }
+  if (nameN && dob) {
+    const m = pool.find(
+      (s) =>
+        s.fullName.trim().toLowerCase().replace(/\s+/g, ' ') === nameN &&
+        (s.dateOfBirth || '').trim() === dob,
+    );
+    if (m) return {record: m, reason: 'Full Name + Date of Birth'};
+  }
+  return null;
+}
+
 export function findMatchingStudent(
   existingList: StudentRecord[],
   incoming: {
     id?: string;
+    oebStuCode?: string;
+    grade8AdmissionCode?: string;
     fin?: string;
     fan?: string;
     fullName?: string;
@@ -66,6 +157,8 @@ export function findMatchingStudent(
   excludeId?: string,
 ): {record: StudentRecord; reason: string} | null {
   const pool = existingList.filter((s) => !s.deletedAt && (!excludeId || s.id !== excludeId));
+  const oeb = (incoming.oebStuCode || '').trim();
+  const g8 = (incoming.grade8AdmissionCode || '').trim();
   const fin = normalizeFin(incoming.fin);
   const fan = normalizeFan(incoming.fan);
   const phone = normalizePhone(incoming.phone);
@@ -74,6 +167,14 @@ export function findMatchingStudent(
   const streamN = (incoming.stream || '').trim().toLowerCase().replace(/\s+/g, ' ');
   const idN = (incoming.id || '').trim().toUpperCase();
 
+  if (oeb && /^\d{4,20}$/.test(oeb)) {
+    const m = pool.find((s) => (s.oebStuCode || '').trim() === oeb);
+    if (m) return {record: m, reason: 'Matched by OEB Student ID (STU Number)'};
+  }
+  if (g8 && /^\d{7}$/.test(g8)) {
+    const m = pool.find((s) => (s.grade8AdmissionCode || '').trim() === g8);
+    if (m) return {record: m, reason: 'Matched by Grade 8 Admission Code'};
+  }
   if (fin && fin.length >= 6) {
     const m = pool.find((s) => normalizeFin(s.fin) === fin);
     if (m) return {record: m, reason: 'Matched by FIN'};
@@ -359,6 +460,8 @@ export function deduplicatingUpsertStudent(
   deviceId: string,
   defaultFolderId: string,
 ): {list: StudentRecord[]; record: StudentRecord; matched: boolean; oldId?: string} {
+  const oebStuCode = (incoming.oebStuCode || '').trim();
+  const grade8AdmissionCode = (incoming.grade8AdmissionCode || '').trim();
   const fin = normalizeFin(incoming.fin);
   const fan = normalizeFan(incoming.fan);
   const phone = normalizePhone(incoming.phone);
@@ -371,7 +474,12 @@ export function deduplicatingUpsertStudent(
 
   let matchIdx = -1;
 
-  if (fin && fin.length >= 6) {
+  if (oebStuCode && /^\d{4,20}$/.test(oebStuCode)) {
+    matchIdx = existingList.findIndex(
+      (s) => !s.deletedAt && (s.oebStuCode || '').trim() === oebStuCode,
+    );
+  }
+  if (matchIdx === -1 && fin && fin.length >= 6) {
     matchIdx = existingList.findIndex((s) => normalizeFin(s.fin) === fin);
   }
   if (matchIdx === -1 && fan && fan.length >= 6) {
@@ -402,6 +510,8 @@ export function deduplicatingUpsertStudent(
       ...prev,
       ...incoming,
       id: prev.id, // keep canonical permanent ID
+      oebStuCode: oebStuCode || prev.oebStuCode,
+      grade8AdmissionCode: grade8AdmissionCode || prev.grade8AdmissionCode,
       fin: fin || prev.fin,
       fan: fan || prev.fan,
       phone: phone || prev.phone,
@@ -457,6 +567,15 @@ export function deduplicatingUpsertStudent(
     origin: incoming.origin,
     fin,
     fan,
+    ...(oebStuCode ? {oebStuCode} : {}),
+    ...(grade8AdmissionCode ? {grade8AdmissionCode} : {}),
+    ...(incoming.previousSchool ? {previousSchool: incoming.previousSchool} : {}),
+    ...(incoming.lastGrade ? {lastGrade: incoming.lastGrade} : {}),
+    ...(incoming.originAddress ? {originAddress: incoming.originAddress} : {}),
+    ...(incoming.receiptR2Key ? {receiptR2Key: incoming.receiptR2Key} : {}),
+    ...(incoming.transcriptR2Key ? {transcriptR2Key: incoming.transcriptR2Key} : {}),
+    ...(incoming.ministryCardR2Key ? {ministryCardR2Key: incoming.ministryCardR2Key} : {}),
+    ...(incoming.portraitR2Key ? {portraitR2Key: incoming.portraitR2Key} : {}),
     identityPhotoRaw: incoming.identityPhotoRaw,
     previousTranscripts: incoming.previousTranscripts || {
       general: [],

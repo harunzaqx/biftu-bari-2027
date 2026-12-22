@@ -1,6 +1,7 @@
 import React, {useMemo, useState} from 'react';
 import {Loader2, Sparkles} from 'lucide-react';
 import {AdminAiStrategyChat} from '../components/AdminAiStrategyChat';
+import {TermReadinessBanner} from '../components/TermReadinessBanner';
 import {useSchool} from '../context/SchoolContext';
 import {
   requestAdminAiAssist,
@@ -112,6 +113,7 @@ export const AnalyticsView: React.FC = () => {
 
   return (
     <div className="space-y-6 max-w-7xl mx-auto">
+      <TermReadinessBanner />
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <StatTile label="Active Enrollment" value={String(data.totalActive)} />
         <StatTile label="Female Share" value={`${data.femalePct}%`} />

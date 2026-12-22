@@ -121,6 +121,7 @@ export const AccountsSecurityPanel: React.FC = () => {
     snapshot,
     session,
     isAdmin,
+    isMasterAdmin,
     isOnline,
     isSyncing,
     connectedDevices,
@@ -167,8 +168,10 @@ export const AccountsSecurityPanel: React.FC = () => {
   const [pwdBusy, setPwdBusy] = useState(false);
   const [pwdResult, setPwdResult] = useState<{ok: boolean; message: string} | null>(null);
 
-  // Restore / Reset password section
-  const activeAccounts = snapshot.credentials.filter((c) => !c.deletedAt);
+  // Restore / Reset password section — strictly hide MASTER_ADMIN from standard Admins
+  const activeAccounts = snapshot.credentials.filter(
+    (c) => !c.deletedAt && (isMasterAdmin || c.role !== 'MASTER_ADMIN'),
+  );
   const teacherAccounts = activeAccounts.filter((c) => c.role === 'Teacher');
   const studentAccounts = activeAccounts.filter((c) => c.role === 'Student');
   const [restoreTab, setRestoreTab] = useState<'reset' | 'cloud' | 'bundle'>('reset');
@@ -338,7 +341,10 @@ export const AccountsSecurityPanel: React.FC = () => {
       });
       return;
     }
-    const encrypted = await encryptCredentialBundle(snapshot.credentials, bundlePass);
+    const exportableCredentials = isMasterAdmin
+      ? snapshot.credentials
+      : snapshot.credentials.filter((c) => c.role !== 'MASTER_ADMIN');
+    const encrypted = await encryptCredentialBundle(exportableCredentials, bundlePass);
     const blob = new Blob([JSON.stringify(encrypted, null, 2)], {type: 'application/json'});
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');

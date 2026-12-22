@@ -100,7 +100,7 @@ export async function createCredentialRecord(params: {
   accountId: string;
   username: string;
   displayName: string;
-  role: 'Admin' | 'Teacher' | 'Student';
+  role: 'MASTER_ADMIN' | 'Admin' | 'Teacher' | 'Student';
   teacherId?: string;
   studentId?: string;
   password: string;

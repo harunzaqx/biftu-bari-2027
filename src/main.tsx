@@ -1,6 +1,4 @@
 import {createRoot} from 'react-dom/client';
-import {OnlineEnrollmentPage} from './components/OnlineEnrollmentPage';
-import {PublicVerificationPage} from './components/PublicVerificationPage';
 import './index.css';
 
 const PRELOAD_RELOAD_GUARD_KEY = 'bb_preload_error_reloaded_v1';
@@ -69,14 +67,38 @@ window.addEventListener('vite:preloadError', (event) => {
   void recoverFromStaleChunk();
 });
 
-// Check for Public QR Verification or Online Enrollment Sandbox BEFORE
-// importing or mounting auth, sidebar, header, or IndexedDB write hooks.
+// Check for standalone public sandboxes BEFORE importing or mounting auth,
+// sidebar, header, or IndexedDB write hooks.
 const initialParams = new URLSearchParams(window.location.search);
 const isPublicVerifySandbox = initialParams.get('verify') === '1';
 const isPublicEnrollSandbox = initialParams.get('enroll') === '1';
+const isPublicGuideSandbox = initialParams.get('guide') === '1';
+const isPublicAboutSandbox = initialParams.get('about') === '1';
 
 const rootEl = document.getElementById('root')!;
 const root = createRoot(rootEl);
+
+async function renderLazyPublicPage(loader: () => Promise<{default: React.FC}>): Promise<void> {
+  try {
+    const mod = await loader();
+    const Comp = mod.default;
+    root.render(<Comp />);
+  } catch {
+    const reloaded = await recoverFromStaleChunk();
+    if (reloaded) return;
+    root.render(
+      <div className="min-h-[100dvh] flex items-center justify-center p-6 bg-[#F8FAFC]">
+        <button
+          type="button"
+          onClick={() => window.location.reload()}
+          className="min-h-[44px] px-5 rounded-xl bg-[#0B2545] text-white text-sm font-semibold"
+        >
+          Reload Page
+        </button>
+      </div>,
+    );
+  }
+}
 
 async function loadAppWithRetry(attempts = 2): Promise<void> {
   for (let i = 0; i < attempts; i++) {
@@ -127,9 +149,29 @@ async function loadAppWithRetry(attempts = 2): Promise<void> {
 }
 
 if (isPublicVerifySandbox) {
-  root.render(<PublicVerificationPage />);
+  void renderLazyPublicPage(() =>
+    import('./components/PublicVerificationPage').then((m) => ({
+      default: m.PublicVerificationPage,
+    })),
+  );
 } else if (isPublicEnrollSandbox) {
-  root.render(<OnlineEnrollmentPage />);
+  void renderLazyPublicPage(() =>
+    import('./components/OnlineEnrollmentPage').then((m) => ({
+      default: m.OnlineEnrollmentPage,
+    })),
+  );
+} else if (isPublicGuideSandbox) {
+  void renderLazyPublicPage(() =>
+    import('./components/PublicGuidePage').then((m) => ({
+      default: m.PublicGuidePage,
+    })),
+  );
+} else if (isPublicAboutSandbox) {
+  void renderLazyPublicPage(() =>
+    import('./components/PublicAboutPage').then((m) => ({
+      default: m.PublicAboutPage,
+    })),
+  );
 } else {
   void loadAppWithRetry();
 }

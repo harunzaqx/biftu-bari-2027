@@ -1,38 +1,132 @@
-import React, {useMemo, useState} from 'react';
+import React, {useEffect, useMemo, useState} from 'react';
 import {
+  Bell,
   BookOpen,
   CheckCircle2,
+  ClipboardList,
+  Download,
+  FileText,
   IdCard,
+  Loader2,
   LogOut,
   ShieldCheck,
   XCircle,
 } from 'lucide-react';
 import {SCHOOL_CREST_URL} from '../data/defaults';
-import type {SemesterId, StudentTrackData} from '../types/school';
+import {
+  downloadStudentMaterialAttachment,
+  markNoticeRead,
+  readAcknowledgedNoticeIds,
+  readCompletedTaskIds,
+  toggleCompletedTaskId,
+} from '../services/learningHubService';
+import type {
+  SectionMaterialCategory,
+  SemesterId,
+  StudentTrackData,
+  StudentTrackSubjectMark,
+} from '../types/school';
+import {
+  buildSanitizedStudentIsoIdPdfBlob,
+  renderSanitizedStudentIsoIdFaces,
+  savePdfCrossPlatform,
+} from '../utils/idCardPdf';
 
 interface StudentTrackViewProps {
   data: StudentTrackData;
+  endpointUrl?: string;
+  /** Ephemeral in-memory password held only during an open StudentTrackModal session for attachment downloads. Never stored in localStorage. */
+  studentPassword?: string;
   onExit: () => void;
   exitLabel?: string;
   isModal?: boolean;
 }
 
+const CATEGORY_LABELS: Record<SectionMaterialCategory, string> = {
+  SHORT_NOTE: 'Note',
+  WORKSHEET: 'Worksheet',
+  ASSIGNMENT: 'Assignment',
+  ANNOUNCEMENT: 'Notice',
+};
+
 /**
  * Locked, read-only Student Self-Tracking view.
- * Strictly exposes ONLY two tabs: "My Marks & Status" and "My ID".
- * Zero sidebar, search, edits, exports, classmates, rankings, teacher names,
+ * Strictly exposes ONLY three tabs: "My Marks & Status", "My ID", and "Notes & Tasks".
+ * Zero sidebar, search, edits, classmates, rankings, teacher private info,
  * private IDs/contacts, device sessions, or sync controls.
  */
 export const StudentTrackView: React.FC<StudentTrackViewProps> = ({
   data,
+  endpointUrl = '',
+  studentPassword = '',
   onExit,
   exitLabel = 'Sign Out',
   isModal = false,
 }) => {
-  const [activeTab, setActiveTab] = useState<'marks' | 'id'>('marks');
+  const [activeTab, setActiveTab] = useState<'marks' | 'id' | 'hub'>('marks');
   const [semester, setSemester] = useState<SemesterId>(
     data.activeSemester === 'S2' ? 'S2' : 'S1',
   );
+  const [expandedSubjectId, setExpandedSubjectId] = useState<string | null>(null);
+
+  // Real ISO ID preview & PDF generation state
+  const [idFaces, setIdFaces] = useState<{front: string; back: string} | null>(null);
+  const [idPreviewLoading, setIdPreviewLoading] = useState(false);
+  const [pdfDownloading, setPdfDownloading] = useState(false);
+  const [pdfError, setPdfError] = useState('');
+
+  // Learning Hub local filters & completion state
+  const [hubCategory, setHubCategory] = useState<'ALL' | SectionMaterialCategory | 'TODO'>('ALL');
+  const [hubSubject, setHubSubject] = useState<string>('ALL');
+  const [doneIds, setDoneIds] = useState<Set<string>>(() => readCompletedTaskIds(data.id));
+  const [downloadingMatId, setDownloadingMatId] = useState<string | null>(null);
+  const [hubError, setHubError] = useState('');
+
+  // Scoped Admin Notices acknowledgment state
+  const [readNoticeIds, setReadNoticeIds] = useState<Set<string>>(() =>
+    readAcknowledgedNoticeIds(data.id),
+  );
+
+  const showDetailedMarks = Boolean(data.showDetailedStudentMarks);
+
+  useEffect(() => {
+    setDoneIds(readCompletedTaskIds(data.id));
+    setReadNoticeIds(readAcknowledgedNoticeIds(data.id));
+  }, [data.id]);
+
+  // Render exact official ISO ID front/back when opening My ID tab
+  useEffect(() => {
+    if (activeTab !== 'id') return;
+    let cancelled = false;
+    setIdPreviewLoading(true);
+    setPdfError('');
+    void renderSanitizedStudentIsoIdFaces(data)
+      .then((res) => {
+        if (!cancelled) setIdFaces({front: res.front, back: res.back});
+      })
+      .catch(() => {
+        if (!cancelled) setPdfError('Could not render ID preview.');
+      })
+      .finally(() => {
+        if (!cancelled) setIdPreviewLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, data]);
+
+  const handleDownloadIdPdf = async () => {
+    setPdfDownloading(true);
+    setPdfError('');
+    try {
+      const {blob, filename} = await buildSanitizedStudentIsoIdPdfBlob(data);
+      await savePdfCrossPlatform(blob, filename);
+    } catch {
+      setPdfError('Could not generate ID card PDF. Please try again.');
+    } finally {
+      setPdfDownloading(false);
+    }
+  };
 
   const displayedSubjects = useMemo(() => {
     if (semester === 'S1') return data.s1Subjects;
@@ -46,53 +140,166 @@ export const StudentTrackView: React.FC<StudentTrackViewProps> = ({
     return data.semesterAverage;
   }, [data.s1Average, data.s2Average, data.semesterAverage, semester]);
 
+  const materials = useMemo(() => data.sectionMaterials || [], [data.sectionMaterials]);
+
+  const hubSubjects = useMemo(() => {
+    const map = new Map<string, string>();
+    materials.forEach((m) => {
+      if (m.subjectId) {
+        map.set(m.subjectId, m.subjectName || m.subjectId);
+      }
+    });
+    return Array.from(map.entries());
+  }, [materials]);
+
+  const taskMaterials = useMemo(
+    () => materials.filter((m) => m.category === 'ASSIGNMENT' || m.category === 'WORKSHEET'),
+    [materials],
+  );
+  const doneTaskCount = useMemo(
+    () => taskMaterials.filter((m) => doneIds.has(m.materialId)).length,
+    [taskMaterials, doneIds],
+  );
+
+  const filteredMaterials = useMemo(() => {
+    return materials.filter((m) => {
+      if (hubCategory === 'TODO') {
+        if (m.category !== 'ASSIGNMENT' && m.category !== 'WORKSHEET') return false;
+        if (doneIds.has(m.materialId)) return false;
+      } else if (hubCategory !== 'ALL' && m.category !== hubCategory) {
+        return false;
+      }
+      if (hubSubject !== 'ALL' && m.subjectId !== hubSubject) return false;
+      return true;
+    });
+  }, [materials, hubCategory, hubSubject, doneIds]);
+
+  const adminNotices = useMemo(() => data.adminNotices || [], [data.adminNotices]);
+  const unreadNotices = useMemo(
+    () => adminNotices.filter((n) => !readNoticeIds.has(n.announcementId)),
+    [adminNotices, readNoticeIds],
+  );
+
+  const handleToggleDone = (materialId: string) => {
+    setDoneIds(toggleCompletedTaskId(data.id, materialId));
+  };
+
+  const handleMarkNoticeRead = (announcementId: string) => {
+    setReadNoticeIds(markNoticeRead(data.id, announcementId));
+  };
+
+  const handleDownloadAttachment = async (materialId: string, fileName?: string) => {
+    setHubError('');
+    if (!endpointUrl || !studentPassword) {
+      setHubError('Please reopen tracking with your password while online to download attachments.');
+      return;
+    }
+    setDownloadingMatId(materialId);
+    try {
+      const res = await downloadStudentMaterialAttachment(
+        endpointUrl,
+        data.id,
+        studentPassword,
+        materialId,
+        fileName || 'material-attachment',
+      );
+      if (!res.ok) {
+        setHubError(res.error || 'Could not download attachment.');
+      }
+    } finally {
+      setDownloadingMatId(null);
+    }
+  };
+
+  const renderStatusPill = (sub: StudentTrackSubjectMark) => {
+    if (sub.absentSkip) {
+      return (
+        <span
+          className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold shrink-0"
+          style={{backgroundColor: 'var(--status-warning-bg)', color: 'var(--status-warning-text)'}}
+        >
+          Absent
+        </span>
+      );
+    }
+    if (sub.passed) {
+      return (
+        <span
+          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold shrink-0"
+          style={{backgroundColor: 'var(--status-success-bg)', color: 'var(--status-success-text)'}}
+        >
+          <CheckCircle2 className="w-3 h-3" />
+          Passed
+        </span>
+      );
+    }
+    return (
+      <span
+        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold shrink-0"
+        style={{backgroundColor: 'var(--status-danger-bg)', color: 'var(--status-danger-text)'}}
+      >
+        <XCircle className="w-3 h-3" />
+        Needs Improvement
+      </span>
+    );
+  };
+
+  const getDetailedRows = (sub: StudentTrackSubjectMark) => {
+    if (Array.isArray(sub.components) && sub.components.length > 0) {
+      return sub.components;
+    }
+    const fallback: Array<{label: string; score: number; maxWeight: number}> = [];
+    if (typeof sub.continuous === 'number') {
+      fallback.push({label: 'Continuous', score: sub.continuous, maxWeight: 40});
+    }
+    if (typeof sub.midterm === 'number') {
+      fallback.push({label: 'Midterm', score: sub.midterm, maxWeight: 20});
+    }
+    if (typeof sub.finalExam === 'number') {
+      fallback.push({label: 'Final Exam', score: sub.finalExam, maxWeight: 40});
+    }
+    return fallback;
+  };
+
   const cardStatusUpper = String(data.cardStatus || 'Active').toUpperCase();
-  const isCardActive = cardStatusUpper === 'ACTIVE';
-  const photoSrc = data.identityPhotoStamped || data.identityPhotoRaw || '';
-  const initials = data.fullName
-    .split(/\s+/)
-    .filter(Boolean)
-    .slice(0, 2)
-    .map((p) => p[0]?.toUpperCase() || '')
-    .join('');
 
   return (
     <div
       className={
         isModal
-          ? 'w-full space-y-4'
+          ? 'w-full space-y-4 overflow-x-clip'
           : 'min-h-[100dvh] w-full flex flex-col overflow-x-clip'
       }
       style={isModal ? undefined : {background: 'var(--app-canvas)'}}
     >
-      {/* Top institutional bar (no sidebar, no search, no sync controls) */}
+      {/* Top institutional bar — crisp two-line wrapping on 320px–430px phones */}
       <header
         className={
           isModal
-            ? 'rounded-2xl border px-4 py-3 flex items-center justify-between gap-3'
-            : 'sticky top-0 z-20 border-b px-4 sm:px-6 py-3 flex items-center justify-between gap-3'
+            ? 'rounded-2xl border px-3.5 sm:px-4 py-3 flex items-center justify-between gap-2.5'
+            : 'sticky top-0 z-20 border-b px-3.5 sm:px-6 py-3 flex items-center justify-between gap-2.5'
         }
         style={{
           backgroundColor: 'var(--surface-card)',
           borderColor: 'var(--border-subtle)',
         }}
       >
-        <div className="flex items-center gap-3 min-w-0">
+        <div className="flex items-center gap-2.5 min-w-0 flex-1">
           <img
-            src={SCHOOL_CREST_URL}
+            src={data.schoolLogo || SCHOOL_CREST_URL}
             alt="School Crest"
-            className="w-10 h-10 rounded-full object-cover bg-white border shrink-0"
+            className="w-9 h-9 sm:w-10 sm:h-10 rounded-full object-cover bg-white border shrink-0"
             style={{borderColor: 'var(--border-subtle)'}}
           />
-          <div className="min-w-0">
+          <div className="min-w-0 flex-1 leading-tight">
             <h1
-              className="text-sm sm:text-base font-bold truncate"
+              className="text-[13px] sm:text-base font-bold break-words leading-snug"
               style={{color: 'var(--brand-primary)'}}
             >
               {data.schoolName || 'Biftu Bari Secondary School'}
             </h1>
-            <p className="text-xs truncate" style={{color: 'var(--text-muted)'}}>
-              Student Self-Tracking · Read-Only
+            <p className="text-[11px] sm:text-xs leading-snug" style={{color: 'var(--text-muted)'}}>
+              Student Self-Tracking
             </p>
           </div>
         </div>
@@ -100,20 +307,68 @@ export const StudentTrackView: React.FC<StudentTrackViewProps> = ({
         <button
           type="button"
           onClick={onExit}
-          className="bb-btn-secondary min-h-[44px] px-3.5 inline-flex items-center gap-1.5 text-xs font-semibold shrink-0 whitespace-nowrap"
+          className="bb-btn-secondary min-h-[44px] px-3 inline-flex items-center gap-1.5 text-xs font-semibold shrink-0 whitespace-nowrap"
         >
-          <LogOut className="w-4 h-4" />
-          <span>{exitLabel}</span>
+          <LogOut className="w-4 h-4 shrink-0" />
+          <span className="hidden xs:inline sm:inline">{exitLabel}</span>
+          <span className="xs:hidden sm:hidden">Exit</span>
         </button>
       </header>
 
       <main
         className={
           isModal
-            ? 'w-full space-y-4'
-            : 'w-full max-w-4xl mx-auto flex-1 px-4 sm:px-6 py-5 space-y-5'
+            ? 'w-full space-y-4 pb-6'
+            : 'w-full max-w-4xl mx-auto flex-1 px-3.5 sm:px-6 py-4 sm:py-5 space-y-4 sm:space-y-5'
         }
       >
+        {/* Scoped Admin Notices Banner */}
+        {unreadNotices.length > 0 && (
+          <section className="space-y-2" aria-label="Admin Notices">
+            {unreadNotices.slice(0, 3).map((notice) => (
+              <div
+                key={notice.announcementId}
+                className="rounded-2xl border p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                style={{
+                  backgroundColor:
+                    notice.priority === 'URGENT'
+                      ? 'var(--status-danger-bg)'
+                      : 'var(--brand-soft)',
+                  borderColor:
+                    notice.priority === 'URGENT'
+                      ? 'var(--status-danger-border)'
+                      : 'var(--brand-primary)',
+                }}
+              >
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex items-center gap-1.5 text-xs font-bold">
+                    <Bell
+                      className="w-3.5 h-3.5 shrink-0"
+                      style={{
+                        color:
+                          notice.priority === 'URGENT'
+                            ? 'var(--status-danger-text)'
+                            : 'var(--brand-primary)',
+                      }}
+                    />
+                    <span className="break-words">{notice.title}</span>
+                  </div>
+                  <p className="text-xs leading-snug" style={{color: 'var(--text-secondary)'}}>
+                    {notice.bodyText}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleMarkNoticeRead(notice.announcementId)}
+                  className="bb-btn-secondary min-h-[40px] px-3 text-xs font-semibold shrink-0 self-start sm:self-center"
+                >
+                  Mark Read
+                </button>
+              </div>
+            ))}
+          </section>
+        )}
+
         {/* Student Identity Banner */}
         <section
           className="bb-card rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
@@ -121,9 +376,7 @@ export const StudentTrackView: React.FC<StudentTrackViewProps> = ({
         >
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-lg sm:text-xl font-bold truncate">
-                {data.fullName}
-              </h2>
+              <h2 className="text-base sm:text-xl font-bold break-words">{data.fullName}</h2>
               <span
                 className="px-2.5 py-0.5 rounded-full text-xs font-semibold border"
                 style={{
@@ -148,7 +401,7 @@ export const StudentTrackView: React.FC<StudentTrackViewProps> = ({
               </span>
             </div>
             <p
-              className="text-xs sm:text-sm mt-1 tabular-data"
+              className="text-xs sm:text-sm mt-1 tabular-data break-words"
               style={{color: 'var(--text-secondary)'}}
             >
               {data.id} · Grade {data.grade}
@@ -165,67 +418,54 @@ export const StudentTrackView: React.FC<StudentTrackViewProps> = ({
           </div>
         </section>
 
-        {/* Locked 2-Tab Navigation */}
+        {/* Locked 3-Tab Navigation */}
         <div
           role="tablist"
           aria-label="Student Tracking Tabs"
-          className="grid grid-cols-2 gap-2 p-1 rounded-2xl border"
+          className="grid grid-cols-3 gap-1.5 p-1 rounded-2xl border"
           style={{
             backgroundColor: 'var(--surface-card)',
             borderColor: 'var(--border-subtle)',
           }}
         >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'marks'}
-            onClick={() => setActiveTab('marks')}
-            className="min-h-[44px] rounded-xl px-3 flex items-center justify-center gap-2 text-xs sm:text-sm font-semibold transition-colors"
-            style={
-              activeTab === 'marks'
-                ? {
-                    backgroundColor: 'var(--brand-primary)',
-                    color: '#FFFFFF',
-                  }
-                : {
-                    color: 'var(--text-secondary)',
-                  }
-            }
-          >
-            <BookOpen className="w-4 h-4 shrink-0" />
-            <span className="truncate">My Marks &amp; Status</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'id'}
-            onClick={() => setActiveTab('id')}
-            className="min-h-[44px] rounded-xl px-3 flex items-center justify-center gap-2 text-xs sm:text-sm font-semibold transition-colors"
-            style={
-              activeTab === 'id'
-                ? {
-                    backgroundColor: 'var(--brand-primary)',
-                    color: '#FFFFFF',
-                  }
-                : {
-                    color: 'var(--text-secondary)',
-                  }
-            }
-          >
-            <IdCard className="w-4 h-4 shrink-0" />
-            <span className="truncate">My ID</span>
-          </button>
+          {[
+            {id: 'marks' as const, label: 'Marks', fullLabel: 'My Marks & Status', icon: BookOpen},
+            {id: 'id' as const, label: 'My ID', fullLabel: 'My ID', icon: IdCard},
+            {id: 'hub' as const, label: 'Notes', fullLabel: 'Notes & Tasks', icon: ClipboardList},
+          ].map((tab) => {
+            const Icon = tab.icon;
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setActiveTab(tab.id)}
+                className="min-h-[44px] rounded-xl px-2 sm:px-3 flex items-center justify-center gap-1.5 text-[11px] sm:text-sm font-semibold transition-colors"
+                style={
+                  active
+                    ? {backgroundColor: 'var(--brand-primary)', color: '#FFFFFF'}
+                    : {color: 'var(--text-secondary)'}
+                }
+              >
+                <Icon className="w-4 h-4 shrink-0" />
+                <span className="sm:hidden truncate">{tab.label}</span>
+                <span className="hidden sm:inline truncate">{tab.fullLabel}</span>
+              </button>
+            );
+          })}
         </div>
 
         {/* Tab 1: My Marks & Status */}
         {activeTab === 'marks' && (
           <section className="space-y-4" role="tabpanel" aria-label="My Marks and Status">
-            {/* Semester toggle + Summary Metrics */}
-            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-              <div
-                className="bb-card rounded-2xl p-3 flex flex-col justify-between gap-2"
-              >
-                <span className="text-[11px] font-semibold uppercase tracking-wide" style={{color: 'var(--text-muted)'}}>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-3">
+              <div className="bb-card rounded-2xl p-3 flex flex-col justify-between gap-2 col-span-2 sm:col-span-1">
+                <span
+                  className="text-[11px] font-semibold uppercase tracking-wide"
+                  style={{color: 'var(--text-muted)'}}
+                >
                   Semester
                 </span>
                 <div className="grid grid-cols-2 gap-1.5">
@@ -256,28 +496,40 @@ export const StudentTrackView: React.FC<StudentTrackViewProps> = ({
               </div>
 
               <div className="bb-card rounded-2xl p-3.5">
-                <span className="text-[11px] font-semibold uppercase tracking-wide" style={{color: 'var(--text-muted)'}}>
-                  {semester === 'S1' ? 'Semester 1 Avg' : 'Semester 2 Avg'}
+                <span
+                  className="text-[11px] font-semibold uppercase tracking-wide"
+                  style={{color: 'var(--text-muted)'}}
+                >
+                  {semester === 'S1' ? 'Sem 1 Avg' : 'Sem 2 Avg'}
                 </span>
-                <div className="text-2xl font-bold tabular-data mt-1" style={{color: 'var(--brand-primary)'}}>
+                <div
+                  className="text-xl sm:text-2xl font-bold tabular-data mt-1"
+                  style={{color: 'var(--brand-primary)'}}
+                >
                   {displayedSubjects.length > 0 ? `${semesterAvg.toFixed(1)}%` : '—'}
                 </div>
               </div>
 
               <div className="bb-card rounded-2xl p-3.5">
-                <span className="text-[11px] font-semibold uppercase tracking-wide" style={{color: 'var(--text-muted)'}}>
-                  Yearly Average
+                <span
+                  className="text-[11px] font-semibold uppercase tracking-wide"
+                  style={{color: 'var(--text-muted)'}}
+                >
+                  Yearly Avg
                 </span>
-                <div className="text-2xl font-bold tabular-data mt-1">
+                <div className="text-xl sm:text-2xl font-bold tabular-data mt-1">
                   {data.s1Subjects.length > 0 || data.s2Subjects.length > 0
                     ? `${data.yearlyAverage.toFixed(1)}%`
                     : '—'}
                 </div>
               </div>
 
-              <div className="bb-card rounded-2xl p-3.5">
-                <span className="text-[11px] font-semibold uppercase tracking-wide" style={{color: 'var(--text-muted)'}}>
-                  Promotion Status
+              <div className="bb-card rounded-2xl p-3.5 col-span-2 sm:col-span-1">
+                <span
+                  className="text-[11px] font-semibold uppercase tracking-wide"
+                  style={{color: 'var(--text-muted)'}}
+                >
+                  Status
                 </span>
                 <div
                   className="text-sm font-bold mt-2"
@@ -295,7 +547,6 @@ export const StudentTrackView: React.FC<StudentTrackViewProps> = ({
               </div>
             </div>
 
-            {/* Subject Marks List / Table */}
             <div className="bb-card rounded-2xl overflow-hidden">
               <div
                 className="px-4 py-3 border-b flex items-center justify-between gap-2"
@@ -305,283 +556,149 @@ export const StudentTrackView: React.FC<StudentTrackViewProps> = ({
                   Subject Results ({semester === 'S1' ? 'Semester 1' : 'Semester 2'})
                 </h3>
                 <span className="text-xs tabular-data" style={{color: 'var(--text-muted)'}}>
-                  Pass mark: {data.passMark}%
+                  Pass: {data.passMark}%
                 </span>
               </div>
 
               {displayedSubjects.length === 0 ? (
-                <div
-                  className="p-8 text-center text-sm"
-                  style={{color: 'var(--text-muted)'}}
-                >
+                <div className="p-8 text-center text-sm" style={{color: 'var(--text-muted)'}}>
                   No marks have been recorded for {semester === 'S1' ? 'Semester 1' : 'Semester 2'} yet.
                 </div>
               ) : (
-                <>
-                  {/* Desktop table */}
-                  <div className="hidden sm:block overflow-x-auto">
-                    <table className="w-full text-left text-xs">
-                      <thead>
-                        <tr
-                          className="border-b uppercase tracking-wide"
-                          style={{
-                            borderColor: 'var(--border-subtle)',
-                            backgroundColor: 'var(--surface-elevated)',
-                            color: 'var(--text-muted)',
-                          }}
-                        >
-                          <th className="py-3 px-4 font-semibold">Subject</th>
-                          <th className="py-3 px-3 font-semibold text-right">Continuous</th>
-                          <th className="py-3 px-3 font-semibold text-right">Midterm</th>
-                          <th className="py-3 px-3 font-semibold text-right">Final</th>
-                          <th className="py-3 px-3 font-semibold text-right">Total</th>
-                          <th className="py-3 px-3 font-semibold text-right">Pass</th>
-                          <th className="py-3 px-4 font-semibold text-right">Status</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y" style={{borderColor: 'var(--border-subtle)'}}>
-                        {displayedSubjects.map((sub) => (
-                          <tr key={sub.subjectId}>
-                            <td className="py-3 px-4 font-semibold" style={{color: 'var(--text-primary)'}}>
-                              <div>{sub.subjectName}</div>
-                              <div className="text-[11px] font-normal tabular-data" style={{color: 'var(--text-muted)'}}>
-                                {sub.subjectCode}
-                              </div>
-                            </td>
-                            <td className="py-3 px-3 text-right tabular-data">
-                              {sub.absentSkip ? '—' : sub.continuous}
-                            </td>
-                            <td className="py-3 px-3 text-right tabular-data">
-                              {sub.absentSkip ? '—' : sub.midterm}
-                            </td>
-                            <td className="py-3 px-3 text-right tabular-data">
-                              {sub.absentSkip ? '—' : sub.finalExam}
-                            </td>
-                            <td className="py-3 px-3 text-right font-bold tabular-data">
-                              {sub.absentSkip ? '—' : sub.total}
-                            </td>
-                            <td className="py-3 px-3 text-right tabular-data" style={{color: 'var(--text-muted)'}}>
-                              {sub.passThreshold}%
-                            </td>
-                            <td className="py-3 px-4 text-right">
-                              {sub.absentSkip ? (
-                                <span
-                                  className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold"
-                                  style={{
-                                    backgroundColor: 'var(--status-warning-bg)',
-                                    color: 'var(--status-warning-text)',
-                                  }}
-                                >
-                                  Absent
-                                </span>
-                              ) : sub.passed ? (
-                                <span
-                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold"
-                                  style={{
-                                    backgroundColor: 'var(--status-success-bg)',
-                                    color: 'var(--status-success-text)',
-                                  }}
-                                >
-                                  <CheckCircle2 className="w-3 h-3" />
-                                  Passed
-                                </span>
-                              ) : (
-                                <span
-                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold"
-                                  style={{
-                                    backgroundColor: 'var(--status-danger-bg)',
-                                    color: 'var(--status-danger-text)',
-                                  }}
-                                >
-                                  <XCircle className="w-3 h-3" />
-                                  Needs Improvement
-                                </span>
-                              )}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-
-                  {/* Mobile cards (320px–430px friendly) */}
-                  <div className="sm:hidden divide-y" style={{borderColor: 'var(--border-subtle)'}}>
-                    {displayedSubjects.map((sub) => (
+                <div className="divide-y" style={{borderColor: 'var(--border-subtle)'}}>
+                  {displayedSubjects.map((sub) => {
+                    const details = showDetailedMarks ? getDetailedRows(sub) : [];
+                    const isExpanded = showDetailedMarks && (expandedSubjectId === sub.subjectId || details.length > 0);
+                    return (
                       <div key={sub.subjectId} className="p-4 space-y-2.5">
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0">
-                            <div className="font-bold text-sm truncate">{sub.subjectName}</div>
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="min-w-0 flex-1">
+                            <div className="font-bold text-sm break-words">{sub.subjectName}</div>
                             <div className="text-[11px] tabular-data" style={{color: 'var(--text-muted)'}}>
                               {sub.subjectCode} · Pass {sub.passThreshold}%
                             </div>
                           </div>
-                          {sub.absentSkip ? (
-                            <span
-                              className="px-2 py-0.5 rounded-full text-[11px] font-semibold shrink-0"
-                              style={{
-                                backgroundColor: 'var(--status-warning-bg)',
-                                color: 'var(--status-warning-text)',
-                              }}
-                            >
-                              Absent
-                            </span>
-                          ) : sub.passed ? (
-                            <span
-                              className="px-2 py-0.5 rounded-full text-[11px] font-semibold shrink-0"
-                              style={{
-                                backgroundColor: 'var(--status-success-bg)',
-                                color: 'var(--status-success-text)',
-                              }}
-                            >
-                              Passed
-                            </span>
-                          ) : (
-                            <span
-                              className="px-2 py-0.5 rounded-full text-[11px] font-semibold shrink-0"
-                              style={{
-                                backgroundColor: 'var(--status-danger-bg)',
-                                color: 'var(--status-danger-text)',
-                              }}
-                            >
-                              Needs Improvement
-                            </span>
-                          )}
-                        </div>
-                        <div className="grid grid-cols-4 gap-2 text-center text-xs">
-                          <div
-                            className="rounded-xl p-2"
-                            style={{backgroundColor: 'var(--surface-elevated)'}}
-                          >
-                            <div className="text-[10px]" style={{color: 'var(--text-muted)'}}>
-                              Cont.
+                          <div className="flex items-center gap-2.5 shrink-0">
+                            <div className="text-right">
+                              <div className="text-[10px] uppercase tracking-wide" style={{color: 'var(--text-muted)'}}>
+                                Total
+                              </div>
+                              <div
+                                className="text-base font-bold tabular-data leading-tight"
+                                style={{color: 'var(--brand-primary)'}}
+                              >
+                                {sub.absentSkip ? '—' : sub.total}
+                              </div>
                             </div>
-                            <div className="font-semibold tabular-data">
-                              {sub.absentSkip ? '—' : sub.continuous}
-                            </div>
-                          </div>
-                          <div
-                            className="rounded-xl p-2"
-                            style={{backgroundColor: 'var(--surface-elevated)'}}
-                          >
-                            <div className="text-[10px]" style={{color: 'var(--text-muted)'}}>
-                              Mid
-                            </div>
-                            <div className="font-semibold tabular-data">
-                              {sub.absentSkip ? '—' : sub.midterm}
-                            </div>
-                          </div>
-                          <div
-                            className="rounded-xl p-2"
-                            style={{backgroundColor: 'var(--surface-elevated)'}}
-                          >
-                            <div className="text-[10px]" style={{color: 'var(--text-muted)'}}>
-                              Final
-                            </div>
-                            <div className="font-semibold tabular-data">
-                              {sub.absentSkip ? '—' : sub.finalExam}
-                            </div>
-                          </div>
-                          <div
-                            className="rounded-xl p-2"
-                            style={{backgroundColor: 'var(--brand-soft)'}}
-                          >
-                            <div className="text-[10px]" style={{color: 'var(--brand-primary)'}}>
-                              Total
-                            </div>
-                            <div className="font-bold tabular-data" style={{color: 'var(--brand-primary)'}}>
-                              {sub.absentSkip ? '—' : sub.total}
-                            </div>
+                            {renderStatusPill(sub)}
                           </div>
                         </div>
+
+                        {/* Strictly gated on Admin toggle: never render component scores when OFF */}
+                        {showDetailedMarks && !sub.absentSkip && details.length > 0 && (
+                          <div className="space-y-1.5 pt-1">
+                            {isExpanded ? (
+                              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                                {details.map((comp, idx) => (
+                                  <div
+                                    key={`${comp.label}-${idx}`}
+                                    className="rounded-xl px-3 py-2 border flex items-center justify-between gap-2 text-xs"
+                                    style={{
+                                      backgroundColor: 'var(--surface-elevated)',
+                                      borderColor: 'var(--border-subtle)',
+                                    }}
+                                  >
+                                    <span className="truncate" style={{color: 'var(--text-secondary)'}}>
+                                      {comp.label}
+                                    </span>
+                                    <span className="font-bold tabular-data shrink-0">
+                                      {comp.score} / {comp.maxWeight}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setExpandedSubjectId(sub.subjectId)}
+                                className="text-xs font-semibold underline"
+                                style={{color: 'var(--brand-primary)'}}
+                              >
+                                Show assessment breakdown
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </div>
-                    ))}
-                  </div>
-                </>
+                    );
+                  })}
+                </div>
               )}
             </div>
           </section>
         )}
 
-        {/* Tab 2: My ID (read-only ISO CR80 ID card preview) */}
+        {/* Tab 2: My ID (Real ISO/IEC 7810 ID-1 85.60mm x 53.98mm front & back + one-tap PDF) */}
         {activeTab === 'id' && (
           <section className="space-y-4" role="tabpanel" aria-label="My ID">
             <div className="bb-card rounded-2xl p-4 sm:p-6 flex flex-col items-center gap-4">
-              <div
-                className="w-full max-w-[380px] aspect-[85.6/53.98] rounded-2xl overflow-hidden border shadow-lg flex flex-col justify-between bg-white text-[#0F172A]"
-                style={{borderColor: '#CBD5E1'}}
-                aria-label="Student ID Card Preview"
+              {idPreviewLoading ? (
+                <div className="py-12 flex flex-col items-center gap-2 text-xs" style={{color: 'var(--text-muted)'}}>
+                  <Loader2 className="w-6 h-6 animate-spin" style={{color: 'var(--brand-primary)'}} />
+                  <span>Rendering official ID card...</span>
+                </div>
+              ) : idFaces ? (
+                <div className="w-full grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-center" style={{color: 'var(--text-muted)'}}>
+                      Front Side (85.60mm × 53.98mm)
+                    </div>
+                    <img
+                      src={idFaces.front}
+                      alt={`${data.fullName} ID Card Front`}
+                      className="w-full max-w-[420px] mx-auto rounded-2xl border shadow-md bg-white"
+                      style={{borderColor: 'var(--border-subtle)', aspectRatio: '85.6 / 53.98'}}
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-center" style={{color: 'var(--text-muted)'}}>
+                      Back Side (85.60mm × 53.98mm)
+                    </div>
+                    <img
+                      src={idFaces.back}
+                      alt={`${data.fullName} ID Card Back`}
+                      className="w-full max-w-[420px] mx-auto rounded-2xl border shadow-md bg-white"
+                      style={{borderColor: 'var(--border-subtle)', aspectRatio: '85.6 / 53.98'}}
+                    />
+                  </div>
+                </div>
+              ) : null}
+
+              {pdfError && (
+                <p className="text-xs font-medium text-center" style={{color: 'var(--status-danger-text)'}}>
+                  {pdfError}
+                </p>
+              )}
+
+              <button
+                type="button"
+                onClick={() => void handleDownloadIdPdf()}
+                disabled={pdfDownloading}
+                className="w-full sm:w-auto min-h-[46px] px-6 rounded-xl text-sm font-bold text-white inline-flex items-center justify-center gap-2 transition-opacity disabled:opacity-70"
+                style={{backgroundColor: '#0B2545'}}
               >
-                {/* Header stripe */}
-                <div className="px-3.5 py-2 bg-[#0B2545] text-white flex items-center gap-2.5">
-                  <img
-                    src={SCHOOL_CREST_URL}
-                    alt="School Crest"
-                    className="w-8 h-8 rounded-full bg-white object-cover shrink-0 border border-[#D99B26]"
-                  />
-                  <div className="min-w-0 leading-tight">
-                    <div className="text-[9px] font-semibold uppercase tracking-wider text-[#F3C669] truncate">
-                      {data.regionLine || 'Oromia Education Bureau'}
-                    </div>
-                    <div className="text-[11px] font-bold truncate">
-                      {data.schoolName || 'Biftu Bari Secondary School'}
-                    </div>
-                    <div className="text-[8px] text-white/80 truncate">
-                      {data.locationLine || 'Kore Woreda'}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Card body */}
-                <div className="flex-1 px-3.5 py-2.5 flex items-center gap-3 min-h-0">
-                  <div className="w-[64px] h-[78px] sm:w-[70px] sm:h-[86px] rounded-lg overflow-hidden border border-[#CBD5E1] bg-[#F1F5F9] shrink-0 flex items-center justify-center">
-                    {photoSrc ? (
-                      <img
-                        src={photoSrc}
-                        alt={data.fullName}
-                        className="w-full h-full object-cover"
-                      />
-                    ) : (
-                      <span className="text-base font-bold text-[#64748B]">
-                        {initials || 'ST'}
-                      </span>
-                    )}
-                  </div>
-                  <div className="min-w-0 flex-1 space-y-1 text-[10px]">
-                    <div className="text-[12px] sm:text-[13px] font-bold text-[#0B2545] leading-tight break-words">
-                      {data.fullName}
-                    </div>
-                    <div className="tabular-data font-semibold text-[#334155]">
-                      {data.id}
-                    </div>
-                    <div className="text-[#475569]">
-                      Grade {data.grade}
-                      {data.section} · {data.stream}
-                    </div>
-                    <div className="text-[#475569] tabular-data">
-                      Year: {data.academicYear} E.C.
-                    </div>
-                    {data.cardValidUntil && (
-                      <div className="text-[#64748B] tabular-data text-[9px]">
-                        Valid until: {data.cardValidUntil}
-                      </div>
-                    )}
-                  </div>
-                </div>
-
-                {/* Card footer strip */}
-                <div className="px-3.5 py-1.5 bg-[#F8FAFC] border-t border-[#E2E8F0] flex items-center justify-between text-[9px] font-bold tracking-wider">
-                  <span className="text-[#0B2545]">STUDENT ID CARD</span>
-                  <span
-                    className="px-2 py-0.5 rounded-full"
-                    style={{
-                      backgroundColor: isCardActive ? '#DCFCE7' : '#FEE2E2',
-                      color: isCardActive ? '#166534' : '#991B1B',
-                    }}
-                  >
-                    {cardStatusUpper}
-                  </span>
-                </div>
-              </div>
+                {pdfDownloading ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Generating PDF...</span>
+                  </>
+                ) : (
+                  <>
+                    <Download className="w-4 h-4" />
+                    <span>Download ID Card (PDF)</span>
+                  </>
+                )}
+              </button>
 
               <dl
                 className="w-full max-w-md divide-y text-xs sm:text-sm"
@@ -608,6 +725,182 @@ export const StudentTrackView: React.FC<StudentTrackViewProps> = ({
                 </div>
               </dl>
             </div>
+          </section>
+        )}
+
+        {/* Tab 3: Notes & Tasks (Section Learning Hub) */}
+        {activeTab === 'hub' && (
+          <section className="space-y-4" role="tabpanel" aria-label="Notes and Tasks">
+            <div className="bb-card rounded-2xl p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-bold">Section Learning Hub</h3>
+                {taskMaterials.length > 0 && (
+                  <span
+                    className="px-2.5 py-1 rounded-full text-xs font-semibold tabular-data"
+                    style={{backgroundColor: 'var(--brand-soft)', color: 'var(--brand-primary)'}}
+                  >
+                    {doneTaskCount} of {taskMaterials.length} tasks done
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                {(
+                  [
+                    {id: 'ALL', label: 'All'},
+                    {id: 'TODO', label: 'To-Do'},
+                    {id: 'SHORT_NOTE', label: 'Notes'},
+                    {id: 'WORKSHEET', label: 'Worksheets'},
+                    {id: 'ASSIGNMENT', label: 'Assignments'},
+                    {id: 'ANNOUNCEMENT', label: 'Notices'},
+                  ] as Array<{id: 'ALL' | 'TODO' | SectionMaterialCategory; label: string}>
+                ).map((cat) => {
+                  const active = hubCategory === cat.id;
+                  return (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => setHubCategory(cat.id)}
+                      className="min-h-[38px] px-3 rounded-xl text-xs font-semibold border transition-colors"
+                      style={
+                        active
+                          ? {
+                              backgroundColor: 'var(--brand-primary)',
+                              color: '#FFFFFF',
+                              borderColor: 'var(--brand-primary)',
+                            }
+                          : {
+                              backgroundColor: 'var(--surface-elevated)',
+                              color: 'var(--text-secondary)',
+                              borderColor: 'var(--border-subtle)',
+                            }
+                      }
+                    >
+                      {cat.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {hubSubjects.length > 0 && (
+                <div>
+                  <select
+                    value={hubSubject}
+                    onChange={(e) => setHubSubject(e.target.value)}
+                    className="bb-input w-full sm:w-64 text-xs"
+                    aria-label="Filter by subject"
+                  >
+                    <option value="ALL">All Subjects</option>
+                    {hubSubjects.map(([subId, label]) => (
+                      <option key={subId} value={subId}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {hubError && (
+                <p className="text-xs font-medium" style={{color: 'var(--status-danger-text)'}}>
+                  {hubError}
+                </p>
+              )}
+            </div>
+
+            {filteredMaterials.length === 0 ? (
+              <div className="bb-card rounded-2xl p-8 text-center text-sm" style={{color: 'var(--text-muted)'}}>
+                No learning notes, worksheets, or assignments match this filter yet.
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {filteredMaterials.map((item) => {
+                  const isTask = item.category === 'ASSIGNMENT' || item.category === 'WORKSHEET';
+                  const isDone = doneIds.has(item.materialId);
+                  return (
+                    <article
+                      key={item.materialId}
+                      className="bb-card rounded-2xl p-4 space-y-2.5"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span
+                              className="px-2 py-0.5 rounded-full text-[11px] font-semibold"
+                              style={{backgroundColor: 'var(--brand-soft)', color: 'var(--brand-primary)'}}
+                            >
+                              {CATEGORY_LABELS[item.category] || item.category}
+                            </span>
+                            {item.subjectName && (
+                              <span className="text-[11px] font-medium" style={{color: 'var(--text-muted)'}}>
+                                {item.subjectName}
+                              </span>
+                            )}
+                          </div>
+                          <h4 className="text-sm font-bold break-words">{item.title}</h4>
+                        </div>
+                        {item.dueDateEc || item.dueDateGc ? (
+                          <span className="text-[11px] tabular-data shrink-0" style={{color: 'var(--text-muted)'}}>
+                            Due: {item.dueDateEc || item.dueDateGc}
+                          </span>
+                        ) : null}
+                      </div>
+
+                      {item.bodyText && (
+                        <p
+                          className="text-xs sm:text-sm whitespace-pre-wrap leading-relaxed"
+                          style={{color: 'var(--text-secondary)'}}
+                        >
+                          {item.bodyText}
+                        </p>
+                      )}
+
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        {item.hasAttachment && (
+                          <button
+                            type="button"
+                            disabled={downloadingMatId === item.materialId}
+                            onClick={() =>
+                              void handleDownloadAttachment(item.materialId, item.attachmentName)
+                            }
+                            className="bb-btn-secondary min-h-[40px] px-3 inline-flex items-center gap-1.5 text-xs font-semibold"
+                          >
+                            {downloadingMatId === item.materialId ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <FileText className="w-3.5 h-3.5" />
+                            )}
+                            <span>{item.attachmentName || 'Download Attachment'}</span>
+                          </button>
+                        )}
+                        {isTask && (
+                          <button
+                            type="button"
+                            onClick={() => handleToggleDone(item.materialId)}
+                            className="min-h-[40px] px-3 rounded-xl border inline-flex items-center gap-1.5 text-xs font-semibold transition-colors"
+                            style={
+                              isDone
+                                ? {
+                                    backgroundColor: 'var(--status-success-bg)',
+                                    color: 'var(--status-success-text)',
+                                    borderColor: 'var(--status-success-border)',
+                                  }
+                                : {
+                                    backgroundColor: 'var(--surface-elevated)',
+                                    color: 'var(--text-primary)',
+                                    borderColor: 'var(--border-subtle)',
+                                  }
+                            }
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>{isDone ? 'Done ✓' : 'Mark as Done'}</span>
+                          </button>
+                        )}
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
           </section>
         )}
       </main>

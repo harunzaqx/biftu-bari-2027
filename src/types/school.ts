@@ -1,10 +1,10 @@
-export type ThemeMode = 'blue-white' | 'light' | 'dark';
+export type ThemeMode = 'blue-white' | 'light' | 'dark' | 'sovereign-crimson-emerald';
 
 export type CalendarDisplayMode = 'dual' | 'ec' | 'gc';
 
 export type SortMode = 'newest' | 'oldest' | 'az' | 'za';
 
-export type UserRole = 'Admin' | 'Teacher' | 'Student';
+export type UserRole = 'MASTER_ADMIN' | 'Admin' | 'Teacher' | 'Student';
 
 export type RouteId =
   | 'dashboard'
@@ -19,7 +19,8 @@ export type RouteId =
   | 'print'
   | 'database'
   | 'recycle-bin'
-  | 'settings';
+  | 'settings'
+  | 'sovereign';
 
 export type RegistrationStatus =
   | 'Active'
@@ -53,13 +54,66 @@ export interface SchoolCredential {
   deletedAt?: string;
 }
 
+export interface AssessmentComponent {
+  label: string;
+  score: number;
+  maxWeight: number;
+}
+
+export type SectionMaterialCategory =
+  | 'SHORT_NOTE'
+  | 'WORKSHEET'
+  | 'ASSIGNMENT'
+  | 'ANNOUNCEMENT';
+
+export interface SectionMaterialItem {
+  materialId: string;
+  batchId?: string;
+  sectionId: string;
+  subjectId?: string;
+  subjectName?: string;
+  authorAccountId?: string;
+  authorName: string;
+  authorRole: string;
+  category: SectionMaterialCategory;
+  title: string;
+  bodyText: string;
+  dueDateEc?: string;
+  dueDateGc?: string;
+  hasAttachment?: boolean;
+  attachmentR2Key?: string;
+  attachmentName?: string;
+  attachmentMime?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AdminAnnouncementItem {
+  announcementId: string;
+  authorAccountId?: string;
+  authorName: string;
+  audienceGroup?: 'STAFF' | 'STUDENTS' | 'BOTH';
+  staffScope?: string;
+  targetTeacherIds?: string[];
+  studentScope?: string;
+  targetSectionIds?: string[];
+  targetStudentIds?: string[];
+  priority: 'NORMAL' | 'URGENT' | string;
+  title: string;
+  bodyText: string;
+  channelsSent?: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface StudentTrackSubjectMark {
   subjectId: string;
   subjectName: string;
   subjectCode: string;
-  continuous: number;
-  midterm: number;
-  finalExam: number;
+  continuous?: number;
+  midterm?: number;
+  finalExam?: number;
+  components?: AssessmentComponent[];
   total: number;
   absentSkip: boolean;
   passThreshold: number;
@@ -69,22 +123,33 @@ export interface StudentTrackSubjectMark {
 export interface StudentTrackData {
   id: string;
   fullName: string;
+  gender?: 'Male' | 'Female';
   grade: number;
   section: string;
   stream: string;
+  folderId?: string;
   folderLabel: string;
   academicYear: string;
   activeSemester: SemesterId;
   registrationStatus: string;
   cardStatus: CardStatus;
   cardVersion: number;
+  cardIssuedAt?: string;
   cardValidUntil?: string;
   identityPhotoStamped?: string;
   identityPhotoRaw?: string;
   schoolName: string;
   locationLine: string;
   regionLine: string;
+  schoolPhone?: string;
+  directorName?: string;
+  directorTitle?: string;
+  schoolLogo?: string;
+  schoolStamp?: string;
+  directorStamp?: string;
+  directorSignature?: string;
   passMark: number;
+  showDetailedStudentMarks?: boolean;
   subjects: StudentTrackSubjectMark[];
   s1Subjects: StudentTrackSubjectMark[];
   s2Subjects: StudentTrackSubjectMark[];
@@ -93,6 +158,8 @@ export interface StudentTrackData {
   semesterAverage: number;
   yearlyAverage: number;
   promotionStatus: 'Passing' | 'Needs Improvement' | 'Pending' | string;
+  sectionMaterials?: SectionMaterialItem[];
+  adminNotices?: AdminAnnouncementItem[];
 }
 
 export interface ClassFolder {
@@ -253,6 +320,11 @@ export interface StudentRecord {
   origin?: OriginInfo;
   fin?: string; // digits only, max 12
   fan?: string; // digits only, max 16
+  oebStuCode?: string; // digits only (4-20), preserved as string so leading zeros stay intact
+  grade8AdmissionCode?: string; // exact 7-digit string preserving leading zeros
+  previousSchool?: string;
+  lastGrade?: string;
+  originAddress?: string;
   identityPhotoRaw?: string;
   identityPhotoStamped?: string;
   cardPrintStatus?: CardPrintStatus;
@@ -262,6 +334,7 @@ export interface StudentRecord {
   cardValidUntil?: string;
   receiptR2Key?: string;
   transcriptR2Key?: string;
+  ministryCardR2Key?: string;
   portraitR2Key?: string;
   onlineEnrollmentHistory?: Array<{
     applicationCode: string;
@@ -331,6 +404,7 @@ export interface MarkRecord {
   midterm: number; // out of 20
   finalExam: number; // out of 40
   total: number; // 0-100
+  components?: AssessmentComponent[];
   absentSkip?: boolean;
   locked: boolean;
   updatedBy: string;
@@ -452,6 +526,10 @@ export interface SyncOutboxItem {
   deletedAt?: string;
   deviceId: string;
   autoSyncPaused?: boolean;
+  attemptCount?: number;
+  lastAttemptAt?: string;
+  lastError?: string;
+  needsRetry?: boolean;
 }
 
 export type SyncCollectionName =
@@ -519,6 +597,8 @@ export interface SchoolMediaAssets {
 
 export type StudentAdmissionType = 'New' | 'Promoted' | 'Repeated';
 
+export type NewAdmissionSubtype = 'GRADE_9' | 'TRANSFERRED';
+
 export type OnlineEnrollmentDecisionStatus =
   | 'PENDING_APPROVAL'
   | 'APPROVED'
@@ -530,6 +610,10 @@ export interface OnlineEnrollmentConfig {
   accountNumber: string;
   paymentInstruction: string;
   fees: Record<StudentAdmissionType, number>;
+  newGrade9FeeEtb?: number;
+  newTransferredFeeEtb?: number;
+  promotedFeeEtb?: number;
+  repeatedFeeEtb?: number;
   browserAlertsEnabled?: boolean;
 }
 
@@ -541,11 +625,16 @@ export interface PublicEnrollmentConfig {
   accountNumber: string;
   paymentInstruction: string;
   fees: Record<StudentAdmissionType, number>;
+  newGrade9FeeEtb?: number;
+  newTransferredFeeEtb?: number;
+  promotedFeeEtb?: number;
+  repeatedFeeEtb?: number;
   configured: boolean;
 }
 
 export interface OnlineEnrollmentApplicantProfile {
   enrollmentNumber?: string;
+  newAdmissionSubtype?: NewAdmissionSubtype;
   fullName: string;
   gender: 'Male' | 'Female';
   dateOfBirth: string;
@@ -561,7 +650,11 @@ export interface OnlineEnrollmentApplicantProfile {
   emergencyAddress?: AddressInfo;
   fin?: string;
   fan?: string;
+  oebStuCode?: string;
+  grade8AdmissionCode?: string;
   previousSchool?: string;
+  lastGrade?: string;
+  originAddress?: string;
   transferCertNo?: string;
   lastGradeCompleted?: string;
   previousStream?: string;
@@ -571,15 +664,26 @@ export interface OnlineEnrollmentApplicantProfile {
   addressParts?: AddressInfo;
 }
 
+export interface DuplicateStudentMatch {
+  id: string;
+  fullName: string;
+  grade: number;
+  section: string;
+  stream: string;
+  matchReason: string;
+}
+
 export interface OnlineEnrollmentApplication {
   applicationCode: string;
   enrollmentNumber?: string | null;
   studentType: StudentAdmissionType;
+  newAdmissionSubtype?: NewAdmissionSubtype | null;
   expectedFeeEtb: number;
   applicant: OnlineEnrollmentApplicantProfile;
   hasPortalCredential: boolean;
   receiptKey: string;
   transcriptKey?: string | null;
+  ministryCardKey?: string | null;
   portraitKey: string | null;
   paymentTxRef?: string | null;
   decisionStatus: OnlineEnrollmentDecisionStatus;
@@ -655,6 +759,9 @@ export interface SchoolSettings {
   campusPhotoOnMobile?: boolean;
   campusPhotoScrimOpacity?: number;
   publicSiteUrl?: string;
+  showDetailedStudentMarks?: boolean;
+  assistantDefaultLang?: 'en' | 'om' | 'am';
+  assistantAutoRunSafeActions?: boolean;
   uiLanguage?: 'en' | 'om' | 'am';
   lastSavedAt?: string;
 }
@@ -789,6 +896,8 @@ export interface SessionState {
   studentId?: string;
   canEnrollStudents?: boolean;
   sessionEpoch?: number;
+  isAnonymousMaster?: boolean;
+  impersonatingRole?: 'Admin' | 'Teacher' | 'Student' | null;
   lastActiveAt: number;
   backgroundedAt: number | null;
   lastRouteBeforeLock: RouteId | null;
@@ -803,3 +912,101 @@ export interface RolloverDecision {
   s2Average: number;
   rank: number;
 }
+
+export type AssistantMemoryCategory = 'RULE' | 'GOAL' | 'PREFERENCE' | 'NOTE';
+
+export interface AssistantMemoryItem {
+  memoryId: string;
+  category: AssistantMemoryCategory;
+  content: string;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type AssistantActionType =
+  | 'SEND_ANNOUNCEMENT'
+  | 'PUBLISH_MATERIAL'
+  | 'TOGGLE_DETAILED_MARKS'
+  | 'DRAFT_OFFICIAL_LETTER'
+  | 'OPEN_PENDING_APPROVALS'
+  | 'RUN_TERM_READINESS_CHECK'
+  | 'TRIGGER_CLOUD_SYNC'
+  | 'OPEN_PROMOTION_PREVIEW'
+  | 'SAVE_MEMORY_RULE'
+  | 'DELETE_MEMORY_RULE'
+  | 'NAVIGATE_VIEW';
+
+export type AssistantActionRisk = 'safe' | 'confirm';
+
+export interface AssistantProposedAction {
+  id: string;
+  type: AssistantActionType;
+  riskLevel: AssistantActionRisk;
+  title: string;
+  summary: string;
+  impact: string;
+  params: Record<string, unknown>;
+}
+
+export interface AssistantActionExecutionRecord {
+  status: 'done' | 'error';
+  executedAtLabel: string;
+  message: string;
+}
+
+export type AuditActionType =
+  | 'CREATED'
+  | 'UPDATED'
+  | 'STORED_MEDIA'
+  | 'SOFT_DELETED'
+  | 'RESTORED'
+  | 'PERMANENT_PURGED'
+  | 'APPROVED'
+  | 'REJECTED'
+  | 'AUTH_EVENT'
+  | 'SETTINGS_CHANGED';
+
+export interface AuditLedgerEntry {
+  auditId: string;
+  actionType: AuditActionType;
+  collection: string;
+  recordId: string;
+  summary: string;
+  actorId: string;
+  actorName: string;
+  actorRole: string;
+  beforeJson?: string | null;
+  afterJson?: string | null;
+  createdAt: string;
+}
+
+export interface SovereignLockdownState {
+  pauseEnrollments: boolean;
+  freezeNonMasterEdits: boolean;
+  bannerMessage: string;
+  updatedAt?: string;
+}
+
+export interface SovereignStoragePrefixStats {
+  prefix: string;
+  count: number;
+  totalBytes: number;
+}
+
+export interface SovereignHealthSnapshot {
+  ok: boolean;
+  checkedAt: string;
+  d1LatencyMs: number;
+  r2LatencyMs: number;
+  d1RowCounts: Record<string, number>;
+  geminiConfigured: boolean;
+  geminiModel: string;
+  cbeSmsCount: number;
+  lastCbeSmsAt: string | null;
+  telegramConfigured: boolean;
+  smsGatewayConfigured: boolean;
+  lockdown: SovereignLockdownState;
+}
+
+

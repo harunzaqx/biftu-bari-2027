@@ -40,6 +40,8 @@ export function exportStudentsSectionExcel(
   const rows = students.map((s, idx) => ({
     '#': String(idx + 1),
     'Student ID': s.id,
+    'OEB Student ID (STU Number)': s.oebStuCode || '',
+    'Grade 8 Admission Code': s.grade8AdmissionCode || '',
     'Full Name': s.fullName,
     Gender: s.gender,
     'Date of Birth': s.dateOfBirth,
@@ -56,7 +58,8 @@ export function exportStudentsSectionExcel(
     FIN: s.fin || '',
     FAN: s.fan || '',
     Address: s.address || formatAddressParts(s.addressParts),
-    'Previous School': s.origin?.previousSchoolName || '',
+    'Previous School': s.previousSchool || s.origin?.previousSchoolName || '',
+    'Last Grade': s.lastGrade || s.origin?.lastGradeCompleted || '',
     'Transfer Cert No': s.origin?.transferCertNo || '',
     Monitor: s.isMonitor ? 'Yes' : 'No',
     Repeating: s.repeating ? 'Yes' : 'No',

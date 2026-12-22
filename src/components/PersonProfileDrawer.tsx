@@ -1,5 +1,7 @@
-import React, {useEffect} from 'react';
+import React, {useEffect, useState} from 'react';
 import {
+  Check,
+  Copy,
   Edit3,
   FileDown,
   IdCard,
@@ -31,7 +33,18 @@ export const StudentProfileDrawer: React.FC<StudentDrawerProps> = ({
   onDelete,
   onShowQr,
 }) => {
-  const {isAdmin, canEnrollStudents, settings, setFolderMonitor, snapshot, navigateAndScrollTo} = useSchool();
+  const {isAdmin, canEnrollStudents, settings, setFolderMonitor, snapshot, navigateAndScrollTo, showToast} = useSchool();
+  const [copiedKey, setCopiedKey] = useState<'enr' | 'oeb' | 'g8' | null>(null);
+  const copyIdValue = async (key: 'enr' | 'oeb' | 'g8', val: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(val);
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1800);
+      showToast(`${label} copied`);
+    } catch {
+      showToast(val);
+    }
+  };
   const missing = getMissingProfileFields(student, 'Student');
   const age = computeAgeFromDob(student.dateOfBirth);
   const fullAddr = student.address || formatAddressParts(student.addressParts);
@@ -96,7 +109,13 @@ export const StudentProfileDrawer: React.FC<StudentDrawerProps> = ({
               }}
             >
               {student.identityPhotoRaw ? (
-                <img src={student.identityPhotoRaw} alt="" className="w-full h-full object-cover" />
+                <img
+                  src={student.identityPhotoRaw}
+                  alt=""
+                  loading="lazy"
+                  decoding="async"
+                  className="w-full h-full object-cover"
+                />
               ) : (
                 student.fullName.slice(0, 2).toUpperCase()
               )}
@@ -155,6 +174,66 @@ export const StudentProfileDrawer: React.FC<StudentDrawerProps> = ({
                 <MessageSquare className="w-4 h-4" />
                 <span>SMS Emergency Contact</span>
               </a>
+            </div>
+          )}
+
+          {/* Admin-only Student Identification Codes (one-tap copy) */}
+          {isAdmin && (student.oebStuCode || student.grade8AdmissionCode || student.id) && (
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <button
+                type="button"
+                onClick={() => void copyIdValue('enr', student.id, 'Enrollment ID')}
+                className="min-h-[36px] px-2.5 rounded-lg border inline-flex items-center gap-1.5 font-mono font-semibold hover:bg-[var(--brand-soft)] transition-colors"
+                style={{borderColor: 'var(--border-subtle)', color: 'var(--brand-primary)'}}
+                title="Copy ENR ID"
+              >
+                <span>{student.id}</span>
+                {copiedKey === 'enr' ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-600" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5 opacity-60" />
+                )}
+              </button>
+              {student.oebStuCode && (
+                <button
+                  type="button"
+                  onClick={() => void copyIdValue('oeb', student.oebStuCode!, 'OEB STU ID')}
+                  className="min-h-[36px] px-2.5 rounded-lg border inline-flex items-center gap-1.5 font-mono font-semibold hover:bg-[var(--brand-soft)] transition-colors"
+                  style={{
+                    borderColor: 'rgba(217, 155, 38, 0.55)',
+                    backgroundColor: 'rgba(217, 155, 38, 0.1)',
+                    color: '#0B2545',
+                  }}
+                  title="Copy OEB STU ID"
+                >
+                  <span className="font-sans text-[11px] font-bold opacity-80">OEB STU ID</span>
+                  <span>{student.oebStuCode}</span>
+                  {copiedKey === 'oeb' ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5 opacity-70" />
+                  )}
+                </button>
+              )}
+              {student.grade8AdmissionCode && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void copyIdValue('g8', student.grade8AdmissionCode!, 'Grade 8 Code')
+                  }
+                  className="min-h-[36px] px-2.5 rounded-lg border inline-flex items-center gap-1.5 font-mono font-semibold hover:bg-[var(--brand-soft)] transition-colors"
+                  style={{borderColor: 'var(--border-subtle)', color: 'var(--text-primary)'}}
+                  title="Copy Grade 8 Admission Code"
+                >
+                  <span className="font-sans text-[11px] font-bold opacity-70">G8 Code</span>
+                  <span>{student.grade8AdmissionCode}</span>
+                  {copiedKey === 'g8' ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5 opacity-60" />
+                  )}
+                </button>
+              )}
             </div>
           )}
 

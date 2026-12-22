@@ -38,6 +38,7 @@ export const PublicVerificationPage: React.FC = () => {
   const [sourceMode, setSourceMode] = useState<'cloud' | 'local' | 'token' | null>(null);
   const [checkedAt, setCheckedAt] = useState<string>('');
   const [trackOpen, setTrackOpen] = useState(false);
+  const [trackAuthenticated, setTrackAuthenticated] = useState(false);
 
   useEffect(() => {
     let robotsMeta = document.querySelector('meta[name="robots"]');
@@ -320,6 +321,7 @@ export const PublicVerificationPage: React.FC = () => {
     <main
       className="min-h-[100dvh] w-full flex items-center justify-center p-4 sm:p-6 bg-[#F1F5F9]"
     >
+      {!trackAuthenticated && (
       <section
         className="w-full max-w-[440px] rounded-3xl overflow-hidden bg-white border border-slate-200 shadow-xl"
         aria-label="Official ID Verification"
@@ -475,12 +477,17 @@ export const PublicVerificationPage: React.FC = () => {
           )}
         </div>
       </section>
+      )}
 
       {trackOpen && payload && payload.role === 'Student' && (
         <StudentTrackModal
           initialEnrollmentCode={payload.id}
           endpointUrl={verifiedEndpoint}
-          onClose={() => setTrackOpen(false)}
+          onAuthenticatedChange={setTrackAuthenticated}
+          onClose={() => {
+            setTrackAuthenticated(false);
+            setTrackOpen(false);
+          }}
         />
       )}
     </main>

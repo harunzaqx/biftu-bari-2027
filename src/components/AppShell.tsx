@@ -12,12 +12,15 @@ import {
   ClipboardCheck,
   CloudUpload,
   CreditCard,
+  Crown,
   Database,
   Eye,
+  EyeOff,
   FileDown,
   FolderOpen,
   GraduationCap,
   IdCard,
+  KeyRound,
   Languages,
   LayoutDashboard,
   Link2,
@@ -49,10 +52,13 @@ import {
 import {useSchool} from '../context/SchoolContext';
 import type {RouteId, ThemeMode} from '../types/school';
 import {resolvePublicSiteOrigin} from '../utils/campusPhoto';
+import {OPEN_ASSISTANT_EVENT} from '../utils/assistantContext';
 import {formatDateByMode, formatShortTime} from '../utils/ethiopianDate';
 import {buildClassFolderHierarchy} from '../utils/folderHierarchy';
 import {getEffectiveSchoolLogo} from '../utils/schoolLogo';
 import {AdminChatSheet} from './AdminChatSheet';
+import {ChangePasswordModal} from './ChangePasswordModal';
+import {PWAInstallBanner} from './PWAInstallBanner';
 import {PWAInstallButton} from './PWAInstallButton';
 import {QrScannerModal} from './QrScannerModal';
 import {deduplicateOutboxItems, SelectiveUploadSheet} from './SelectiveUploadSheet';
@@ -72,6 +78,7 @@ const ROUTE_TITLES: Record<RouteId, string> = {
   database: 'Database & Archives',
   'recycle-bin': 'Recycle Bin',
   settings: 'Settings',
+  sovereign: 'Sovereign Command',
 };
 
 interface AppShellProps {
@@ -85,6 +92,9 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
     settings,
     session,
     isAdmin,
+    isMasterAdmin,
+    toggleMasterStealth,
+    setImpersonatingRole,
     canEnrollStudents,
     isSubjectOnlyTeacher,
     isOnline,
@@ -143,21 +153,55 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [overflowOpen, setOverflowOpen] = useState(false);
   const [scannerOpen, setScannerOpen] = useState(false);
+  const [changePasswordOpen, setChangePasswordOpen] = useState(false);
   const [uploadSheetOpen, setUploadSheetOpen] = useState(false);
   const [adminChatOpen, setAdminChatOpen] = useState(false);
   const [expandedGrade, setExpandedGrade] = useState<number | null>(null);
   const [expandedStream, setExpandedStream] = useState<string | null>(null);
 
-  const copyShareableLink = async (kind: 'enroll' | 'verify') => {
+  useEffect(() => {
+    if (!isAdmin) {
+      setAdminChatOpen(false);
+      return;
+    }
+    const handleOpenAssistant = () => setAdminChatOpen(true);
+    window.addEventListener(OPEN_ASSISTANT_EVENT, handleOpenAssistant);
+    return () => window.removeEventListener(OPEN_ASSISTANT_EVENT, handleOpenAssistant);
+  }, [isAdmin]);
+
+  const copyShareableLink = async (
+    kind: 'enroll' | 'verify' | 'guide' | 'about',
+    share = false,
+  ) => {
     const base = resolvePublicSiteOrigin(settings.publicSiteUrl);
     if (!base) {
       showToast('Site link unavailable.');
       return;
     }
-    const url = kind === 'enroll' ? `${base}/?enroll=1` : `${base}/?verify=1`;
+    const pathMap = {
+      enroll: '/?enroll=1',
+      verify: '/?verify=1',
+      guide: '/?guide=1',
+      about: '/?about=1',
+    };
+    const labelMap = {
+      enroll: 'Online Enrollment',
+      verify: 'ID Verify',
+      guide: 'Registration Guide',
+      about: 'About School',
+    };
+    const url = `${base}${pathMap[kind]}`;
+    if (share && typeof navigator !== 'undefined' && navigator.share) {
+      try {
+        await navigator.share({title: `${labelMap[kind]} — Biftu Bari Secondary School`, url});
+        return;
+      } catch {
+        // user canceled or share unsupported — fall back to copy
+      }
+    }
     try {
       await navigator.clipboard.writeText(url);
-      showToast(kind === 'enroll' ? 'Online Enrollment link copied!' : 'ID Verify link copied!');
+      showToast(`${labelMap[kind]} link copied!`);
     } catch {
       showToast(url);
     }
@@ -277,7 +321,9 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
   }, [activeRoute, activeFolderId, activeTab, mobileMenuOpen]);
 
   const cycleTheme = () => {
-    const order: ThemeMode[] = ['blue-white', 'light', 'dark'];
+    const order: ThemeMode[] = isMasterAdmin
+      ? ['sovereign-crimson-emerald', 'blue-white', 'light', 'dark']
+      : ['blue-white', 'light', 'dark'];
     const idx = order.indexOf(settings.theme);
     setTheme(order[(idx + 1) % order.length]);
   };
@@ -322,7 +368,20 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
     (item) => (!item.adminOnly || isAdmin) && (!item.hideForSubjectOnly || !isSubjectOnlyTeacher),
   );
   const visibleAcademicNav = academicNav.filter((item) => !item.adminOnly || isAdmin);
-  const visibleOfficeNav = officeNav.filter((item) => !item.adminOnly || isAdmin);
+  const showSovereignNav = isMasterAdmin && !session.impersonatingRole;
+  const visibleOfficeNav = [
+    ...(showSovereignNav
+      ? [
+          {
+            id: 'sovereign' as RouteId,
+            label: 'Sovereign Throne',
+            icon: <Crown className="w-4 h-4 text-amber-400" />,
+            adminOnly: true,
+          },
+        ]
+      : []),
+    ...officeNav.filter((item) => !item.adminOnly || isAdmin),
+  ];
 
   const isEnrollGroupActive =
     (activeRoute === 'students' || activeRoute === 'teachers') &&
@@ -1271,8 +1330,32 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
               </span>
             </div>
 
-            {/* Right cluster — Admin Alerts Bell + Cloud Upload + ID Scanner + compact responsive controls */}
+            {/* Right cluster — Sovereign Badge/Stealth + Admin Alerts Bell + Cloud Upload + ID Scanner + compact responsive controls */}
             <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+              {isMasterAdmin && !session.impersonatingRole && (
+                <button
+                  type="button"
+                  onClick={toggleMasterStealth}
+                  title={
+                    session.isAnonymousMaster !== false
+                      ? 'Stealth ON (appearing as System Registry to standard Admins)'
+                      : 'Stealth OFF (visible in standard Admin views)'
+                  }
+                  className="min-h-[44px] px-2.5 rounded-xl border text-[11px] font-bold inline-flex items-center gap-1 shrink-0"
+                  style={{
+                    backgroundColor: 'rgba(139, 30, 36, 0.2)',
+                    borderColor: '#D99B26',
+                    color: '#FDE68A',
+                  }}
+                >
+                  {session.isAnonymousMaster !== false ? (
+                    <EyeOff className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <Eye className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span className="hidden md:inline">Sovereign</span>
+                </button>
+              )}
               {isAdmin && (
                 <button
                   type="button"
@@ -1588,7 +1671,12 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
                           className="w-full min-h-[44px] flex items-center gap-2.5 px-3 rounded-xl text-sm font-medium hover:bg-[var(--brand-soft)] text-left"
                         >
                           <MessageSquare className="w-4 h-4 shrink-0" style={{color: '#D99B26'}} />
-                          <span>Admin Chat</span>
+                          <span className="flex flex-col leading-tight">
+                            <span>Assistant</span>
+                            <span className="text-[10px] font-normal" style={{color: 'var(--text-muted)'}}>
+                              Admin Work Partner
+                            </span>
+                          </span>
                         </button>
                       </>
                     )}
@@ -1618,6 +1706,35 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
                       <ShieldCheck className="w-4 h-4 shrink-0" style={{color: '#0B2545'}} />
                       <span>Copy ID Verify Link</span>
                     </button>
+
+                    {isAdmin && (
+                      <>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setOverflowOpen(false);
+                            void copyShareableLink('guide', true);
+                          }}
+                          className="w-full min-h-[44px] flex items-center gap-2.5 px-3 rounded-xl text-sm font-medium hover:bg-[var(--brand-soft)] text-left"
+                        >
+                          <Link2 className="w-4 h-4 shrink-0" style={{color: '#0B2545'}} />
+                          <span>Share Registration Guide (?guide=1)</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setOverflowOpen(false);
+                            void copyShareableLink('about', true);
+                          }}
+                          className="w-full min-h-[44px] flex items-center gap-2.5 px-3 rounded-xl text-sm font-medium hover:bg-[var(--brand-soft)] text-left"
+                        >
+                          <Link2 className="w-4 h-4 shrink-0" style={{color: '#0B2545'}} />
+                          <span>Share About School (?about=1)</span>
+                        </button>
+                      </>
+                    )}
 
                     {!isSubjectOnlyTeacher && (
                       <button
@@ -1706,11 +1823,13 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
                       )}
                       <span>
                         Theme:{' '}
-                        {settings.theme === 'blue-white'
-                          ? 'Blue & White'
-                          : settings.theme === 'light'
-                            ? 'Light'
-                            : 'Dark'}
+                        {settings.theme === 'sovereign-crimson-emerald'
+                          ? 'Crimson & Emerald'
+                          : settings.theme === 'blue-white'
+                            ? 'Blue & White'
+                            : settings.theme === 'light'
+                              ? 'Light'
+                              : 'Dark'}
                       </span>
                     </button>
 
@@ -1728,6 +1847,19 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
                         <span>Settings &amp; Backup</span>
                       </button>
                     )}
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setOverflowOpen(false);
+                        setChangePasswordOpen(true);
+                      }}
+                      className="w-full min-h-[44px] flex items-center gap-2.5 px-3 rounded-xl text-sm font-medium hover:bg-[var(--brand-soft)] text-left"
+                    >
+                      <KeyRound className="w-4 h-4 shrink-0" />
+                      <span>Change Password</span>
+                    </button>
 
                     <div className="my-1 border-t" style={{borderColor: 'var(--border-subtle)'}} />
 
@@ -1763,6 +1895,8 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
             </div>
           </div>
         </header>
+
+        <PWAInstallBanner />
 
         {/* Sub-header carrying full page/folder title and date */}
         <div className="no-print px-4 sm:px-6 lg:px-8 pt-5 pb-3 flex flex-col sm:flex-row sm:items-end sm:justify-between gap-2">
@@ -1891,9 +2025,36 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
         />
       )}
 
-      {/* Admin Thinking Partner Chat Sheet (Admin only) */}
+      {/* Assistant (Admin Work Partner) Chat Sheet (Admin only) */}
       {isAdmin && (
         <AdminChatSheet open={adminChatOpen} onClose={() => setAdminChatOpen(false)} />
+      )}
+
+      {/* Self-service Change Password Modal (Admin & Teacher) */}
+      {changePasswordOpen && (
+        <ChangePasswordModal onClose={() => setChangePasswordOpen(false)} />
+      )}
+
+      {/* Floating Sovereign Role Impersonation Return Pill */}
+      {isMasterAdmin && session.impersonatingRole && (
+        <div className="no-print fixed bottom-4 left-1/2 -translate-x-1/2 z-50">
+          <button
+            type="button"
+            onClick={() => {
+              setImpersonatingRole(null);
+              showToast('Returned to Sovereign Command Center');
+            }}
+            className="min-h-[44px] px-4 rounded-full text-xs font-bold shadow-2xl border inline-flex items-center gap-2 whitespace-nowrap"
+            style={{
+              background: 'linear-gradient(90deg, #6E1419 0%, #064E3B 100%)',
+              borderColor: '#D99B26',
+              color: '#FEF3C7',
+            }}
+          >
+            <Crown className="w-4 h-4 text-amber-300 shrink-0" />
+            <span>Previewing {session.impersonatingRole} • Return to Sovereign Throne</span>
+          </button>
+        </div>
       )}
 
       {/* Floating 6-second Undo toast */}

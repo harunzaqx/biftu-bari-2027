@@ -1,8 +1,13 @@
 import React, {useRef, useState} from 'react';
-import {Camera, Upload, X} from 'lucide-react';
+import {Camera, Crop, Upload, X} from 'lucide-react';
 import {useSchool} from '../context/SchoolContext';
 import {buildStampedIdentityPhoto, cropIdentityPhoto} from '../utils/imagePipeline';
-import {compressImageForUpload} from '../utils/imageCompression';
+import {
+  INVALID_PORTRAIT_MESSAGE,
+  processUploadedPortrait,
+  type PortraitBoundingBox,
+} from '../utils/portraitProcessor';
+import {PortraitAdjusterSheet} from './PortraitAdjusterSheet';
 
 interface Props {
   valueRaw?: string;
@@ -22,9 +27,15 @@ export const IdentityPhotoCapture: React.FC<Props> = ({
   const [processing, setProcessing] = useState(false);
   const [sizeNote, setSizeNote] = useState('');
   const [uploadError, setUploadError] = useState('');
+  const [adjusterState, setAdjusterState] = useState<{
+    sourceDataUrl: string;
+    suggestedBox?: PortraitBoundingBox;
+    autoTone?: {brightness: number; contrast: number};
+  } | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const fallbackInputRef = useRef<HTMLInputElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const stopCamera = () => {
     streamRef.current?.getTracks().forEach((t) => t.stop());
@@ -32,7 +43,7 @@ export const IdentityPhotoCapture: React.FC<Props> = ({
     setCamOpen(false);
   };
 
-  const applyImageSrc = async (src: string) => {
+  const applyImageSrc = async (src: string, summary?: string) => {
     setProcessing(true);
     try {
       const raw = await cropIdentityPhoto(src);
@@ -42,8 +53,35 @@ export const IdentityPhotoCapture: React.FC<Props> = ({
         settings.media.schoolStampTransform,
       );
       onChange(raw, stamped);
+      if (summary) setSizeNote(summary);
     } catch {
       showToast('Could not process identity photo.');
+    } finally {
+      setProcessing(false);
+    }
+  };
+
+  const processPortraitBlob = async (file: Blob) => {
+    setUploadError('');
+    setSizeNote('');
+    setProcessing(true);
+    try {
+      const analysis = await processUploadedPortrait(file, '3:4');
+      if (!analysis.ok || !analysis.sourceDataUrl) {
+        const msg = analysis.error || INVALID_PORTRAIT_MESSAGE;
+        setUploadError(msg);
+        showToast(msg);
+        return;
+      }
+      setAdjusterState({
+        sourceDataUrl: analysis.sourceDataUrl,
+        suggestedBox: analysis.suggestedBox,
+        autoTone: analysis.autoTone,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : INVALID_PORTRAIT_MESSAGE;
+      setUploadError(msg);
+      showToast(msg);
     } finally {
       setProcessing(false);
     }
@@ -53,22 +91,7 @@ export const IdentityPhotoCapture: React.FC<Props> = ({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    setUploadError('');
-    setSizeNote('');
-    setProcessing(true);
-    try {
-      const result = await compressImageForUpload(file, {
-        kind: 'portrait',
-        preserveAlpha: false,
-      });
-      await applyImageSrc(result.dataUrl);
-      setSizeNote(result.summary);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Could not process identity photo.';
-      setUploadError(msg);
-      showToast(msg);
-      setProcessing(false);
-    }
+    await processPortraitBlob(file);
   };
 
   const openSelfie = async () => {
@@ -90,7 +113,6 @@ export const IdentityPhotoCapture: React.FC<Props> = ({
         }
       });
     } catch {
-      // Permission denied or unsupported camera — fall back to capture input
       fallbackInputRef.current?.click();
     }
   };
@@ -104,30 +126,10 @@ export const IdentityPhotoCapture: React.FC<Props> = ({
     const ctx = canvas.getContext('2d');
     if (ctx) {
       ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-      setUploadError('');
-      setSizeNote('');
-      setProcessing(true);
       canvas.toBlob(
-        async (rawBlob) => {
-          try {
-            if (!rawBlob) {
-              await applyImageSrc(canvas.toDataURL('image/jpeg', 0.92));
-              return;
-            }
-            const selfieFile = new File([rawBlob], 'selfie_portrait.png', {
-              type: rawBlob.type || 'image/png',
-            });
-            const result = await compressImageForUpload(selfieFile, {
-              kind: 'portrait',
-              preserveAlpha: false,
-            });
-            await applyImageSrc(result.dataUrl);
-            setSizeNote(result.summary);
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : 'Could not process captured selfie.';
-            setUploadError(msg);
-            showToast(msg);
-            setProcessing(false);
+        (rawBlob) => {
+          if (rawBlob) {
+            void processPortraitBlob(rawBlob);
           }
         },
         'image/png',
@@ -148,6 +150,8 @@ export const IdentityPhotoCapture: React.FC<Props> = ({
             <img
               src={valueStamped || valueRaw}
               alt="Portrait preview"
+              loading="lazy"
+              decoding="async"
               className="w-full h-full object-cover"
             />
           ) : (
@@ -162,16 +166,17 @@ export const IdentityPhotoCapture: React.FC<Props> = ({
             type="button"
             disabled={processing}
             onClick={openSelfie}
-            className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs"
+            className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs min-h-[44px]"
           >
             <Camera className="w-4 h-4" />
-            <span>{processing ? 'Processing...' : 'Take Selfie'}</span>
+            <span>{processing ? 'Checking...' : 'Take Selfie'}</span>
           </button>
 
-          <label className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs cursor-pointer">
+          <label className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs cursor-pointer min-h-[44px]">
             <Upload className="w-4 h-4" />
             <span>Upload Photo</span>
             <input
+              ref={fileInputRef}
               type="file"
               accept="image/png,image/jpeg,image/webp"
               onChange={(e) => void handleFileChange(e)}
@@ -179,7 +184,6 @@ export const IdentityPhotoCapture: React.FC<Props> = ({
             />
           </label>
 
-          {/* Fallback mobile/webcam capture input */}
           <input
             ref={fallbackInputRef}
             type="file"
@@ -190,18 +194,31 @@ export const IdentityPhotoCapture: React.FC<Props> = ({
           />
 
           {(valueRaw || valueStamped) && (
-            <button
-              type="button"
-              onClick={() => {
-                onChange('', '');
-                setSizeNote('');
-                setUploadError('');
-              }}
-              className="min-h-[44px] px-2.5 rounded-xl text-xs font-medium hover:bg-[var(--status-danger-bg)]"
-              style={{color: 'var(--status-danger-text)'}}
-            >
-              Remove
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  const src = valueRaw || valueStamped;
+                  if (src) setAdjusterState({sourceDataUrl: src});
+                }}
+                className="bb-btn-secondary inline-flex items-center gap-1 text-xs min-h-[44px]"
+              >
+                <Crop className="w-3.5 h-3.5" />
+                <span>Adjust</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onChange('', '');
+                  setSizeNote('');
+                  setUploadError('');
+                }}
+                className="min-h-[44px] px-2.5 rounded-xl text-xs font-medium hover:bg-[var(--status-danger-bg)]"
+                style={{color: 'var(--status-danger-text)'}}
+              >
+                Remove
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -210,6 +227,25 @@ export const IdentityPhotoCapture: React.FC<Props> = ({
       )}
       {uploadError && (
         <p className="text-[11px] font-semibold text-red-600">{uploadError}</p>
+      )}
+
+      {/* Interactive Crop / Rotate / Re-center Adjuster Sheet */}
+      {adjusterState && (
+        <PortraitAdjusterSheet
+          sourceDataUrl={adjusterState.sourceDataUrl}
+          suggestedBox={adjusterState.suggestedBox}
+          autoTone={adjusterState.autoTone}
+          initialAspect="3:4"
+          onCancel={() => setAdjusterState(null)}
+          onReplace={() => {
+            setAdjusterState(null);
+            fileInputRef.current?.click();
+          }}
+          onConfirm={(res) => {
+            setAdjusterState(null);
+            void applyImageSrc(res.dataUrl, res.summary);
+          }}
+        />
       )}
 
       {/* Live Selfie Modal with Oval Framing Guide */}
@@ -239,10 +275,7 @@ export const IdentityPhotoCapture: React.FC<Props> = ({
                 muted
                 className="w-full h-full object-cover scale-x-[-1]"
               />
-              {/* Oval framing guide */}
-              <div
-                className="absolute inset-0 flex items-center justify-center pointer-events-none"
-              >
+              <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
                 <div
                   className="w-[62%] h-[68%] rounded-[50%] border-2 border-dashed border-white/90"
                   style={{boxShadow: '0 0 0 9999px rgba(0,0,0,0.42)'}}

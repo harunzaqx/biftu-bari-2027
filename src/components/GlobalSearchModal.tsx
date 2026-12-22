@@ -119,6 +119,7 @@ export const GlobalSearchModal: React.FC<Props> = ({onClose}) => {
             matchesUniversalQuery(q, [
               s.fullName,
               s.id,
+              ...(isAdmin ? [s.oebStuCode || '', s.grade8AdmissionCode || ''] : []),
               `Grade ${s.grade}`,
               `Section ${s.section}`,
               s.stream,
@@ -137,6 +138,8 @@ export const GlobalSearchModal: React.FC<Props> = ({onClose}) => {
                   route: 'students',
                   folderId: s.folderId,
                   targetId: 'students-list-section',
+                  personId: s.id,
+                  personKind: 'Student',
                 });
                 onClose();
               },

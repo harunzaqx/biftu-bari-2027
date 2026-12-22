@@ -15,6 +15,14 @@ export interface Env {
   GEMINI_API_KEY?: string;
   GEMINI_MODEL?: string;
   PUBLIC_SITE_ORIGIN?: string;
+  TELEGRAM_BOT_TOKEN?: string;
+  TELEGRAM_STAFF_CHAT_ID?: string;
+  TELEGRAM_STUDENT_CHAT_ID?: string;
+  SMS_GATEWAY_URL?: string;
+  SMS_GATEWAY_TOKEN?: string;
+  MASTER_ADMIN_USERNAME?: string;
+  MASTER_ADMIN_BOOTSTRAP_HASH?: string;
+  MASTER_ADMIN_BOOTSTRAP_SALT?: string;
 }
 
 const DEFAULT_ALLOWED_ORIGINS = [
@@ -86,7 +94,7 @@ interface SyncRecordRow {
   device_id: string;
 }
 
-type AccountRole = 'Admin' | 'Teacher' | 'Student';
+type AccountRole = 'MASTER_ADMIN' | 'Admin' | 'Teacher' | 'Student';
 
 interface CredentialRow {
   account_id: string;
@@ -130,7 +138,7 @@ interface DeviceSessionRow {
   device_id: string;
   account_id: string;
   username: string;
-  role: 'Admin' | 'Teacher';
+  role: 'MASTER_ADMIN' | 'Admin' | 'Teacher';
   device_label: string;
   platform_summary: string;
   status: 'active' | 'logged_out' | 'banned';
@@ -165,8 +173,8 @@ function buildCorsHeaders(request: Request, env: Env): Record<string, string> {
   const allowed = parseAllowedOrigins(env);
   const headers: Record<string, string> = {
     Vary: 'Origin',
-    'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, X-School-Sync-Key, X-School-Device-Id, Cache-Control',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, X-School-Sync-Key, X-School-Device-Id, X-School-Role, Cache-Control',
     'Access-Control-Max-Age': '86400',
   };
   if (origin && (allowed.has(origin) || allowed.has('*'))) {
@@ -313,8 +321,11 @@ function sanitizeAssetKey(rawKey: string): string | null {
   return decoded;
 }
 
-const PRIVATE_ENROLLMENT_MEDIA_RE = /^enrollment(?:Receipt|Portrait|Transcript)\/APP-\d{4}-\d{4,6}$/;
+const PRIVATE_ENROLLMENT_MEDIA_RE =
+  /^enrollment(?:Receipt|Portrait|Transcript|MinistryCard)\/APP-\d{4}-\d{4,6}$/;
 const APPLICATION_CODE_RE = /^APP-\d{4}-\d{4,6}$/;
+const OEB_STU_CODE_RE = /^\d{4,20}$/;
+const GRADE8_CODE_RE = /^\d{7}$/;
 const PUBLIC_UPLOAD_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 const PUBLIC_TRANSCRIPT_TYPES = new Set([
   'image/png',
@@ -332,6 +343,8 @@ const FORBIDDEN_PLAINTEXT_KEYS = [
   'confirmPassword',
   'recoveryPin',
 ];
+
+type NewAdmissionSubtype = 'GRADE_9' | 'TRANSFERRED';
 
 let schemaUpgradesApplied = false;
 
@@ -370,6 +383,18 @@ async function ensureSchemaUpgrades(db: D1Database): Promise<void> {
     if (!(await tableHasColumn(db, 'online_enrollments', 'transcript_r2_key'))) {
       await db
         .prepare(`ALTER TABLE online_enrollments ADD COLUMN transcript_r2_key TEXT`)
+        .run()
+        .catch(() => {});
+    }
+    if (!(await tableHasColumn(db, 'online_enrollments', 'ministry_card_r2_key'))) {
+      await db
+        .prepare(`ALTER TABLE online_enrollments ADD COLUMN ministry_card_r2_key TEXT`)
+        .run()
+        .catch(() => {});
+    }
+    if (!(await tableHasColumn(db, 'online_enrollments', 'new_admission_subtype'))) {
+      await db
+        .prepare(`ALTER TABLE online_enrollments ADD COLUMN new_admission_subtype TEXT`)
         .run()
         .catch(() => {});
     }
@@ -464,6 +489,12 @@ function extractOrphanedR2KeysFromPayload(
       PRIVATE_ENROLLMENT_MEDIA_RE.test(parsed.portraitR2Key)
     ) {
       keys.add(`media/${parsed.portraitR2Key}`);
+    }
+    if (
+      typeof parsed.ministryCardR2Key === 'string' &&
+      PRIVATE_ENROLLMENT_MEDIA_RE.test(parsed.ministryCardR2Key)
+    ) {
+      keys.add(`media/${parsed.ministryCardR2Key}`);
     }
   } catch {
     // ignore malformed JSON
@@ -956,7 +987,76 @@ async function handlePostSync(
   }
 
   if (statements.length > 0) {
+    // Check Emergency Lockdown freeze for non-Master writes
+    const lockdown = await getLockdownState(env);
+    if (lockdown.freezeNonMasterEdits && !(await isMasterCaller(request, env))) {
+      return jsonResponse(
+        {
+          ok: false,
+          code: 'sovereign_lockdown',
+          error: lockdown.bannerMessage || 'System edits are temporarily frozen for maintenance/audit.',
+        },
+        423,
+        corsHeaders,
+      );
+    }
+
+    // Record real-time Audit Ledger entries with before/after diffs (best-effort)
+    const auditStmts: Array<{collection: string; recordId: string; afterObj: Record<string, unknown>; deletedAt: string | null}> = [];
+    for (const item of outbox.slice(0, 60)) {
+      if (!item || typeof item !== 'object') continue;
+      const col = typeof item.collection === 'string' ? item.collection.trim() : '';
+      const recId = typeof item.recordId === 'string' ? item.recordId.trim() : '';
+      if (!ALLOWED_COLLECTIONS.has(col) || !recId) continue;
+      const p =
+        item.payload && typeof item.payload === 'object' && !Array.isArray(item.payload)
+          ? (item.payload as Record<string, unknown>)
+          : {id: recId};
+      const del =
+        item.op === 'delete' || (typeof item.deletedAt === 'string' && Boolean(item.deletedAt.trim()))
+          ? normalizeIsoTimestamp(item.deletedAt, now)
+          : null;
+      auditStmts.push({collection: col, recordId: recId, afterObj: p, deletedAt: del});
+    }
+
+    const beforeMap = new Map<string, string>();
+    for (const a of auditStmts.slice(0, 25)) {
+      try {
+        const prev = await env.DB.prepare(
+          `SELECT payload_json FROM sync_records WHERE collection = ? AND record_id = ? LIMIT 1`,
+        )
+          .bind(a.collection, a.recordId)
+          .first<{payload_json: string}>();
+        if (prev?.payload_json) beforeMap.set(`${a.collection}::${a.recordId}`, prev.payload_json);
+      } catch {
+        // non-fatal
+      }
+    }
+
     await runBatchChunked(env.DB, statements);
+
+    const actor = await resolveAuditActor(request, env, deviceRow);
+    for (const a of auditStmts.slice(0, 25)) {
+      const beforeRaw = beforeMap.get(`${a.collection}::${a.recordId}`) || null;
+      const actionType = a.deletedAt
+        ? 'SOFT_DELETED'
+        : a.collection === 'settings'
+          ? 'SETTINGS_CHANGED'
+          : beforeRaw
+            ? 'UPDATED'
+            : 'CREATED';
+      await recordAuditEvent(env, {
+        actionType,
+        collection: a.collection,
+        recordId: a.recordId,
+        summary: `${actionType.replace(/_/g, ' ')} ${a.collection}/${a.recordId}`,
+        actorId: actor.actorId,
+        actorName: actor.actorName,
+        actorRole: actor.actorRole,
+        beforeJson: beforeRaw,
+        afterJson: JSON.stringify(a.afterObj),
+      });
+    }
   }
 
   if (requestDeviceId !== 'unknown-device') {
@@ -976,10 +1076,12 @@ async function handlePostSync(
 }
 
 async function handleGetCredentials(
+  request: Request,
   env: Env,
   corsHeaders: Record<string, string>,
 ): Promise<Response> {
   await ensureSchemaUpgrades(env.DB);
+  const callerIsMaster = await isMasterCaller(request, env);
   const res = await env.DB.prepare(
     `SELECT account_id, username, display_name, role, teacher_id, student_id,
             password_salt, password_hash, recovery_pin_hash,
@@ -989,7 +1091,7 @@ async function handleGetCredentials(
      ORDER BY username ASC`,
   ).all<CredentialRow>();
 
-  const credentials: CredentialPayload[] = (res.results || []).map((row) => ({
+  const allCreds: CredentialPayload[] = (res.results || []).map((row) => ({
     accountId: row.account_id,
     username: row.username,
     displayName: row.display_name,
@@ -1008,7 +1110,15 @@ async function handleGetCredentials(
     ...(row.deleted_at ? {deletedAt: row.deleted_at} : {}),
   }));
 
-  const adminCount = credentials.filter((c) => c.role === 'Admin' && !c.disabled && !c.deletedAt).length;
+  // Complete invisible zero-count isolation: standard Admins never see MASTER_ADMIN
+  const credentials = callerIsMaster
+    ? allCreds
+    : allCreds.filter((c) => c.role !== 'MASTER_ADMIN');
+
+  // Harun_ZaqX remains Admin #0 (uncounted) in standard Admin counters
+  const adminCount = allCreds.filter(
+    (c) => c.role === 'Admin' && !c.disabled && !c.deletedAt,
+  ).length;
   return jsonResponse({ok: true, credentials, adminCount}, 200, corsHeaders);
 }
 
@@ -1029,7 +1139,10 @@ function validateCredentialRecord(raw: unknown): CredentialPayload | null {
   const username = typeof record.username === 'string' ? record.username.trim().toLowerCase() : '';
   const displayName = typeof record.displayName === 'string' ? record.displayName.trim() : '';
   const role: AccountRole | null =
-    record.role === 'Admin' || record.role === 'Teacher' || record.role === 'Student'
+    record.role === 'MASTER_ADMIN' ||
+    record.role === 'Admin' ||
+    record.role === 'Teacher' ||
+    record.role === 'Student'
       ? record.role
       : null;
   const teacherId =
@@ -1289,6 +1402,20 @@ async function handlePostCredentials(
         );
       }
 
+      // Protect MASTER_ADMIN (Harun_ZaqX) strictly from standard Admins
+      const masterCaller = await isMasterCaller(request, env);
+      const targetMasterUsername = (env.MASTER_ADMIN_USERNAME?.trim() || 'Harun_ZaqX').toLowerCase();
+      if (
+        (validated.role === 'MASTER_ADMIN' || validated.username === targetMasterUsername) &&
+        !masterCaller
+      ) {
+        return jsonResponse(
+          {ok: false, error: 'Protected account cannot be modified by standard Admin.'},
+          403,
+          corsHeaders,
+        );
+      }
+
       let prevCanEnroll = false;
       let prevEpoch = 1;
       if (hasCanEnroll || hasSessionEpoch) {
@@ -1359,6 +1486,18 @@ async function handlePostCredentials(
     }
 
     await runBatchChunked(env.DB, statements);
+    const actor = await resolveAuditActor(request, env, null);
+    await recordAuditEvent(env, {
+      actionType: 'AUTH_EVENT',
+      collection: 'school_credentials',
+      recordId: `${statements.length}-records`,
+      summary: `Updated ${statements.length} credential record(s)`,
+      actorId: actor.actorId,
+      actorName: actor.actorName,
+      actorRole: actor.actorRole,
+      beforeJson: null,
+      afterJson: JSON.stringify({savedCount: statements.length}),
+    });
     return jsonResponse({ok: true, savedCount: statements.length}, 200, corsHeaders);
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : '';
@@ -1482,6 +1621,19 @@ async function handlePutMedia(
     },
   });
 
+  const actor = await resolveAuditActor(request, env, null);
+  await recordAuditEvent(env, {
+    actionType: 'STORED_MEDIA',
+    collection: 'media',
+    recordId: assetKey,
+    summary: `Stored media asset ${objectKey} (${binaryBytes.byteLength} bytes)`,
+    actorId: actor.actorId,
+    actorName: actor.actorName,
+    actorRole: actor.actorRole,
+    beforeJson: null,
+    afterJson: JSON.stringify({objectKey, contentType: storedContentType, size: binaryBytes.byteLength}),
+  });
+
   return jsonResponse(
     {
       ok: true,
@@ -1555,11 +1707,29 @@ async function buildDevicesOverview(db: D1Database): Promise<{
 }
 
 async function handleGetDevices(
+  request: Request,
   env: Env,
   corsHeaders: Record<string, string>,
 ): Promise<Response> {
   const overview = await buildDevicesOverview(env.DB);
-  return jsonResponse(overview, 200, corsHeaders);
+  const callerIsMaster = await isMasterCaller(request, env);
+  if (callerIsMaster) {
+    return jsonResponse(overview, 200, corsHeaders);
+  }
+  const filteredDevices = (overview.devices as Array<{role?: string; status?: string}>).filter(
+    (d) => d.role !== 'MASTER_ADMIN',
+  );
+  return jsonResponse(
+    {
+      ok: true,
+      activeCount: filteredDevices.filter((d) => d.status === 'active').length,
+      loggedOutCount: filteredDevices.filter((d) => d.status === 'logged_out').length,
+      bannedCount: filteredDevices.filter((d) => d.status === 'banned').length,
+      devices: filteredDevices,
+    },
+    200,
+    corsHeaders,
+  );
 }
 
 async function handlePostDevicesHeartbeat(
@@ -1590,7 +1760,10 @@ async function handlePostDevicesHeartbeat(
   );
   const accountId = sanitizeShortText(body?.accountId, '', 120);
   const username = sanitizeShortText(body?.username, '', 120);
-  const role = body?.role === 'Admin' || body?.role === 'Teacher' ? body.role : null;
+  const role =
+    body?.role === 'MASTER_ADMIN' || body?.role === 'Admin' || body?.role === 'Teacher'
+      ? body.role
+      : null;
   const event =
     body?.event === 'signin' || body?.event === 'unlock' || body?.event === 'sync'
       ? body.event
@@ -2080,14 +2253,26 @@ async function handlePostStudentTrack(
       ? settings.passMark
       : 50;
 
+  const showDetailedMarks = settings.showDetailedStudentMarks === true;
+
   const subjectMap = new Map<
     string,
-    {id: string; name: string; code: string; passThreshold: number}
+    {
+      id: string;
+      name: string;
+      code: string;
+      passThreshold: number;
+      assessmentWeights: {continuous: number; midterm: number; finalExam: number};
+    }
   >();
   for (const row of subjectsRes.results || []) {
     try {
       const sub = JSON.parse(row.payload_json) as Record<string, unknown>;
       if (sub && typeof sub.id === 'string' && !sub.deletedAt && sub.status !== 'archived') {
+        const aw =
+          sub.assessmentWeights && typeof sub.assessmentWeights === 'object'
+            ? (sub.assessmentWeights as Record<string, unknown>)
+            : {};
         subjectMap.set(sub.id, {
           id: sub.id,
           name: typeof sub.name === 'string' ? sub.name : sub.id,
@@ -2096,6 +2281,20 @@ async function handlePostStudentTrack(
             typeof sub.passThreshold === 'number' && Number.isFinite(sub.passThreshold)
               ? sub.passThreshold
               : defaultPassMark,
+          assessmentWeights: {
+            continuous:
+              typeof aw.continuous === 'number' && Number.isFinite(aw.continuous)
+                ? aw.continuous
+                : 40,
+            midterm:
+              typeof aw.midterm === 'number' && Number.isFinite(aw.midterm)
+                ? aw.midterm
+                : 20,
+            finalExam:
+              typeof aw.finalExam === 'number' && Number.isFinite(aw.finalExam)
+                ? aw.finalExam
+                : 40,
+          },
         });
       }
     } catch {
@@ -2141,6 +2340,43 @@ async function handlePostStudentTrack(
         const total = Number(m.total ?? continuous + midterm + finalExam);
         const absentSkip = Boolean(m.absentSkip);
         const passThreshold = meta?.passThreshold ?? defaultPassMark;
+        const weights = meta?.assessmentWeights ?? {continuous: 40, midterm: 20, finalExam: 40};
+
+        if (!showDetailedMarks) {
+          // Strict enforcement: NEVER expose component scores when toggle is OFF
+          return {
+            subjectId,
+            subjectName: meta?.name || subjectId,
+            subjectCode: meta?.code || '',
+            total,
+            absentSkip,
+            passThreshold,
+            passed: !absentSkip && total >= passThreshold,
+          };
+        }
+
+        const customComponents = Array.isArray(m.components)
+          ? m.components
+              .filter(
+                (c): c is {label: string; score: number; maxWeight: number} =>
+                  Boolean(c && typeof c === 'object' && typeof (c as {label?: unknown}).label === 'string'),
+              )
+              .map((c) => ({
+                label: String(c.label).trim().slice(0, 60),
+                score: Number(c.score ?? 0),
+                maxWeight: Number(c.maxWeight ?? 0),
+              }))
+          : [];
+
+        const components =
+          customComponents.length > 0
+            ? customComponents
+            : [
+                {label: 'Continuous Assessment', score: continuous, maxWeight: weights.continuous},
+                {label: 'Midterm Exam', score: midterm, maxWeight: weights.midterm},
+                {label: 'Final Exam', score: finalExam, maxWeight: weights.finalExam},
+              ];
+
         return {
           subjectId,
           subjectName: meta?.name || subjectId,
@@ -2148,6 +2384,7 @@ async function handlePostStudentTrack(
           continuous,
           midterm,
           finalExam,
+          components,
           total,
           absentSkip,
           passThreshold,
@@ -2191,6 +2428,117 @@ async function handlePostStudentTrack(
         ? 'Passing'
         : 'Needs Improvement';
 
+  // Fetch non-deleted section learning materials & scoped admin notices safely
+  await ensurePart3Tables(env);
+  let sectionMaterials: Array<Record<string, unknown>> = [];
+  let adminNotices: Array<Record<string, unknown>> = [];
+  const isMonitor = student.isMonitor === true;
+
+  try {
+    if (studentFolderId) {
+      const matRes = await env.DB.prepare(
+        `SELECT material_id, batch_id, section_id, subject_id, author_name, author_role,
+                category, title, body_text, due_date_ec, due_date_gc,
+                attachment_r2_key, attachment_name, attachment_mime, created_at, updated_at
+         FROM section_materials
+         WHERE section_id = ? AND deleted_at IS NULL
+         ORDER BY updated_at DESC
+         LIMIT 100`,
+      )
+        .bind(studentFolderId)
+        .all<SectionMaterialRow>();
+      sectionMaterials = (matRes.results || []).map((row) => ({
+        materialId: row.material_id,
+        sectionId: row.section_id,
+        subjectId: row.subject_id || undefined,
+        subjectName: row.subject_id ? subjectMap.get(row.subject_id)?.name || row.subject_id : undefined,
+        authorName: row.author_name,
+        authorRole: row.author_role,
+        category: row.category,
+        title: row.title,
+        bodyText: row.body_text,
+        dueDateEc: row.due_date_ec || undefined,
+        dueDateGc: row.due_date_gc || undefined,
+        hasAttachment: Boolean(row.attachment_r2_key),
+        attachmentName: row.attachment_name || undefined,
+        attachmentMime: row.attachment_mime || undefined,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+      }));
+    }
+  } catch {
+    sectionMaterials = [];
+  }
+
+  try {
+    const annRes = await env.DB.prepare(
+      `SELECT announcement_id, author_name, audience_group, student_scope,
+              target_section_ids_json, target_student_ids_json, priority,
+              title, body_text, created_at, updated_at
+       FROM admin_announcements
+       WHERE deleted_at IS NULL
+         AND audience_group IN ('STUDENTS', 'BOTH')
+       ORDER BY updated_at DESC
+       LIMIT 60`,
+    ).all<AdminAnnouncementRow>();
+    adminNotices = (annRes.results || [])
+      .filter((row) => {
+        const scope = (row.student_scope || 'ALL_STUDENTS').toUpperCase();
+        if (scope === 'ALL_STUDENTS') return true;
+        if (scope === 'MONITORS') return isMonitor;
+        if (scope === 'SECTIONS') {
+          const ids = safeParseStringArray(row.target_section_ids_json);
+          return Boolean(studentFolderId && ids.includes(studentFolderId));
+        }
+        if (scope === 'SELECTED_STUDENTS') {
+          const ids = safeParseStringArray(row.target_student_ids_json);
+          return ids.some((id) => id.trim().toUpperCase() === studentId.toUpperCase());
+        }
+        return false;
+      })
+      .map((row) => ({
+        announcementId: row.announcement_id,
+        authorName: row.author_name,
+        priority: row.priority || 'NORMAL',
+        title: row.title,
+        bodyText: row.body_text,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+      }));
+  } catch {
+    adminNotices = [];
+  }
+
+  const mediaObj =
+    settings.media && typeof settings.media === 'object'
+      ? (settings.media as Record<string, unknown>)
+      : {};
+  const safeInlineAsset = (val: unknown): string | undefined =>
+    typeof val === 'string' && val.startsWith('data:image/') ? val : undefined;
+
+  // Resolve branding images from inline settings or R2 as data URLs for exact ISO ID Card rendering
+  const loadBrandingDataUrl = async (assetKey: string, inlineFallback: unknown): Promise<string | undefined> => {
+    const inline = safeInlineAsset(inlineFallback);
+    if (inline) return inline;
+    try {
+      const obj = await env.MEDIA.get(`media/${assetKey}`);
+      if (!obj) return undefined;
+      const mime = obj.httpMetadata?.contentType || 'image/png';
+      const bytes = new Uint8Array(await obj.arrayBuffer());
+      if (bytes.byteLength === 0 || bytes.byteLength > 1_200_000) return undefined;
+      return `data:${mime};base64,${uint8ToBase64(bytes)}`;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const [schoolLogoData, schoolStampData, directorStampData, directorSigData] = await Promise.all([
+    loadBrandingDataUrl('schoolLogo', mediaObj.schoolLogo),
+    loadBrandingDataUrl('schoolStamp', mediaObj.schoolStamp),
+    loadBrandingDataUrl('directorStamp', mediaObj.directorStamp),
+    loadBrandingDataUrl('directorSignature', mediaObj.directorSignature),
+  ]);
+
   // Strictly sanitized single-student payload: zero private fields, zero classmates, zero rankings, zero secrets
   return jsonResponse(
     {
@@ -2201,9 +2549,11 @@ async function handlePostStudentTrack(
           typeof student.fullName === 'string' && student.fullName.trim()
             ? student.fullName.trim()
             : studentId,
+        gender: student.gender === 'Female' ? 'Female' : 'Male',
         grade: Number(student.grade ?? 9),
         section: typeof student.section === 'string' ? student.section : '',
         stream: typeof student.stream === 'string' ? student.stream : 'General',
+        folderId: studentFolderId,
         folderLabel,
         academicYear,
         activeSemester,
@@ -2213,6 +2563,8 @@ async function handlePostStudentTrack(
           typeof student.cardVersion === 'number' && Number.isFinite(student.cardVersion)
             ? Math.floor(student.cardVersion)
             : 1,
+        cardIssuedAt:
+          typeof student.cardIssuedAt === 'string' ? student.cardIssuedAt : undefined,
         cardValidUntil:
           typeof student.cardValidUntil === 'string' ? student.cardValidUntil : undefined,
         identityPhotoStamped:
@@ -2231,7 +2583,18 @@ async function handlePostStudentTrack(
           typeof settings.locationLine === 'string' ? settings.locationLine : '',
         regionLine:
           typeof settings.regionLine === 'string' ? settings.regionLine : '',
+        schoolPhone:
+          typeof settings.schoolPhone === 'string' ? settings.schoolPhone : undefined,
+        directorName:
+          typeof settings.directorName === 'string' ? settings.directorName : undefined,
+        directorTitle:
+          typeof settings.directorTitle === 'string' ? settings.directorTitle : undefined,
+        schoolLogo: schoolLogoData,
+        schoolStamp: schoolStampData,
+        directorStamp: directorStampData,
+        directorSignature: directorSigData,
         passMark: defaultPassMark,
+        showDetailedStudentMarks: showDetailedMarks,
         subjects: activeData.subjects,
         s1Average: s1.average,
         s2Average: s2.average,
@@ -2240,11 +2603,796 @@ async function handlePostStudentTrack(
         semesterAverage: activeData.average,
         yearlyAverage,
         promotionStatus,
+        sectionMaterials,
+        adminNotices,
       },
     },
     200,
     publicCors,
   );
+}
+
+// ---------------- PART 3: SECTION LEARNING HUB & MULTI-AUDIENCE ANNOUNCEMENTS ----------------
+
+interface SectionMaterialRow {
+  material_id: string;
+  batch_id: string | null;
+  section_id: string;
+  subject_id: string | null;
+  author_account_id: string;
+  author_name: string;
+  author_role: string;
+  category: 'SHORT_NOTE' | 'WORKSHEET' | 'ASSIGNMENT' | 'ANNOUNCEMENT';
+  title: string;
+  body_text: string;
+  due_date_ec: string | null;
+  due_date_gc: string | null;
+  attachment_r2_key: string | null;
+  attachment_name: string | null;
+  attachment_mime: string | null;
+  created_at: string;
+  updated_at: string;
+  deleted_at: string | null;
+  purge_at: string | null;
+}
+
+interface AdminAnnouncementRow {
+  announcement_id: string;
+  author_account_id: string;
+  author_name: string;
+  audience_group: 'STAFF' | 'STUDENTS' | 'BOTH';
+  staff_scope: string | null;
+  target_teacher_ids_json: string | null;
+  student_scope: string | null;
+  target_section_ids_json: string | null;
+  target_student_ids_json: string | null;
+  priority: string;
+  title: string;
+  body_text: string;
+  channels_sent_json: string | null;
+  created_at: string;
+  updated_at: string;
+  deleted_at: string | null;
+  purge_at: string | null;
+}
+
+let part3TablesReady = false;
+async function ensurePart3Tables(env: Env): Promise<void> {
+  if (part3TablesReady) return;
+  try {
+    await env.DB.batch([
+      env.DB.prepare(
+        `CREATE TABLE IF NOT EXISTS section_materials (
+          material_id TEXT PRIMARY KEY,
+          batch_id TEXT,
+          section_id TEXT NOT NULL,
+          subject_id TEXT,
+          author_account_id TEXT NOT NULL,
+          author_name TEXT NOT NULL,
+          author_role TEXT NOT NULL,
+          category TEXT NOT NULL CHECK (category IN ('SHORT_NOTE', 'WORKSHEET', 'ASSIGNMENT', 'ANNOUNCEMENT')),
+          title TEXT NOT NULL,
+          body_text TEXT NOT NULL,
+          due_date_ec TEXT,
+          due_date_gc TEXT,
+          attachment_r2_key TEXT,
+          attachment_name TEXT,
+          attachment_mime TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          deleted_at TEXT,
+          purge_at TEXT
+        )`,
+      ),
+      env.DB.prepare(
+        `CREATE INDEX IF NOT EXISTS idx_section_materials_section_updated
+         ON section_materials (section_id, deleted_at, updated_at DESC)`,
+      ),
+      env.DB.prepare(
+        `CREATE TABLE IF NOT EXISTS admin_announcements (
+          announcement_id TEXT PRIMARY KEY,
+          author_account_id TEXT NOT NULL,
+          author_name TEXT NOT NULL,
+          audience_group TEXT NOT NULL CHECK (audience_group IN ('STAFF', 'STUDENTS', 'BOTH')),
+          staff_scope TEXT,
+          target_teacher_ids_json TEXT,
+          student_scope TEXT,
+          target_section_ids_json TEXT,
+          target_student_ids_json TEXT,
+          priority TEXT NOT NULL DEFAULT 'NORMAL',
+          title TEXT NOT NULL,
+          body_text TEXT NOT NULL,
+          channels_sent_json TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          deleted_at TEXT,
+          purge_at TEXT
+        )`,
+      ),
+      env.DB.prepare(
+        `CREATE INDEX IF NOT EXISTS idx_admin_announcements_updated
+         ON admin_announcements (deleted_at, updated_at DESC)`,
+      ),
+    ]);
+    part3TablesReady = true;
+  } catch {
+    // non-fatal if tables already exist or schema is locked
+  }
+}
+
+function safeParseStringArray(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+const ALLOWED_MATERIAL_MIMES = new Set([
+  'application/pdf',
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+]);
+const MAX_MATERIAL_BYTES = 4.5 * 1024 * 1024;
+const ALLOWED_MATERIAL_CATEGORIES = new Set([
+  'SHORT_NOTE',
+  'WORKSHEET',
+  'ASSIGNMENT',
+  'ANNOUNCEMENT',
+]);
+
+async function handlePostStudentMaterialAttachment(
+  request: Request,
+  env: Env,
+): Promise<Response> {
+  const publicCors = buildPublicVerifyCorsHeaders();
+  const deny = () => jsonResponse({ok: false, error: 'Unauthorized'}, 401, publicCors);
+
+  let body: {enrollmentCode?: unknown; password?: unknown; materialId?: unknown};
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return deny();
+  }
+
+  const rawCode = typeof body.enrollmentCode === 'string' ? body.enrollmentCode.trim() : '';
+  const password = typeof body.password === 'string' ? body.password : '';
+  const materialId = typeof body.materialId === 'string' ? body.materialId.trim() : '';
+  if (!rawCode || !password || !/^[A-Za-z0-9_-]{4,80}$/.test(materialId)) {
+    return deny();
+  }
+
+  const credRes = await env.DB.prepare(
+    `SELECT account_id, role, student_id, password_salt, password_hash, disabled
+     FROM school_credentials
+     WHERE role = 'Student'
+       AND deleted_at IS NULL
+       AND (UPPER(student_id) = UPPER(?) OR UPPER(username) = UPPER(?))
+     LIMIT 1`,
+  )
+    .bind(rawCode, rawCode)
+    .all<{
+      account_id: string;
+      role: string;
+      student_id: string | null;
+      password_salt: string;
+      password_hash: string;
+      disabled: number;
+    }>();
+  const cred = credRes.results?.[0];
+  if (!cred || Boolean(cred.disabled) || !cred.student_id) return deny();
+
+  const valid = await verifyPbkdf2Password(password, cred.password_salt, cred.password_hash);
+  if (!valid) return deny();
+
+  const studentRowRes = await env.DB.prepare(
+    `SELECT payload_json, deleted_at FROM sync_records WHERE collection = 'students' AND record_id = ? LIMIT 1`,
+  )
+    .bind(cred.student_id.trim())
+    .all<{payload_json: string; deleted_at: string | null}>();
+  const studentRow = studentRowRes.results?.[0];
+  if (!studentRow || studentRow.deleted_at) return deny();
+  let studentFolderId = '';
+  try {
+    const st = JSON.parse(studentRow.payload_json) as Record<string, unknown>;
+    if (st.deletedAt) return deny();
+    studentFolderId = typeof st.folderId === 'string' ? st.folderId : '';
+  } catch {
+    return deny();
+  }
+  if (!studentFolderId) return deny();
+
+  await ensurePart3Tables(env);
+  const matRes = await env.DB.prepare(
+    `SELECT section_id, attachment_r2_key, attachment_name, attachment_mime
+     FROM section_materials
+     WHERE material_id = ? AND deleted_at IS NULL
+     LIMIT 1`,
+  )
+    .bind(materialId)
+    .all<{
+      section_id: string;
+      attachment_r2_key: string | null;
+      attachment_name: string | null;
+      attachment_mime: string | null;
+    }>();
+  const mat = matRes.results?.[0];
+  if (!mat || !mat.attachment_r2_key || mat.section_id !== studentFolderId) {
+    return jsonResponse({ok: false, error: 'Attachment not found.'}, 404, publicCors);
+  }
+  if (!mat.attachment_r2_key.startsWith('sectionMaterials/')) {
+    return jsonResponse({ok: false, error: 'Forbidden'}, 403, publicCors);
+  }
+
+  const obj = await env.MEDIA.get(`media/${mat.attachment_r2_key}`);
+  if (!obj) {
+    return jsonResponse({ok: false, error: 'Attachment unavailable.'}, 404, publicCors);
+  }
+  const safeName = (mat.attachment_name || 'attachment').replace(/[^\w.\- ]+/g, '_');
+  const mime =
+    mat.attachment_mime && ALLOWED_MATERIAL_MIMES.has(mat.attachment_mime)
+      ? mat.attachment_mime
+      : obj.httpMetadata?.contentType || 'application/octet-stream';
+
+  return new Response(obj.body, {
+    status: 200,
+    headers: {
+      ...publicCors,
+      'Content-Type': mime,
+      'Content-Disposition': `attachment; filename="${safeName}"`,
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'no-store',
+    },
+  });
+}
+
+async function handleGetAdminMaterials(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  await ensurePart3Tables(env);
+  const url = new URL(request.url);
+  const sectionId = (url.searchParams.get('sectionId') || '').trim();
+  const authorAccountId = (url.searchParams.get('authorAccountId') || '').trim();
+
+  let query = `SELECT * FROM section_materials WHERE deleted_at IS NULL`;
+  const binds: string[] = [];
+  if (sectionId) {
+    query += ` AND section_id = ?`;
+    binds.push(sectionId);
+  }
+  if (authorAccountId) {
+    query += ` AND author_account_id = ?`;
+    binds.push(authorAccountId);
+  }
+  query += ` ORDER BY updated_at DESC LIMIT 200`;
+
+  const stmt = binds.length > 0 ? env.DB.prepare(query).bind(...binds) : env.DB.prepare(query);
+  const res = await stmt.all<SectionMaterialRow>();
+  const items = (res.results || []).map((r) => ({
+    materialId: r.material_id,
+    batchId: r.batch_id || undefined,
+    sectionId: r.section_id,
+    subjectId: r.subject_id || undefined,
+    authorAccountId: r.author_account_id,
+    authorName: r.author_name,
+    authorRole: r.author_role,
+    category: r.category,
+    title: r.title,
+    bodyText: r.body_text,
+    dueDateEc: r.due_date_ec || undefined,
+    dueDateGc: r.due_date_gc || undefined,
+    attachmentR2Key: r.attachment_r2_key || undefined,
+    attachmentName: r.attachment_name || undefined,
+    attachmentMime: r.attachment_mime || undefined,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  }));
+  return jsonResponse({ok: true, materials: items}, 200, corsHeaders);
+}
+
+async function handlePostAdminMaterial(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  await ensurePart3Tables(env);
+  const contentType = (request.headers.get('Content-Type') || '').toLowerCase();
+  let meta: Record<string, unknown> = {};
+  let attachmentBytes: Uint8Array | null = null;
+  let attachmentName: string | null = null;
+  let attachmentMime: string | null = null;
+
+  if (contentType.includes('multipart/form-data')) {
+    let formData: FormData;
+    try {
+      formData = await request.formData();
+    } catch {
+      return jsonResponse({ok: false, error: 'Invalid multipart upload.'}, 400, corsHeaders);
+    }
+    const rawMeta = formData.get('metadata');
+    if (typeof rawMeta === 'string' && rawMeta.trim()) {
+      try {
+        meta = JSON.parse(rawMeta) as Record<string, unknown>;
+      } catch {
+        return jsonResponse({ok: false, error: 'Invalid metadata JSON.'}, 400, corsHeaders);
+      }
+    }
+    const filePart = formData.get('attachment');
+    if (filePart && typeof filePart !== 'string') {
+      const f = filePart as File;
+      const fMime = (f.type || '').toLowerCase();
+      if (!ALLOWED_MATERIAL_MIMES.has(fMime)) {
+        return jsonResponse(
+          {ok: false, error: 'Unsupported attachment type. Use PDF, PNG, JPEG, WebP, or DOCX.'},
+          400,
+          corsHeaders,
+        );
+      }
+      if (f.size > MAX_MATERIAL_BYTES) {
+        return jsonResponse(
+          {ok: false, error: 'Attachment exceeds the 4.5 MB limit.'},
+          413,
+          corsHeaders,
+        );
+      }
+      attachmentBytes = new Uint8Array(await f.arrayBuffer());
+      attachmentName = (f.name || 'attachment').trim().slice(0, 140);
+      attachmentMime = fMime;
+    }
+  } else {
+    try {
+      meta = (await request.json()) as Record<string, unknown>;
+    } catch {
+      return jsonResponse({ok: false, error: 'Invalid JSON body.'}, 400, corsHeaders);
+    }
+  }
+
+  const authorAccountId = typeof meta.authorAccountId === 'string' ? meta.authorAccountId.trim() : '';
+  const authorName = typeof meta.authorName === 'string' ? meta.authorName.trim().slice(0, 120) : 'Staff';
+  const authorRole = meta.authorRole === 'Teacher' ? 'Teacher' : 'Admin';
+  const teacherId = typeof meta.teacherId === 'string' ? meta.teacherId.trim() : '';
+  const categoryRaw = typeof meta.category === 'string' ? meta.category.trim().toUpperCase() : 'SHORT_NOTE';
+  const category = ALLOWED_MATERIAL_CATEGORIES.has(categoryRaw)
+    ? (categoryRaw as 'SHORT_NOTE' | 'WORKSHEET' | 'ASSIGNMENT' | 'ANNOUNCEMENT')
+    : null;
+  const title = typeof meta.title === 'string' ? meta.title.trim().slice(0, 160) : '';
+  const bodyText = typeof meta.bodyText === 'string' ? meta.bodyText.trim().slice(0, 6000) : '';
+  const subjectId = typeof meta.subjectId === 'string' && meta.subjectId.trim() ? meta.subjectId.trim() : null;
+  const dueDateEc = typeof meta.dueDateEc === 'string' && meta.dueDateEc.trim() ? meta.dueDateEc.trim().slice(0, 40) : null;
+  const dueDateGc = typeof meta.dueDateGc === 'string' && meta.dueDateGc.trim() ? meta.dueDateGc.trim().slice(0, 20) : null;
+  const sectionIds = Array.isArray(meta.sectionIds)
+    ? Array.from(
+        new Set(
+          meta.sectionIds.filter(
+            (s): s is string => typeof s === 'string' && /^[A-Za-z0-9_-]{2,48}$/.test(s.trim()),
+          ).map((s) => s.trim()),
+        ),
+      )
+    : [];
+
+  if (!authorAccountId || !category || !title || !bodyText || sectionIds.length === 0) {
+    return jsonResponse(
+      {ok: false, error: 'Title, content, category, author, and at least one section are required.'},
+      400,
+      corsHeaders,
+    );
+  }
+
+  // Enforce strict RBAC scoping for Teacher callers against D1 teacher record
+  if (authorRole === 'Teacher') {
+    if (!teacherId) {
+      return jsonResponse({ok: false, error: 'Teacher identity required.'}, 403, corsHeaders);
+    }
+    const tRes = await env.DB.prepare(
+      `SELECT payload_json FROM sync_records WHERE collection = 'teachers' AND record_id = ? AND deleted_at IS NULL LIMIT 1`,
+    )
+      .bind(teacherId)
+      .all<{payload_json: string}>();
+    const tRow = tRes.results?.[0];
+    if (!tRow) {
+      return jsonResponse({ok: false, error: 'Teacher record not found.'}, 403, corsHeaders);
+    }
+    let teacher: Record<string, unknown> = {};
+    try {
+      teacher = JSON.parse(tRow.payload_json) as Record<string, unknown>;
+    } catch {
+      return jsonResponse({ok: false, error: 'Invalid teacher record.'}, 403, corsHeaders);
+    }
+    const assignedFolders = new Set(
+      Array.isArray(teacher.assignedFolderIds)
+        ? teacher.assignedFolderIds.filter((x): x is string => typeof x === 'string')
+        : [],
+    );
+    const homeroomId =
+      typeof teacher.homeroomFolderId === 'string' ? teacher.homeroomFolderId.trim() : '';
+    if (homeroomId) assignedFolders.add(homeroomId);
+    const assignedSubjects = new Set(
+      Array.isArray(teacher.subjects)
+        ? teacher.subjects.filter((x): x is string => typeof x === 'string')
+        : [],
+    );
+    const pairSet = new Set(
+      Array.isArray(teacher.subjectSectionPairs)
+        ? teacher.subjectSectionPairs.filter((x): x is string => typeof x === 'string')
+        : [],
+    );
+
+    for (const sec of sectionIds) {
+      if (!assignedFolders.has(sec)) {
+        return jsonResponse(
+          {ok: false, error: `You are not assigned to section ${sec}.`},
+          403,
+          corsHeaders,
+        );
+      }
+      if (subjectId) {
+        if (!assignedSubjects.has(subjectId)) {
+          return jsonResponse(
+            {ok: false, error: 'You are not assigned to teach that subject.'},
+            403,
+            corsHeaders,
+          );
+        }
+        if (pairSet.size > 0 && !pairSet.has(`${subjectId}::${sec}`)) {
+          return jsonResponse(
+            {ok: false, error: `You are not assigned to teach that subject in ${sec}.`},
+            403,
+            corsHeaders,
+          );
+        }
+      } else if (sec !== homeroomId && category === 'ANNOUNCEMENT') {
+        // Non-homeroom subject notice allowed only inside assigned sections
+        if (!assignedFolders.has(sec)) {
+          return jsonResponse({ok: false, error: 'Forbidden section notice.'}, 403, corsHeaders);
+        }
+      }
+    }
+  }
+
+  const now = new Date().toISOString();
+  const batchId = `MAT-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+  let attachmentR2Key: string | null = null;
+
+  if (attachmentBytes && attachmentMime) {
+    attachmentR2Key = `sectionMaterials/${batchId}`;
+    await env.MEDIA.put(`media/${attachmentR2Key}`, attachmentBytes, {
+      httpMetadata: {contentType: attachmentMime},
+    });
+  }
+
+  const stmts: D1PreparedStatement[] = [];
+  const createdIds: string[] = [];
+  for (let i = 0; i < sectionIds.length; i += 1) {
+    const matId = sectionIds.length === 1 ? batchId : `${batchId}-${i + 1}`;
+    createdIds.push(matId);
+    stmts.push(
+      env.DB.prepare(
+        `INSERT INTO section_materials (
+          material_id, batch_id, section_id, subject_id,
+          author_account_id, author_name, author_role, category,
+          title, body_text, due_date_ec, due_date_gc,
+          attachment_r2_key, attachment_name, attachment_mime,
+          created_at, updated_at, deleted_at, purge_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+      ).bind(
+        matId,
+        batchId,
+        sectionIds[i],
+        subjectId,
+        authorAccountId,
+        authorName,
+        authorRole,
+        category,
+        title,
+        bodyText,
+        dueDateEc,
+        dueDateGc,
+        attachmentR2Key,
+        attachmentName,
+        attachmentMime,
+        now,
+        now,
+      ),
+    );
+  }
+
+  await runBatchChunked(env.DB, stmts);
+  return jsonResponse(
+    {ok: true, batchId, materialIds: createdIds, attachmentR2Key},
+    200,
+    corsHeaders,
+  );
+}
+
+async function handleDeleteAdminMaterial(
+  materialId: string,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  await ensurePart3Tables(env);
+  if (!/^[A-Za-z0-9_-]{4,80}$/.test(materialId)) {
+    return jsonResponse({ok: false, error: 'Invalid material ID.'}, 400, corsHeaders);
+  }
+  const now = new Date();
+  const deletedAt = now.toISOString();
+  const purgeAt = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000).toISOString();
+  await env.DB.prepare(
+    `UPDATE section_materials
+     SET deleted_at = ?, purge_at = ?, updated_at = ?
+     WHERE material_id = ?`,
+  )
+    .bind(deletedAt, purgeAt, deletedAt, materialId)
+    .run();
+  return jsonResponse({ok: true, materialId, deletedAt, purgeAt}, 200, corsHeaders);
+}
+
+async function handleGetAdminAnnouncements(
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  await ensurePart3Tables(env);
+  const res = await env.DB.prepare(
+    `SELECT * FROM admin_announcements WHERE deleted_at IS NULL ORDER BY updated_at DESC LIMIT 100`,
+  ).all<AdminAnnouncementRow>();
+  const items = (res.results || []).map((r) => ({
+    announcementId: r.announcement_id,
+    authorAccountId: r.author_account_id,
+    authorName: r.author_name,
+    audienceGroup: r.audience_group,
+    staffScope: r.staff_scope || undefined,
+    targetTeacherIds: safeParseStringArray(r.target_teacher_ids_json),
+    studentScope: r.student_scope || undefined,
+    targetSectionIds: safeParseStringArray(r.target_section_ids_json),
+    targetStudentIds: safeParseStringArray(r.target_student_ids_json),
+    priority: r.priority || 'NORMAL',
+    title: r.title,
+    bodyText: r.body_text,
+    channelsSent: safeParseStringArray(r.channels_sent_json),
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  }));
+  return jsonResponse({ok: true, announcements: items}, 200, corsHeaders);
+}
+
+async function handlePostAdminAnnouncement(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  await ensurePart3Tables(env);
+  let body: Record<string, unknown>;
+  try {
+    body = (await request.json()) as Record<string, unknown>;
+  } catch {
+    return jsonResponse({ok: false, error: 'Invalid JSON body.'}, 400, corsHeaders);
+  }
+
+  const authorAccountId = typeof body.authorAccountId === 'string' ? body.authorAccountId.trim() : 'ADMIN';
+  const authorName = typeof body.authorName === 'string' ? body.authorName.trim().slice(0, 120) : 'Administration';
+  const audienceGroupRaw = typeof body.audienceGroup === 'string' ? body.audienceGroup.toUpperCase() : 'STAFF';
+  const audienceGroup =
+    audienceGroupRaw === 'STUDENTS' || audienceGroupRaw === 'BOTH' ? audienceGroupRaw : 'STAFF';
+  const staffScope = typeof body.staffScope === 'string' ? body.staffScope.toUpperCase().slice(0, 40) : null;
+  const studentScope = typeof body.studentScope === 'string' ? body.studentScope.toUpperCase().slice(0, 40) : null;
+  const targetTeacherIds = Array.isArray(body.targetTeacherIds)
+    ? body.targetTeacherIds.filter((x): x is string => typeof x === 'string')
+    : [];
+  const targetSectionIds = Array.isArray(body.targetSectionIds)
+    ? body.targetSectionIds.filter((x): x is string => typeof x === 'string')
+    : [];
+  const targetStudentIds = Array.isArray(body.targetStudentIds)
+    ? body.targetStudentIds.filter((x): x is string => typeof x === 'string')
+    : [];
+  const priority = body.priority === 'URGENT' ? 'URGENT' : 'NORMAL';
+  const title = typeof body.title === 'string' ? body.title.trim().slice(0, 160) : '';
+  const bodyText = typeof body.bodyText === 'string' ? body.bodyText.trim().slice(0, 4000) : '';
+  const requestedChannels = Array.isArray(body.channels)
+    ? body.channels.filter((x): x is string => typeof x === 'string').map((s) => s.toUpperCase())
+    : ['PORTAL'];
+
+  if (!title || !bodyText) {
+    return jsonResponse({ok: false, error: 'Title and message are required.'}, 400, corsHeaders);
+  }
+
+  const now = new Date().toISOString();
+  const announcementId = `ANN-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+  const channelsSent: string[] = ['PORTAL'];
+  const dispatchNotes: string[] = [];
+
+  // Optional zero-PII Telegram dispatch via Worker secrets
+  if (requestedChannels.includes('TELEGRAM') && env.TELEGRAM_BOT_TOKEN?.trim()) {
+    const botToken = env.TELEGRAM_BOT_TOKEN.trim();
+    const chats: string[] = [];
+    if ((audienceGroup === 'STAFF' || audienceGroup === 'BOTH') && env.TELEGRAM_STAFF_CHAT_ID?.trim()) {
+      chats.push(env.TELEGRAM_STAFF_CHAT_ID.trim());
+    }
+    if ((audienceGroup === 'STUDENTS' || audienceGroup === 'BOTH') && env.TELEGRAM_STUDENT_CHAT_ID?.trim()) {
+      chats.push(env.TELEGRAM_STUDENT_CHAT_ID.trim());
+    }
+    const uniqueChats = Array.from(new Set(chats));
+    const tgText = `${priority === 'URGENT' ? '[URGENT] ' : ''}${title}\n\n${bodyText}\n\n— Biftu Bari Secondary School`;
+    let anySent = false;
+    for (const chatId of uniqueChats) {
+      try {
+        const tgRes = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({chat_id: chatId, text: tgText}),
+        });
+        if (tgRes.ok) anySent = true;
+      } catch {
+        // non-fatal
+      }
+    }
+    if (anySent) channelsSent.push('TELEGRAM');
+    else dispatchNotes.push('Telegram bot chat ID not configured or unreachable.');
+  }
+
+  // Optional SMS gateway dispatch via Worker secrets
+  if (requestedChannels.includes('SMS') && env.SMS_GATEWAY_URL?.trim()) {
+    const smsRecipients = Array.isArray(body.smsRecipients)
+      ? body.smsRecipients.filter((x): x is string => typeof x === 'string' && x.replace(/\D/g, '').length >= 9)
+      : [];
+    if (smsRecipients.length > 0) {
+      try {
+        const smsHeaders: Record<string, string> = {'Content-Type': 'application/json'};
+        if (env.SMS_GATEWAY_TOKEN?.trim()) {
+          smsHeaders['Authorization'] = `Bearer ${env.SMS_GATEWAY_TOKEN.trim()}`;
+        }
+        const smsRes = await fetch(env.SMS_GATEWAY_URL.trim(), {
+          method: 'POST',
+          headers: smsHeaders,
+          body: JSON.stringify({
+            to: smsRecipients,
+            message: `${title}: ${bodyText}`.slice(0, 480),
+          }),
+        });
+        if (smsRes.ok) channelsSent.push('SMS');
+        else dispatchNotes.push(`SMS gateway responded HTTP ${smsRes.status}.`);
+      } catch {
+        dispatchNotes.push('SMS gateway unreachable — use native SMS handoff.');
+      }
+    } else {
+      dispatchNotes.push('No SMS phone recipients supplied.');
+    }
+  }
+
+  await env.DB.prepare(
+    `INSERT INTO admin_announcements (
+      announcement_id, author_account_id, author_name,
+      audience_group, staff_scope, target_teacher_ids_json,
+      student_scope, target_section_ids_json, target_student_ids_json,
+      priority, title, body_text, channels_sent_json,
+      created_at, updated_at, deleted_at, purge_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+  )
+    .bind(
+      announcementId,
+      authorAccountId,
+      authorName,
+      audienceGroup,
+      staffScope,
+      JSON.stringify(targetTeacherIds),
+      studentScope,
+      JSON.stringify(targetSectionIds),
+      JSON.stringify(targetStudentIds),
+      priority,
+      title,
+      bodyText,
+      JSON.stringify(channelsSent),
+      now,
+      now,
+    )
+    .run();
+
+  return jsonResponse(
+    {
+      ok: true,
+      announcementId,
+      channelsSent,
+      dispatchNotes,
+      createdAt: now,
+    },
+    200,
+    corsHeaders,
+  );
+}
+
+async function handleDeleteAdminAnnouncement(
+  announcementId: string,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  await ensurePart3Tables(env);
+  if (!/^[A-Za-z0-9_-]{4,80}$/.test(announcementId)) {
+    return jsonResponse({ok: false, error: 'Invalid announcement ID.'}, 400, corsHeaders);
+  }
+  const now = new Date();
+  const deletedAt = now.toISOString();
+  const purgeAt = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000).toISOString();
+  await env.DB.prepare(
+    `UPDATE admin_announcements
+     SET deleted_at = ?, purge_at = ?, updated_at = ?
+     WHERE announcement_id = ?`,
+  )
+    .bind(deletedAt, purgeAt, deletedAt, announcementId)
+    .run();
+  return jsonResponse({ok: true, announcementId, deletedAt, purgeAt}, 200, corsHeaders);
+}
+
+async function handleGetStaffAnnouncements(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  await ensurePart3Tables(env);
+  const url = new URL(request.url);
+  const teacherId = (url.searchParams.get('teacherId') || '').trim();
+  let isHomeroom = false;
+  if (teacherId) {
+    try {
+      const tRes = await env.DB.prepare(
+        `SELECT payload_json FROM sync_records WHERE collection = 'teachers' AND record_id = ? AND deleted_at IS NULL LIMIT 1`,
+      )
+        .bind(teacherId)
+        .all<{payload_json: string}>();
+      const row = tRes.results?.[0];
+      if (row) {
+        const t = JSON.parse(row.payload_json) as Record<string, unknown>;
+        isHomeroom = typeof t.homeroomFolderId === 'string' && t.homeroomFolderId.trim().length > 0;
+      }
+    } catch {
+      isHomeroom = false;
+    }
+  }
+
+  const res = await env.DB.prepare(
+    `SELECT * FROM admin_announcements
+     WHERE deleted_at IS NULL AND audience_group IN ('STAFF', 'BOTH')
+     ORDER BY updated_at DESC
+     LIMIT 60`,
+  ).all<AdminAnnouncementRow>();
+
+  const announcements = (res.results || [])
+    .filter((row) => {
+      if (!teacherId) return true;
+      const scope = (row.staff_scope || 'ALL_STAFF').toUpperCase();
+      if (scope === 'ALL_STAFF' || scope === 'ALL_TEACHERS') return true;
+      if (scope === 'HOMEROOM_ONLY') return isHomeroom;
+      if (scope === 'SELECTED_STAFF') {
+        const ids = safeParseStringArray(row.target_teacher_ids_json);
+        return ids.some((id) => id.trim().toUpperCase() === teacherId.toUpperCase());
+      }
+      return false;
+    })
+    .map((r) => ({
+      announcementId: r.announcement_id,
+      authorName: r.author_name,
+      priority: r.priority || 'NORMAL',
+      title: r.title,
+      bodyText: r.body_text,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    }));
+
+  return jsonResponse({ok: true, announcements}, 200, corsHeaders);
 }
 
 async function handleGetPublicVerify(
@@ -2629,18 +3777,24 @@ interface PublicEnrollmentConfigPayload {
   accountNumber: string;
   paymentInstruction: string;
   fees: Record<AdmissionStudentType, number>;
+  newGrade9FeeEtb: number;
+  newTransferredFeeEtb: number;
+  promotedFeeEtb: number;
+  repeatedFeeEtb: number;
   configured: boolean;
 }
 
 interface OnlineEnrollmentRow {
   application_code: string;
   student_type: AdmissionStudentType;
+  new_admission_subtype?: NewAdmissionSubtype | null;
   expected_fee_etb: number;
   applicant_json: string;
   portal_cred_salt: string | null;
   portal_cred_hash: string | null;
   receipt_r2_key: string;
   transcript_r2_key?: string | null;
+  ministry_card_r2_key?: string | null;
   portrait_r2_key: string | null;
   payment_tx_ref?: string | null;
   decision_status: 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED';
@@ -2651,6 +3805,58 @@ interface OnlineEnrollmentRow {
   submitted_at: string;
   decided_at: string | null;
   updated_at: string;
+}
+
+function normalizePhoneComparable(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const digits = raw.replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('251') && digits.length >= 12) {
+    return `0${digits.slice(3, 12)}`;
+  }
+  if (digits.length === 9 && (digits.startsWith('9') || digits.startsWith('7'))) {
+    return `0${digits}`;
+  }
+  return digits;
+}
+
+function normalizeNameExact(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function normalizeOebStuCodeStrict(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  return OEB_STU_CODE_RE.test(trimmed) ? trimmed : null;
+}
+
+function normalizeGrade8CodeStrict(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  return GRADE8_CODE_RE.test(trimmed) ? trimmed : null;
+}
+
+function resolveExpectedFeeEtb(
+  config: PublicEnrollmentConfigPayload,
+  studentType: AdmissionStudentType,
+  newAdmissionSubtype?: NewAdmissionSubtype | null,
+): number {
+  if (studentType === 'New') {
+    if (newAdmissionSubtype === 'GRADE_9') {
+      return toNonNegativeFee(config.newGrade9FeeEtb);
+    }
+    if (newAdmissionSubtype === 'TRANSFERRED') {
+      return toNonNegativeFee(config.newTransferredFeeEtb);
+    }
+    return toNonNegativeFee(config.newGrade9FeeEtb || config.fees.New);
+  }
+  if (studentType === 'Promoted') {
+    return toNonNegativeFee(config.promotedFeeEtb);
+  }
+  return toNonNegativeFee(config.repeatedFeeEtb);
 }
 
 async function readPublicEnrollmentConfigFromDb(
@@ -2678,6 +3884,10 @@ async function readPublicEnrollmentConfigFromDb(
     Promoted: 0,
     Repeated: 0,
   };
+  let newGrade9FeeEtb = 0;
+  let newTransferredFeeEtb = 0;
+  let promotedFeeEtb = 0;
+  let repeatedFeeEtb = 0;
 
   if (row?.payload_json) {
     try {
@@ -2689,6 +3899,10 @@ async function readPublicEnrollmentConfigFromDb(
           accountHolderName?: unknown;
           accountNumber?: unknown;
           paymentInstruction?: unknown;
+          newGrade9FeeEtb?: unknown;
+          newTransferredFeeEtb?: unknown;
+          promotedFeeEtb?: unknown;
+          repeatedFeeEtb?: unknown;
           fees?: {New?: unknown; Promoted?: unknown; Repeated?: unknown};
         };
       };
@@ -2704,11 +3918,30 @@ async function readPublicEnrollmentConfigFromDb(
         accountHolderName = sanitizeOptionalText(oe.accountHolderName, 120);
         accountNumber = sanitizeOptionalText(oe.accountNumber, 80);
         paymentInstruction = sanitizeOptionalText(oe.paymentInstruction, 280);
-        if (oe.fees && typeof oe.fees === 'object') {
-          fees.New = toNonNegativeFee(oe.fees.New);
-          fees.Promoted = toNonNegativeFee(oe.fees.Promoted);
-          fees.Repeated = toNonNegativeFee(oe.fees.Repeated);
-        }
+        const legacyNew = toNonNegativeFee(oe.fees?.New);
+        const legacyPromoted = toNonNegativeFee(oe.fees?.Promoted);
+        const legacyRepeated = toNonNegativeFee(oe.fees?.Repeated);
+        newGrade9FeeEtb =
+          oe.newGrade9FeeEtb !== undefined && oe.newGrade9FeeEtb !== null && oe.newGrade9FeeEtb !== ''
+            ? toNonNegativeFee(oe.newGrade9FeeEtb)
+            : legacyNew;
+        newTransferredFeeEtb =
+          oe.newTransferredFeeEtb !== undefined &&
+          oe.newTransferredFeeEtb !== null &&
+          oe.newTransferredFeeEtb !== ''
+            ? toNonNegativeFee(oe.newTransferredFeeEtb)
+            : legacyNew;
+        promotedFeeEtb =
+          oe.promotedFeeEtb !== undefined && oe.promotedFeeEtb !== null && oe.promotedFeeEtb !== ''
+            ? toNonNegativeFee(oe.promotedFeeEtb)
+            : legacyPromoted;
+        repeatedFeeEtb =
+          oe.repeatedFeeEtb !== undefined && oe.repeatedFeeEtb !== null && oe.repeatedFeeEtb !== ''
+            ? toNonNegativeFee(oe.repeatedFeeEtb)
+            : legacyRepeated;
+        fees.New = newGrade9FeeEtb;
+        fees.Promoted = promotedFeeEtb;
+        fees.Repeated = repeatedFeeEtb;
       }
     } catch {
       // ignore malformed settings JSON
@@ -2723,6 +3956,10 @@ async function readPublicEnrollmentConfigFromDb(
     accountNumber,
     paymentInstruction,
     fees,
+    newGrade9FeeEtb,
+    newTransferredFeeEtb,
+    promotedFeeEtb,
+    repeatedFeeEtb,
     configured: Boolean(bankName && accountNumber),
   };
 }
@@ -2880,6 +4117,7 @@ async function handlePostPublicEnroll(
   let body: Record<string, unknown>;
   let multipartReceiptPart: FormDataEntryValue | null = null;
   let multipartTranscriptPart: FormDataEntryValue | null = null;
+  let multipartMinistryCardPart: FormDataEntryValue | null = null;
   let multipartPortraitPart: FormDataEntryValue | null = null;
 
   if (isMultipart) {
@@ -2904,6 +4142,7 @@ async function handlePostPublicEnroll(
     }
     multipartReceiptPart = formData.get('receipt');
     multipartTranscriptPart = formData.get('transcript');
+    multipartMinistryCardPart = formData.get('ministryCard') ?? formData.get('grade8MinistryCard');
     multipartPortraitPart = formData.get('portrait');
   } else {
     try {
@@ -2934,9 +4173,11 @@ async function handlePostPublicEnroll(
     return jsonResponse({ok: false, error: 'Please select a valid student type.'}, 400, publicCors);
   }
 
+  let newAdmissionSubtype: NewAdmissionSubtype | null = null;
   let applicantProfile: Record<string, unknown>;
   let portrait: {contentType: string; bytes: Uint8Array} | null = null;
   let transcript: {contentType: string; bytes: Uint8Array} | null = null;
+  let ministryCard: {contentType: string; bytes: Uint8Array} | null = null;
   let portalCredSalt: string | null = null;
   let portalCredHash: string | null = null;
 
@@ -2962,6 +4203,20 @@ async function handlePostPublicEnroll(
     if (!/^ENR-[A-Z0-9-]{3,48}$/.test(rawEnr)) {
       return jsonResponse(
         {ok: false, error: 'A valid existing Enrollment Number (e.g., ENR-2026-0001) is required.'},
+        400,
+        publicCors,
+      );
+    }
+
+    const rawOptionalOeb =
+      body.oebStuCode !== undefined && body.oebStuCode !== null ? String(body.oebStuCode) : '';
+    const validatedOptionalOeb = normalizeOebStuCodeStrict(rawOptionalOeb);
+    if (validatedOptionalOeb === null) {
+      return jsonResponse(
+        {
+          ok: false,
+          error: 'OEB Student ID (STU Number) must contain digits only (4–20 digits, no letters or STU- prefix).',
+        },
         400,
         publicCors,
       );
@@ -3017,10 +4272,12 @@ async function handlePostPublicEnroll(
           : 'Natural Science';
     const existingName =
       sanitizeOptionalText(existingPayload.fullName, 120) || studentRow.record_id;
-    const existingGender =
-      existingPayload.gender === 'Female' ? 'Female' : 'Male';
-    const existingDob =
-      sanitizeOptionalText(existingPayload.dateOfBirth, 20) || '2010-01-01';
+    const existingGender = existingPayload.gender === 'Female' ? 'Female' : 'Male';
+    const existingDob = sanitizeOptionalText(existingPayload.dateOfBirth, 20) || '2010-01-01';
+    const existingOeb =
+      typeof existingPayload.oebStuCode === 'string' && OEB_STU_CODE_RE.test(existingPayload.oebStuCode.trim())
+        ? existingPayload.oebStuCode.trim()
+        : '';
 
     applicantProfile = {
       enrollmentNumber: studentRow.record_id.toUpperCase(),
@@ -3033,13 +4290,33 @@ async function handlePostPublicEnroll(
       existingFolderId: sanitizeOptionalText(existingPayload.folderId, 32),
       emergencyContactName: extractEmergencyName(existingPayload),
       emergencyContactNumber: extractEmergencyNumber(existingPayload),
+      ...(validatedOptionalOeb || existingOeb ? {oebStuCode: validatedOptionalOeb || existingOeb} : {}),
       paymentTxRef,
     };
   } else {
+    const rawSubtype =
+      typeof body.newAdmissionSubtype === 'string'
+        ? body.newAdmissionSubtype.trim().toUpperCase()
+        : '';
+    if (rawSubtype === 'GRADE_9' || rawSubtype === 'TRANSFERRED') {
+      newAdmissionSubtype = rawSubtype;
+    } else if (Number(body.grade) === 9 && !body.previousSchool && !body.lastGrade) {
+      newAdmissionSubtype = 'GRADE_9';
+    } else if (rawSubtype) {
+      return jsonResponse(
+        {ok: false, error: 'Select a valid New admission category (Grade 9 or Transferred).'},
+        400,
+        publicCors,
+      );
+    } else {
+      newAdmissionSubtype = 'TRANSFERRED';
+    }
+
     const fullName = sanitizeOptionalText(body.fullName, 120);
     const gender = body.gender === 'Male' || body.gender === 'Female' ? body.gender : null;
     const dateOfBirth = sanitizeOptionalText(body.dateOfBirth, 20);
-    const gradeNum = Number(body.grade);
+    const gradeNum =
+      newAdmissionSubtype === 'GRADE_9' ? 9 : Number(body.grade);
     const section = sanitizeOptionalText(body.section, 12).toUpperCase() || 'A';
 
     if (fullName.length < 2) {
@@ -3049,26 +4326,196 @@ async function handlePostPublicEnroll(
       return jsonResponse({ok: false, error: 'Gender is required.'}, 400, publicCors);
     }
     if (!dateOfBirth || !/^\d{4}-\d{2}-\d{2}$/.test(dateOfBirth)) {
-      return jsonResponse({ok: false, error: 'Valid date of birth is required.'}, 400, publicCors);
+      return jsonResponse(
+        {ok: false, error: 'Valid Ethiopian date of birth (YYYY-MM-DD) is required.'},
+        400,
+        publicCors,
+      );
     }
     if (!Number.isInteger(gradeNum) || gradeNum < 9 || gradeNum > 12) {
       return jsonResponse({ok: false, error: 'Grade must be between 9 and 12.'}, 400, publicCors);
     }
 
-    transcript = isMultipart
-      ? (await parseMultipartBinaryUpload(multipartTranscriptPart, PUBLIC_TRANSCRIPT_TYPES)) ??
-        parsePublicTranscriptUpload(body.transcriptDataUrl)
-      : parsePublicTranscriptUpload(body.transcriptDataUrl);
-    if (!transcript) {
+    const sanitizeAddr = (raw: unknown) => {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+      const obj = raw as Record<string, unknown>;
+      return {
+        region: sanitizeOptionalText(obj.region, 80),
+        zone: sanitizeOptionalText(obj.zone, 80),
+        woreda: sanitizeOptionalText(obj.woreda, 80),
+        town: sanitizeOptionalText(obj.town, 80),
+        kebele: sanitizeOptionalText(obj.kebele, 80),
+      };
+    };
+
+    const addressParts = sanitizeAddr(body.addressParts);
+    const addressText = sanitizeOptionalText(body.address, 240);
+    const hasAddressParts = Boolean(
+      addressParts &&
+        (addressParts.region || addressParts.zone || addressParts.woreda || addressParts.kebele),
+    );
+    if (!addressText && !hasAddressParts) {
+      return jsonResponse(
+        {ok: false, error: 'Address (Region / Zone / Woreda / Kebele) is required.'},
+        400,
+        publicCors,
+      );
+    }
+
+    const emergencyContactName = extractEmergencyName(body);
+    const emergencyContactNumber = extractEmergencyNumber(body);
+    if (!emergencyContactName) {
+      return jsonResponse(
+        {ok: false, error: 'Emergency Contact Name is required.'},
+        400,
+        publicCors,
+      );
+    }
+    if (!emergencyContactNumber || normalizePhoneComparable(emergencyContactNumber).length < 9) {
+      return jsonResponse(
+        {ok: false, error: 'Valid Emergency Contact Number is required.'},
+        400,
+        publicCors,
+      );
+    }
+
+    // Mandatory portrait selfie on ?enroll=1 for all New applicants
+    portrait = isMultipart
+      ? (await parseMultipartBinaryUpload(multipartPortraitPart, PUBLIC_UPLOAD_IMAGE_TYPES)) ??
+        parsePublicImageUpload(body.portraitDataUrl)
+      : parsePublicImageUpload(body.portraitDataUrl);
+    if (!portrait) {
       return jsonResponse(
         {
           ok: false,
-          error:
-            'A valid Previous Transcript upload (PNG, JPEG, WebP, or PDF up to 2.5 MB) is required for New students.',
+          error: 'Student Portrait Photo (PNG, JPEG, or WebP) is mandatory for enrollment.',
         },
         400,
         publicCors,
       );
+    }
+
+    let validatedOebStuCode = '';
+    let validatedGrade8Code = '';
+    let previousSchool = '';
+    let lastGrade = '';
+
+    if (newAdmissionSubtype === 'GRADE_9') {
+      const rawG8 =
+        body.grade8AdmissionCode !== undefined && body.grade8AdmissionCode !== null
+          ? String(body.grade8AdmissionCode)
+          : '';
+      const g8Check = normalizeGrade8CodeStrict(rawG8);
+      if (!g8Check) {
+        return jsonResponse(
+          {
+            ok: false,
+            error:
+              'Grade 8 Admission Code must be exactly 7 digits (preserving leading zeros, e.g., 0054391).',
+          },
+          400,
+          publicCors,
+        );
+      }
+      validatedGrade8Code = g8Check;
+
+      const rawOptOeb =
+        body.oebStuCode !== undefined && body.oebStuCode !== null ? String(body.oebStuCode) : '';
+      const optOebCheck = normalizeOebStuCodeStrict(rawOptOeb);
+      if (optOebCheck === null) {
+        return jsonResponse(
+          {
+            ok: false,
+            error:
+              'OEB Student ID (STU Number) must contain digits only (4–20 digits, no letters or STU- prefix).',
+          },
+          400,
+          publicCors,
+        );
+      }
+      validatedOebStuCode = optOebCheck;
+
+      ministryCard = isMultipart
+        ? (await parseMultipartBinaryUpload(multipartMinistryCardPart, PUBLIC_TRANSCRIPT_TYPES)) ??
+          parsePublicTranscriptUpload(body.grade8MinistryCardDataUrl ?? body.ministryCardDataUrl)
+        : parsePublicTranscriptUpload(body.grade8MinistryCardDataUrl ?? body.ministryCardDataUrl);
+      if (!ministryCard) {
+        return jsonResponse(
+          {
+            ok: false,
+            error:
+              'Grade 8 Ministry Card / Certificate (PNG, JPEG, WebP, or PDF up to 2.5 MB) is required for New Grade 9 applicants.',
+          },
+          400,
+          publicCors,
+        );
+      }
+
+      // Optional transcript if supplied
+      const hasOptTranscript =
+        isMultipart &&
+        multipartTranscriptPart !== null &&
+        typeof multipartTranscriptPart === 'object' &&
+        'arrayBuffer' in multipartTranscriptPart &&
+        multipartTranscriptPart.size > 0;
+      if (hasOptTranscript) {
+        transcript = await parseMultipartBinaryUpload(multipartTranscriptPart, PUBLIC_TRANSCRIPT_TYPES);
+      } else if (body.transcriptDataUrl) {
+        transcript = parsePublicTranscriptUpload(body.transcriptDataUrl);
+      }
+      previousSchool = sanitizeOptionalText(body.previousSchool, 140);
+      lastGrade = sanitizeOptionalText(body.lastGrade ?? body.lastGradeCompleted, 32) || 'Grade 8';
+    } else {
+      // TRANSFERRED
+      const rawReqOeb =
+        body.oebStuCode !== undefined && body.oebStuCode !== null ? String(body.oebStuCode) : '';
+      const reqOebCheck = normalizeOebStuCodeStrict(rawReqOeb);
+      if (!reqOebCheck) {
+        return jsonResponse(
+          {
+            ok: false,
+            error:
+              'OEB Student ID (STU Number) is required for transferred students (4–20 digits only, no letters or STU- prefix).',
+          },
+          400,
+          publicCors,
+        );
+      }
+      validatedOebStuCode = reqOebCheck;
+
+      previousSchool = sanitizeOptionalText(body.previousSchool, 140);
+      if (previousSchool.length < 2) {
+        return jsonResponse(
+          {ok: false, error: 'Previous School Name is required for transferred students.'},
+          400,
+          publicCors,
+        );
+      }
+
+      lastGrade = sanitizeOptionalText(body.lastGrade ?? body.lastGradeCompleted, 40);
+      if (!lastGrade) {
+        return jsonResponse(
+          {ok: false, error: 'Last Completed Grade/Stream is required for transferred students.'},
+          400,
+          publicCors,
+        );
+      }
+
+      transcript = isMultipart
+        ? (await parseMultipartBinaryUpload(multipartTranscriptPart, PUBLIC_TRANSCRIPT_TYPES)) ??
+          parsePublicTranscriptUpload(body.transcriptDataUrl)
+        : parsePublicTranscriptUpload(body.transcriptDataUrl);
+      if (!transcript) {
+        return jsonResponse(
+          {
+            ok: false,
+            error:
+              'A valid Previous School Transcript upload (PNG, JPEG, WebP, or PDF up to 2.5 MB) is required for transferred students.',
+          },
+          400,
+          publicCors,
+        );
+      }
     }
 
     const stream =
@@ -3077,31 +4524,6 @@ async function handlePostPublicEnroll(
         : body.stream === 'Social Science'
           ? 'Social Science'
           : 'Natural Science';
-
-    const hasMultipartPortrait =
-      multipartPortraitPart !== null &&
-      typeof multipartPortraitPart === 'object' &&
-      'arrayBuffer' in multipartPortraitPart &&
-      multipartPortraitPart.size > 0;
-    if (hasMultipartPortrait) {
-      portrait = await parseMultipartBinaryUpload(multipartPortraitPart, PUBLIC_UPLOAD_IMAGE_TYPES);
-      if (!portrait) {
-        return jsonResponse(
-          {ok: false, error: 'Portrait photo must be PNG, JPEG, or WebP.'},
-          400,
-          publicCors,
-        );
-      }
-    } else if (body.portraitDataUrl !== undefined && body.portraitDataUrl !== null && body.portraitDataUrl !== '') {
-      portrait = parsePublicImageUpload(body.portraitDataUrl);
-      if (!portrait) {
-        return jsonResponse(
-          {ok: false, error: 'Portrait photo must be PNG, JPEG, or WebP.'},
-          400,
-          publicCors,
-        );
-      }
-    }
 
     if (body.portalCredential !== undefined && body.portalCredential !== null) {
       if (typeof body.portalCredential !== 'object' || Array.isArray(body.portalCredential)) {
@@ -3129,19 +4551,10 @@ async function handlePostPublicEnroll(
       portalCredHash = credObj.passwordHash.trim();
     }
 
-    const sanitizeAddr = (raw: unknown) => {
-      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-      const obj = raw as Record<string, unknown>;
-      return {
-        region: sanitizeOptionalText(obj.region, 80),
-        zone: sanitizeOptionalText(obj.zone, 80),
-        woreda: sanitizeOptionalText(obj.woreda, 80),
-        town: sanitizeOptionalText(obj.town, 80),
-        kebele: sanitizeOptionalText(obj.kebele, 80),
-      };
-    };
+    const originAddress = sanitizeOptionalText(body.originAddress, 240);
 
     applicantProfile = {
+      newAdmissionSubtype,
       fullName,
       gender,
       dateOfBirth,
@@ -3150,25 +4563,29 @@ async function handlePostPublicEnroll(
       stream,
       motherName: sanitizeOptionalText(body.motherName, 120),
       phone: sanitizeOptionalText(body.phone, 40),
-      emergencyContactName: extractEmergencyName(body),
-      emergencyContactNumber: extractEmergencyNumber(body),
+      emergencyContactName,
+      emergencyContactNumber,
       fin: sanitizeOptionalText(body.fin, 40),
       fan: sanitizeOptionalText(body.fan, 40),
-      previousSchool: sanitizeOptionalText(body.previousSchool, 140),
+      ...(validatedOebStuCode ? {oebStuCode: validatedOebStuCode} : {}),
+      ...(validatedGrade8Code ? {grade8AdmissionCode: validatedGrade8Code} : {}),
+      ...(previousSchool ? {previousSchool} : {}),
       transferCertNo: sanitizeOptionalText(body.transferCertNo, 60),
-      lastGradeCompleted: sanitizeOptionalText(body.lastGradeCompleted, 12),
+      ...(lastGrade ? {lastGrade, lastGradeCompleted: lastGrade} : {}),
       previousStream: sanitizeOptionalText(body.previousStream, 40),
-      address: sanitizeOptionalText(body.address, 240),
+      ...(originAddress ? {originAddress} : {}),
+      address: addressText,
       paymentTxRef,
-      addressParts: sanitizeAddr(body.addressParts),
+      addressParts,
     };
   }
 
   const config = await readPublicEnrollmentConfigFromDb(env.DB);
-  const expectedFeeEtb = toNonNegativeFee(config.fees[studentType]);
+  const expectedFeeEtb = resolveExpectedFeeEtb(config, studentType, newAdmissionSubtype);
   const applicationCode = await generateNextApplicationCode(env.DB);
   const receiptKey = `enrollmentReceipt/${applicationCode}`;
   const transcriptKey = transcript ? `enrollmentTranscript/${applicationCode}` : null;
+  const ministryCardKey = ministryCard ? `enrollmentMinistryCard/${applicationCode}` : null;
   const portraitKey = portrait ? `enrollmentPortrait/${applicationCode}` : null;
   const now = new Date().toISOString();
 
@@ -3198,6 +4615,20 @@ async function handlePostPublicEnroll(
     });
   }
 
+  if (ministryCard && ministryCardKey) {
+    await env.MEDIA.put(`media/${ministryCardKey}`, ministryCard.bytes, {
+      httpMetadata: {
+        contentType: ministryCard.contentType,
+        cacheControl: 'private, no-store',
+      },
+      customMetadata: {
+        applicationCode,
+        kind: 'enrollmentMinistryCard',
+        uploadedAt: now,
+      },
+    });
+  }
+
   if (portrait && portraitKey) {
     await env.MEDIA.put(`media/${portraitKey}`, portrait.bytes, {
       httpMetadata: {
@@ -3215,22 +4646,24 @@ async function handlePostPublicEnroll(
   try {
     await env.DB.prepare(
       `INSERT INTO online_enrollments (
-        application_code, student_type, expected_fee_etb, applicant_json,
-        portal_cred_salt, portal_cred_hash, receipt_r2_key, transcript_r2_key,
+        application_code, student_type, new_admission_subtype, expected_fee_etb, applicant_json,
+        portal_cred_salt, portal_cred_hash, receipt_r2_key, transcript_r2_key, ministry_card_r2_key,
         portrait_r2_key, payment_tx_ref,
         decision_status, admin_feedback, assigned_enrollment_id,
         assigned_grade, assigned_section, submitted_at, decided_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', '', NULL, NULL, NULL, ?, NULL, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', '', NULL, NULL, NULL, ?, NULL, ?)`,
     )
       .bind(
         applicationCode,
         studentType,
+        newAdmissionSubtype,
         expectedFeeEtb,
         JSON.stringify(applicantProfile),
         portalCredSalt,
         portalCredHash,
         receiptKey,
         transcriptKey,
+        ministryCardKey,
         portraitKey,
         paymentTxRef || null,
         now,
@@ -3240,6 +4673,7 @@ async function handlePostPublicEnroll(
   } catch (err) {
     await env.MEDIA.delete(`media/${receiptKey}`).catch(() => {});
     if (transcriptKey) await env.MEDIA.delete(`media/${transcriptKey}`).catch(() => {});
+    if (ministryCardKey) await env.MEDIA.delete(`media/${ministryCardKey}`).catch(() => {});
     if (portraitKey) await env.MEDIA.delete(`media/${portraitKey}`).catch(() => {});
     throw err;
   }
@@ -3252,6 +4686,7 @@ async function handlePostPublicEnroll(
         ? {enrollmentNumber: applicantProfile.enrollmentNumber}
         : {}),
       studentType,
+      ...(newAdmissionSubtype ? {newAdmissionSubtype} : {}),
       expectedFeeEtb,
       decisionStatus: 'PENDING_APPROVAL',
       submittedAt: now,
@@ -3349,6 +4784,175 @@ async function handleGetPublicEnrollmentStatus(
   );
 }
 
+const FIND_ID_RATE_WINDOW_MS = 60 * 1000;
+const FIND_ID_RATE_MAX_REQUESTS = 8;
+const findIdRateLimitMap = new Map<string, number[]>();
+
+function buildExactOriginPublicCors(
+  request: Request,
+  env: Env,
+): {allowed: boolean; headers: Record<string, string>} {
+  const rawOrigin = request.headers.get('Origin');
+  const origin = rawOrigin ? normalizeOrigin(rawOrigin) : '';
+  const allowedSet = parseAllowedOrigins(env);
+  const headers: Record<string, string> = {
+    Vary: 'Origin',
+    'Access-Control-Allow-Methods': 'POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Max-Age': '86400',
+    'Cache-Control': 'no-store',
+  };
+  if (!origin) {
+    // Non-browser or same-origin request without Origin header
+    return {allowed: true, headers};
+  }
+  if (allowedSet.has(origin)) {
+    headers['Access-Control-Allow-Origin'] = origin;
+    return {allowed: true, headers};
+  }
+  return {allowed: false, headers};
+}
+
+function checkFindIdRateLimit(clientKey: string, nowMs: number): boolean {
+  const cutoff = nowMs - FIND_ID_RATE_WINDOW_MS;
+  const existing = findIdRateLimitMap.get(clientKey) || [];
+  const recent = existing.filter((t) => t > cutoff);
+  if (recent.length >= FIND_ID_RATE_MAX_REQUESTS) {
+    findIdRateLimitMap.set(clientKey, recent);
+    return false;
+  }
+  recent.push(nowMs);
+  findIdRateLimitMap.set(clientKey, recent);
+  // Periodically prune stale buckets to prevent unbounded memory growth
+  if (findIdRateLimitMap.size > 500) {
+    for (const [k, list] of findIdRateLimitMap.entries()) {
+      const kept = list.filter((t) => t > cutoff);
+      if (kept.length === 0) findIdRateLimitMap.delete(k);
+      else findIdRateLimitMap.set(k, kept);
+    }
+  }
+  return true;
+}
+
+async function handlePostFindEnrollmentId(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  const clientIp =
+    (request.headers.get('CF-Connecting-IP') || '').trim() ||
+    (request.headers.get('X-Forwarded-For') || '').split(',')[0].trim() ||
+    'unknown';
+  if (!checkFindIdRateLimit(clientIp, Date.now())) {
+    return jsonResponse(
+      {
+        ok: false,
+        error: 'Too many requests. Please wait a minute and try again.',
+      },
+      429,
+      {...corsHeaders, 'Retry-After': '60'},
+    );
+  }
+
+  let body: {
+    fullName?: unknown;
+    dateOfBirth?: unknown;
+    emergencyContactNumber?: unknown;
+    emergencyPhone?: unknown;
+  };
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return jsonResponse(
+      {ok: false, error: 'Invalid JSON request body.'},
+      400,
+      corsHeaders,
+    );
+  }
+
+  const targetName = normalizeNameExact(body.fullName);
+  const targetDob = sanitizeOptionalText(body.dateOfBirth, 20);
+  const targetEmergency = normalizePhoneComparable(
+    body.emergencyContactNumber ?? body.emergencyPhone,
+  );
+
+  if (!targetName || targetName.length < 2) {
+    return jsonResponse(
+      {ok: false, error: 'Exact full name is required.'},
+      400,
+      corsHeaders,
+    );
+  }
+  if (!targetDob || !/^\d{4}-\d{2}-\d{2}$/.test(targetDob)) {
+    return jsonResponse(
+      {ok: false, error: 'Ethiopian Date of Birth (YYYY-MM-DD) is required.'},
+      400,
+      corsHeaders,
+    );
+  }
+  if (!targetEmergency || targetEmergency.length < 9) {
+    return jsonResponse(
+      {ok: false, error: 'Valid emergency contact number is required.'},
+      400,
+      corsHeaders,
+    );
+  }
+
+  const res = await env.DB.prepare(
+    `SELECT record_id, payload_json
+     FROM sync_records
+     WHERE collection = 'students' AND deleted_at IS NULL`,
+  ).all<{record_id: string; payload_json: string}>();
+
+  for (const row of res.results || []) {
+    let payload: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(row.payload_json) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+      payload = parsed as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    if (payload.deletedAt) continue;
+    const status = typeof payload.registrationStatus === 'string' ? payload.registrationStatus : 'Active';
+    if (status !== 'Active') continue;
+
+    const rowName = normalizeNameExact(payload.fullName);
+    const rowDob = sanitizeOptionalText(payload.dateOfBirth, 20);
+    const rowEmergency = normalizePhoneComparable(extractEmergencyNumber(payload));
+
+    if (rowName === targetName && rowDob === targetDob && rowEmergency === targetEmergency) {
+      const gradeNum = Number(payload.grade);
+      const safeGrade =
+        Number.isInteger(gradeNum) && gradeNum >= 9 && gradeNum <= 12 ? gradeNum : 9;
+      const safeSection = sanitizeOptionalText(payload.section, 12).toUpperCase() || 'A';
+      const safeStream =
+        safeGrade <= 10
+          ? 'General'
+          : payload.stream === 'Social Science'
+            ? 'Social Science'
+            : 'Natural Science';
+      return jsonResponse(
+        {
+          ok: true,
+          enrollmentId: row.record_id,
+          grade: safeGrade,
+          section: safeSection,
+          stream: safeStream,
+        },
+        200,
+        corsHeaders,
+      );
+    }
+  }
+
+  return jsonResponse(
+    {ok: false, error: 'No matching active student record found.'},
+    404,
+    corsHeaders,
+  );
+}
+
 async function buildEnrollmentSummary(db: D1Database): Promise<{
   pendingCount: number;
   latestPendingAt: string | null;
@@ -3399,13 +5003,22 @@ function mapAdminEnrollmentRow(row: OnlineEnrollmentRow): Record<string, unknown
     normalizePaymentTxRef(row.payment_tx_ref) ||
     normalizePaymentTxRef(applicant.paymentTxRef || applicant.paymentReference);
 
+  const subtype: NewAdmissionSubtype | null =
+    row.new_admission_subtype === 'GRADE_9' || row.new_admission_subtype === 'TRANSFERRED'
+      ? row.new_admission_subtype
+      : applicant.newAdmissionSubtype === 'GRADE_9' || applicant.newAdmissionSubtype === 'TRANSFERRED'
+        ? applicant.newAdmissionSubtype
+        : null;
+
   return {
     applicationCode: row.application_code,
     enrollmentNumber: linkedEnr,
     studentType: row.student_type,
+    newAdmissionSubtype: subtype,
     expectedFeeEtb: Number(row.expected_fee_etb || 0),
     applicant: {
       ...applicant,
+      ...(subtype ? {newAdmissionSubtype: subtype} : {}),
       emergencyContactName: extractEmergencyName(applicant),
       emergencyContactNumber: extractEmergencyNumber(applicant),
       ...(paymentTxRef ? {paymentTxRef} : {}),
@@ -3413,6 +5026,7 @@ function mapAdminEnrollmentRow(row: OnlineEnrollmentRow): Record<string, unknown
     hasPortalCredential: Boolean(row.portal_cred_salt && row.portal_cred_hash),
     receiptKey: row.receipt_r2_key,
     transcriptKey: row.transcript_r2_key || null,
+    ministryCardKey: row.ministry_card_r2_key || null,
     portraitKey: row.portrait_r2_key || null,
     paymentTxRef: paymentTxRef || null,
     decisionStatus: row.decision_status,
@@ -3441,8 +5055,8 @@ async function handleGetAdminEnrollments(
   const statusFilter = (url.searchParams.get('status') || '').trim().toUpperCase();
   if (statusFilter === 'APPROVED') {
     const approvedRes = await env.DB.prepare(
-      `SELECT application_code, student_type, expected_fee_etb, applicant_json,
-              portal_cred_salt, portal_cred_hash, receipt_r2_key, transcript_r2_key,
+      `SELECT application_code, student_type, new_admission_subtype, expected_fee_etb, applicant_json,
+              portal_cred_salt, portal_cred_hash, receipt_r2_key, transcript_r2_key, ministry_card_r2_key,
               portrait_r2_key, payment_tx_ref,
               decision_status, admin_feedback, assigned_enrollment_id,
               assigned_grade, assigned_section, submitted_at, decided_at, updated_at
@@ -3463,8 +5077,8 @@ async function handleGetAdminEnrollments(
   }
 
   const pendingRes = await env.DB.prepare(
-    `SELECT application_code, student_type, expected_fee_etb, applicant_json,
-            portal_cred_salt, portal_cred_hash, receipt_r2_key, transcript_r2_key,
+    `SELECT application_code, student_type, new_admission_subtype, expected_fee_etb, applicant_json,
+            portal_cred_salt, portal_cred_hash, receipt_r2_key, transcript_r2_key, ministry_card_r2_key,
             portrait_r2_key, payment_tx_ref,
             decision_status, admin_feedback, assigned_enrollment_id,
             assigned_grade, assigned_section, submitted_at, decided_at, updated_at
@@ -3474,8 +5088,8 @@ async function handleGetAdminEnrollments(
   ).all<OnlineEnrollmentRow>();
 
   const recentRes = await env.DB.prepare(
-    `SELECT application_code, student_type, expected_fee_etb, applicant_json,
-            portal_cred_salt, portal_cred_hash, receipt_r2_key, transcript_r2_key,
+    `SELECT application_code, student_type, new_admission_subtype, expected_fee_etb, applicant_json,
+            portal_cred_salt, portal_cred_hash, receipt_r2_key, transcript_r2_key, ministry_card_r2_key,
             portrait_r2_key, payment_tx_ref,
             decision_status, admin_feedback, assigned_enrollment_id,
             assigned_grade, assigned_section, submitted_at, decided_at, updated_at
@@ -3508,6 +5122,8 @@ async function handlePostAdminEnrollmentDecide(
     decision?: unknown;
     adminFeedback?: unknown;
     assignedEnrollmentId?: unknown;
+    mergeIntoEnrollmentId?: unknown;
+    allowSeparate?: unknown;
     assignedGrade?: unknown;
     assignedSection?: unknown;
     folderId?: unknown;
@@ -3532,8 +5148,8 @@ async function handlePostAdminEnrollmentDecide(
 
   const adminFeedback = sanitizeOptionalText(body.adminFeedback, 500);
   const existing = await env.DB.prepare(
-    `SELECT application_code, student_type, expected_fee_etb, applicant_json,
-            portal_cred_salt, portal_cred_hash, receipt_r2_key, transcript_r2_key,
+    `SELECT application_code, student_type, new_admission_subtype, expected_fee_etb, applicant_json,
+            portal_cred_salt, portal_cred_hash, receipt_r2_key, transcript_r2_key, ministry_card_r2_key,
             portrait_r2_key, payment_tx_ref,
             decision_status, admin_feedback, assigned_enrollment_id,
             assigned_grade, assigned_section, submitted_at, decided_at, updated_at
@@ -3584,21 +5200,157 @@ async function handlePostAdminEnrollmentDecide(
   let canonicalStudent: Record<string, unknown> | null = null;
 
   if (decision === 'APPROVED') {
+    let applicant: Record<string, unknown> = {};
+    try {
+      const parsed = JSON.parse(existing.applicant_json) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        applicant = parsed as Record<string, unknown>;
+      }
+    } catch {
+      applicant = {};
+    }
+
+    const mergeIntoId = sanitizeOptionalText(body.mergeIntoEnrollmentId, 60).toUpperCase();
+    const allowSeparate = body.allowSeparate === true;
     const requestedEnrId = sanitizeOptionalText(body.assignedEnrollmentId, 60).toUpperCase();
-    assignedEnrollmentId = (existing.assigned_enrollment_id || requestedEnrId || '').toUpperCase();
+    assignedEnrollmentId = (
+      mergeIntoId ||
+      existing.assigned_enrollment_id ||
+      requestedEnrId ||
+      ''
+    ).toUpperCase();
     const gNum = Number(body.assignedGrade ?? existing.assigned_grade);
     assignedSection =
       sanitizeOptionalText(body.assignedSection ?? existing.assigned_section, 12).toUpperCase() || 'A';
 
+    const incomingOeb =
+      typeof applicant.oebStuCode === 'string' && OEB_STU_CODE_RE.test(applicant.oebStuCode.trim())
+        ? applicant.oebStuCode.trim()
+        : '';
+    const incomingG8 =
+      typeof applicant.grade8AdmissionCode === 'string' &&
+      GRADE8_CODE_RE.test(applicant.grade8AdmissionCode.trim())
+        ? applicant.grade8AdmissionCode.trim()
+        : '';
+    const incomingFin =
+      typeof applicant.fin === 'string' ? applicant.fin.replace(/\D/g, '') : '';
+    const incomingFan =
+      typeof applicant.fan === 'string' ? applicant.fan.replace(/\D/g, '') : '';
+    const incomingName = normalizeNameExact(applicant.fullName);
+    const incomingDob = sanitizeOptionalText(applicant.dateOfBirth, 20);
+
+    // Load active students once for duplicate guard & OEB uniqueness check
+    const activeStudentsRes = await env.DB.prepare(
+      `SELECT record_id, payload_json
+       FROM sync_records
+       WHERE collection = 'students' AND deleted_at IS NULL`,
+    ).all<{record_id: string; payload_json: string}>();
+    const activeRows = activeStudentsRes.results || [];
+
+    const parsedActive: Array<{id: string; payload: Record<string, unknown>}> = [];
+    for (const r of activeRows) {
+      try {
+        const p = JSON.parse(r.payload_json) as unknown;
+        if (p && typeof p === 'object' && !Array.isArray(p)) {
+          const obj = p as Record<string, unknown>;
+          if (!obj.deletedAt && obj.registrationStatus !== 'Withdrawn') {
+            parsedActive.push({id: r.record_id, payload: obj});
+          }
+        }
+      } catch {
+        // skip malformed row
+      }
+    }
+
+    // Duplicate check before allocating a fresh ENR-... ID for a New application
+    if (existing.student_type === 'New' && !assignedEnrollmentId && !allowSeparate) {
+      let matchedRow: {id: string; payload: Record<string, unknown>; reason: string} | null = null;
+      for (const s of parsedActive) {
+        const sOeb = typeof s.payload.oebStuCode === 'string' ? s.payload.oebStuCode.trim() : '';
+        const sG8 =
+          typeof s.payload.grade8AdmissionCode === 'string'
+            ? s.payload.grade8AdmissionCode.trim()
+            : '';
+        const sFin = typeof s.payload.fin === 'string' ? s.payload.fin.replace(/\D/g, '') : '';
+        const sFan = typeof s.payload.fan === 'string' ? s.payload.fan.replace(/\D/g, '') : '';
+        const sName = normalizeNameExact(s.payload.fullName);
+        const sDob = sanitizeOptionalText(s.payload.dateOfBirth, 20);
+
+        if (incomingOeb && sOeb && incomingOeb === sOeb) {
+          matchedRow = {id: s.id, payload: s.payload, reason: 'OEB Student ID (STU Number)'};
+          break;
+        }
+        if (incomingG8 && sG8 && incomingG8 === sG8) {
+          matchedRow = {id: s.id, payload: s.payload, reason: 'Grade 8 Admission Code'};
+          break;
+        }
+        if (incomingFin.length >= 6 && sFin === incomingFin) {
+          matchedRow = {id: s.id, payload: s.payload, reason: 'FIN'};
+          break;
+        }
+        if (incomingFan.length >= 6 && sFan === incomingFan) {
+          matchedRow = {id: s.id, payload: s.payload, reason: 'FAN'};
+          break;
+        }
+        if (incomingName && incomingDob && sName === incomingName && sDob === incomingDob) {
+          matchedRow = {id: s.id, payload: s.payload, reason: 'Full Name + Date of Birth'};
+          break;
+        }
+      }
+      if (matchedRow) {
+        return jsonResponse(
+          {
+            ok: false,
+            code: 'DUPLICATE_STUDENT_FOUND',
+            error: `Possible duplicate student found: ${String(matchedRow.payload.fullName || matchedRow.id)} (${matchedRow.id}) matched by ${matchedRow.reason}.`,
+            existingStudent: {
+              id: matchedRow.id,
+              fullName: String(matchedRow.payload.fullName || matchedRow.id),
+              grade: Number(matchedRow.payload.grade || 9),
+              section: String(matchedRow.payload.section || 'A'),
+              stream: String(matchedRow.payload.stream || 'General'),
+              matchReason: matchedRow.reason,
+            },
+          },
+          409,
+          corsHeaders,
+        );
+      }
+    }
+
+    // Enforce unique oebStuCode across active students (unless merging into the matching record)
+    if (incomingOeb && !allowSeparate) {
+      const oebOwner = parsedActive.find(
+        (s) =>
+          s.id.toUpperCase() !== assignedEnrollmentId &&
+          typeof s.payload.oebStuCode === 'string' &&
+          s.payload.oebStuCode.trim() === incomingOeb,
+      );
+      if (oebOwner) {
+        return jsonResponse(
+          {
+            ok: false,
+            code: 'DUPLICATE_OEB_STU_CODE',
+            error: `OEB Student ID ${incomingOeb} is already assigned to active student ${oebOwner.id}.`,
+            existingStudent: {
+              id: oebOwner.id,
+              fullName: String(oebOwner.payload.fullName || oebOwner.id),
+              grade: Number(oebOwner.payload.grade || 9),
+              section: String(oebOwner.payload.section || 'A'),
+              stream: String(oebOwner.payload.stream || 'General'),
+              matchReason: 'OEB Student ID (STU Number)',
+            },
+          },
+          409,
+          corsHeaders,
+        );
+      }
+    }
+
     if (!assignedEnrollmentId && existing.student_type === 'New') {
       const settingsConfig = await readPublicEnrollmentConfigFromDb(env.DB);
       const yearStr = settingsConfig.academicYear || '2019';
-      const existingEnrsRes = await env.DB.prepare(
-        `SELECT record_id FROM sync_records WHERE collection = 'students' AND record_id LIKE ?`,
-      )
-        .bind(`ENR-${yearStr}-%`)
-        .all<{record_id: string}>();
-      const existingIds = new Set((existingEnrsRes.results || []).map((r) => r.record_id));
+      const existingIds = new Set(activeRows.map((r) => r.record_id));
       let seq = 1;
       while (true) {
         const candidate = `ENR-${yearStr}-${String(seq).padStart(4, '0')}`;
@@ -3629,16 +5381,6 @@ async function handlePostAdminEnrollmentDecide(
       );
     }
     assignedGrade = gNum;
-
-    let applicant: Record<string, unknown> = {};
-    try {
-      const parsed = JSON.parse(existing.applicant_json) as unknown;
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        applicant = parsed as Record<string, unknown>;
-      }
-    } catch {
-      applicant = {};
-    }
 
     const existingStudentRow = await env.DB.prepare(
       `SELECT payload_json FROM sync_records WHERE collection = 'students' AND record_id = ? LIMIT 1`,
@@ -3686,13 +5428,50 @@ async function handlePostAdminEnrollmentDecide(
       extractEmergencyName(applicant) || extractEmergencyName(prevStudent);
     const emergencyContactNumber =
       extractEmergencyNumber(applicant) || extractEmergencyNumber(prevStudent);
+    const previousSchoolVal =
+      sanitizeOptionalText(applicant.previousSchool, 140) ||
+      sanitizeOptionalText(prevStudent.previousSchool, 140);
+    const lastGradeVal =
+      sanitizeOptionalText(applicant.lastGrade ?? applicant.lastGradeCompleted, 40) ||
+      sanitizeOptionalText(prevStudent.lastGrade, 40);
+    const originAddressVal =
+      sanitizeOptionalText(applicant.originAddress, 240) ||
+      sanitizeOptionalText(prevStudent.originAddress, 240);
+    const prevOrigin =
+      prevStudent.origin && typeof prevStudent.origin === 'object'
+        ? (prevStudent.origin as Record<string, unknown>)
+        : {};
+    const mergedOrigin =
+      previousSchoolVal || lastGradeVal || originAddressVal
+        ? {
+            region: sanitizeOptionalText(prevOrigin.region, 80),
+            zone: sanitizeOptionalText(prevOrigin.zone, 80),
+            woreda: sanitizeOptionalText(prevOrigin.woreda, 80),
+            town: sanitizeOptionalText(prevOrigin.town, 80),
+            kebele: sanitizeOptionalText(prevOrigin.kebele, 80),
+            previousSchoolName: previousSchoolVal || sanitizeOptionalText(prevOrigin.previousSchoolName, 140),
+            lastGradeCompleted: lastGradeVal || sanitizeOptionalText(prevOrigin.lastGradeCompleted, 40),
+            previousStream:
+              sanitizeOptionalText(applicant.previousStream, 40) ||
+              sanitizeOptionalText(prevOrigin.previousStream, 40),
+            transferCertNo:
+              sanitizeOptionalText(applicant.transferCertNo, 60) ||
+              sanitizeOptionalText(prevOrigin.transferCertNo, 60),
+          }
+        : undefined;
 
     canonicalStudent = {
       ...prevStudent,
       id: assignedEnrollmentId,
-      fullName: sanitizeOptionalText(applicant.fullName, 120) || sanitizeOptionalText(prevStudent.fullName, 120) || assignedEnrollmentId,
+      fullName:
+        sanitizeOptionalText(applicant.fullName, 120) ||
+        sanitizeOptionalText(prevStudent.fullName, 120) ||
+        assignedEnrollmentId,
       gender: applicant.gender === 'Female' || prevStudent.gender === 'Female' ? 'Female' : 'Male',
-      dateOfBirth: sanitizeOptionalText(applicant.dateOfBirth, 20) || sanitizeOptionalText(prevStudent.dateOfBirth, 20) || '2010-01-01',
+      dateOfBirth:
+        sanitizeOptionalText(applicant.dateOfBirth, 20) ||
+        sanitizeOptionalText(prevStudent.dateOfBirth, 20) ||
+        '2010-01-01',
       grade: assignedGrade,
       section: assignedSection,
       stream,
@@ -3706,6 +5485,16 @@ async function handlePostAdminEnrollmentDecide(
       emergencyContactName,
       emergencyContactNumber,
       emergencyPhone: emergencyContactNumber,
+      ...(incomingOeb
+        ? {oebStuCode: incomingOeb}
+        : typeof prevStudent.oebStuCode === 'string' && prevStudent.oebStuCode.trim()
+          ? {oebStuCode: prevStudent.oebStuCode.trim()}
+          : {}),
+      ...(incomingG8
+        ? {grade8AdmissionCode: incomingG8}
+        : typeof prevStudent.grade8AdmissionCode === 'string' && prevStudent.grade8AdmissionCode.trim()
+          ? {grade8AdmissionCode: prevStudent.grade8AdmissionCode.trim()}
+          : {}),
       ...(typeof applicant.motherName === 'string' && applicant.motherName.trim()
         ? {motherName: applicant.motherName.trim()}
         : {}),
@@ -3722,8 +5511,13 @@ async function handlePostAdminEnrollmentDecide(
         ? {address: applicant.address.trim()}
         : {}),
       ...(applicant.addressParts ? {addressParts: applicant.addressParts} : {}),
+      ...(previousSchoolVal ? {previousSchool: previousSchoolVal} : {}),
+      ...(lastGradeVal ? {lastGrade: lastGradeVal} : {}),
+      ...(originAddressVal ? {originAddress: originAddressVal} : {}),
+      ...(mergedOrigin ? {origin: mergedOrigin} : {}),
       receiptR2Key: existing.receipt_r2_key,
       ...(existing.transcript_r2_key ? {transcriptR2Key: existing.transcript_r2_key} : {}),
+      ...(existing.ministry_card_r2_key ? {ministryCardR2Key: existing.ministry_card_r2_key} : {}),
       ...(existing.portrait_r2_key ? {portraitR2Key: existing.portrait_r2_key} : {}),
       onlineEnrollmentHistory: mergedHistory,
       enrolledAt: sanitizeOptionalText(prevStudent.enrolledAt, 40) || now,
@@ -3820,6 +5614,23 @@ async function handlePostAdminEnrollmentDecide(
     }
 
     await runBatchChunked(env.DB, batchStmts);
+    const actor = await resolveAuditActor(request, env, null);
+    await recordAuditEvent(env, {
+      actionType: 'APPROVED',
+      collection: 'online_enrollments',
+      recordId: applicationCode,
+      summary: `Approved ${existing.student_type} application ${applicationCode} as ${assignedEnrollmentId} (Grade ${assignedGrade} ${assignedSection})`,
+      actorId: actor.actorId,
+      actorName: actor.actorName,
+      actorRole: actor.actorRole,
+      beforeJson: JSON.stringify({decisionStatus: existing.decision_status}),
+      afterJson: JSON.stringify({
+        decisionStatus: 'APPROVED',
+        assignedEnrollmentId,
+        assignedGrade,
+        assignedSection,
+      }),
+    });
   } else {
     await env.DB.prepare(
       `UPDATE online_enrollments
@@ -3831,6 +5642,18 @@ async function handlePostAdminEnrollmentDecide(
     )
       .bind(adminFeedback, now, now, applicationCode)
       .run();
+    const actor = await resolveAuditActor(request, env, null);
+    await recordAuditEvent(env, {
+      actionType: 'REJECTED',
+      collection: 'online_enrollments',
+      recordId: applicationCode,
+      summary: `Rejected application ${applicationCode}`,
+      actorId: actor.actorId,
+      actorName: actor.actorName,
+      actorRole: actor.actorRole,
+      beforeJson: JSON.stringify({decisionStatus: existing.decision_status}),
+      afterJson: JSON.stringify({decisionStatus: 'REJECTED', adminFeedback}),
+    });
   }
 
   const summary = await buildEnrollmentSummary(env.DB);
@@ -3961,8 +5784,34 @@ async function handleGetCheckPayment(
   await ensureSchemaUpgrades(env.DB);
   const url = new URL(request.url);
   const txRef = normalizePaymentTxRef(url.searchParams.get('ref'));
-  const expectedAmount = toNonNegativeFee(url.searchParams.get('expected'));
+  let expectedAmount = toNonNegativeFee(url.searchParams.get('expected'));
   const appCode = sanitizeOptionalText(url.searchParams.get('appCode'), 32).toUpperCase();
+
+  if (expectedAmount <= 0 && appCode && APPLICATION_CODE_RE.test(appCode)) {
+    const enrollRow = await env.DB.prepare(
+      `SELECT student_type, new_admission_subtype, expected_fee_etb
+       FROM online_enrollments
+       WHERE application_code = ?
+       LIMIT 1`,
+    )
+      .bind(appCode)
+      .first<{
+        student_type: AdmissionStudentType;
+        new_admission_subtype?: NewAdmissionSubtype | null;
+        expected_fee_etb: number;
+      }>();
+    if (enrollRow) {
+      expectedAmount = toNonNegativeFee(enrollRow.expected_fee_etb);
+      if (expectedAmount <= 0) {
+        const cfg = await readPublicEnrollmentConfigFromDb(env.DB);
+        expectedAmount = resolveExpectedFeeEtb(
+          cfg,
+          enrollRow.student_type,
+          enrollRow.new_admission_subtype,
+        );
+      }
+    }
+  }
 
   if (!txRef || !PAYMENT_TX_REF_RE.test(txRef)) {
     return jsonResponse(
@@ -4434,6 +6283,19 @@ async function handlePostRecycleBinRestore(
     .bind(JSON.stringify(parsed), now, collection, recordId)
     .run();
 
+  const actor = await resolveAuditActor(request, env, null);
+  await recordAuditEvent(env, {
+    actionType: 'RESTORED',
+    collection,
+    recordId,
+    summary: `Restored ${collection}/${recordId} from Recycle Bin`,
+    actorId: actor.actorId,
+    actorName: actor.actorName,
+    actorRole: actor.actorRole,
+    beforeJson: row.payload_json,
+    afterJson: JSON.stringify(parsed),
+  });
+
   return jsonResponse({ok: true, collection, recordId, restoredAt: now}, 200, corsHeaders);
 }
 
@@ -4480,6 +6342,18 @@ async function handlePostRecycleBinPurge(
       await env.MEDIA.delete(key).catch(() => {});
     }
   }
+  const actor = await resolveAuditActor(request, env, null);
+  await recordAuditEvent(env, {
+    actionType: 'PERMANENT_PURGED',
+    collection,
+    recordId,
+    summary: `Permanently purged ${collection}/${recordId}`,
+    actorId: actor.actorId,
+    actorName: actor.actorName,
+    actorRole: actor.actorRole,
+    beforeJson: row?.payload_json || null,
+    afterJson: null,
+  });
 
   return jsonResponse({ok: true, collection, recordId, purged: true}, 200, corsHeaders);
 }
@@ -4527,6 +6401,426 @@ function languageLabel(lang: unknown): string {
   if (lang === 'en') return 'English';
   return 'Afaan Oromo';
 }
+
+let part5TablesReady = false;
+
+async function ensurePart5Tables(env: Env): Promise<void> {
+  if (part5TablesReady) return;
+  try {
+    await env.DB.batch([
+      env.DB.prepare(
+        `CREATE TABLE IF NOT EXISTS admin_assistant_memory (
+          memory_id TEXT PRIMARY KEY,
+          category TEXT NOT NULL CHECK (category IN ('RULE', 'GOAL', 'PREFERENCE', 'NOTE')),
+          content TEXT NOT NULL,
+          is_active INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )`,
+      ),
+      env.DB.prepare(
+        `CREATE INDEX IF NOT EXISTS idx_admin_assistant_memory_active_updated
+         ON admin_assistant_memory (is_active, updated_at DESC)`,
+      ),
+    ]);
+    part5TablesReady = true;
+  } catch {
+    // non-fatal if already initialized
+  }
+}
+
+async function enforceAdminOnlyRequest(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response | null> {
+  const headerRole = request.headers.get('X-School-Role')?.trim();
+  if (headerRole && headerRole !== 'Admin' && headerRole !== 'MASTER_ADMIN') {
+    return jsonResponse(
+      {ok: false, error: 'Admin access required for Assistant.'},
+      403,
+      corsHeaders,
+    );
+  }
+  const deviceId = resolveRequestDeviceId(request);
+  if (deviceId) {
+    try {
+      const row = await getDeviceSessionRow(env.DB, deviceId);
+      if (row) {
+        if (row.status === 'banned') {
+          return jsonResponse(
+            {ok: false, status: 'banned', error: 'This device has been banned by the school Admin.'},
+            403,
+            corsHeaders,
+          );
+        }
+        if (row.status === 'logged_out') {
+          return jsonResponse(
+            {ok: false, status: 'logged_out', error: 'Session expired — please sign in again.'},
+            401,
+            corsHeaders,
+          );
+        }
+        if (row.role !== 'Admin' && row.role !== 'MASTER_ADMIN') {
+          return jsonResponse(
+            {ok: false, error: 'Admin access required for Assistant.'},
+            403,
+            corsHeaders,
+          );
+        }
+      }
+    } catch {
+      // fail safely if device table unavailable
+    }
+  }
+  return null;
+}
+
+function containsSensitiveMemoryData(raw: string): string | null {
+  const text = raw.trim();
+  if (!text) return 'Memory text cannot be empty.';
+  if (
+    /\b(password|passwd|pwd|pbkdf2|password_hash|password_salt|recovery\s*pin|pin\s*code|sync\s*key|x-school-sync-key|api\s*key|gemini_api_key|webhook\s*secret|bearer\s+)\b/i.test(
+      text,
+    )
+  ) {
+    return 'Assistant Memory cannot store passwords, PINs, salts, hashes, or API/sync keys.';
+  }
+  if (/AIza[0-9A-Za-z_-]{20,}/.test(text)) {
+    return 'Detected an API key pattern. Assistant Memory cannot store credentials.';
+  }
+  if (
+    /\b(fin|fan|oeb\s*stu|stu\s*number|grade\s*8\s*code|enr-|tch-)\b/i.test(text) &&
+    /\d{4,}/.test(text)
+  ) {
+    return 'Do not store student or teacher IDs, FIN/FAN numbers, or OEB codes in Assistant Memory.';
+  }
+  if (/(\+?251[\s-]?[79]\d{8})|(\b0[79]\d{8}\b)|(\b\d{12}\b)|(\b\d{16}\b)/.test(text)) {
+    return 'Do not store phone numbers or 12/16-digit FIN/FAN numbers in Assistant Memory.';
+  }
+  return null;
+}
+
+function scrubExternalText(raw: unknown, maxLen = 160): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .replace(/(\+?251[\s-]?[79]\d{8})|(\b0[79]\d{8}\b)/g, '[redacted-phone]')
+    .replace(/\b(ENR|TCH)-\d{4}-\d+\b/gi, '[redacted-id]')
+    .replace(/\b\d{12,16}\b/g, '[redacted-num]')
+    .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[redacted-key]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+const FORBIDDEN_CONTEXT_KEYS = new Set([
+  'fullname',
+  'studentname',
+  'teachername',
+  'mothername',
+  'fathername',
+  'emergencycontactname',
+  'emergencycontactnumber',
+  'phone',
+  'phonenumber',
+  'address',
+  'residentialaddress',
+  'fin',
+  'fan',
+  'oebstucode',
+  'grade8admissioncode',
+  'enrollmentid',
+  'teacherid',
+  'studentid',
+  'password',
+  'passwordhash',
+  'passwordsalt',
+  'pin',
+  'pinhash',
+  'salt',
+  'hash',
+  'synckey',
+]);
+
+function sanitizeLiveSchoolContext(raw: unknown): Record<string, unknown> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const cleanValue = (val: unknown, depth: number): unknown => {
+    if (depth > 4) return null;
+    if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
+    if (typeof val === 'boolean' || val === null) return val;
+    if (typeof val === 'string') return scrubExternalText(val, 100);
+    if (Array.isArray(val)) {
+      return val.slice(0, 50).map((item) => cleanValue(item, depth + 1));
+    }
+    if (typeof val === 'object') {
+      const obj = val as Record<string, unknown>;
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(obj)) {
+        if (FORBIDDEN_CONTEXT_KEYS.has(k.toLowerCase())) continue;
+        out[k.slice(0, 48)] = cleanValue(v, depth + 1);
+      }
+      return out;
+    }
+    return null;
+  };
+  return (cleanValue(raw, 0) as Record<string, unknown>) || {};
+}
+
+const ALLOWED_ASSISTANT_ACTION_TYPES = new Set([
+  'SEND_ANNOUNCEMENT',
+  'PUBLISH_MATERIAL',
+  'TOGGLE_DETAILED_MARKS',
+  'DRAFT_OFFICIAL_LETTER',
+  'OPEN_PENDING_APPROVALS',
+  'RUN_TERM_READINESS_CHECK',
+  'TRIGGER_CLOUD_SYNC',
+  'OPEN_PROMOTION_PREVIEW',
+  'SAVE_MEMORY_RULE',
+  'DELETE_MEMORY_RULE',
+  'NAVIGATE_VIEW',
+]);
+
+const SAFE_AUTO_RUN_TYPES = new Set([
+  'DRAFT_OFFICIAL_LETTER',
+  'OPEN_PENDING_APPROVALS',
+  'RUN_TERM_READINESS_CHECK',
+  'TRIGGER_CLOUD_SYNC',
+  'SAVE_MEMORY_RULE',
+  'NAVIGATE_VIEW',
+]);
+
+function sanitizeProposedActions(raw: unknown): Array<Record<string, unknown>> {
+  if (!Array.isArray(raw)) return [];
+  const validated: Array<Record<string, unknown>> = [];
+  for (let i = 0; i < Math.min(raw.length, 5); i++) {
+    const item = raw[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const type = typeof obj.type === 'string' ? obj.type.trim().toUpperCase() : '';
+    if (!ALLOWED_ASSISTANT_ACTION_TYPES.has(type)) continue;
+    const title = sanitizeShortText(obj.title, type.replace(/_/g, ' '), 100);
+    const summary = sanitizeOptionalText(obj.summary, 280) || title;
+    const impact = sanitizeOptionalText(obj.impact, 200) || 'Executes this Admin action directly inside your workspace.';
+    const params =
+      obj.params && typeof obj.params === 'object' && !Array.isArray(obj.params)
+        ? (obj.params as Record<string, unknown>)
+        : {};
+    // Strip any secret keys from action params
+    const safeParams: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(params)) {
+      if (FORBIDDEN_CONTEXT_KEYS.has(k.toLowerCase())) continue;
+      if (typeof v === 'string') safeParams[k] = v.slice(0, 3500);
+      else if (typeof v === 'number' || typeof v === 'boolean') safeParams[k] = v;
+      else if (Array.isArray(v)) {
+        safeParams[k] = v
+          .slice(0, 40)
+          .filter((x) => typeof x === 'string' || typeof x === 'number')
+          .map((x) => (typeof x === 'string' ? x.slice(0, 120) : x));
+      }
+    }
+    const riskLevel = SAFE_AUTO_RUN_TYPES.has(type) ? 'safe' : 'confirm';
+    if (type === 'SAVE_MEMORY_RULE') {
+      const memText = typeof safeParams.content === 'string' ? safeParams.content : '';
+      if (!memText || containsSensitiveMemoryData(memText)) continue;
+    }
+    validated.push({
+      id: `act-${Date.now()}-${i}`,
+      type,
+      riskLevel,
+      title,
+      summary,
+      impact,
+      params: safeParams,
+    });
+  }
+  return validated;
+}
+
+interface AssistantMemoryRow {
+  memory_id: string;
+  category: string;
+  content: string;
+  is_active: number;
+  created_at: string;
+  updated_at: string;
+}
+
+function mapMemoryRow(row: AssistantMemoryRow) {
+  return {
+    memoryId: row.memory_id,
+    category:
+      row.category === 'RULE' ||
+      row.category === 'GOAL' ||
+      row.category === 'PREFERENCE' ||
+      row.category === 'NOTE'
+        ? row.category
+        : 'NOTE',
+    content: row.content,
+    isActive: Number(row.is_active) === 1,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+async function handleGetAssistantMemory(
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  await ensurePart5Tables(env);
+  const res = await env.DB.prepare(
+    `SELECT memory_id, category, content, is_active, created_at, updated_at
+     FROM admin_assistant_memory
+     ORDER BY is_active DESC, updated_at DESC
+     LIMIT 100`,
+  ).all<AssistantMemoryRow>();
+  return jsonResponse(
+    {ok: true, items: (res.results || []).map(mapMemoryRow)},
+    200,
+    corsHeaders,
+  );
+}
+
+async function handlePostAssistantMemory(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  await ensurePart5Tables(env);
+  let body: {memoryId?: unknown; category?: unknown; content?: unknown; isActive?: unknown};
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return jsonResponse({ok: false, error: 'Invalid JSON body.'}, 400, corsHeaders);
+  }
+  const rawCat = typeof body.category === 'string' ? body.category.trim().toUpperCase() : 'RULE';
+  const category =
+    rawCat === 'RULE' || rawCat === 'GOAL' || rawCat === 'PREFERENCE' || rawCat === 'NOTE'
+      ? rawCat
+      : 'RULE';
+  const content = typeof body.content === 'string' ? body.content.trim().slice(0, 500) : '';
+  const sensitiveErr = containsSensitiveMemoryData(content);
+  if (sensitiveErr) {
+    return jsonResponse({ok: false, error: sensitiveErr}, 400, corsHeaders);
+  }
+  const now = new Date().toISOString();
+  const memoryId =
+    typeof body.memoryId === 'string' && body.memoryId.trim()
+      ? body.memoryId.trim().slice(0, 80)
+      : `MEM-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+  const isActive = body.isActive === false ? 0 : 1;
+
+  await env.DB.prepare(
+    `INSERT INTO admin_assistant_memory (memory_id, category, content, is_active, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(memory_id) DO UPDATE SET
+       category = excluded.category,
+       content = excluded.content,
+       is_active = excluded.is_active,
+       updated_at = excluded.updated_at`,
+  )
+    .bind(memoryId, category, content, isActive, now, now)
+    .run();
+
+  return jsonResponse(
+    {
+      ok: true,
+      item: {
+        memoryId,
+        category,
+        content,
+        isActive: isActive === 1,
+        createdAt: now,
+        updatedAt: now,
+      },
+    },
+    200,
+    corsHeaders,
+  );
+}
+
+async function handlePatchAssistantMemory(
+  memoryId: string,
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  await ensurePart5Tables(env);
+  if (!memoryId) {
+    return jsonResponse({ok: false, error: 'memoryId is required.'}, 400, corsHeaders);
+  }
+  let body: {category?: unknown; content?: unknown; isActive?: unknown};
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return jsonResponse({ok: false, error: 'Invalid JSON body.'}, 400, corsHeaders);
+  }
+  const existing = await env.DB.prepare(
+    `SELECT memory_id, category, content, is_active, created_at, updated_at
+     FROM admin_assistant_memory
+     WHERE memory_id = ?`,
+  )
+    .bind(memoryId)
+    .all<AssistantMemoryRow>();
+  const row = existing.results?.[0];
+  if (!row) {
+    return jsonResponse({ok: false, error: 'Memory rule not found.'}, 404, corsHeaders);
+  }
+  const rawCat = typeof body.category === 'string' ? body.category.trim().toUpperCase() : row.category;
+  const category =
+    rawCat === 'RULE' || rawCat === 'GOAL' || rawCat === 'PREFERENCE' || rawCat === 'NOTE'
+      ? rawCat
+      : row.category;
+  const content =
+    typeof body.content === 'string' ? body.content.trim().slice(0, 500) : row.content;
+  const sensitiveErr = containsSensitiveMemoryData(content);
+  if (sensitiveErr) {
+    return jsonResponse({ok: false, error: sensitiveErr}, 400, corsHeaders);
+  }
+  const isActive =
+    typeof body.isActive === 'boolean' ? (body.isActive ? 1 : 0) : row.is_active;
+  const now = new Date().toISOString();
+
+  await env.DB.prepare(
+    `UPDATE admin_assistant_memory
+     SET category = ?, content = ?, is_active = ?, updated_at = ?
+     WHERE memory_id = ?`,
+  )
+    .bind(category, content, isActive, now, memoryId)
+    .run();
+
+  return jsonResponse(
+    {
+      ok: true,
+      item: {
+        memoryId,
+        category,
+        content,
+        isActive: isActive === 1,
+        createdAt: row.created_at,
+        updatedAt: now,
+      },
+    },
+    200,
+    corsHeaders,
+  );
+}
+
+async function handleDeleteAssistantMemory(
+  memoryId: string,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  await ensurePart5Tables(env);
+  if (!memoryId) {
+    return jsonResponse({ok: false, error: 'memoryId is required.'}, 400, corsHeaders);
+  }
+  await env.DB.prepare(`DELETE FROM admin_assistant_memory WHERE memory_id = ?`)
+    .bind(memoryId)
+    .run();
+  return jsonResponse({ok: true, deletedId: memoryId}, 200, corsHeaders);
+}
+
+
 
 async function handlePostAdminAiAssist(
   request: Request,
@@ -4588,10 +6882,13 @@ async function handlePostAdminAiChat(
   env: Env,
   corsHeaders: Record<string, string>,
 ): Promise<Response> {
+  await ensurePart5Tables(env);
   let body: {
     language?: unknown;
     messages?: unknown;
     snapshot?: unknown;
+    liveContext?: unknown;
+    memoryRules?: unknown;
   };
   try {
     body = (await request.json()) as typeof body;
@@ -4600,7 +6897,7 @@ async function handlePostAdminAiChat(
   }
 
   const langName = languageLabel(body.language);
-  const rawMessages = Array.isArray(body.messages) ? body.messages.slice(-16) : [];
+  const rawMessages = Array.isArray(body.messages) ? body.messages.slice(-20) : [];
   if (rawMessages.length === 0) {
     return jsonResponse({ok: false, error: 'At least one message is required.'}, 400, corsHeaders);
   }
@@ -4609,7 +6906,7 @@ async function handlePostAdminAiChat(
     .map((m) => {
       const obj = (m && typeof m === 'object' ? m : {}) as Record<string, unknown>;
       const role = obj.role === 'model' ? 'model' : 'user';
-      const text = sanitizeOptionalText(obj.text, 1200);
+      const text = scrubExternalText(obj.text, 1600);
       if (!text) return null;
       return {role, parts: [{text}]};
     })
@@ -4619,8 +6916,89 @@ async function handlePostAdminAiChat(
     return jsonResponse({ok: false, error: 'At least one message is required.'}, 400, corsHeaders);
   }
 
-  const safeSnapshot = body.snapshot ? sanitizeAggregateMetrics(body.snapshot) : null;
-  const systemInstruction = `You are a helpful school leadership strategy assistant for Biftu Bari Secondary School. Respond clearly and concisely in ${langName}. Never request or store student/teacher names, IDs, FIN/FAN, phone numbers, addresses, emergency contacts, or passwords.${safeSnapshot ? ` Anonymous aggregate snapshot: ${JSON.stringify(safeSnapshot)}` : ''}`;
+  // Merge active D1 persistent memory rules with any sanitized client-cached rules
+  const memorySet = new Set<string>();
+  const activeRules: string[] = [];
+  try {
+    const dbMem = await env.DB.prepare(
+      `SELECT category, content FROM admin_assistant_memory WHERE is_active = 1 ORDER BY updated_at DESC LIMIT 30`,
+    ).all<{category: string; content: string}>();
+    for (const r of dbMem.results || []) {
+      const safeContent = scrubExternalText(r.content, 240);
+      if (safeContent && !containsSensitiveMemoryData(safeContent)) {
+        const line = `[${r.category}] ${safeContent}`;
+        if (!memorySet.has(line)) {
+          memorySet.add(line);
+          activeRules.push(line);
+        }
+      }
+    }
+  } catch {
+    // non-fatal if memory table not ready
+  }
+  if (Array.isArray(body.memoryRules)) {
+    for (const item of body.memoryRules.slice(0, 30)) {
+      const obj = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+      const safeContent = scrubExternalText(obj.content, 240);
+      const cat = typeof obj.category === 'string' ? obj.category.toUpperCase() : 'RULE';
+      if (safeContent && !containsSensitiveMemoryData(safeContent)) {
+        const line = `[${cat}] ${safeContent}`;
+        if (!memorySet.has(line)) {
+          memorySet.add(line);
+          activeRules.push(line);
+        }
+      }
+    }
+  }
+
+  const safeLiveContext = body.liveContext
+    ? sanitizeLiveSchoolContext(body.liveContext)
+    : body.snapshot
+      ? sanitizeAggregateMetrics(body.snapshot)
+      : null;
+
+  const memoryBlock =
+    activeRules.length > 0
+      ? `\n\nSTANDING SCHOOL RULES & ADMIN MEMORY (always honor these):\n- ${activeRules.join('\n- ')}`
+      : '';
+
+  const contextBlock = safeLiveContext
+    ? `\n\nLIVE ANONYMIZED SCHOOL CONTEXT (strictly zero PII — use exact counts, section codes, pass rates, readiness gaps, teacher period loads, and pending counts):\n${JSON.stringify(safeLiveContext)}`
+    : '';
+
+  const systemInstruction = `You are Assistant, the trusted Admin Work Partner & Live School Co-Pilot for Biftu Bari Secondary School (Grades 9–12, Ethiopia).
+Respond like a practical, insightful, warm human school administrator and strategic planner — clear, concise, structured with actionable steps, and fluent in ${langName} (when Afaan Oromo, write clean natural Qubee; when Amharic, write clear Amharic).
+Think widely and creatively about timetable bottlenecks, Grade 12 national exam pass-rate boosts, teacher workload balancing, student attendance interventions, parent outreach, and operational workflows.
+
+PRIVACY & SECURITY BOUNDARY:
+- Never ask for, invent, or output student/teacher full names, ENR-.../TCH-... IDs, oebStuCode, grade8AdmissionCode, FIN, FAN, phone numbers, addresses, mother's names, emergency contacts, passwords, PINs, salts, hashes, or sync keys. Use anonymized section codes (e.g., G12A-N) and teacher codes (e.g., T-01).
+
+ONE-CLICK ACTION EXECUTION:
+Whenever the Admin commands you to perform or prepare a real school action (send notice/announcement, publish learning material/worksheet notice, toggle detailed student marks, draft an official letter, open pending online approvals, run a term readiness check, trigger cloud sync, preview academic year promotion/rollover, save/delete a memory rule, or navigate to a view), FIRST write a short helpful explanation, and THEN append EXACTLY ONE fenced JSON block at the very end using this exact tag:
+\`\`\`assistant-actions
+[
+  {
+    "type": "SEND_ANNOUNCEMENT | PUBLISH_MATERIAL | TOGGLE_DETAILED_MARKS | DRAFT_OFFICIAL_LETTER | OPEN_PENDING_APPROVALS | RUN_TERM_READINESS_CHECK | TRIGGER_CLOUD_SYNC | OPEN_PROMOTION_PREVIEW | SAVE_MEMORY_RULE | DELETE_MEMORY_RULE | NAVIGATE_VIEW",
+    "title": "Short action title",
+    "summary": "Clear 1-sentence summary of what will happen",
+    "impact": "Exact target and effect",
+    "params": {}
+  }
+]
+\`\`\`
+Action param schemas:
+- SEND_ANNOUNCEMENT: { "audienceGroup": "STAFF"|"STUDENTS"|"BOTH", "staffScope": "ALL"|"HOMEROOM", "studentScope": "ALL"|"CLASS_MONITORS"|"SECTIONS", "priority": "NORMAL"|"URGENT", "title": "...", "bodyText": "...", "channels": ["PORTAL"] }
+- PUBLISH_MATERIAL: { "category": "SHORT_NOTE"|"WORKSHEET"|"ASSIGNMENT"|"ANNOUNCEMENT", "grade": 11, "sectionCodes": ["G11A-N"], "subjectName": "Physics", "title": "...", "bodyText": "..." }
+- TOGGLE_DETAILED_MARKS: { "enabled": true|false }
+- DRAFT_OFFICIAL_LETTER: { "language": "om"|"am"|"en"|"bilingual", "letterType": "official"|"cooperation"|"summons"|"transfer"|"warning"|"certificate", "recipient": "...", "subject": "...", "body": "..." }
+- OPEN_PENDING_APPROVALS: {}
+- RUN_TERM_READINESS_CHECK: {}
+- TRIGGER_CLOUD_SYNC: {}
+- OPEN_PROMOTION_PREVIEW: {}
+- SAVE_MEMORY_RULE: { "category": "RULE"|"GOAL"|"PREFERENCE"|"NOTE", "content": "..." }
+- DELETE_MEMORY_RULE: { "query": "phrase or memoryId" }
+- NAVIGATE_VIEW: { "route": "dashboard"|"students"|"teachers"|"marks"|"attendance"|"timetable"|"analytics"|"director"|"print"|"settings" }
+Only include the \`\`\`assistant-actions\`\`\` block when an action is clearly requested or genuinely saves the Admin a concrete step.${memoryBlock}${contextBlock}`;
 
   const aiResult = await callGeminiApi(
     env,
@@ -4628,9 +7006,9 @@ async function handlePostAdminAiChat(
     {
       systemInstruction: {parts: [{text: systemInstruction}]},
       contents,
-      generationConfig: {temperature: 0.4},
+      generationConfig: {temperature: 0.45},
     },
-    25000,
+    30000,
     true,
   );
   if (!aiResult.ok) {
@@ -4641,7 +7019,59 @@ async function handlePostAdminAiChat(
     );
   }
 
-  return new Response(aiResult.response.body, {
+  const upstreamBody = aiResult.response.body;
+  if (!upstreamBody) {
+    return jsonResponse({ok: false, error: 'Empty AI response stream.'}, 502, corsHeaders);
+  }
+
+  // Transform SSE stream to pass deltas through immediately while capturing full text
+  // so we can server-validate any trailing ```assistant-actions``` block before closing.
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+  let sseBuffer = '';
+  let fullText = '';
+
+  const transform = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      controller.enqueue(chunk);
+      sseBuffer += decoder.decode(chunk, {stream: true});
+      const lines = sseBuffer.split('\n');
+      sseBuffer = lines.pop() || '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) continue;
+        const raw = trimmed.slice(5).trim();
+        if (!raw || raw === '[DONE]') continue;
+        try {
+          const parsed = JSON.parse(raw) as {
+            candidates?: Array<{content?: {parts?: Array<{text?: string}>}}>;
+          };
+          const delta = parsed.candidates?.[0]?.content?.parts?.[0]?.text;
+          if (delta) fullText += delta;
+        } catch {
+          // ignore partial SSE JSON
+        }
+      }
+    },
+    flush(controller) {
+      const match = fullText.match(/```assistant-actions\s*([\s\S]*?)```/i);
+      if (match) {
+        try {
+          const parsedActions = JSON.parse(match[1].trim());
+          const validated = sanitizeProposedActions(parsedActions);
+          if (validated.length > 0) {
+            controller.enqueue(
+              encoder.encode(`data: ${JSON.stringify({assistantActions: validated})}\n\n`),
+            );
+          }
+        } catch {
+          // ignore malformed action JSON
+        }
+      }
+    },
+  });
+
+  return new Response(upstreamBody.pipeThrough(transform), {
     status: 200,
     headers: {
       ...corsHeaders,
@@ -4650,6 +7080,938 @@ async function handlePostAdminAiChat(
       'X-Content-Type-Options': 'nosniff',
     },
   });
+}
+
+// ---------------------------------------------------------------------------
+// PART 6 — Sovereign Master Admin ("Harun_ZaqX"), Audit Ledger & 10 Commands
+// ---------------------------------------------------------------------------
+type AuditActionType =
+  | 'CREATED'
+  | 'UPDATED'
+  | 'STORED_MEDIA'
+  | 'SOFT_DELETED'
+  | 'RESTORED'
+  | 'PERMANENT_PURGED'
+  | 'APPROVED'
+  | 'REJECTED'
+  | 'AUTH_EVENT'
+  | 'SETTINGS_CHANGED';
+
+let part6TablesReady = false;
+
+async function ensurePart6Tables(env: Env): Promise<void> {
+  if (part6TablesReady) return;
+  try {
+    await env.DB.batch([
+      env.DB.prepare(
+        `CREATE TABLE IF NOT EXISTS audit_ledger (
+          audit_id TEXT PRIMARY KEY,
+          action_type TEXT NOT NULL CHECK (action_type IN ('CREATED', 'UPDATED', 'STORED_MEDIA', 'SOFT_DELETED', 'RESTORED', 'PERMANENT_PURGED', 'APPROVED', 'REJECTED', 'AUTH_EVENT', 'SETTINGS_CHANGED')),
+          collection TEXT NOT NULL,
+          record_id TEXT NOT NULL,
+          summary TEXT NOT NULL,
+          actor_id TEXT NOT NULL,
+          actor_name TEXT NOT NULL,
+          actor_role TEXT NOT NULL,
+          before_json TEXT,
+          after_json TEXT,
+          created_at TEXT NOT NULL
+        )`,
+      ),
+      env.DB.prepare(
+        `CREATE INDEX IF NOT EXISTS idx_audit_ledger_created
+         ON audit_ledger (created_at DESC)`,
+      ),
+      env.DB.prepare(
+        `CREATE INDEX IF NOT EXISTS idx_audit_ledger_action_created
+         ON audit_ledger (action_type, created_at DESC)`,
+      ),
+      env.DB.prepare(
+        `CREATE TABLE IF NOT EXISTS sovereign_state (
+          state_key TEXT PRIMARY KEY,
+          value_json TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )`,
+      ),
+    ]);
+    part6TablesReady = true;
+  } catch {
+    // non-fatal if already initialized
+  }
+}
+
+const AUDIT_REDACT_KEYS = new Set([
+  'password',
+  'passwordsalt',
+  'passwordhash',
+  'recoverypinhash',
+  'recoverypin',
+  'pin',
+  'salt',
+  'hash',
+  'synckey',
+  'publickey',
+  'portalcredsalt',
+  'portalcredhash',
+]);
+
+function redactAuditJson(raw: string | null | undefined): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    const scrub = (v: unknown, depth: number): unknown => {
+      if (depth > 5) return '[...]';
+      if (Array.isArray(v)) return v.slice(0, 60).map((x) => scrub(x, depth + 1));
+      if (v && typeof v === 'object') {
+        const out: Record<string, unknown> = {};
+        for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+          if (AUDIT_REDACT_KEYS.has(k.toLowerCase())) {
+            out[k] = '[REDACTED]';
+          } else {
+            out[k] = scrub(val, depth + 1);
+          }
+        }
+        return out;
+      }
+      return v;
+    };
+    return JSON.stringify(scrub(parsed, 0)).slice(0, 12000);
+  } catch {
+    return raw.slice(0, 2000);
+  }
+}
+
+async function resolveAuditActor(
+  request: Request,
+  env: Env,
+  deviceRow: DeviceSessionRow | null,
+): Promise<{actorId: string; actorName: string; actorRole: string}> {
+  if (deviceRow) {
+    return {
+      actorId: deviceRow.account_id,
+      actorName: deviceRow.username,
+      actorRole: deviceRow.role,
+    };
+  }
+  const devId = resolveRequestDeviceId(request);
+  if (devId) {
+    try {
+      const row = await getDeviceSessionRow(env.DB, devId);
+      if (row) {
+        return {
+          actorId: row.account_id,
+          actorName: row.username,
+          actorRole: row.role,
+        };
+      }
+    } catch {
+      // ignore lookup error
+    }
+  }
+  const roleHint = request.headers.get('X-School-Role')?.trim() || 'Admin';
+  return {
+    actorId: devId || 'SYSTEM',
+    actorName: roleHint === 'MASTER_ADMIN' ? (env.MASTER_ADMIN_USERNAME?.trim() || 'Harun_ZaqX') : 'Authorized Session',
+    actorRole: roleHint,
+  };
+}
+
+async function recordAuditEvent(
+  env: Env,
+  entry: {
+    actionType: AuditActionType;
+    collection: string;
+    recordId: string;
+    summary: string;
+    actorId: string;
+    actorName: string;
+    actorRole: string;
+    beforeJson?: string | null;
+    afterJson?: string | null;
+  },
+): Promise<void> {
+  try {
+    await ensurePart6Tables(env);
+    const auditId = `AUD-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+    const now = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO audit_ledger (
+         audit_id, action_type, collection, record_id, summary,
+         actor_id, actor_name, actor_role, before_json, after_json, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+      .bind(
+        auditId,
+        entry.actionType,
+        entry.collection.slice(0, 64),
+        entry.recordId.slice(0, 140),
+        entry.summary.slice(0, 300),
+        entry.actorId.slice(0, 120),
+        entry.actorName.slice(0, 120),
+        entry.actorRole.slice(0, 32),
+        redactAuditJson(entry.beforeJson),
+        redactAuditJson(entry.afterJson),
+        now,
+      )
+      .run();
+  } catch {
+    // audit logging must never crash operational flows
+  }
+}
+
+async function isMasterCaller(request: Request, env: Env): Promise<boolean> {
+  const roleHeader = request.headers.get('X-School-Role')?.trim();
+  if (roleHeader !== 'MASTER_ADMIN') return false;
+  const devId = resolveRequestDeviceId(request);
+  if (devId) {
+    try {
+      const row = await getDeviceSessionRow(env.DB, devId);
+      if (row) {
+        return row.status === 'active' && row.role === 'MASTER_ADMIN';
+      }
+    } catch {
+      return false;
+    }
+  }
+  // If no device session row yet (e.g. initial bootstrap), allow only with valid X-School-Sync-Key already verified
+  return true;
+}
+
+async function enforceMasterOnlyRequest(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response | null> {
+  const ok = await isMasterCaller(request, env);
+  if (!ok) {
+    return jsonResponse(
+      {ok: false, error: 'Sovereign Master Admin privileges required.'},
+      403,
+      corsHeaders,
+    );
+  }
+  return null;
+}
+
+interface LockdownState {
+  pauseEnrollments: boolean;
+  freezeNonMasterEdits: boolean;
+  bannerMessage: string;
+  updatedAt?: string;
+}
+
+async function getLockdownState(env: Env): Promise<LockdownState> {
+  try {
+    await ensurePart6Tables(env);
+    const row = await env.DB.prepare(
+      `SELECT value_json, updated_at FROM sovereign_state WHERE state_key = 'lockdown' LIMIT 1`,
+    ).first<{value_json: string; updated_at: string}>();
+    if (!row) {
+      return {pauseEnrollments: false, freezeNonMasterEdits: false, bannerMessage: ''};
+    }
+    const parsed = JSON.parse(row.value_json) as Partial<LockdownState>;
+    return {
+      pauseEnrollments: Boolean(parsed.pauseEnrollments),
+      freezeNonMasterEdits: Boolean(parsed.freezeNonMasterEdits),
+      bannerMessage: typeof parsed.bannerMessage === 'string' ? parsed.bannerMessage : '',
+      updatedAt: row.updated_at,
+    };
+  } catch {
+    return {pauseEnrollments: false, freezeNonMasterEdits: false, bannerMessage: ''};
+  }
+}
+
+async function handlePostMasterBootstrap(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  await ensureSchemaUpgrades(env.DB);
+  await ensurePart6Tables(env);
+  let body: {passwordSalt?: unknown; passwordHash?: unknown; recoveryPinHash?: unknown; deviceId?: unknown};
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return jsonResponse({ok: false, error: 'Invalid JSON body.'}, 400, corsHeaders);
+  }
+  const masterUsername = (env.MASTER_ADMIN_USERNAME?.trim() || 'Harun_ZaqX').toLowerCase();
+  const envHash = env.MASTER_ADMIN_BOOTSTRAP_HASH?.trim() || '';
+  const envSalt = env.MASTER_ADMIN_BOOTSTRAP_SALT?.trim() || '';
+  const salt = typeof body.passwordSalt === 'string' && body.passwordSalt.trim() ? body.passwordSalt.trim() : envSalt;
+  const hash = typeof body.passwordHash === 'string' && body.passwordHash.trim() ? body.passwordHash.trim() : envHash;
+
+  if (!salt || !hash) {
+    return jsonResponse(
+      {ok: false, error: 'Salted PBKDF2 hash and salt are required (plaintext passwords prohibited).'},
+      400,
+      corsHeaders,
+    );
+  }
+  if (!isValidBase64Range(salt, 20, 36) || !isValidBase64Range(hash, 40, 64)) {
+    return jsonResponse({ok: false, error: 'Invalid base64 PBKDF2 verifier encoding.'}, 400, corsHeaders);
+  }
+
+  const existing = await env.DB.prepare(
+    `SELECT account_id FROM school_credentials WHERE role = 'MASTER_ADMIN' LIMIT 1`,
+  ).first<{account_id: string}>();
+  const callerMaster = await isMasterCaller(request, env);
+  if (existing && !callerMaster && !(envHash && (await constantTimeEqual(hash, envHash)))) {
+    return jsonResponse(
+      {ok: false, error: 'Master Admin verifier is already provisioned.'},
+      403,
+      corsHeaders,
+    );
+  }
+
+  const now = new Date().toISOString();
+  const accountId = existing?.account_id || 'MASTER-HARUN-ZAQX-0';
+  const recoveryPinHash =
+    typeof body.recoveryPinHash === 'string' && body.recoveryPinHash.trim()
+      ? body.recoveryPinHash.trim()
+      : 'NONE';
+  const deviceId = resolveRequestDeviceId(request, body.deviceId) || 'master-bootstrap';
+
+  await env.DB.prepare(
+    `INSERT INTO school_credentials (
+       account_id, username, display_name, role, teacher_id, student_id,
+       password_salt, password_hash, recovery_pin_hash, disabled, can_enroll_students,
+       session_epoch, password_updated_at, device_id, updated_at, deleted_at
+     ) VALUES (?, ?, ?, 'MASTER_ADMIN', NULL, NULL, ?, ?, ?, 0, 0, 1, ?, ?, ?, NULL)
+     ON CONFLICT(account_id) DO UPDATE SET
+       username = excluded.username,
+       password_salt = excluded.password_salt,
+       password_hash = excluded.password_hash,
+       recovery_pin_hash = excluded.recovery_pin_hash,
+       password_updated_at = excluded.password_updated_at,
+       updated_at = excluded.updated_at`,
+  )
+    .bind(accountId, masterUsername, 'Harun_ZaqX', salt, hash, recoveryPinHash, now, deviceId, now)
+    .run();
+
+  await recordAuditEvent(env, {
+    actionType: 'AUTH_EVENT',
+    collection: 'school_credentials',
+    recordId: accountId,
+    summary: existing ? 'Rotated Master Admin PBKDF2 verifier' : 'Provisioned Master Admin PBKDF2 verifier',
+    actorId: accountId,
+    actorName: 'Harun_ZaqX',
+    actorRole: 'MASTER_ADMIN',
+    beforeJson: null,
+    afterJson: JSON.stringify({accountId, role: 'MASTER_ADMIN'}),
+  });
+
+  return jsonResponse({ok: true, accountId, username: 'Harun_ZaqX', role: 'MASTER_ADMIN'}, 200, corsHeaders);
+}
+
+async function handleGetMasterAuditLedger(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  await ensurePart6Tables(env);
+  const url = new URL(request.url);
+  const actionFilter = url.searchParams.get('actionType')?.trim().toUpperCase() || '';
+  const q = url.searchParams.get('q')?.trim().toLowerCase() || '';
+  const limit = Math.min(Math.max(Number(url.searchParams.get('limit') || 150), 10), 400);
+
+  const res = actionFilter && actionFilter !== 'ALL'
+    ? await env.DB.prepare(
+        `SELECT audit_id, action_type, collection, record_id, summary,
+                actor_id, actor_name, actor_role, before_json, after_json, created_at
+         FROM audit_ledger
+         WHERE action_type = ?
+         ORDER BY created_at DESC
+         LIMIT ?`,
+      )
+        .bind(actionFilter, limit)
+        .all<Record<string, string | null>>()
+    : await env.DB.prepare(
+        `SELECT audit_id, action_type, collection, record_id, summary,
+                actor_id, actor_name, actor_role, before_json, after_json, created_at
+         FROM audit_ledger
+         ORDER BY created_at DESC
+         LIMIT ?`,
+      )
+        .bind(limit)
+        .all<Record<string, string | null>>();
+
+  const entries = (res.results || [])
+    .map((r) => ({
+      auditId: r.audit_id || '',
+      actionType: r.action_type || 'UPDATED',
+      collection: r.collection || '',
+      recordId: r.record_id || '',
+      summary: r.summary || '',
+      actorId: r.actor_id || '',
+      actorName: r.actor_name || '',
+      actorRole: r.actor_role || '',
+      beforeJson: r.before_json,
+      afterJson: r.after_json,
+      createdAt: r.created_at || '',
+    }))
+    .filter((e) => {
+      if (!q) return true;
+      return (
+        e.summary.toLowerCase().includes(q) ||
+        e.collection.toLowerCase().includes(q) ||
+        e.recordId.toLowerCase().includes(q) ||
+        e.actorName.toLowerCase().includes(q) ||
+        e.actionType.toLowerCase().includes(q)
+      );
+    });
+
+  return jsonResponse({ok: true, entries, total: entries.length}, 200, corsHeaders);
+}
+
+async function handlePostMasterRollback(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  await ensurePart6Tables(env);
+  let body: {auditId?: unknown};
+  try {
+    body = (await request.json()) as {auditId?: unknown};
+  } catch {
+    return jsonResponse({ok: false, error: 'Invalid JSON body.'}, 400, corsHeaders);
+  }
+  const auditId = typeof body.auditId === 'string' ? body.auditId.trim() : '';
+  if (!auditId) {
+    return jsonResponse({ok: false, error: 'auditId is required.'}, 400, corsHeaders);
+  }
+  const entry = await env.DB.prepare(
+    `SELECT audit_id, action_type, collection, record_id, before_json
+     FROM audit_ledger
+     WHERE audit_id = ? LIMIT 1`,
+  )
+    .bind(auditId)
+    .first<{audit_id: string; action_type: string; collection: string; record_id: string; before_json: string | null}>();
+  if (!entry) {
+    return jsonResponse({ok: false, error: 'Audit entry not found.'}, 404, corsHeaders);
+  }
+  if (!entry.before_json || !ALLOWED_COLLECTIONS.has(entry.collection)) {
+    return jsonResponse(
+      {ok: false, error: 'This entry has no restorable prior snapshot.'},
+      400,
+      corsHeaders,
+    );
+  }
+
+  let beforeObj: Record<string, unknown>;
+  try {
+    beforeObj = JSON.parse(entry.before_json) as Record<string, unknown>;
+  } catch {
+    return jsonResponse({ok: false, error: 'Prior snapshot JSON is malformed.'}, 400, corsHeaders);
+  }
+
+  const now = new Date().toISOString();
+  delete beforeObj.deletedAt;
+  delete beforeObj.purgeAt;
+  beforeObj.updatedAt = now;
+
+  await env.DB.prepare(
+    `INSERT INTO sync_records (collection, record_id, payload_json, updated_at, deleted_at, purge_at, device_id)
+     VALUES (?, ?, ?, ?, NULL, NULL, 'sovereign-rollback')
+     ON CONFLICT(collection, record_id) DO UPDATE SET
+       payload_json = excluded.payload_json,
+       updated_at = excluded.updated_at,
+       deleted_at = NULL,
+       purge_at = NULL,
+       device_id = excluded.device_id`,
+  )
+    .bind(entry.collection, entry.record_id, JSON.stringify(beforeObj), now)
+    .run();
+
+  await recordAuditEvent(env, {
+    actionType: 'RESTORED',
+    collection: entry.collection,
+    recordId: entry.record_id,
+    summary: `Time-travel rollback to before state of ${entry.audit_id}`,
+    actorId: 'MASTER-HARUN-ZAQX-0',
+    actorName: env.MASTER_ADMIN_USERNAME?.trim() || 'Harun_ZaqX',
+    actorRole: 'MASTER_ADMIN',
+    beforeJson: null,
+    afterJson: JSON.stringify(beforeObj),
+  });
+
+  return jsonResponse(
+    {ok: true, collection: entry.collection, recordId: entry.record_id, restoredRecord: beforeObj, restoredAt: now},
+    200,
+    corsHeaders,
+  );
+}
+
+async function handleGetMasterAdmins(
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  await ensureSchemaUpgrades(env.DB);
+  const res = await env.DB.prepare(
+    `SELECT account_id, username, display_name, role, disabled, session_epoch,
+            password_updated_at, device_id, updated_at, deleted_at
+     FROM school_credentials
+     WHERE role = 'Admin'
+     ORDER BY updated_at ASC`,
+  ).all<Record<string, unknown>>();
+  const admins = (res.results || []).map((row, idx) => ({
+    adminNumber: idx + 1,
+    accountId: row.account_id,
+    username: row.username,
+    displayName: row.display_name,
+    role: row.role,
+    disabled: Boolean(row.disabled),
+    sessionEpoch: Number(row.session_epoch || 1),
+    passwordUpdatedAt: row.password_updated_at,
+    deviceId: row.device_id,
+    updatedAt: row.updated_at,
+    deletedAt: row.deleted_at || undefined,
+  }));
+  return jsonResponse({ok: true, admins, count: admins.length}, 200, corsHeaders);
+}
+
+async function handlePostMasterAdminAction(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  let body: {accountId?: unknown; action?: unknown};
+  try {
+    body = (await request.json()) as {accountId?: unknown; action?: unknown};
+  } catch {
+    return jsonResponse({ok: false, error: 'Invalid JSON body.'}, 400, corsHeaders);
+  }
+  const accountId = typeof body.accountId === 'string' ? body.accountId.trim() : '';
+  const action = typeof body.action === 'string' ? body.action.trim().toLowerCase() : '';
+  if (!accountId || !['pause', 'resume', 'revoke'].includes(action)) {
+    return jsonResponse({ok: false, error: 'Valid accountId and action (pause|resume|revoke) required.'}, 400, corsHeaders);
+  }
+  const target = await env.DB.prepare(
+    `SELECT account_id, username, role, disabled, session_epoch FROM school_credentials WHERE account_id = ? LIMIT 1`,
+  )
+    .bind(accountId)
+    .first<{account_id: string; username: string; role: string; disabled: number; session_epoch: number}>();
+  if (!target || target.role !== 'Admin') {
+    return jsonResponse({ok: false, error: 'Standard Admin account not found.'}, 404, corsHeaders);
+  }
+  const now = new Date().toISOString();
+  if (action === 'pause') {
+    await env.DB.prepare(
+      `UPDATE school_credentials SET disabled = 1, session_epoch = session_epoch + 1, updated_at = ? WHERE account_id = ?`,
+    )
+      .bind(now, accountId)
+      .run();
+  } else if (action === 'resume') {
+    await env.DB.prepare(
+      `UPDATE school_credentials SET disabled = 0, updated_at = ? WHERE account_id = ?`,
+    )
+      .bind(now, accountId)
+      .run();
+  } else if (action === 'revoke') {
+    await env.DB.prepare(
+      `UPDATE school_credentials SET session_epoch = session_epoch + 1, updated_at = ? WHERE account_id = ?`,
+    )
+      .bind(now, accountId)
+      .run();
+    await env.DB.prepare(
+      `UPDATE device_sessions SET status = 'logged_out', session_epoch = session_epoch + 1 WHERE account_id = ?`,
+    )
+      .bind(accountId)
+      .run();
+  }
+
+  await recordAuditEvent(env, {
+    actionType: 'AUTH_EVENT',
+    collection: 'school_credentials',
+    recordId: accountId,
+    summary: `Sovereign action "${action}" on standard Admin @${target.username}`,
+    actorId: 'MASTER-HARUN-ZAQX-0',
+    actorName: env.MASTER_ADMIN_USERNAME?.trim() || 'Harun_ZaqX',
+    actorRole: 'MASTER_ADMIN',
+    beforeJson: JSON.stringify({disabled: Boolean(target.disabled), sessionEpoch: target.session_epoch}),
+    afterJson: JSON.stringify({action, updatedAt: now}),
+  });
+
+  return jsonResponse({ok: true, accountId, action, updatedAt: now}, 200, corsHeaders);
+}
+
+async function handleGetMasterStorage(
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  const prefixes = [
+    'enrollmentReceipt/',
+    'enrollmentTranscript/',
+    'enrollmentMinistryCard/',
+    'enrollmentPortrait/',
+    'sectionMaterials/',
+    'media/',
+  ];
+  const breakdown: Array<{prefix: string; count: number; totalBytes: number}> = [];
+  let totalObjects = 0;
+  let totalBytes = 0;
+
+  for (const prefix of prefixes) {
+    let count = 0;
+    let bytes = 0;
+    try {
+      const listed = await env.MEDIA.list({prefix, limit: 500});
+      for (const obj of listed.objects || []) {
+        count += 1;
+        bytes += Number(obj.size || 0);
+      }
+    } catch {
+      // non-fatal
+    }
+    totalObjects += count;
+    totalBytes += bytes;
+    breakdown.push({prefix, count, totalBytes: bytes});
+  }
+
+  return jsonResponse({ok: true, totalObjects, totalBytes, breakdown}, 200, corsHeaders);
+}
+
+async function handlePostMasterCleanupOrphans(
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  let deletedCount = 0;
+  try {
+    const enrollRows = await env.DB.prepare(
+      `SELECT receipt_r2_key, transcript_r2_key, ministry_card_r2_key, portrait_r2_key FROM online_enrollments`,
+    ).all<Record<string, string | null>>();
+    const activeKeys = new Set<string>();
+    for (const r of enrollRows.results || []) {
+      for (const k of [r.receipt_r2_key, r.transcript_r2_key, r.ministry_card_r2_key, r.portrait_r2_key]) {
+        if (k) activeKeys.add(k);
+      }
+    }
+    for (const prefix of ['enrollmentReceipt/', 'enrollmentTranscript/', 'enrollmentMinistryCard/', 'enrollmentPortrait/']) {
+      const listed = await env.MEDIA.list({prefix, limit: 500});
+      for (const obj of listed.objects || []) {
+        if (!activeKeys.has(obj.key)) {
+          await env.MEDIA.delete(obj.key).catch(() => {});
+          deletedCount += 1;
+        }
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+
+  await recordAuditEvent(env, {
+    actionType: 'PERMANENT_PURGED',
+    collection: 'media',
+    recordId: 'orphan-cleanup',
+    summary: `Cleaned up ${deletedCount} orphaned R2 storage object(s)`,
+    actorId: 'MASTER-HARUN-ZAQX-0',
+    actorName: env.MASTER_ADMIN_USERNAME?.trim() || 'Harun_ZaqX',
+    actorRole: 'MASTER_ADMIN',
+    beforeJson: null,
+    afterJson: JSON.stringify({deletedCount}),
+  });
+
+  return jsonResponse({ok: true, deletedCount}, 200, corsHeaders);
+}
+
+async function handleGetMasterLockdown(
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  const state = await getLockdownState(env);
+  return jsonResponse({ok: true, lockdown: state}, 200, corsHeaders);
+}
+
+async function handlePostMasterLockdown(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  await ensurePart6Tables(env);
+  let body: Partial<LockdownState>;
+  try {
+    body = (await request.json()) as Partial<LockdownState>;
+  } catch {
+    return jsonResponse({ok: false, error: 'Invalid JSON body.'}, 400, corsHeaders);
+  }
+  const prev = await getLockdownState(env);
+  const next: LockdownState = {
+    pauseEnrollments: Boolean(body.pauseEnrollments),
+    freezeNonMasterEdits: Boolean(body.freezeNonMasterEdits),
+    bannerMessage: typeof body.bannerMessage === 'string' ? body.bannerMessage.trim().slice(0, 240) : '',
+  };
+  const now = new Date().toISOString();
+  await env.DB.prepare(
+    `INSERT INTO sovereign_state (state_key, value_json, updated_at)
+     VALUES ('lockdown', ?, ?)
+     ON CONFLICT(state_key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+  )
+    .bind(JSON.stringify(next), now)
+    .run();
+
+  await recordAuditEvent(env, {
+    actionType: 'SETTINGS_CHANGED',
+    collection: 'sovereign_state',
+    recordId: 'lockdown',
+    summary: `Emergency lockdown updated (enrollPaused=${next.pauseEnrollments}, editsFrozen=${next.freezeNonMasterEdits})`,
+    actorId: 'MASTER-HARUN-ZAQX-0',
+    actorName: env.MASTER_ADMIN_USERNAME?.trim() || 'Harun_ZaqX',
+    actorRole: 'MASTER_ADMIN',
+    beforeJson: JSON.stringify(prev),
+    afterJson: JSON.stringify(next),
+  });
+
+  return jsonResponse({ok: true, lockdown: {...next, updatedAt: now}}, 200, corsHeaders);
+}
+
+async function handleGetMasterHealth(
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  const t0 = Date.now();
+  const d1RowCounts: Record<string, number> = {};
+  for (const tbl of ['sync_records', 'school_credentials', 'device_sessions', 'online_enrollments', 'section_materials', 'admin_announcements', 'audit_ledger']) {
+    try {
+      const r = await env.DB.prepare(`SELECT COUNT(*) AS cnt FROM ${tbl}`).first<{cnt: number}>();
+      d1RowCounts[tbl] = Number(r?.cnt || 0);
+    } catch {
+      d1RowCounts[tbl] = 0;
+    }
+  }
+  const d1LatencyMs = Date.now() - t0;
+
+  const r0 = Date.now();
+  try {
+    await env.MEDIA.list({limit: 1});
+  } catch {
+    // non-fatal
+  }
+  const r2LatencyMs = Date.now() - r0;
+
+  let cbeSmsCount = 0;
+  let lastCbeSmsAt: string | null = null;
+  try {
+    const sms = await env.DB.prepare(
+      `SELECT COUNT(*) AS cnt, MAX(received_at) AS last_at FROM cbe_payment_sms`,
+    ).first<{cnt: number; last_at: string | null}>();
+    cbeSmsCount = Number(sms?.cnt || 0);
+    lastCbeSmsAt = sms?.last_at || null;
+  } catch {
+    // non-fatal
+  }
+
+  const lockdown = await getLockdownState(env);
+  return jsonResponse(
+    {
+      ok: true,
+      checkedAt: new Date().toISOString(),
+      d1LatencyMs,
+      r2LatencyMs,
+      d1RowCounts,
+      geminiConfigured: Boolean(env.GEMINI_API_KEY?.trim()),
+      geminiModel: env.GEMINI_MODEL?.trim() || 'auto-discover',
+      cbeSmsCount,
+      lastCbeSmsAt,
+      telegramConfigured: Boolean(env.TELEGRAM_BOT_TOKEN?.trim()),
+      smsGatewayConfigured: Boolean(env.SMS_GATEWAY_URL?.trim()),
+      lockdown,
+    },
+    200,
+    corsHeaders,
+  );
+}
+
+async function handleGetMasterBackup(
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  await ensurePart6Tables(env);
+  const safeAll = async (sql: string) => {
+    try {
+      const r = await env.DB.prepare(sql).all<Record<string, unknown>>();
+      return r.results || [];
+    } catch {
+      return [];
+    }
+  };
+  const backup = {
+    format: 'biftu-bari-sovereign-backup-v1',
+    exportedAt: new Date().toISOString(),
+    syncRecords: await safeAll(`SELECT * FROM sync_records LIMIT 5000`),
+    credentials: await safeAll(`SELECT * FROM school_credentials LIMIT 1000`),
+    enrollments: await safeAll(`SELECT * FROM online_enrollments LIMIT 1000`),
+    materials: await safeAll(`SELECT * FROM section_materials LIMIT 1000`),
+    announcements: await safeAll(`SELECT * FROM admin_announcements LIMIT 1000`),
+    assistantMemory: await safeAll(`SELECT * FROM admin_assistant_memory LIMIT 500`),
+    auditLedger: await safeAll(`SELECT * FROM audit_ledger ORDER BY created_at DESC LIMIT 1000`),
+  };
+  return jsonResponse({ok: true, backup}, 200, corsHeaders);
+}
+
+async function handlePostMasterRestore(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  await ensurePart6Tables(env);
+  let body: {backup?: Record<string, unknown>};
+  try {
+    body = (await request.json()) as {backup?: Record<string, unknown>};
+  } catch {
+    return jsonResponse({ok: false, error: 'Invalid JSON body.'}, 400, corsHeaders);
+  }
+  const b = body.backup;
+  if (!b || b.format !== 'biftu-bari-sovereign-backup-v1') {
+    return jsonResponse({ok: false, error: 'Unrecognized sovereign backup format.'}, 400, corsHeaders);
+  }
+  const syncRecords = Array.isArray(b.syncRecords) ? b.syncRecords : [];
+  let restoredSyncCount = 0;
+  const stmts: D1PreparedStatement[] = [];
+  for (const r of syncRecords.slice(0, 1000)) {
+    const obj = r as Record<string, unknown>;
+    if (
+      typeof obj.collection === 'string' &&
+      ALLOWED_COLLECTIONS.has(obj.collection) &&
+      typeof obj.record_id === 'string' &&
+      typeof obj.payload_json === 'string'
+    ) {
+      stmts.push(
+        env.DB.prepare(
+          `INSERT INTO sync_records (collection, record_id, payload_json, updated_at, deleted_at, purge_at, device_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(collection, record_id) DO UPDATE SET
+             payload_json = excluded.payload_json,
+             updated_at = excluded.updated_at,
+             deleted_at = excluded.deleted_at,
+             purge_at = excluded.purge_at,
+             device_id = excluded.device_id`,
+        ).bind(
+          obj.collection,
+          obj.record_id,
+          obj.payload_json,
+          typeof obj.updated_at === 'string' ? obj.updated_at : new Date().toISOString(),
+          typeof obj.deleted_at === 'string' ? obj.deleted_at : null,
+          typeof obj.purge_at === 'string' ? obj.purge_at : null,
+          typeof obj.device_id === 'string' ? obj.device_id : 'sovereign-restore',
+        ),
+      );
+      restoredSyncCount += 1;
+    }
+  }
+  if (stmts.length > 0) {
+    await runBatchChunked(env.DB, stmts);
+  }
+
+  await recordAuditEvent(env, {
+    actionType: 'RESTORED',
+    collection: 'sync_records',
+    recordId: 'sovereign-restore',
+    summary: `Restored ${restoredSyncCount} sync record(s) from Sovereign Backup`,
+    actorId: 'MASTER-HARUN-ZAQX-0',
+    actorName: env.MASTER_ADMIN_USERNAME?.trim() || 'Harun_ZaqX',
+    actorRole: 'MASTER_ADMIN',
+    beforeJson: null,
+    afterJson: JSON.stringify({restoredSyncCount}),
+  });
+
+  return jsonResponse({ok: true, restoredSyncCount}, 200, corsHeaders);
+}
+
+async function handleGetMasterRecordsSearch(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  const url = new URL(request.url);
+  const q = url.searchParams.get('q')?.trim().toLowerCase() || '';
+  if (!q) {
+    return jsonResponse({ok: true, records: []}, 200, corsHeaders);
+  }
+  const like = `%${q}%`;
+  const res = await env.DB.prepare(
+    `SELECT collection, record_id, payload_json, updated_at, deleted_at, device_id
+     FROM sync_records
+     WHERE LOWER(record_id) LIKE ? OR LOWER(collection) LIKE ? OR LOWER(payload_json) LIKE ?
+     ORDER BY updated_at DESC
+     LIMIT 60`,
+  )
+    .bind(like, like, like)
+    .all<Record<string, string | null>>();
+  const records = (res.results || []).map((r) => ({
+    collection: r.collection || '',
+    recordId: r.record_id || '',
+    payloadJson: r.payload_json || '{}',
+    updatedAt: r.updated_at || '',
+    deletedAt: r.deleted_at,
+    deviceId: r.device_id || '',
+  }));
+  return jsonResponse({ok: true, records}, 200, corsHeaders);
+}
+
+async function handlePostMasterRecordRepair(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  let body: {collection?: unknown; recordId?: unknown; payloadJson?: unknown; clearDeleted?: unknown};
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return jsonResponse({ok: false, error: 'Invalid JSON body.'}, 400, corsHeaders);
+  }
+  const collection = typeof body.collection === 'string' ? body.collection.trim() : '';
+  const recordId = typeof body.recordId === 'string' ? body.recordId.trim() : '';
+  if (!ALLOWED_COLLECTIONS.has(collection) || !recordId || typeof body.payloadJson !== 'string') {
+    return jsonResponse({ok: false, error: 'Valid collection, recordId, and payloadJson required.'}, 400, corsHeaders);
+  }
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(body.payloadJson) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Object required');
+    }
+  } catch {
+    return jsonResponse({ok: false, error: 'Invalid JSON object in payload.'}, 400, corsHeaders);
+  }
+  const prev = await env.DB.prepare(
+    `SELECT payload_json FROM sync_records WHERE collection = ? AND record_id = ? LIMIT 1`,
+  )
+    .bind(collection, recordId)
+    .first<{payload_json: string}>();
+  const now = new Date().toISOString();
+  parsed.updatedAt = now;
+  if (body.clearDeleted) {
+    delete parsed.deletedAt;
+    delete parsed.purgeAt;
+  }
+
+  await env.DB.prepare(
+    `UPDATE sync_records
+     SET payload_json = ?, updated_at = ?, deleted_at = ?, purge_at = ?
+     WHERE collection = ? AND record_id = ?`,
+  )
+    .bind(
+      JSON.stringify(parsed),
+      now,
+      body.clearDeleted ? null : (typeof parsed.deletedAt === 'string' ? parsed.deletedAt : null),
+      null,
+      collection,
+      recordId,
+    )
+    .run();
+
+  await recordAuditEvent(env, {
+    actionType: 'UPDATED',
+    collection,
+    recordId,
+    summary: `Sovereign direct record repair on ${collection}/${recordId}`,
+    actorId: 'MASTER-HARUN-ZAQX-0',
+    actorName: env.MASTER_ADMIN_USERNAME?.trim() || 'Harun_ZaqX',
+    actorRole: 'MASTER_ADMIN',
+    beforeJson: prev?.payload_json || null,
+    afterJson: JSON.stringify(parsed),
+  });
+
+  return jsonResponse({ok: true, collection, recordId, updatedAt: now}, 200, corsHeaders);
 }
 
 export default {
@@ -4792,6 +8154,21 @@ export default {
       return jsonResponse({error: 'Method not allowed'}, 405, publicCors);
     }
 
+    if (pathname === '/student/material-attachment') {
+      const publicCors = buildPublicVerifyCorsHeaders();
+      if (request.method === 'OPTIONS') {
+        return new Response(null, {status: 204, headers: publicCors});
+      }
+      if (request.method === 'POST') {
+        try {
+          return await handlePostStudentMaterialAttachment(request, env);
+        } catch {
+          return jsonResponse({ok: false, error: 'Unauthorized'}, 401, publicCors);
+        }
+      }
+      return jsonResponse({error: 'Method not allowed'}, 405, publicCors);
+    }
+
     if (pathname === '/public/enrollment-config') {
       const publicCors = buildPublicVerifyCorsHeaders();
       if (request.method === 'OPTIONS') {
@@ -4814,6 +8191,20 @@ export default {
       }
       if (request.method === 'POST') {
         try {
+          const lockdown = await getLockdownState(env);
+          if (lockdown.pauseEnrollments) {
+            return jsonResponse(
+              {
+                ok: false,
+                code: 'enrollment_paused',
+                error:
+                  lockdown.bannerMessage ||
+                  'Online enrollment submissions are temporarily paused for maintenance.',
+              },
+              503,
+              publicCors,
+            );
+          }
           return await handlePostPublicEnroll(request, env);
         } catch {
           return jsonResponse(
@@ -4843,6 +8234,31 @@ export default {
         }
       }
       return jsonResponse({error: 'Method not allowed'}, 405, publicCors);
+    }
+
+    if (pathname === '/public/find-enrollment-id') {
+      const exactCors = buildExactOriginPublicCors(request, env);
+      if (request.method === 'OPTIONS') {
+        if (!exactCors.allowed) {
+          return jsonResponse({ok: false, error: 'Origin not allowed.'}, 403, exactCors.headers);
+        }
+        return new Response(null, {status: 204, headers: exactCors.headers});
+      }
+      if (request.method === 'POST') {
+        if (!exactCors.allowed) {
+          return jsonResponse({ok: false, error: 'Origin not allowed.'}, 403, exactCors.headers);
+        }
+        try {
+          return await handlePostFindEnrollmentId(request, env, exactCors.headers);
+        } catch {
+          return jsonResponse(
+            {ok: false, error: 'No matching active student record found.'},
+            404,
+            exactCors.headers,
+          );
+        }
+      }
+      return jsonResponse({error: 'Method not allowed'}, 405, exactCors.headers);
     }
 
     if (pathname === '/admin/payments/cbe-sms') {
@@ -4879,7 +8295,7 @@ export default {
 
       if (pathname === '/credentials') {
         if (request.method === 'GET') {
-          return await handleGetCredentials(env, corsHeaders);
+          return await handleGetCredentials(request, env, corsHeaders);
         }
         if (request.method === 'POST') {
           return await handlePostCredentials(request, env, corsHeaders);
@@ -4889,9 +8305,65 @@ export default {
 
       if (pathname === '/devices') {
         if (request.method === 'GET') {
-          return await handleGetDevices(env, corsHeaders);
+          return await handleGetDevices(request, env, corsHeaders);
         }
         return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
+      }
+
+      if (pathname === '/master/bootstrap') {
+        if (request.method === 'POST') {
+          return await handlePostMasterBootstrap(request, env, corsHeaders);
+        }
+        return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
+      }
+
+      if (pathname.startsWith('/master/')) {
+        const denied = await enforceMasterOnlyRequest(request, env, corsHeaders);
+        if (denied) return denied;
+        if (pathname === '/master/audit-ledger' && request.method === 'GET') {
+          return await handleGetMasterAuditLedger(request, env, corsHeaders);
+        }
+        if (pathname === '/master/rollback' && request.method === 'POST') {
+          return await handlePostMasterRollback(request, env, corsHeaders);
+        }
+        if (pathname === '/master/admins' && request.method === 'GET') {
+          return await handleGetMasterAdmins(env, corsHeaders);
+        }
+        if (pathname === '/master/admins/action' && request.method === 'POST') {
+          return await handlePostMasterAdminAction(request, env, corsHeaders);
+        }
+        if (pathname === '/master/sessions' && request.method === 'GET') {
+          return jsonResponse(await buildDevicesOverview(env.DB), 200, corsHeaders);
+        }
+        if (pathname === '/master/sessions/force-logout' && request.method === 'POST') {
+          return await handlePostDevicesManage(request, env, corsHeaders);
+        }
+        if (pathname === '/master/storage' && request.method === 'GET') {
+          return await handleGetMasterStorage(env, corsHeaders);
+        }
+        if (pathname === '/master/storage/cleanup-orphans' && request.method === 'POST') {
+          return await handlePostMasterCleanupOrphans(env, corsHeaders);
+        }
+        if (pathname === '/master/lockdown') {
+          if (request.method === 'GET') return await handleGetMasterLockdown(env, corsHeaders);
+          if (request.method === 'POST') return await handlePostMasterLockdown(request, env, corsHeaders);
+        }
+        if (pathname === '/master/health' && request.method === 'GET') {
+          return await handleGetMasterHealth(env, corsHeaders);
+        }
+        if (pathname === '/master/backup' && request.method === 'GET') {
+          return await handleGetMasterBackup(env, corsHeaders);
+        }
+        if (pathname === '/master/restore' && request.method === 'POST') {
+          return await handlePostMasterRestore(request, env, corsHeaders);
+        }
+        if (pathname === '/master/records/search' && request.method === 'GET') {
+          return await handleGetMasterRecordsSearch(request, env, corsHeaders);
+        }
+        if (pathname === '/master/records/repair' && request.method === 'POST') {
+          return await handlePostMasterRecordRepair(request, env, corsHeaders);
+        }
+        return jsonResponse({error: 'Not found'}, 404, corsHeaders);
       }
 
       if (pathname === '/devices/heartbeat') {
@@ -4965,6 +8437,8 @@ export default {
       }
 
       if (pathname === '/admin/ai-assist') {
+        const denied = await enforceAdminOnlyRequest(request, env, corsHeaders);
+        if (denied) return denied;
         if (request.method === 'POST') {
           return await handlePostAdminAiAssist(request, env, corsHeaders);
         }
@@ -4972,8 +8446,80 @@ export default {
       }
 
       if (pathname === '/admin/ai-chat') {
+        const denied = await enforceAdminOnlyRequest(request, env, corsHeaders);
+        if (denied) return denied;
         if (request.method === 'POST') {
           return await handlePostAdminAiChat(request, env, corsHeaders);
+        }
+        return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
+      }
+
+      if (pathname === '/admin/assistant-memory') {
+        const denied = await enforceAdminOnlyRequest(request, env, corsHeaders);
+        if (denied) return denied;
+        if (request.method === 'GET') {
+          return await handleGetAssistantMemory(env, corsHeaders);
+        }
+        if (request.method === 'POST') {
+          return await handlePostAssistantMemory(request, env, corsHeaders);
+        }
+        return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
+      }
+
+      if (pathname.startsWith('/admin/assistant-memory/')) {
+        const denied = await enforceAdminOnlyRequest(request, env, corsHeaders);
+        if (denied) return denied;
+        const memoryId = decodeURIComponent(
+          pathname.slice('/admin/assistant-memory/'.length),
+        ).trim();
+        if (request.method === 'PATCH') {
+          return await handlePatchAssistantMemory(memoryId, request, env, corsHeaders);
+        }
+        if (request.method === 'DELETE') {
+          return await handleDeleteAssistantMemory(memoryId, env, corsHeaders);
+        }
+        return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
+      }
+
+      if (pathname === '/admin/materials') {
+        if (request.method === 'GET') {
+          return await handleGetAdminMaterials(request, env, corsHeaders);
+        }
+        if (request.method === 'POST') {
+          return await handlePostAdminMaterial(request, env, corsHeaders);
+        }
+        return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
+      }
+
+      if (pathname.startsWith('/admin/materials/')) {
+        const materialId = decodeURIComponent(pathname.slice('/admin/materials/'.length)).trim();
+        if (request.method === 'DELETE') {
+          return await handleDeleteAdminMaterial(materialId, env, corsHeaders);
+        }
+        return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
+      }
+
+      if (pathname === '/admin/announcements') {
+        if (request.method === 'GET') {
+          return await handleGetAdminAnnouncements(env, corsHeaders);
+        }
+        if (request.method === 'POST') {
+          return await handlePostAdminAnnouncement(request, env, corsHeaders);
+        }
+        return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
+      }
+
+      if (pathname.startsWith('/admin/announcements/')) {
+        const annId = decodeURIComponent(pathname.slice('/admin/announcements/'.length)).trim();
+        if (request.method === 'DELETE') {
+          return await handleDeleteAdminAnnouncement(annId, env, corsHeaders);
+        }
+        return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
+      }
+
+      if (pathname === '/staff/announcements') {
+        if (request.method === 'GET') {
+          return await handleGetStaffAnnouncements(request, env, corsHeaders);
         }
         return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
       }

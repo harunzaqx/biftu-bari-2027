@@ -9,15 +9,38 @@ import {
   Smartphone,
 } from 'lucide-react';
 import {useSchool} from '../context/SchoolContext';
-import type {OnlineEnrollmentConfig, StudentAdmissionType} from '../types/school';
+import type {OnlineEnrollmentConfig} from '../types/school';
 import {resolvePublicSiteOrigin} from '../utils/campusPhoto';
 import {resolveEffectiveCloudSyncConfig, stripTrailingSlash} from '../utils/cloudSyncConfig';
 import {NumericInput} from './NumericInput';
 
-const FEE_TYPES: Array<{type: StudentAdmissionType; label: string; hint: string}> = [
-  {type: 'New', label: 'New Student Fee (ETB)', hint: 'First-time admission or transfer'},
-  {type: 'Promoted', label: 'Promoted Student Fee (ETB)', hint: 'Advancing to the next grade'},
-  {type: 'Repeated', label: 'Repeated Student Fee (ETB)', hint: 'Re-enrolling in the same grade'},
+type FeeKey =
+  | 'newGrade9FeeEtb'
+  | 'newTransferredFeeEtb'
+  | 'promotedFeeEtb'
+  | 'repeatedFeeEtb';
+
+const FEE_FIELDS: Array<{key: FeeKey; label: string; hint: string}> = [
+  {
+    key: 'newGrade9FeeEtb',
+    label: 'New — Grade 9 Fee (ETB)',
+    hint: 'Incoming Grade 9 students with 7-digit Grade 8 code',
+  },
+  {
+    key: 'newTransferredFeeEtb',
+    label: 'New — Transferred Fee (ETB)',
+    hint: 'Students transferring from another secondary school',
+  },
+  {
+    key: 'promotedFeeEtb',
+    label: 'Promoted Student Fee (ETB)',
+    hint: 'Returning students advancing to the next grade',
+  },
+  {
+    key: 'repeatedFeeEtb',
+    label: 'Repeated Student Fee (ETB)',
+    hint: 'Returning students re-enrolling in the same grade',
+  },
 ];
 
 export const OnlineEnrollmentSettingsPanel: React.FC = () => {
@@ -28,13 +51,22 @@ export const OnlineEnrollmentSettingsPanel: React.FC = () => {
   const [accountHolderName, setAccountHolderName] = useState(existing?.accountHolderName || '');
   const [accountNumber, setAccountNumber] = useState(existing?.accountNumber || '');
   const [paymentInstruction, setPaymentInstruction] = useState(existing?.paymentInstruction || '');
-  const [feeNew, setFeeNew] = useState<number>(Number(existing?.fees?.New ?? 0));
-  const [feePromoted, setFeePromoted] = useState<number>(Number(existing?.fees?.Promoted ?? 0));
-  const [feeRepeated, setFeeRepeated] = useState<number>(Number(existing?.fees?.Repeated ?? 0));
+  const [feeNewGrade9, setFeeNewGrade9] = useState<number>(
+    Number(existing?.newGrade9FeeEtb ?? existing?.fees?.New ?? 0),
+  );
+  const [feeNewTransferred, setFeeNewTransferred] = useState<number>(
+    Number(existing?.newTransferredFeeEtb ?? existing?.fees?.New ?? 0),
+  );
+  const [feePromoted, setFeePromoted] = useState<number>(
+    Number(existing?.promotedFeeEtb ?? existing?.fees?.Promoted ?? 0),
+  );
+  const [feeRepeated, setFeeRepeated] = useState<number>(
+    Number(existing?.repeatedFeeEtb ?? existing?.fees?.Repeated ?? 0),
+  );
   const [browserAlertsEnabled, setBrowserAlertsEnabled] = useState(
     Boolean(existing?.browserAlertsEnabled),
   );
-  const [feeErrors, setFeeErrors] = useState<Partial<Record<StudentAdmissionType, string | null>>>({});
+  const [feeErrors, setFeeErrors] = useState<Partial<Record<FeeKey, string | null>>>({});
   const [copiedLink, setCopiedLink] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -48,15 +80,20 @@ export const OnlineEnrollmentSettingsPanel: React.FC = () => {
     setAccountHolderName(existing?.accountHolderName || '');
     setAccountNumber(existing?.accountNumber || '');
     setPaymentInstruction(existing?.paymentInstruction || '');
-    setFeeNew(Number(existing?.fees?.New ?? 0));
-    setFeePromoted(Number(existing?.fees?.Promoted ?? 0));
-    setFeeRepeated(Number(existing?.fees?.Repeated ?? 0));
+    setFeeNewGrade9(Number(existing?.newGrade9FeeEtb ?? existing?.fees?.New ?? 0));
+    setFeeNewTransferred(Number(existing?.newTransferredFeeEtb ?? existing?.fees?.New ?? 0));
+    setFeePromoted(Number(existing?.promotedFeeEtb ?? existing?.fees?.Promoted ?? 0));
+    setFeeRepeated(Number(existing?.repeatedFeeEtb ?? existing?.fees?.Repeated ?? 0));
     setBrowserAlertsEnabled(Boolean(existing?.browserAlertsEnabled));
   }, [
     existing?.bankName,
     existing?.accountHolderName,
     existing?.accountNumber,
     existing?.paymentInstruction,
+    existing?.newGrade9FeeEtb,
+    existing?.newTransferredFeeEtb,
+    existing?.promotedFeeEtb,
+    existing?.repeatedFeeEtb,
     existing?.fees?.New,
     existing?.fees?.Promoted,
     existing?.fees?.Repeated,
@@ -83,6 +120,27 @@ export const OnlineEnrollmentSettingsPanel: React.FC = () => {
   const siteOrigin = resolvePublicSiteOrigin(settings.publicSiteUrl);
   const publicUrl = siteOrigin ? `${siteOrigin}/?enroll=1` : '/?enroll=1';
 
+  const roundFee = (val: number) => Math.round(Math.max(0, val) * 100) / 100;
+
+  const buildOnlineEnrollmentPayload = (alertsOn: boolean): OnlineEnrollmentConfig => {
+    const g9 = roundFee(feeNewGrade9);
+    const tr = roundFee(feeNewTransferred);
+    const pr = roundFee(feePromoted);
+    const rp = roundFee(feeRepeated);
+    return {
+      bankName: bankName.trim(),
+      accountHolderName: accountHolderName.trim(),
+      accountNumber: accountNumber.trim(),
+      paymentInstruction: paymentInstruction.trim(),
+      fees: {New: g9, Promoted: pr, Repeated: rp},
+      newGrade9FeeEtb: g9,
+      newTransferredFeeEtb: tr,
+      promotedFeeEtb: pr,
+      repeatedFeeEtb: rp,
+      browserAlertsEnabled: alertsOn,
+    };
+  };
+
   const copyField = async (key: string, text: string, label: string) => {
     try {
       await navigator.clipboard.writeText(text);
@@ -97,16 +155,7 @@ export const OnlineEnrollmentSettingsPanel: React.FC = () => {
   const handleToggleBrowserAlerts = async () => {
     if (browserAlertsEnabled) {
       setBrowserAlertsEnabled(false);
-      updateSettings({
-        onlineEnrollment: {
-          bankName: bankName.trim(),
-          accountHolderName: accountHolderName.trim(),
-          accountNumber: accountNumber.trim(),
-          paymentInstruction: paymentInstruction.trim(),
-          fees: {New: feeNew, Promoted: feePromoted, Repeated: feeRepeated},
-          browserAlertsEnabled: false,
-        },
-      });
+      updateSettings({onlineEnrollment: buildOnlineEnrollmentPayload(false)});
       showToast('Browser alerts turned off');
       return;
     }
@@ -132,42 +181,25 @@ export const OnlineEnrollmentSettingsPanel: React.FC = () => {
     }
 
     setBrowserAlertsEnabled(true);
-    updateSettings({
-      onlineEnrollment: {
-        bankName: bankName.trim(),
-        accountHolderName: accountHolderName.trim(),
-        accountNumber: accountNumber.trim(),
-        paymentInstruction: paymentInstruction.trim(),
-        fees: {New: feeNew, Promoted: feePromoted, Repeated: feeRepeated},
-        browserAlertsEnabled: true,
-      },
-    });
+    updateSettings({onlineEnrollment: buildOnlineEnrollmentPayload(true)});
     showToast('Browser alerts enabled for new online applications');
   };
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
-    const nextErrors: Partial<Record<StudentAdmissionType, string | null>> = {};
-    if (!Number.isFinite(feeNew) || feeNew < 0) nextErrors.New = 'Enter 0 or a valid amount';
-    if (!Number.isFinite(feePromoted) || feePromoted < 0) nextErrors.Promoted = 'Enter 0 or a valid amount';
-    if (!Number.isFinite(feeRepeated) || feeRepeated < 0) nextErrors.Repeated = 'Enter 0 or a valid amount';
+    const nextErrors: Partial<Record<FeeKey, string | null>> = {};
+    if (!Number.isFinite(feeNewGrade9) || feeNewGrade9 < 0)
+      nextErrors.newGrade9FeeEtb = 'Enter 0 or a valid amount';
+    if (!Number.isFinite(feeNewTransferred) || feeNewTransferred < 0)
+      nextErrors.newTransferredFeeEtb = 'Enter 0 or a valid amount';
+    if (!Number.isFinite(feePromoted) || feePromoted < 0)
+      nextErrors.promotedFeeEtb = 'Enter 0 or a valid amount';
+    if (!Number.isFinite(feeRepeated) || feeRepeated < 0)
+      nextErrors.repeatedFeeEtb = 'Enter 0 or a valid amount';
     setFeeErrors(nextErrors);
     if (Object.values(nextErrors).some(Boolean)) return;
 
-    const nextConfig: OnlineEnrollmentConfig = {
-      bankName: bankName.trim(),
-      accountHolderName: accountHolderName.trim(),
-      accountNumber: accountNumber.trim(),
-      paymentInstruction: paymentInstruction.trim(),
-      fees: {
-        New: Math.round(Math.max(0, feeNew) * 100) / 100,
-        Promoted: Math.round(Math.max(0, feePromoted) * 100) / 100,
-        Repeated: Math.round(Math.max(0, feeRepeated) * 100) / 100,
-      },
-      browserAlertsEnabled,
-    };
-
-    updateSettings({onlineEnrollment: nextConfig});
+    updateSettings({onlineEnrollment: buildOnlineEnrollmentPayload(browserAlertsEnabled)});
     showToast('Online enrollment fees & account saved and queued for cloud sync');
   };
 
@@ -182,9 +214,11 @@ export const OnlineEnrollmentSettingsPanel: React.FC = () => {
     }
   };
 
-  const getFeeState = (type: StudentAdmissionType) => {
-    if (type === 'New') return {value: feeNew, setter: setFeeNew};
-    if (type === 'Promoted') return {value: feePromoted, setter: setFeePromoted};
+  const getFeeState = (key: FeeKey) => {
+    if (key === 'newGrade9FeeEtb') return {value: feeNewGrade9, setter: setFeeNewGrade9};
+    if (key === 'newTransferredFeeEtb')
+      return {value: feeNewTransferred, setter: setFeeNewTransferred};
+    if (key === 'promotedFeeEtb') return {value: feePromoted, setter: setFeePromoted};
     return {value: feeRepeated, setter: setFeeRepeated};
   };
 
@@ -287,11 +321,11 @@ export const OnlineEnrollmentSettingsPanel: React.FC = () => {
         <h4 className="text-xs font-bold uppercase tracking-wide" style={{color: 'var(--text-muted)'}}>
           Registration Fees (Ethiopian Birr — ETB)
         </h4>
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-          {FEE_TYPES.map((fee) => {
-            const {value, setter} = getFeeState(fee.type);
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          {FEE_FIELDS.map((fee) => {
+            const {value, setter} = getFeeState(fee.key);
             return (
-              <div key={fee.type}>
+              <div key={fee.key}>
                 <label className="block text-xs font-semibold mb-1">{fee.label}</label>
                 <NumericInput
                   value={value}
@@ -302,17 +336,17 @@ export const OnlineEnrollmentSettingsPanel: React.FC = () => {
                   fieldLabel={fee.label}
                   onCommitNumber={(num) => {
                     setter(num);
-                    setFeeErrors((prev) => ({...prev, [fee.type]: null}));
+                    setFeeErrors((prev) => ({...prev, [fee.key]: null}));
                   }}
                   onValidationError={(msg) => {
-                    setFeeErrors((prev) => ({...prev, [fee.type]: msg}));
+                    setFeeErrors((prev) => ({...prev, [fee.key]: msg}));
                   }}
                   placeholder="e.g., 500"
                   aria-label={fee.label}
                   className="bb-input w-full text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
                 />
-                {feeErrors[fee.type] ? (
-                  <p className="text-[11px] text-red-600 mt-1 leading-snug break-words">{feeErrors[fee.type]}</p>
+                {feeErrors[fee.key] ? (
+                  <p className="text-[11px] text-red-600 mt-1 leading-snug break-words">{feeErrors[fee.key]}</p>
                 ) : (
                   <p className="text-[11px] mt-1 leading-snug break-words" style={{color: 'var(--text-muted)'}}>
                     {fee.hint}
