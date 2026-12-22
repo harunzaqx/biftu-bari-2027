@@ -12,14 +12,19 @@ import type {
   StudentAdmissionType,
 } from '../types/school';
 
-import {resolveCloudflareSyncUrl} from '../utils/cloudSyncConfig';
+import {
+  resolveCloudflareSyncUrl,
+  resolveEffectiveCloudSyncConfig,
+} from '../utils/cloudSyncConfig';
 
 export const DEFAULT_ENROLLMENT_WORKER_URL = resolveCloudflareSyncUrl();
+const SESSION_EPOCH_LS_KEY = 'biftu_bari_session_epoch_v1';
 
 export function resolveEnrollmentWorkerBaseUrl(
   cloudSync?: Partial<CloudSyncConfig>,
 ): string {
-  const raw = cloudSync?.endpointUrl?.trim();
+  const effective = resolveEffectiveCloudSyncConfig(cloudSync);
+  const raw = effective.endpointUrl?.trim() || cloudSync?.endpointUrl?.trim();
   if (raw && /^https?:\/\//i.test(raw)) {
     return raw.replace(/\/+$/, '');
   }
@@ -59,17 +64,102 @@ export function extractEnrollmentIdFromQrText(raw: string): string | null {
   return match ? match[0] : null;
 }
 
-function buildAdminHeaders(
+function resolveCurrentSessionEpoch(explicitEpoch?: number): number | undefined {
+  if (typeof explicitEpoch === 'number' && Number.isFinite(explicitEpoch) && explicitEpoch >= 1) {
+    return Math.floor(explicitEpoch);
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(SESSION_EPOCH_LS_KEY);
+      const parsed = raw ? Number(raw) : 0;
+      if (Number.isFinite(parsed) && parsed >= 1) {
+        return Math.floor(parsed);
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return undefined;
+}
+
+export function buildAdminHeaders(
   cloudSync: CloudSyncConfig,
   deviceId: string,
+  sessionEpoch?: number,
 ): Record<string, string> {
-  const headers: Record<string, string> = {
-    'X-School-Device-Id': deviceId,
-  };
-  if (cloudSync.publicKey?.trim()) {
-    headers['X-School-Sync-Key'] = cloudSync.publicKey.trim();
+  const effective = resolveEffectiveCloudSyncConfig(cloudSync);
+  const headers: Record<string, string> = {};
+  if (deviceId?.trim()) {
+    headers['X-School-Device-Id'] = deviceId.trim();
+  }
+  const syncKey = effective.publicKey?.trim() || cloudSync.publicKey?.trim();
+  if (syncKey) {
+    headers['X-School-Sync-Key'] = syncKey;
+  }
+  const epoch = resolveCurrentSessionEpoch(sessionEpoch);
+  if (epoch !== undefined) {
+    headers['X-School-Session-Epoch'] = String(epoch);
   }
   return headers;
+}
+
+export async function fetchAuthenticatedWorkerGet<T>(
+  cloudSync: CloudSyncConfig,
+  deviceId: string,
+  pathWithQuery: string,
+  options?: {timeoutMs?: number; sessionEpoch?: number},
+): Promise<{ok: boolean; status: number; data: T | null; error?: string}> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {ok: false, status: 0, data: null, error: 'Offline. Connect to reach school server.'};
+  }
+  const effective = resolveEffectiveCloudSyncConfig(cloudSync);
+  const syncKey = effective.publicKey?.trim() || cloudSync.publicKey?.trim();
+  if (effective.provider !== 'cloudflare-worker' || !syncKey) {
+    return {
+      ok: false,
+      status: 0,
+      data: null,
+      error: 'Configure Cloud Sync endpoint and key in Settings first.',
+    };
+  }
+  const baseUrl = resolveEnrollmentWorkerBaseUrl(effective);
+  if (!baseUrl) {
+    return {ok: false, status: 0, data: null, error: 'Cloud Sync endpoint URL is not configured.'};
+  }
+  const normalizedPath = pathWithQuery.startsWith('/') ? pathWithQuery : `/${pathWithQuery}`;
+  try {
+    const res = await fetchWithTimeout(
+      `${baseUrl}${normalizedPath}`,
+      {
+        method: 'GET',
+        headers: {
+          ...buildAdminHeaders(effective, deviceId, options?.sessionEpoch),
+          'Cache-Control': 'no-store',
+        },
+        cache: 'no-store',
+      },
+      options?.timeoutMs ?? 15_000,
+    );
+    const data = (await res.json().catch(() => null)) as T | null;
+    const dataRecord =
+      data !== null && typeof data === 'object' ? (data as Record<string, unknown>) : null;
+    const apiError =
+      dataRecord && typeof dataRecord.error === 'string' ? dataRecord.error : undefined;
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        data,
+        error: apiError || `HTTP ${res.status}`,
+      };
+    }
+    return {ok: true, status: res.status, data};
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      return {ok: false, status: 0, data: null, error: 'Request timed out.'};
+    }
+    return {ok: false, status: 0, data: null, error: 'Network error while reaching school server.'};
+  }
 }
 
 async function fetchWithTimeout(
@@ -402,52 +492,23 @@ export async function fetchAdminEnrollmentSummary(
   deviceId: string,
   timeoutMs = 15_000,
 ): Promise<{ok: boolean; summary?: OnlineEnrollmentSummary; error?: string}> {
-  if (
-    typeof navigator !== 'undefined' &&
-    navigator.onLine === false
-  ) {
-    return {ok: false, error: 'Offline'};
+  const res = await fetchAuthenticatedWorkerGet<{
+    ok?: boolean;
+    pendingCount?: number;
+    latestPendingAt?: string | null;
+    latestApplicationCode?: string | null;
+  }>(cloudSync, deviceId, '/admin/enrollments?summary=1', {timeoutMs});
+  if (!res.ok || !res.data?.ok) {
+    return {ok: false, error: res.error || (res.status ? `HTTP ${res.status}` : 'Invalid response')};
   }
-  if (cloudSync.provider !== 'cloudflare-worker' || !cloudSync.publicKey?.trim()) {
-    return {ok: false, error: 'Cloud sync key not configured'};
-  }
-  const baseUrl = resolveEnrollmentWorkerBaseUrl(cloudSync);
-  try {
-    const res = await fetchWithTimeout(
-      `${baseUrl}/admin/enrollments?summary=1`,
-      {
-        method: 'GET',
-        headers: {
-          ...buildAdminHeaders(cloudSync, deviceId),
-          'Cache-Control': 'no-store',
-        },
-        cache: 'no-store',
-      },
-      timeoutMs,
-    );
-    if (!res.ok) {
-      return {ok: false, error: `HTTP ${res.status}`};
-    }
-    const data = (await res.json()) as {
-      ok?: boolean;
-      pendingCount?: number;
-      latestPendingAt?: string | null;
-      latestApplicationCode?: string | null;
-    };
-    if (!data.ok) {
-      return {ok: false, error: 'Invalid response'};
-    }
-    return {
-      ok: true,
-      summary: {
-        pendingCount: Number(data.pendingCount || 0),
-        latestPendingAt: data.latestPendingAt || null,
-        latestApplicationCode: data.latestApplicationCode || null,
-      },
-    };
-  } catch {
-    return {ok: false, error: 'Network error'};
-  }
+  return {
+    ok: true,
+    summary: {
+      pendingCount: Number(res.data.pendingCount || 0),
+      latestPendingAt: res.data.latestPendingAt || null,
+      latestApplicationCode: res.data.latestApplicationCode || null,
+    },
+  };
 }
 
 export async function fetchAdminEnrollments(
@@ -461,53 +522,68 @@ export async function fetchAdminEnrollments(
   applications?: OnlineEnrollmentApplication[];
   error?: string;
 }> {
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    return {ok: false, error: 'Offline • Connect to view online enrollment applications.'};
-  }
-  if (cloudSync.provider !== 'cloudflare-worker' || !cloudSync.publicKey?.trim()) {
-    return {ok: false, error: 'Configure Cloud Sync endpoint and key in Settings first.'};
-  }
-  const baseUrl = resolveEnrollmentWorkerBaseUrl(cloudSync);
-  if (!baseUrl) {
-    return {ok: false, error: 'Cloud Sync endpoint URL is not configured.'};
-  }
-  try {
-    const qs = status ? `?status=${encodeURIComponent(status)}` : '';
-    const res = await fetchWithTimeout(
-      `${baseUrl}/admin/enrollments${qs}`,
-      {
-        method: 'GET',
-        headers: buildAdminHeaders(cloudSync, deviceId),
-        cache: 'no-store',
-      },
-      timeoutMs,
-    );
-    const data = (await res.json()) as {
-      ok?: boolean;
-      error?: string;
-      pendingCount?: number;
-      latestPendingAt?: string | null;
-      latestApplicationCode?: string | null;
-      applications?: OnlineEnrollmentApplication[];
-    };
-    if (!res.ok || !data.ok) {
-      return {ok: false, error: data.error || `Failed to load applications (HTTP ${res.status}).`};
-    }
+  const qs = status ? `?status=${encodeURIComponent(status)}` : '';
+  const res = await fetchAuthenticatedWorkerGet<{
+    ok?: boolean;
+    error?: string;
+    pendingCount?: number;
+    latestPendingAt?: string | null;
+    latestApplicationCode?: string | null;
+    applications?: OnlineEnrollmentApplication[];
+  }>(cloudSync, deviceId, `/admin/enrollments${qs}`, {timeoutMs});
+  if (!res.ok || !res.data?.ok) {
     return {
-      ok: true,
-      summary: {
-        pendingCount: Number(data.pendingCount || 0),
-        latestPendingAt: data.latestPendingAt || null,
-        latestApplicationCode: data.latestApplicationCode || null,
-      },
-      applications: Array.isArray(data.applications) ? data.applications : [],
+      ok: false,
+      error:
+        res.error ||
+        (res.status
+          ? `Failed to load applications (HTTP ${res.status}).`
+          : 'Network error while loading online applications.'),
     };
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') {
-      return {ok: false, error: 'Request timed out while loading online applications.'};
-    }
-    return {ok: false, error: 'Network error while loading online applications.'};
   }
+  return {
+    ok: true,
+    summary: {
+      pendingCount: Number(res.data.pendingCount || 0),
+      latestPendingAt: res.data.latestPendingAt || null,
+      latestApplicationCode: res.data.latestApplicationCode || null,
+    },
+    applications: Array.isArray(res.data.applications) ? res.data.applications : [],
+  };
+}
+
+export interface ForwardedCbeSmsAlertItem {
+  txRef: string;
+  amountEtb: number;
+  paidAt: string | null;
+  rawSender: string | null;
+  matchedApplicationCode: string | null;
+  receivedAt: string;
+}
+
+export async function fetchAdminCbeSmsLog(
+  cloudSync: CloudSyncConfig,
+  deviceId: string,
+  options?: {timeoutMs?: number; sessionEpoch?: number},
+): Promise<{ok: boolean; items: ForwardedCbeSmsAlertItem[]; error?: string}> {
+  const res = await fetchAuthenticatedWorkerGet<{
+    ok?: boolean;
+    items?: ForwardedCbeSmsAlertItem[];
+    error?: string;
+  }>(cloudSync, deviceId, '/admin/payments/cbe-sms', {
+    timeoutMs: options?.timeoutMs ?? 15_000,
+    sessionEpoch: options?.sessionEpoch,
+  });
+  if (!res.ok || !res.data?.ok || !Array.isArray(res.data.items)) {
+    const fallbackError =
+      res.status === 401
+        ? 'Could not verify Cloud Sync key for CBE SMS alerts. Check Settings -> Cloud Sync.'
+        : res.status === 404
+          ? 'Forwarded CBE SMS endpoint is not deployed on the Worker yet.'
+          : res.error || 'Could not load forwarded CBE SMS alerts.';
+    return {ok: false, items: [], error: fallbackError};
+  }
+  return {ok: true, items: res.data.items};
 }
 
 export async function findReturningEnrollmentId(

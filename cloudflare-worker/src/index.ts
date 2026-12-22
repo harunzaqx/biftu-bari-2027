@@ -175,7 +175,8 @@ function buildCorsHeaders(request: Request, env: Env): Record<string, string> {
   const headers: Record<string, string> = {
     Vary: 'Origin',
     'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, X-School-Sync-Key, X-School-Device-Id, X-School-Role, Cache-Control',
+    'Access-Control-Allow-Headers':
+      'Content-Type, X-School-Sync-Key, X-School-Device-Id, X-School-Role, X-School-Session-Epoch, Cache-Control',
     'Access-Control-Max-Age': '86400',
   };
   if (origin && (allowed.has(origin) || allowed.has('*'))) {
@@ -5775,31 +5776,6 @@ async function handlePostCbeSmsWebhook(
   return jsonResponse({ok: true, txRef, amountEtb}, 200, corsHeaders);
 }
 
-function buildExactAdminCbeSmsCors(
-  request: Request,
-  env: Env,
-): {allowed: boolean; headers: Record<string, string>} {
-  const rawOrigin = request.headers.get('Origin');
-  const origin = rawOrigin ? normalizeOrigin(rawOrigin) : '';
-  const allowedSet = parseAllowedOrigins(env);
-  const headers: Record<string, string> = {
-    Vary: 'Origin',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers':
-      'Content-Type, X-School-Sync-Key, X-School-Device-Id, X-School-Role, Cache-Control',
-    'Access-Control-Max-Age': '86400',
-    'Cache-Control': 'no-store',
-  };
-  if (!origin) {
-    return {allowed: true, headers};
-  }
-  if (origin !== '*' && allowedSet.has(origin)) {
-    headers['Access-Control-Allow-Origin'] = origin;
-    return {allowed: true, headers};
-  }
-  return {allowed: false, headers};
-}
-
 async function handleGetAdminCbeSms(
   env: Env,
   corsHeaders: Record<string, string>,
@@ -8931,45 +8907,12 @@ export default {
       return jsonResponse({error: 'Method not allowed'}, 405, exactCors.headers);
     }
 
-    if (pathname === '/admin/payments/cbe-sms') {
-      if (request.method === 'POST') {
-        try {
-          return await handlePostCbeSmsWebhook(request, env);
-        } catch {
-          return jsonResponse({ok: false, error: 'Internal server error'}, 500, {'Cache-Control': 'no-store'});
-        }
+    if (pathname === '/admin/payments/cbe-sms' && request.method === 'POST') {
+      try {
+        return await handlePostCbeSmsWebhook(request, env);
+      } catch {
+        return jsonResponse({ok: false, error: 'Internal server error'}, 500, {'Cache-Control': 'no-store'});
       }
-      const exactCors = buildExactAdminCbeSmsCors(request, env);
-      if (request.method === 'OPTIONS') {
-        if (!exactCors.allowed) {
-          return jsonResponse({ok: false, error: 'Origin not allowed.'}, 403, exactCors.headers);
-        }
-        return new Response(null, {status: 204, headers: exactCors.headers});
-      }
-      if (request.method === 'GET') {
-        if (!exactCors.allowed) {
-          return jsonResponse({ok: false, error: 'Origin not allowed.'}, 403, exactCors.headers);
-        }
-        if (!(await isAuthorized(request, env))) {
-          return jsonResponse({ok: false, error: 'Unauthorized'}, 401, exactCors.headers);
-        }
-        const headerRole = request.headers.get('X-School-Role')?.trim();
-        if (headerRole !== 'Admin' && headerRole !== 'MASTER_ADMIN') {
-          return jsonResponse(
-            {ok: false, error: 'Admin access required.'},
-            403,
-            exactCors.headers,
-          );
-        }
-        const denied = await enforceAdminOnlyRequest(request, env, exactCors.headers);
-        if (denied) return denied;
-        try {
-          return await handleGetAdminCbeSms(env, exactCors.headers);
-        } catch {
-          return jsonResponse({ok: false, error: 'Internal server error'}, 500, exactCors.headers);
-        }
-      }
-      return jsonResponse({error: 'Method not allowed'}, 405, exactCors.headers);
     }
 
     const corsHeaders = buildCorsHeaders(request, env);
@@ -9100,6 +9043,13 @@ export default {
       if (pathname === '/admin/enrollments/decide') {
         if (request.method === 'POST') {
           return await handlePostAdminEnrollmentDecide(request, env, corsHeaders);
+        }
+        return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
+      }
+
+      if (pathname === '/admin/payments/cbe-sms') {
+        if (request.method === 'GET') {
+          return await handleGetAdminCbeSms(env, corsHeaders);
         }
         return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
       }

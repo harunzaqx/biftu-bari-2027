@@ -42,7 +42,7 @@ function formatTimestampLabel(paidAt: string | null, receivedAt: string): string
 }
 
 export const ForwardedCbeSmsCard: React.FC<ForwardedCbeSmsCardProps> = ({className = ''}) => {
-  const {isAdmin, isMasterAdmin, isOnline, settings, session, activeRoute, showToast} = useSchool();
+  const {isAdmin, isOnline, settings, session, activeRoute, showToast} = useSchool();
   const [expanded, setExpanded] = useState(false);
   const [items, setItems] = useState<ForwardedCbeSmsItem[]>([]);
   const [hasLoaded, setHasLoaded] = useState(false);
@@ -70,9 +70,6 @@ export const ForwardedCbeSmsCard: React.FC<ForwardedCbeSmsCardProps> = ({classNa
     setExpanded(false);
   }, [activeRoute]);
 
-  const effectiveRole: 'Admin' | 'MASTER_ADMIN' =
-    isMasterAdmin && session.role === 'MASTER_ADMIN' ? 'MASTER_ADMIN' : 'Admin';
-
   const loadSmsLog = useCallback(async () => {
     if (!isAdmin || loadingRef.current) return;
     loadingRef.current = true;
@@ -82,7 +79,7 @@ export const ForwardedCbeSmsCard: React.FC<ForwardedCbeSmsCardProps> = ({classNa
       const res = await fetchForwardedCbeSmsAlerts(
         settings.cloudSync,
         settings.deviceId,
-        effectiveRole,
+        session.sessionEpoch,
       );
       if (!mountedRef.current) return;
       if (!res.ok) {
@@ -91,13 +88,17 @@ export const ForwardedCbeSmsCard: React.FC<ForwardedCbeSmsCardProps> = ({classNa
         setItems(res.items);
         setHasLoaded(true);
       }
+    } catch {
+      if (mountedRef.current) {
+        setError('Could not load forwarded CBE SMS alerts.');
+      }
     } finally {
       loadingRef.current = false;
       if (mountedRef.current) {
         setLoading(false);
       }
     }
-  }, [effectiveRole, isAdmin, settings.cloudSync, settings.deviceId]);
+  }, [isAdmin, session.sessionEpoch, settings.cloudSync, settings.deviceId]);
 
   const handleToggle = () => {
     const nextExpanded = !expanded;

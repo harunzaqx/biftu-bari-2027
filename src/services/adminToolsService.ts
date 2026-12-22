@@ -4,7 +4,11 @@ import type {
   AssistantProposedAction,
   CloudSyncConfig,
 } from '../types/school';
-import {resolveEnrollmentWorkerBaseUrl} from './onlineEnrollmentService';
+import {
+  fetchAdminCbeSmsLog,
+  resolveEnrollmentWorkerBaseUrl,
+  type ForwardedCbeSmsAlertItem,
+} from './onlineEnrollmentService';
 
 function adminHeaders(
   cloudSync: CloudSyncConfig,
@@ -94,67 +98,17 @@ export async function checkCbePaymentSms(
   }
 }
 
-export interface ForwardedCbeSmsItem {
-  txRef: string;
-  amountEtb: number;
-  paidAt: string | null;
-  rawSender: string | null;
-  matchedApplicationCode: string | null;
-  receivedAt: string;
-}
+export type ForwardedCbeSmsItem = ForwardedCbeSmsAlertItem;
 
 export async function fetchForwardedCbeSmsAlerts(
   cloudSync: CloudSyncConfig,
   deviceId: string,
-  role: 'Admin' | 'MASTER_ADMIN' = 'Admin',
+  sessionEpoch?: number,
 ): Promise<{ok: boolean; items: ForwardedCbeSmsItem[]; error?: string}> {
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    return {ok: false, items: [], error: 'Offline. Connect to load forwarded CBE SMS alerts.'};
-  }
-  const baseUrl = resolveEnrollmentWorkerBaseUrl(cloudSync);
-  if (!baseUrl || !cloudSync.publicKey?.trim()) {
-    return {ok: false, items: [], error: 'Cloud sync is not configured.'};
-  }
-  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timeoutId =
-    controller && typeof window !== 'undefined'
-      ? window.setTimeout(() => controller.abort(), 15_000)
-      : null;
-  try {
-    const res = await fetch(`${baseUrl}/admin/payments/cbe-sms`, {
-      method: 'GET',
-      headers: adminHeaders(cloudSync, deviceId, role),
-      cache: 'no-store',
-      ...(controller ? {signal: controller.signal} : {}),
-    });
-    const data = (await res.json().catch(() => null)) as {
-      ok?: boolean;
-      items?: ForwardedCbeSmsItem[];
-      error?: string;
-      code?: string;
-    } | null;
-    if (!res.ok || !data?.ok || !Array.isArray(data.items)) {
-      return {
-        ok: false,
-        items: [],
-        error: formatAdminEndpointError(res.status, data, false),
-      };
-    }
-    return {ok: true, items: data.items};
-  } catch (err) {
-    const aborted = err instanceof DOMException && err.name === 'AbortError';
-    return {
-      ok: false,
-      items: [],
-      error: aborted
-        ? 'Request timed out loading CBE SMS alerts.'
-        : 'Could not reach forwarded CBE SMS log.',
-    };
-  } finally {
-    if (timeoutId !== null && typeof window !== 'undefined') {
-      window.clearTimeout(timeoutId);
-    }
-  }
+  return fetchAdminCbeSmsLog(cloudSync, deviceId, {
+    timeoutMs: 15_000,
+    sessionEpoch,
+  });
 }
 
 export interface ReceiptAiHint {
