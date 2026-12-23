@@ -19,6 +19,7 @@ import {
   FileDown,
   FolderOpen,
   GraduationCap,
+  Headphones,
   IdCard,
   KeyRound,
   Languages,
@@ -50,6 +51,7 @@ import {
   X,
 } from 'lucide-react';
 import {useSchool} from '../context/SchoolContext';
+import {RelaxPlayerDock, useRelaxPlayer} from '../context/RelaxPlayerContext';
 import type {RouteId, ThemeMode} from '../types/school';
 import {resolvePublicSiteOrigin} from '../utils/campusPhoto';
 import {OPEN_ASSISTANT_EVENT} from '../utils/assistantContext';
@@ -377,6 +379,7 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
   );
   const visibleAcademicNav = academicNav.filter((item) => !item.adminOnly || isAdmin);
   const showSovereignNav = isMasterAdmin && !session.impersonatingRole;
+  const relaxPlayer = useRelaxPlayer();
   const visibleOfficeNav = [
     ...(showSovereignNav
       ? [
@@ -1366,6 +1369,32 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
                   <span className="hidden md:inline">Sovereign</span>
                 </button>
               )}
+              {showSovereignNav && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigate('sovereign', {tab: null});
+                    window.dispatchEvent(new CustomEvent('bb:open-relax'));
+                    if (relaxPlayer?.activeItem && !relaxPlayer.dockVisible) {
+                      relaxPlayer.toggleDockVisible();
+                    }
+                  }}
+                  title="Private Relax Music & World Radio Lounge (MASTER_ADMIN only)"
+                  aria-label="Open Relax Lounge"
+                  className="min-h-[44px] min-w-[44px] px-2 rounded-xl border text-[11px] font-bold inline-flex items-center justify-center gap-1 shrink-0"
+                  style={{
+                    backgroundColor: relaxPlayer?.isPlaying
+                      ? 'rgba(16, 185, 129, 0.22)'
+                      : 'rgba(11, 37, 69, 0.72)',
+                    borderColor: relaxPlayer?.isPlaying ? '#10B981' : 'rgba(217, 155, 38, 0.6)',
+                    color: relaxPlayer?.isPlaying ? '#A7F3D0' : '#FDE68A',
+                  }}
+                >
+                  <Headphones
+                    className={`w-4 h-4 shrink-0 ${relaxPlayer?.isPlaying ? 'animate-pulse' : ''}`}
+                  />
+                </button>
+              )}
               {isAdmin && (
                 <button
                   type="button"
@@ -2119,6 +2148,8 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
           {toastMessage}
         </div>
       )}
+      {/* Private MASTER_ADMIN Relax Full-Track & 24/7 Radio Player Dock */}
+      {showSovereignNav && <RelaxPlayerDock />}
     </div>
   );
 };

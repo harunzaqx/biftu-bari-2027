@@ -16,6 +16,11 @@ import {
   renderTelegramCardPng,
   type TelegramCardSlot,
 } from './telegramCardRenderer';
+import {
+  sanitizeSafeHttpUrl,
+  searchRelaxFullTracks,
+  searchRelaxRadioStations,
+} from './relaxService';
 
 export type TelegramLang = 'OM' | 'AM' | 'EN';
 export type TelegramLinkRole = 'STUDENT' | 'TEACHER' | 'ADMIN';
@@ -32,6 +37,7 @@ export interface TelegramBotEnv {
   TELEGRAM_ADMIN_CHAT_ID?: string;
   TELEGRAM_STAFF_CHAT_ID?: string;
   TELEGRAM_STUDENT_CHAT_ID?: string;
+  YOUTUBE_API_KEY?: string;
 }
 
 export interface TelegramBotDeps {
@@ -325,6 +331,36 @@ export async function sendTelegramMessage(
   inlineKeyboard?: InlineButton[][],
 ): Promise<boolean> {
   const res = await sendTelegramMessageWithId(botToken, chatId, htmlText, inlineKeyboard);
+  return res.ok;
+}
+
+export async function sendTelegramAudio(
+  botToken: string,
+  chatId: string,
+  audioUrl: string,
+  opts?: {
+    title?: string;
+    performer?: string;
+    captionHtml?: string;
+    durationSec?: number;
+  },
+): Promise<boolean> {
+  const safeUrl = sanitizeSafeHttpUrl(audioUrl, false);
+  if (!botToken.trim() || !chatId.trim() || !safeUrl) return false;
+  const payload: Record<string, unknown> = {
+    chat_id: chatId.trim(),
+    audio: safeUrl,
+  };
+  if (opts?.title) payload.title = opts.title.slice(0, 120);
+  if (opts?.performer) payload.performer = opts.performer.slice(0, 100);
+  if (opts?.captionHtml) {
+    payload.caption = opts.captionHtml.slice(0, 1020);
+    payload.parse_mode = 'HTML';
+  }
+  if (typeof opts?.durationSec === 'number' && opts.durationSec > 0) {
+    payload.duration = Math.min(3600, Math.round(opts.durationSec));
+  }
+  const res = await callTelegramApi(botToken, 'sendAudio', payload);
   return res.ok;
 }
 
@@ -4354,6 +4390,8 @@ export async function handlePostTelegramWebhook(
       '/setsticker',
       '/setcard',
       '/cards',
+      '/relax',
+      '/radio',
     ]);
     const rawFirstToken = text.startsWith('/') ? text.split(/\s+/)[0].split('@')[0].toLowerCase() : '';
     const shouldHandleAsSlashCommand =
@@ -4364,6 +4402,152 @@ export async function handlePostTelegramWebhook(
       const [rawCmd, ...args] = text.split(/\s+/);
       const cmd = rawCmd.split('@')[0].toLowerCase();
       const argText = args.join(' ').trim();
+
+      // Strictly private Master Admin Relax & World Radio commands (silent for non-admins, hidden from public menus)
+      if (cmd === '/relax' || cmd === '/radio') {
+        if (!isAdminChat) {
+          return new Response(JSON.stringify({ok: true}), {
+            status: 200,
+            headers: {'Content-Type': 'application/json; charset=utf-8'},
+          });
+        }
+        const relaxOrigin = deps.resolvePublicSiteOrigin(env, request).replace(/\/+$/, '');
+        if (cmd === '/relax') {
+          const query = argText.slice(0, 120);
+          if (!query) {
+            const buttons: InlineButton[][] = relaxOrigin
+              ? [[{text: '▶ Open Relax Lounge', url: `${relaxOrigin}/?relax=1&mode=full`}]]
+              : [];
+            await sendTelegramMessage(
+              botToken,
+              chatId,
+              [
+                '✦ <b>PRIVATE RELAX LOUNGE</b>',
+                '<i>Send a song or artist to hear a quick preview and launch full-length playback:</i>',
+                '• <code>/relax Teddy Afro</code>',
+                '• <code>/relax Hachalu Hundessa</code>',
+                '• <code>/radio Ethiopia</code>',
+              ].join('\n'),
+              buttons,
+            );
+            return new Response(JSON.stringify({ok: true}), {
+              status: 200,
+              headers: {'Content-Type': 'application/json; charset=utf-8'},
+            });
+          }
+
+          const result = await searchRelaxFullTracks(query, env, 'full');
+          const topTracks = result.tracks.slice(0, 5);
+          if (topTracks.length === 0) {
+            await sendTelegramMessage(
+              botToken,
+              chatId,
+              `✦ <b>No tracks found for</b> <code>${escapeHtml(query)}</code>\n<i>Try a shorter song title or artist name.</i>`,
+            );
+            return new Response(JSON.stringify({ok: true}), {
+              status: 200,
+              headers: {'Content-Type': 'application/json; charset=utf-8'},
+            });
+          }
+
+          const lead = topTracks[0];
+          if (lead.previewUrl) {
+            try {
+              await sendTelegramAudio(botToken, chatId, lead.previewUrl, {
+                title: lead.title,
+                performer: lead.artist,
+                durationSec: 30,
+                captionHtml: `🎧 <b>${escapeHtml(lead.title)}</b> — ${escapeHtml(lead.artist)}\n<i>Instant preview · Full duration: ${escapeHtml(lead.durationLabel)}</i>`,
+              });
+            } catch {
+              // preview delivery is best-effort
+            }
+          }
+
+          const lines: string[] = [
+            `✦ <b>RELAX FULL-TRACK SEARCH</b> · <code>${escapeHtml(query)}</code>`,
+            '',
+          ];
+          topTracks.forEach((tr, idx) => {
+            lines.push(
+              `<b>${idx + 1}.</b> ${escapeHtml(tr.title)} — <i>${escapeHtml(tr.artist)}</i> (<code>${escapeHtml(tr.durationLabel)}</code>)`,
+            );
+          });
+          lines.push(
+            '\n<blockquote><i>Tap below to listen to the full-length song in your private Relax Lounge or on YouTube Music.</i></blockquote>',
+          );
+
+          const buttons: InlineButton[][] = [];
+          if (relaxOrigin) {
+            buttons.push([
+              {
+                text: '▶ Listen Full Song',
+                url: `${relaxOrigin}/?relax=1&mode=full&q=${encodeURIComponent(query)}`,
+              },
+            ]);
+          }
+          const safeYtUrl = sanitizeSafeHttpUrl(lead.youtubeMusicUrl, false);
+          if (safeYtUrl) {
+            buttons.push([{text: '🎵 Open on YouTube Music', url: safeYtUrl}]);
+          }
+
+          await sendTelegramMessage(botToken, chatId, lines.join('\n'), buttons);
+          return new Response(JSON.stringify({ok: true}), {
+            status: 200,
+            headers: {'Content-Type': 'application/json; charset=utf-8'},
+          });
+        }
+
+        // /radio <country or genre>
+        const radioQuery = (argText || 'Ethiopia').slice(0, 120);
+        const radioResult = await searchRelaxRadioStations(radioQuery);
+        const topStations = radioResult.stations.slice(0, 6);
+        if (topStations.length === 0) {
+          await sendTelegramMessage(
+            botToken,
+            chatId,
+            `✦ <b>No live 24/7 stations found for</b> <code>${escapeHtml(radioQuery)}</code>\n<i>Try Ethiopia, Oromo, Jazz, Lo-Fi, or Piano.</i>`,
+          );
+          return new Response(JSON.stringify({ok: true}), {
+            status: 200,
+            headers: {'Content-Type': 'application/json; charset=utf-8'},
+          });
+        }
+
+        const lines: string[] = [
+          `✦ <b>WORLD RADIO 24/7</b> · <code>${escapeHtml(radioQuery)}</code>`,
+          '',
+        ];
+        topStations.forEach((st, idx) => {
+          const meta = [st.country, st.bitrate ? `${st.bitrate}kbps` : st.codec]
+            .filter(Boolean)
+            .join(' · ');
+          const safeStream = sanitizeSafeHttpUrl(st.streamUrl, true);
+          const linkText = safeStream
+            ? `<a href="${escapeHtml(safeStream)}">${escapeHtml(st.name)}</a>`
+            : escapeHtml(st.name);
+          lines.push(`<b>${idx + 1}.</b> ${linkText} — <i>${escapeHtml(meta)}</i>`);
+        });
+        lines.push(
+          '\n<blockquote><i>Open the private Radio Lounge for continuous background playback and sleep timer.</i></blockquote>',
+        );
+
+        const buttons: InlineButton[][] = [];
+        if (relaxOrigin) {
+          buttons.push([
+            {
+              text: '▶ Open Radio Lounge',
+              url: `${relaxOrigin}/?relax=1&mode=radio&q=${encodeURIComponent(radioQuery)}`,
+            },
+          ]);
+        }
+
+        await sendTelegramMessage(botToken, chatId, lines.join('\n'), buttons);
+        return new Response(JSON.stringify({ok: true}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json; charset=utf-8'},
+        });
+      }
 
       if (cmd === '/start') {
         await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, collectBotTransientIds(ctx.state));

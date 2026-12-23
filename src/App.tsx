@@ -6,6 +6,8 @@ import {SignInPage} from './components/SignInPage';
 import {StudentTrackView} from './components/StudentTrackView';
 import {WelcomeBanner} from './components/WelcomeBanner';
 import {SchoolProvider, useSchool} from './context/SchoolContext';
+import {RelaxPlayerProvider} from './context/RelaxPlayerContext';
+import {readRelaxDeepLink} from './services/relaxService';
 import {getEffectiveSchoolLogo} from './utils/schoolLogo';
 import {DashboardView} from './views/DashboardView';
 
@@ -147,6 +149,18 @@ const WorkspaceRouter: React.FC = () => {
       navigate('students', {tab: null});
     }
   }, [session.isUnlocked, isStudent, isSubjectOnlyTeacher, deepLinkStudentId, activeRoute, navigate]);
+
+  useEffect(() => {
+    if (
+      session.isUnlocked &&
+      isMasterAdmin &&
+      !session.impersonatingRole &&
+      readRelaxDeepLink().active &&
+      activeRoute !== 'sovereign'
+    ) {
+      navigate('sovereign', {tab: null});
+    }
+  }, [session.isUnlocked, isMasterAdmin, session.impersonatingRole, activeRoute, navigate]);
 
   const effectiveLogo = getEffectiveSchoolLogo(settings);
 
@@ -365,12 +379,17 @@ const WorkspaceRouter: React.FC = () => {
       return <ModuleErrorBoundary>{content}</ModuleErrorBoundary>;
     };
 
-    return (
+    const workspace = (
       <>
         <AppShell onOpenSearch={() => setSearchOpen(true)}>{renderView()}</AppShell>
         {searchOpen && <GlobalSearchModal onClose={() => setSearchOpen(false)} />}
       </>
     );
+
+    if (isMasterAdmin && !session.impersonatingRole) {
+      return <RelaxPlayerProvider>{workspace}</RelaxPlayerProvider>;
+    }
+    return workspace;
   };
 
   return (

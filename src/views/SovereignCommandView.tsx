@@ -10,6 +10,7 @@ import {
   Eye,
   EyeOff,
   HardDrive,
+  Headphones,
   History,
   Lock,
   LogOut,
@@ -56,6 +57,8 @@ import type {
 } from '../types/school';
 import {OPEN_ASSISTANT_EVENT} from '../utils/assistantContext';
 import {formatShortTime} from '../utils/ethiopianDate';
+import {RelaxLoungePanel} from '../components/RelaxLoungePanel';
+import {clearRelaxDeepLinkParams, readRelaxDeepLink} from '../services/relaxService';
 
 type SovereignTab =
   | 'ledger'
@@ -64,7 +67,8 @@ type SovereignTab =
   | 'storage'
   | 'lockdown'
   | 'backup'
-  | 'health';
+  | 'health'
+  | 'relax';
 
 type LedgerFilterChip = 'ALL' | 'CREATED' | 'UPDATED' | 'STORED' | 'DELETED';
 
@@ -116,9 +120,26 @@ export const SovereignCommandView: React.FC = () => {
     showToast,
   } = useSchool();
 
-  const [tab, setTab] = useState<SovereignTab>('ledger');
+  const [tab, setTab] = useState<SovereignTab>(() => (readRelaxDeepLink().active ? 'relax' : 'ledger'));
+  const [relaxDeepLink, setRelaxDeepLink] = useState<{mode: 'full' | 'radio' | null; query: string}>(() => {
+    const dl = readRelaxDeepLink();
+    return dl.active ? {mode: dl.mode, query: dl.query} : {mode: null, query: ''};
+  });
   const [busy, setBusy] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isMasterAdmin) return;
+    const dl = readRelaxDeepLink();
+    if (dl.active) {
+      setTab('relax');
+      setRelaxDeepLink({mode: dl.mode, query: dl.query});
+      clearRelaxDeepLinkParams();
+    }
+    const handleOpenRelax = () => setTab('relax');
+    window.addEventListener('bb:open-relax', handleOpenRelax);
+    return () => window.removeEventListener('bb:open-relax', handleOpenRelax);
+  }, [isMasterAdmin]);
 
   // Audit Ledger
   const [ledgerFilter, setLedgerFilter] = useState<LedgerFilterChip>('ALL');
@@ -444,6 +465,7 @@ export const SovereignCommandView: React.FC = () => {
     {id: 'lockdown', label: 'Lockdown', icon: <Lock className="w-4 h-4 shrink-0" />},
     {id: 'backup', label: 'Backup', icon: <Archive className="w-4 h-4 shrink-0" />},
     {id: 'health', label: 'Health & Repair', icon: <Activity className="w-4 h-4 shrink-0" />},
+    {id: 'relax', label: 'Relax Lounge', icon: <Headphones className="w-4 h-4 shrink-0" />},
   ];
 
   return (
@@ -1402,6 +1424,13 @@ export const SovereignCommandView: React.FC = () => {
             )}
           </section>
         </div>
+      )}
+
+      {tab === 'relax' && isMasterAdmin && (
+        <RelaxLoungePanel
+          initialMode={relaxDeepLink.mode}
+          initialQuery={relaxDeepLink.query}
+        />
       )}
     </div>
   );

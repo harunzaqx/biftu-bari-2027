@@ -27,6 +27,7 @@ import {
 } from './telegramBot';
 import {isValidTelegramCardSlot, type TelegramCardSlot} from './telegramCardRenderer';
 import {pushApplicantDecisionTelegramAlert} from './telegramEnrollment';
+import {searchRelaxFullTracks, searchRelaxRadioStations} from './relaxService';
 
 export interface Env {
   DB: D1Database;
@@ -49,6 +50,7 @@ export interface Env {
   MASTER_ADMIN_BOOTSTRAP_PASSWORD?: string;
   MASTER_ADMIN_BOOTSTRAP_HASH?: string;
   MASTER_ADMIN_BOOTSTRAP_SALT?: string;
+  YOUTUBE_API_KEY?: string;
 }
 
 const DEFAULT_ALLOWED_ORIGINS = [
@@ -10482,6 +10484,46 @@ export default {
           return await handleAdminTelegramSetup(request, env, corsHeaders);
         }
         return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
+      }
+
+      if (pathname === '/admin/relax/search') {
+        const rawOrigin = request.headers.get('Origin');
+        const normalizedOrigin = rawOrigin ? normalizeOrigin(rawOrigin) : '';
+        const allowedOrigins = parseAllowedOrigins(env);
+        const exactMatch = Boolean(
+          normalizedOrigin && normalizedOrigin !== '*' && allowedOrigins.has(normalizedOrigin),
+        );
+        const exactCorsHeaders: Record<string, string> = {
+          Vary: 'Origin',
+          'Access-Control-Allow-Methods': 'GET, OPTIONS',
+          'Access-Control-Allow-Headers':
+            'Content-Type, X-School-Sync-Key, X-School-Device-Id, X-School-Role, X-School-Session-Epoch, Cache-Control',
+          'Access-Control-Max-Age': '86400',
+          ...(exactMatch ? {'Access-Control-Allow-Origin': normalizedOrigin} : {}),
+        };
+        if (rawOrigin && !exactMatch) {
+          return jsonResponse({ok: false, error: 'Origin not allowed.'}, 403, exactCorsHeaders);
+        }
+        if (request.method !== 'GET') {
+          return jsonResponse({ok: false, error: 'Method not allowed'}, 405, exactCorsHeaders);
+        }
+        const denied = await enforceMasterOnlyRequest(request, env, exactCorsHeaders);
+        if (denied) return denied;
+        const bannedResp = await getBannedDeviceResponse(
+          env.DB,
+          resolveRequestDeviceId(request),
+          exactCorsHeaders,
+        );
+        if (bannedResp) return bannedResp;
+        const q = (url.searchParams.get('q') || '').trim().slice(0, 120);
+        const rawMode = (url.searchParams.get('mode') || 'full').trim().toLowerCase();
+        const mode: 'full' | 'radio' | 'preview' =
+          rawMode === 'radio' ? 'radio' : rawMode === 'preview' ? 'preview' : 'full';
+        const payload =
+          mode === 'radio'
+            ? await searchRelaxRadioStations(q)
+            : await searchRelaxFullTracks(q, env, mode);
+        return jsonResponse(payload, 200, exactCorsHeaders);
       }
 
       if (pathname === '/admin/materials') {
