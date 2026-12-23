@@ -68,7 +68,7 @@ export const TermReadinessBanner: React.FC<TermReadinessBannerProps> = ({compact
       recordedSlots,
       missingSlots: Math.max(0, expectedSlots - recordedSlots),
       pct,
-      topGaps: sectionGaps.slice(0, 4),
+      topGaps: (sectionGaps ?? []).slice(0, 4),
     };
   }, [isAdmin, snapshot.students, snapshot.subjects, snapshot.marks, snapshot.classFolders, settings.academicYear, settings.activeSemester]);
 
