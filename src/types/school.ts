@@ -20,7 +20,8 @@ export type RouteId =
   | 'database'
   | 'recycle-bin'
   | 'settings'
-  | 'sovereign';
+  | 'sovereign'
+  | 'relax';
 
 export type RegistrationStatus =
   | 'Active'

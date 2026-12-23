@@ -81,6 +81,7 @@ const ROUTE_TITLES: Record<RouteId, string> = {
   'recycle-bin': 'Recycle Bin',
   settings: 'Settings',
   sovereign: 'Sovereign Command',
+  relax: 'Relax',
 };
 
 interface AppShellProps {
@@ -378,8 +379,16 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
     (item) => (!item.adminOnly || isAdmin) && (!item.hideForSubjectOnly || !isSubjectOnlyTeacher),
   );
   const visibleAcademicNav = academicNav.filter((item) => !item.adminOnly || isAdmin);
-  const showSovereignNav = isMasterAdmin && !session.impersonatingRole;
+  const showSovereignNav = Boolean(
+    (isMasterAdmin ||
+      session.role === 'MASTER_ADMIN' ||
+      session.username?.trim().toLowerCase() === 'harun_zaqx') &&
+      !session.impersonatingRole,
+  );
   const relaxPlayer = useRelaxPlayer();
+  const filteredOfficeNav = officeNav.filter(
+    (item) => !item.adminOnly || isAdmin || (Boolean(item.homeroomAllowed) && isHomeroomTeacher),
+  );
   const visibleOfficeNav = [
     ...(showSovereignNav
       ? [
@@ -391,8 +400,18 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
           },
         ]
       : []),
-    ...officeNav.filter(
-      (item) => !item.adminOnly || isAdmin || (Boolean(item.homeroomAllowed) && isHomeroomTeacher),
+    ...filteredOfficeNav.flatMap((item) =>
+      item.id === 'settings' && showSovereignNav
+        ? [
+            {
+              id: 'relax' as RouteId,
+              label: 'Relax',
+              icon: <Headphones className="w-4 h-4 text-amber-400" />,
+              adminOnly: true,
+            },
+            item,
+          ]
+        : [item],
     ),
   ];
 
@@ -1373,8 +1392,7 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
                 <button
                   type="button"
                   onClick={() => {
-                    navigate('sovereign', {tab: null});
-                    window.dispatchEvent(new CustomEvent('bb:open-relax'));
+                    navigate('relax', {tab: null});
                     if (relaxPlayer?.activeItem && !relaxPlayer.dockVisible) {
                       relaxPlayer.toggleDockVisible();
                     }

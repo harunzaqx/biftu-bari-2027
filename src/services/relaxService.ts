@@ -254,6 +254,7 @@ export async function searchRelaxMedia(
   const headers: Record<string, string> = {
     'X-School-Device-Id': deviceId,
     'X-School-Role': 'MASTER_ADMIN',
+    'X-Master-Admin': '1',
     'X-School-Sync-Key': cloudSync.publicKey.trim(),
   };
 

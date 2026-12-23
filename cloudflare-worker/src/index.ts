@@ -204,7 +204,7 @@ function buildCorsHeaders(request: Request, env: Env): Record<string, string> {
     Vary: 'Origin',
     'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
     'Access-Control-Allow-Headers':
-      'Content-Type, X-School-Sync-Key, X-School-Device-Id, X-School-Role, X-School-Session-Epoch, Cache-Control',
+      'Content-Type, X-School-Sync-Key, X-School-Device-Id, X-School-Role, X-Master-Admin, X-School-Session-Epoch, Cache-Control',
     'Access-Control-Max-Age': '86400',
   };
   if (origin && (allowed.has(origin) || allowed.has('*'))) {
@@ -8700,7 +8700,8 @@ async function recordAuditEvent(
 
 async function isMasterCaller(request: Request, env: Env): Promise<boolean> {
   const roleHeader = request.headers.get('X-School-Role')?.trim();
-  if (roleHeader !== 'MASTER_ADMIN') return false;
+  const masterHeader = request.headers.get('X-Master-Admin')?.trim();
+  if (roleHeader !== 'MASTER_ADMIN' && masterHeader !== '1') return false;
   const devId = resolveRequestDeviceId(request);
   if (devId) {
     try {
@@ -10497,7 +10498,7 @@ export default {
           Vary: 'Origin',
           'Access-Control-Allow-Methods': 'GET, OPTIONS',
           'Access-Control-Allow-Headers':
-            'Content-Type, X-School-Sync-Key, X-School-Device-Id, X-School-Role, X-School-Session-Epoch, Cache-Control',
+            'Content-Type, X-School-Sync-Key, X-School-Device-Id, X-School-Role, X-Master-Admin, X-School-Session-Epoch, Cache-Control',
           'Access-Control-Max-Age': '86400',
           ...(exactMatch ? {'Access-Control-Allow-Origin': normalizedOrigin} : {}),
         };

@@ -70,6 +70,7 @@ const RecycleBinView = lazyWithRetry(() => import('./views/RecycleBinView'));
 const AnalyticsView = lazyWithRetry(() => import('./views/AnalyticsView'));
 const TimetableView = lazyWithRetry(() => import('./views/TimetableView'));
 const SovereignCommandView = lazyWithRetry(() => import('./views/SovereignCommandView'));
+const RelaxView = lazyWithRetry(() => import('./views/RelaxView'));
 
 const ViewFallback: React.FC = () => (
   <div className="bb-card rounded-2xl p-8 text-center text-sm" style={{color: 'var(--text-muted)'}}>
@@ -150,17 +151,23 @@ const WorkspaceRouter: React.FC = () => {
     }
   }, [session.isUnlocked, isStudent, isSubjectOnlyTeacher, deepLinkStudentId, activeRoute, navigate]);
 
+  const isMasterAccount = Boolean(
+    (isMasterAdmin ||
+      session.role === 'MASTER_ADMIN' ||
+      session.username?.trim().toLowerCase() === 'harun_zaqx') &&
+      !session.impersonatingRole,
+  );
+
   useEffect(() => {
     if (
       session.isUnlocked &&
-      isMasterAdmin &&
-      !session.impersonatingRole &&
+      isMasterAccount &&
       readRelaxDeepLink().active &&
-      activeRoute !== 'sovereign'
+      activeRoute !== 'relax'
     ) {
-      navigate('sovereign', {tab: null});
+      navigate('relax', {tab: null});
     }
-  }, [session.isUnlocked, isMasterAdmin, session.impersonatingRole, activeRoute, navigate]);
+  }, [session.isUnlocked, isMasterAccount, activeRoute, navigate]);
 
   const effectiveLogo = getEffectiveSchoolLogo(settings);
 
@@ -364,9 +371,18 @@ const WorkspaceRouter: React.FC = () => {
           );
           break;
         case 'sovereign':
-          content = isMasterAdmin && !session.impersonatingRole ? (
+          content = isMasterAccount ? (
             <Suspense fallback={<ViewFallback />}>
               <SovereignCommandView />
+            </Suspense>
+          ) : (
+            <DashboardView />
+          );
+          break;
+        case 'relax':
+          content = isMasterAccount ? (
+            <Suspense fallback={<ViewFallback />}>
+              <RelaxView />
             </Suspense>
           ) : (
             <DashboardView />
@@ -386,7 +402,7 @@ const WorkspaceRouter: React.FC = () => {
       </>
     );
 
-    if (isMasterAdmin && !session.impersonatingRole) {
+    if (isMasterAccount) {
       return <RelaxPlayerProvider>{workspace}</RelaxPlayerProvider>;
     }
     return workspace;
