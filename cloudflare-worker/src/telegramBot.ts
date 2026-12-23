@@ -2914,7 +2914,7 @@ export async function handlePostTelegramWebhook(
     const isAdminChat = isConfiguredAdminChat(env, chatId);
     const t = LABELS[ctx.lang];
 
-    // Admin direct send of animated school logo with caption /setlogo
+    // Admin direct send of animated school logo with caption /setlogo (<= 20 MB)
     const captionCmd = captionText.split(/\s+/)[0]?.split('@')[0]?.toLowerCase() || '';
     const textCmd = text.split(/\s+/)[0]?.split('@')[0]?.toLowerCase() || '';
     if (captionCmd === '/setlogo' || (textCmd === '/setlogo' && isAdminChat)) {
@@ -2926,29 +2926,77 @@ export async function handlePostTelegramWebhook(
         });
       }
       const docMime = (msg?.document?.mime_type || '').toLowerCase();
+      const docName = (msg?.document?.file_name || '').toLowerCase();
+      const isSupportedDoc =
+        Boolean(msg?.document?.file_id) &&
+        (docMime.startsWith('video/') ||
+          docMime === 'image/gif' ||
+          /\.(mp4|gif)$/i.test(docName));
       const extractedLogoFileId =
         msg?.animation?.file_id ||
         msg?.video?.file_id ||
-        (docMime.startsWith('video/') || docMime === 'image/gif' ? msg?.document?.file_id : undefined);
+        (isSupportedDoc ? msg?.document?.file_id : undefined);
+      const extractedLogoSize =
+        msg?.animation?.file_size ??
+        msg?.video?.file_size ??
+        (isSupportedDoc ? msg?.document?.file_size : undefined);
+
       if (!extractedLogoFileId) {
         await sendTelegramMessage(
           botToken,
           chatId,
-          '⚠️ Please attach <code>biftu-bari-logo.mp4</code> (or GIF/MP4 animation) with caption <code>/setlogo</code>.',
+          '⚠️ Please attach <code>biftu-bari-logo.mp4</code> (or GIF/MP4 animation up to 20 MB) with caption <code>/setlogo</code>.',
         );
         return new Response(JSON.stringify({ok: true}), {
           status: 200,
           headers: {'Content-Type': 'application/json; charset=utf-8'},
         });
       }
+
+      const MAX_TELEGRAM_SETLOGO_BYTES = 20 * 1024 * 1024;
+      if (typeof extractedLogoSize === 'number' && extractedLogoSize > MAX_TELEGRAM_SETLOGO_BYTES) {
+        await sendTelegramMessage(
+          botToken,
+          chatId,
+          '⚠️ Animated logo exceeds Telegram <b>20 MB</b> limit. Please compress <code>biftu-bari-logo.mp4</code> to 20 MB or smaller and resend with <code>/setlogo</code>.',
+        );
+        return new Response(JSON.stringify({ok: true}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json; charset=utf-8'},
+        });
+      }
+
       await saveLogoAnimationConfigToD1(env.DB, {
         logoAnimationFileId: extractedLogoFileId,
       });
-      await sendTelegramMessage(
+
+      const confirmHtml =
+        `✅ <b>Animated /start logo saved!</b>\n` +
+        `Telegram <code>file_id</code> cached in D1:\n` +
+        `<code>${escapeHtml(extractedLogoFileId)}</code>\n\n` +
+        `Send /start to test the looping animated welcome.`;
+
+      const previewAnim = await sendTelegramAnimation(
         botToken,
         chatId,
-        `✅ <b>Animated /start logo saved!</b>\nTelegram <code>file_id</code> cached in D1:\n<code>${escapeHtml(extractedLogoFileId)}</code>\n\nSend /start to preview the looping animated welcome.`,
+        extractedLogoFileId,
+        confirmHtml,
       );
+      if (previewAnim.ok && previewAnim.fileId && previewAnim.fileId !== extractedLogoFileId) {
+        await saveLogoAnimationConfigToD1(env.DB, {
+          logoAnimationFileId: previewAnim.fileId,
+        }).catch(() => {});
+      } else if (!previewAnim.ok) {
+        const previewVideo = await sendTelegramVideo(
+          botToken,
+          chatId,
+          extractedLogoFileId,
+          confirmHtml,
+        );
+        if (!previewVideo.ok) {
+          await sendTelegramMessage(botToken, chatId, confirmHtml);
+        }
+      }
       return new Response(JSON.stringify({ok: true}), {
         status: 200,
         headers: {'Content-Type': 'application/json; charset=utf-8'},

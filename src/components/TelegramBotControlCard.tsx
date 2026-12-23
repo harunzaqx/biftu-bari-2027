@@ -218,8 +218,8 @@ export const TelegramBotControlCard: React.FC = () => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    if (file.size > 4 * 1024 * 1024) {
-      const msg = 'Animated /start logo must be 4 MB or smaller (.mp4 or .gif).';
+    if (file.size > 5 * 1024 * 1024) {
+      const msg = 'Animated /start logo must be 5 MB or smaller (.mp4 or .gif).';
       setFeedback({ok: false, text: msg});
       showToast(msg);
       return;
@@ -556,7 +556,7 @@ export const TelegramBotControlCard: React.FC = () => {
           </div>
         </div>
 
-        {/* R2 Animated /start Logo (.mp4 or .gif, max 4 MB) */}
+        {/* R2 Animated /start Logo (.mp4 or .gif, max 5 MB) */}
         <div
           className="rounded-lg border p-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
           style={{borderColor: 'var(--border-subtle)', backgroundColor: 'var(--surface-elevated)'}}
@@ -570,7 +570,7 @@ export const TelegramBotControlCard: React.FC = () => {
               <div className="text-[11px] break-words" style={{color: 'var(--text-muted)'}}>
                 {hasLogoAnimation
                   ? `Active (${logoSizeLabel} · ${logoAnimationFileId.trim() ? 'Telegram CDN cached' : 'R2 stream ready'})`
-                  : 'Not uploaded (max 4 MB) · or send biftu-bari-logo.mp4 with /setlogo to bot'}
+                  : 'Not uploaded (max 5 MB) · or send biftu-bari-logo.mp4 (≤ 20 MB) with /setlogo'}
               </div>
             </div>
           </div>

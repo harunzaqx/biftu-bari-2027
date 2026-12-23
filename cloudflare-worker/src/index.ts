@@ -1928,7 +1928,7 @@ async function handleTelegramGuideMedia(
   );
 }
 
-const MAX_TELEGRAM_LOGO_ANIMATION_BYTES = 4 * 1024 * 1024;
+const MAX_TELEGRAM_LOGO_ANIMATION_BYTES = 5 * 1024 * 1024;
 const ALLOWED_TELEGRAM_LOGO_ANIMATION_TYPES = new Set(['video/mp4', 'image/gif']);
 
 async function handleTelegramLogoAnimationMedia(
@@ -2019,7 +2019,7 @@ async function handleTelegramLogoAnimationMedia(
       rawType !== 'application/octet-stream'
     ) {
       return jsonResponse(
-        {error: 'Only .mp4 or .gif files up to 4 MB are supported for /start animated logo.'},
+        {error: 'Only .mp4 or .gif files up to 5 MB are supported for /start animated logo.'},
         415,
         corsHeaders,
       );
@@ -2031,7 +2031,7 @@ async function handleTelegramLogoAnimationMedia(
     return jsonResponse({error: 'Empty logo animation file'}, 400, corsHeaders);
   }
   if (binaryBytes.byteLength > MAX_TELEGRAM_LOGO_ANIMATION_BYTES) {
-    return jsonResponse({error: 'Animated /start logo exceeds 4 MB limit'}, 413, corsHeaders);
+    return jsonResponse({error: 'Animated /start logo exceeds 5 MB limit'}, 413, corsHeaders);
   }
 
   const u8 = new Uint8Array(binaryBytes);
