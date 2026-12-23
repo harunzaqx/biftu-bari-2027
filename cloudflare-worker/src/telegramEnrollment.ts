@@ -80,6 +80,7 @@ export interface TelegramRegDraft {
   activeWizardMessageId?: number;
   lastPromptMessageId?: number;
   transientPromptIds?: number[];
+  retakePortraitOnly?: boolean;
   startedAt: string;
 }
 
@@ -99,6 +100,12 @@ export interface PublicEnrollmentConfigLite {
 export interface TelegramMessageMediaInput {
   photo?: Array<{file_id?: string; width?: number; height?: number; file_size?: number}>;
   document?: {file_id?: string; mime_type?: string; file_name?: string; file_size?: number};
+  sticker?: {file_id?: string};
+  voice?: {file_id?: string};
+  audio?: {file_id?: string};
+  video?: {file_id?: string};
+  video_note?: {file_id?: string};
+  animation?: {file_id?: string};
 }
 
 export interface InlineBtn {
@@ -125,6 +132,19 @@ export interface EnrollmentWizardDeps {
     htmlText: string,
     inlineKeyboard?: InlineBtn[][],
   ) => Promise<{ok: boolean; messageId?: number}>;
+  sendTelegramPhotoBytes?: (
+    botToken: string,
+    chatId: string,
+    bytes: ArrayBuffer | Uint8Array,
+    contentType: string,
+    captionHtml?: string,
+    inlineKeyboard?: InlineBtn[][],
+  ) => Promise<{ok: boolean; messageId?: number}>;
+  sendCelebrationMedia?: (
+    botToken: string,
+    chatId: string,
+    env: TelegramEnrollmentEnv,
+  ) => Promise<void>;
   editTelegramMessage: (
     botToken: string,
     chatId: string,
@@ -141,8 +161,9 @@ export interface EnrollmentWizardDeps {
   isEnrollmentPaused: (env: TelegramEnrollmentEnv) => Promise<{paused: boolean; message?: string}>;
 }
 
-const MAX_PORTRAIT_BYTES = Math.round(2.5 * 1024 * 1024);
+const MAX_PORTRAIT_BYTES = 3 * 1024 * 1024;
 const MAX_DOCUMENT_BYTES = 3 * 1024 * 1024;
+const MIN_PORTRAIT_DIMENSION_PX = 240;
 const ALLOWED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 const ALLOWED_DOC_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'application/pdf']);
 
@@ -230,6 +251,59 @@ function sniffMagicMime(bytes: Uint8Array, allowed: Set<string>): string | null 
     detected = 'application/pdf';
   }
   return detected && allowed.has(detected) ? detected : null;
+}
+
+function validateImageQualityAndHeaders(
+  bytes: Uint8Array,
+  mime: string,
+  width: number,
+  height: number,
+): boolean {
+  // Check basic header/container completeness
+  if (mime === 'image/png') {
+    if (bytes.length < 33) return false;
+    // IHDR chunk follows 8-byte PNG signature
+    const hasIhdr =
+      bytes[12] === 0x49 &&
+      bytes[13] === 0x48 &&
+      bytes[14] === 0x44 &&
+      bytes[15] === 0x52;
+    if (!hasIhdr) return false;
+  } else if (mime === 'image/jpeg') {
+    if (bytes.length < 200) return false;
+  } else if (mime === 'image/webp') {
+    if (bytes.length < 32) return false;
+  }
+
+  // Blank or solid-color compressed portrait guard: minimum bytes & bytes-per-pixel density
+  const pixelCount = Math.max(1, width * height);
+  if (bytes.byteLength < 3500 || bytes.byteLength / pixelCount < 0.01) {
+    return false;
+  }
+
+  // Sample interior payload bytes to reject uniform/zero-filled/corrupted images
+  const startOffset = Math.min(bytes.length, 64);
+  const endOffset = Math.max(startOffset, bytes.length - 16);
+  const span = endOffset - startOffset;
+  if (span < 64) return false;
+
+  const sampleTarget = Math.min(1024, span);
+  const step = Math.max(1, Math.floor(span / sampleTarget));
+  const seen = new Set<number>();
+  let sum = 0;
+  let sumSq = 0;
+  let count = 0;
+  for (let i = startOffset; i < endOffset; i += step) {
+    const b = bytes[i];
+    seen.add(b);
+    sum += b;
+    sumSq += b * b;
+    count += 1;
+  }
+  if (count < 16 || seen.size < 20) return false;
+  const mean = sum / count;
+  const variance = sumSq / count - mean * mean;
+  return Number.isFinite(variance) && variance >= 100;
 }
 
 function sanitizeDraftChatKey(chatId: string): string {
@@ -467,9 +541,22 @@ const REG_COPY = {
     invalidPwd:
       '⚠️ Jechi iccitii yoo xiqqaate arfii/lakkoofsa 6 ta’uu qaba. Irra deebi’aa yaalaa ykn Irra Darbi (Skip) tuqaa:',
     askPortrait:
-      'Tarkaanfii 4.1/4: 📸 <b>Suuraa Barataa (Portrait Photo - Dirqama)</b>\nSuuraa fuula barataa qulqulluu (camera/gallery Photo qofa, <= 2.5 MB) ergaa. Nagahee ykn PDF hin erginaa:',
+      'Tarkaanfii 4.1/4: 📸 <b>Suuraa Barataa (Portrait Photo - Dirqama)</b>\nSuuraa fuula barataa qulqulluu fuulduraan ka’ame (Telegram Photo qofa, >= 240px, <= 3 MB) ergaa. Nagahee, PDF ykn sticker hin erginaa:',
     invalidPortrait:
-      '⚠️ Suuraan kun fudhatama hin arganne. Maaloo suuraa fuula barataa qulqulluu (Photo, PDF miti, guddina sirrii fi <= 2.5 MB) ergaa.',
+      '⚠️ Suuraan kun fudhatama hin arganne. Maaloo suuraa fuula barataa qulqulluu (Telegram Photo qofa — nagahee, PDF ykn sticker hin erginaa) ergaa.',
+    invalidPortraitNotPhoto:
+      '⚠️ Maaloo suuraa fuula barataa qulqulluu (Telegram Photo qofa) ergaa — nagaheen, PDF, sticker ykn sagaleen asitti hin fudhataman.',
+    invalidPortraitLowRes:
+      '⚠️ Suuraan kun baay’ee xiqqaadha (guddina < 240px). Maaloo suuraa ifa fi guddina ga’aa qabu ergaa.',
+    invalidPortraitTooLarge:
+      '⚠️ Guddinni suuraa 3 MB caaleera. Maaloo suuraa <= 3 MB ta’e ergaa.',
+    invalidPortraitAspect:
+      '⚠️ Bifti suuraa kun screenshot ykn waraqaa dheeraa fakkaata. Maaloo suuraa fuula barataa sirrii (portrait framing) ergaa.',
+    invalidPortraitBlank:
+      '⚠️ Suuraan kun duwwaa, dukkanaa’aa ykn kan manca’e fakkaata. Maaloo suuraa fuula barataa ifa qabu irra deebi’aa ergaa.',
+    btnRetakePortrait: '📸 Suuraa Barataa Irra Deebi’i (Retake)',
+    portraitPreviewCaption:
+      '📸 Ilaalcha Suuraa Barataa • Qulqullinaa fi fuulli sirriitti mul’achuu isaa mirkaneeffadhaa',
     askMinistryCard:
       'Tarkaanfii 4.2/4: 🪪 <b>Kaardii Miinistirii Kutaa 8ffaa (Dirqama)</b>\nSuuraa ykn PDF Kaardii Miinistirii Kutaa 8ffaa (<= 3 MB) ergaa:',
     askTranscript:
@@ -484,7 +571,7 @@ const REG_COPY = {
     mediaAlbumCaption: '📎 Faayiloota Galmee Keessanii (Mirkaneessaa)',
     previewHeader: '📋 <b>Xumura & Ilaalcha Galmee (Preview)</b>',
     previewFooter:
-      'Odeeffannoo armaan olii fi suuraawwan keessan sirriitti mirkaneessaa, ergasii <b>Mirkaneessi & Ergi</b> tuqaa.',
+      'Odeeffannoo armaan olii fi suuraa fuula barataa sirriitti mirkaneessaa, ergasii <b>Mirkaneessi & Ergi</b> tuqaa.',
     submittedTitle: '✅ <b>Iyyannoon Galmee Keessanii Ergameera!</b>',
     submittedNote:
       'Iyyannoon keessan bulchiinsa mana barumsaaf ergameera. Akkuma Admin mirkaneessen ykn yaada kenneen kallattiin Telegram irratti beeksifamtu.',
@@ -549,9 +636,22 @@ const REG_COPY = {
     invalidPwd:
       '⚠️ የይለፍ ቃል ቢያንስ 6 ቁምፊ መሆን አለበት። እንደገና ይሞክሩ ወይም እለፍ (Skip) ይንኩ:',
     askPortrait:
-      'ደረጃ 4.1/4: 📸 <b>የተማሪ ፎቶ (Portrait Photo - ግዴታ)</b>\nየተማሪውን ግልጽ የፊት ፎቶ (Photo ብቻ <= 2.5 MB) ይላኩ። ደረሰኝ ወይም PDF አይላኩ:',
+      'ደረጃ 4.1/4: 📸 <b>የተማሪ ፎቶ (Portrait Photo - ግዴታ)</b>\nየተማሪውን ግልጽ የፊት ፎቶ (Telegram Photo ብቻ፣ >= 240px፣ <= 3 MB) ይላኩ። ደረሰኝ፣ PDF ወይም ስቲከር አይላኩ:',
     invalidPortrait:
-      '⚠️ ፎቶው ተቀባይነት አላገኘም። እባክዎ የተማሪ ግልጽ የፊት ፎቶ (Photo <= 2.5 MB፣ PDF ያልሆነ) ይላኩ።',
+      '⚠️ ፎቶው ተቀባይነት አላገኘም። እባክዎ የተማሪ ግልጽ የፊት ፎቶ (Telegram Photo ብቻ) ይላኩ።',
+    invalidPortraitNotPhoto:
+      '⚠️ እባክዎ የተማሪ ግልጽ የፊት ፎቶ (Telegram Photo) ይላኩ — ደረሰኝ፣ PDF፣ ስቲከር ወይም ድምፅ እዚህ አይቀበሉም።',
+    invalidPortraitLowRes:
+      '⚠️ ፎቶው በጣም አነስተኛ ጥራት አለው (< 240px)። እባክዎ የጠራ የተማሪ ፎቶ ይላኩ።',
+    invalidPortraitTooLarge:
+      '⚠️ የፎቶው መጠን ከ 3 MB በላይ ነው። እባክዎ ከ 3 MB ያልበለጠ ፎቶ ይላኩ።',
+    invalidPortraitAspect:
+      '⚠️ የፎቶው ቅርጽ የባንክ ስክሪንሾት ወይም ረጅም ምስል ይመስላል። እባክዎ ትክክለኛ የተማሪ የፊት ፎቶ ይላኩ።',
+    invalidPortraitBlank:
+      '⚠️ ፎቶው ባዶ፣ ጨለማ ወይም የተበላሸ ይመስላል። እባክዎ በቂ ብርሃን ያለው የተማሪ ፎቶ ይላኩ።',
+    btnRetakePortrait: '📸 ፎቶውን እንደገና አንሳ (Retake)',
+    portraitPreviewCaption:
+      '📸 የተማሪ ፎቶ ቅድመ እይታ • የፊት አቀማመጥና ጥራት ያረጋግጡ',
     askMinistryCard:
       'ደረጃ 4.2/4: 🪪 <b>የ8ኛ ክፍል ሚኒስትሪ ካርድ (ግዴታ)</b>\nየ8ኛ ክፍል ሚኒስትሪ ካርድ ፎቶ ወይም PDF (<= 3 MB) ይላኩ:',
     askTranscript:
@@ -566,7 +666,7 @@ const REG_COPY = {
     mediaAlbumCaption: '📎 የምዝገባ ፋይሎችዎ ማረጋገጫ',
     previewHeader: '📋 <b>የማመልከቻ ቅድመ እይታ (Summary & Preview)</b>',
     previewFooter:
-      'ከላይ የተጠቀሱትን መረጃዎች እና ፋይሎች ካረጋገጡ በኋላ <b>አረጋግጥ እና ላክ</b> የሚለውን ይንኩ።',
+      'ከላይ የተጠቀሱትን መረጃዎች እና የፎቶ ቅድመ እይታውን ካረጋገጡ በኋላ <b>አረጋግጥ እና ላክ</b> የሚለውን ይንኩ።',
     submittedTitle: '✅ <b>የመስመር ላይ ምዝገባዎ ተልኳል!</b>',
     submittedNote:
       'ማመልከቻዎ ለትምህርት ቤቱ አስተዳደር ደርሷል። አድሚኑ እንዳጸደቀው ወይም መልስ እንደሰጠ ወዲያውኑ በቴሌግራም ማሳወቂያ ይደርስዎታል።',
@@ -630,9 +730,22 @@ const REG_COPY = {
     invalidPwd:
       '⚠️ Password must be at least 6 characters. Try again or tap Skip:',
     askPortrait:
-      'Step 4.1/4: 📸 <b>Student Portrait Photo (Mandatory)</b>\nSend a clear student portrait photo (Photo message, max 2.5 MB — do not send PDF or wide receipt):',
+      'Step 4.1/4: 📸 <b>Student Portrait Photo (Mandatory)</b>\nSend a clear front-facing student portrait photo (Telegram Photo only, >= 240px, <= 3 MB—receipts, PDFs, or stickers are not accepted):',
     invalidPortrait:
-      '⚠️ Invalid portrait photo. Please send a standard Telegram Photo of the student (no documents/PDFs, no extreme aspect ratios, <= 2.5 MB).',
+      '⚠️ Invalid portrait photo. Please send a clear front-facing student portrait photo (Telegram Photo only, <= 3 MB).',
+    invalidPortraitNotPhoto:
+      '⚠️ Please send a clear front-facing student portrait photo—receipts, PDFs, or stickers are not accepted here.',
+    invalidPortraitLowRes:
+      '⚠️ Photo resolution is too low (minimum 240 px on each side). Please send a crisp, full-size portrait photo.',
+    invalidPortraitTooLarge:
+      '⚠️ Photo size exceeds 3 MB. Please send a portrait photo up to 3 MB.',
+    invalidPortraitAspect:
+      '⚠️ Aspect ratio looks like a full-screen screenshot or receipt. Please send a standard front-facing student portrait photo.',
+    invalidPortraitBlank:
+      '⚠️ This image appears blank, solid-color, or corrupted. Please send a well-lit front-facing student selfie.',
+    btnRetakePortrait: '📸 Retake Portrait Photo',
+    portraitPreviewCaption:
+      '📸 Student Portrait Preview • Check face framing & clarity',
     askMinistryCard:
       'Step 4.2/4: 🪪 <b>Grade 8 Ministry Card / Certificate (Mandatory)</b>\nSend a photo or PDF of your Grade 8 Ministry Card (<= 3 MB):',
     askTranscript:
@@ -647,7 +760,7 @@ const REG_COPY = {
     mediaAlbumCaption: '📎 Uploaded Enrollment Files Preview',
     previewHeader: '📋 <b>Application Summary & Live Preview</b>',
     previewFooter:
-      'Review every detail and uploaded file above, then tap <b>Confirm & Submit Application</b>.',
+      'Review every detail and the portrait preview, then tap <b>Confirm & Submit Application</b> or <b>Retake Portrait Photo</b>.',
     submittedTitle: '✅ <b>Online Registration Submitted!</b>',
     submittedNote:
       'Your application is now in the Admin review queue. You will automatically receive a Telegram notification here as soon as an Admin approves or reviews it.',
@@ -757,25 +870,43 @@ async function downloadTelegramMediaToDraftR2(
 ): Promise<{ok: true; file: TelegramRegFileMeta} | {ok: false; reason: string}> {
   let fileId = '';
   let kind: 'photo' | 'document' = 'photo';
+  let portraitWidth = 0;
+  let portraitHeight = 0;
 
   if (options.portraitOnly) {
-    if (!Array.isArray(msg.photo) || msg.photo.length === 0) {
+    if (
+      msg.document ||
+      msg.sticker ||
+      msg.voice ||
+      msg.audio ||
+      msg.video ||
+      msg.video_note ||
+      msg.animation ||
+      !Array.isArray(msg.photo) ||
+      msg.photo.length === 0
+    ) {
       return {ok: false, reason: 'not_photo'};
     }
-    const best = msg.photo[msg.photo.length - 1];
+    const best = msg.photo.reduce((prev, cur) =>
+      Number(cur?.width || 0) * Number(cur?.height || 0) >=
+      Number(prev?.width || 0) * Number(prev?.height || 0)
+        ? cur
+        : prev,
+    );
     const w = Number(best?.width || 0);
     const h = Number(best?.height || 0);
-    if (!best?.file_id || w < 80 || h < 80) {
-      return {ok: false, reason: 'too_small'};
+    if (!best?.file_id || Math.min(w, h) < MIN_PORTRAIT_DIMENSION_PX) {
+      return {ok: false, reason: 'low_resolution'};
     }
-    const ratio = Math.max(w / h, h / w);
-    if (ratio > 2.35) {
+    if (w / h > 1.65 || h / w > 1.85) {
       return {ok: false, reason: 'extreme_aspect'};
     }
     if (typeof best.file_size === 'number' && best.file_size > MAX_PORTRAIT_BYTES) {
       return {ok: false, reason: 'too_large'};
     }
     fileId = best.file_id;
+    portraitWidth = w;
+    portraitHeight = h;
     kind = 'photo';
   } else if (Array.isArray(msg.photo) && msg.photo.length > 0) {
     const best = msg.photo[msg.photo.length - 1];
@@ -822,7 +953,19 @@ async function downloadTelegramMediaToDraftR2(
   const allowedSet = options.portraitOnly ? ALLOWED_IMAGE_TYPES : ALLOWED_DOC_TYPES;
   const contentType = sniffMagicMime(bytes, allowedSet);
   if (!contentType) {
-    return {ok: false, reason: 'invalid_mime'};
+    return {ok: false, reason: options.portraitOnly ? 'blank_or_corrupt' : 'invalid_mime'};
+  }
+
+  if (options.portraitOnly) {
+    const validPortrait = validateImageQualityAndHeaders(
+      bytes,
+      contentType,
+      portraitWidth,
+      portraitHeight,
+    );
+    if (!validPortrait) {
+      return {ok: false, reason: 'blank_or_corrupt'};
+    }
   }
 
   const safeChat = sanitizeDraftChatKey(chatId);
@@ -929,13 +1072,49 @@ async function sendLivePreviewAndConfirm(
     c.previewFooter,
   ].filter(Boolean);
 
+  // Remove any previously attached temporary photo preview before replacing summary
+  const oldExtraIds = (draft.transientPromptIds ?? []).filter(
+    (id) => id !== draft.activeWizardMessageId && id !== draft.lastPromptMessageId,
+  );
+  if (oldExtraIds.length > 0) {
+    await cleanTrackedMessages(botToken, chatId, deps.deleteTelegramMessage, oldExtraIds);
+  }
+
   await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, lines.join('\n'), [
     [{text: c.btnConfirmSubmit, callback_data: 'reg:confirm'}],
+    [{text: c.btnRetakePortrait, callback_data: 'reg:retake_portrait'}],
     [
       {text: c.btnRestart, callback_data: 'reg:restart'},
       {text: c.btnCancelReg, callback_data: 'reg:cancel'},
     ],
   ]);
+
+  if (draft.portraitFile?.r2DraftKey && deps.sendTelegramPhotoBytes) {
+    try {
+      const portraitObj = await env.MEDIA.get(draft.portraitFile.r2DraftKey);
+      if (portraitObj) {
+        const bytes = await portraitObj.arrayBuffer();
+        const sentPhoto = await deps.sendTelegramPhotoBytes(
+          botToken,
+          chatId,
+          bytes,
+          draft.portraitFile.contentType || 'image/jpeg',
+          c.portraitPreviewCaption,
+          [
+            [{text: c.btnConfirmSubmit, callback_data: 'reg:confirm'}],
+            [{text: c.btnRetakePortrait, callback_data: 'reg:retake_portrait'}],
+          ],
+        );
+        if (sentPhoto.messageId) {
+          const baseIds = draft.activeWizardMessageId ? [draft.activeWizardMessageId] : [];
+          draft.transientPromptIds = [...baseIds, sentPhoto.messageId];
+          await persistDraft(draft);
+        }
+      }
+    } catch {
+      // Non-fatal: summary card above still works cleanly
+    }
+  }
 }
 
 async function generateEcApplicationCode(
@@ -1186,6 +1365,10 @@ async function finalizeAndSubmitTelegramEnrollment(
     '',
     c.submittedNote,
   ].join('\n');
+  // Optional celebration GIF/sticker (isolated, non-blocking, 6s timeout)
+  if (deps.sendCelebrationMedia) {
+    await deps.sendCelebrationMedia(botToken, chatId, env).catch(() => {});
+  }
   // Permanent Application Submitted Receipt — never tracked in lastPromptMessageId
   await deps.sendTelegramMessage(botToken, chatId, doneMsg);
 }
@@ -1441,6 +1624,31 @@ export async function handleRegistrationCallback(
     await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askReceipt, [
       cancelButtonRow(lang),
     ]);
+    return true;
+  }
+
+  if (data === 'reg:retake_portrait' && draft.step === 'confirm_preview') {
+    const oldExtraIds = (draft.transientPromptIds ?? []).filter(
+      (id) => id !== draft.activeWizardMessageId && id !== draft.lastPromptMessageId,
+    );
+    if (callbackMessageId && callbackMessageId !== draft.activeWizardMessageId) {
+      oldExtraIds.push(callbackMessageId);
+    }
+    if (oldExtraIds.length > 0) {
+      await cleanTrackedMessages(botToken, chatId, deps.deleteTelegramMessage, oldExtraIds);
+    }
+    draft.retakePortraitOnly = true;
+    draft.step = 'STEP_4_PORTRAIT';
+    await sendWizardPrompt(
+      botToken,
+      chatId,
+      draft,
+      deps,
+      persistDraft,
+      c.askPortrait,
+      [cancelButtonRow(lang)],
+      draft.activeWizardMessageId,
+    );
     return true;
   }
 
@@ -1781,12 +1989,30 @@ export async function handleRegistrationMessage(
       await cleanTrackedMessages(botToken, chatId, deps.deleteTelegramMessage, [msg.message_id]);
     }
     if (!res.ok) {
-      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.invalidPortrait, [
+      const portraitErrText =
+        res.reason === 'not_photo'
+          ? c.invalidPortraitNotPhoto
+          : res.reason === 'low_resolution'
+            ? c.invalidPortraitLowRes
+            : res.reason === 'too_large'
+              ? c.invalidPortraitTooLarge
+              : res.reason === 'extreme_aspect'
+                ? c.invalidPortraitAspect
+                : res.reason === 'blank_or_corrupt'
+                  ? c.invalidPortraitBlank
+                  : c.invalidPortrait;
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, portraitErrText, [
         cancelButtonRow(lang),
       ]);
       return;
     }
     draft.portraitFile = res.file;
+    if (draft.retakePortraitOnly && draft.receiptFile) {
+      draft.retakePortraitOnly = false;
+      await sendLivePreviewAndConfirm(botToken, chatId, lang, draft, env, deps, persistDraft);
+      return;
+    }
+    draft.retakePortraitOnly = false;
     if (draft.studentType === 'New') {
       if (draft.newAdmissionSubtype === 'GRADE_9') {
         draft.step = 'upload_ministry_card';
@@ -1875,7 +2101,10 @@ export async function handleRegistrationMessage(
 
 export async function pushApplicantDecisionTelegramAlert(
   env: TelegramEnrollmentEnv,
-  deps: Pick<EnrollmentWizardDeps, 'sendTelegramMessage' | 'resolvePublicSiteOrigin'>,
+  deps: Pick<
+    EnrollmentWizardDeps,
+    'sendTelegramMessage' | 'resolvePublicSiteOrigin' | 'sendCelebrationMedia'
+  >,
   params: {
     applicationCode: string;
     decision: 'APPROVED' | 'REJECTED';
@@ -1936,6 +2165,9 @@ export async function pushApplicantDecisionTelegramAlert(
         )}</code>\n• ID ENR: <code>${escapeHtml(
           params.assignedEnrollmentId || '—',
         )}</code>\n${place ? `• Kutaa: <b>${escapeHtml(place)}</b>\n` : ''}\nQabxii fi hojii kutaaf /link fayyadamuun walqabsiisaa.`;
+      }
+      if (deps.sendCelebrationMedia) {
+        await deps.sendCelebrationMedia(botToken, row.chat_id, env).catch(() => {});
       }
     } else {
       const reason = params.adminFeedback?.trim()

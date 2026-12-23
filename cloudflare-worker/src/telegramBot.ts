@@ -92,8 +92,15 @@ interface TelegramUpdate {
   message?: {
     message_id?: number;
     text?: string;
+    caption?: string;
     photo?: Array<{file_id?: string; width?: number; height?: number; file_size?: number}>;
     document?: {file_id?: string; mime_type?: string; file_name?: string; file_size?: number};
+    sticker?: {file_id?: string};
+    voice?: {file_id?: string};
+    audio?: {file_id?: string};
+    video?: {file_id?: string; mime_type?: string; file_size?: number};
+    video_note?: {file_id?: string};
+    animation?: {file_id?: string; mime_type?: string; file_size?: number};
     chat?: {id?: number | string; type?: string};
     from?: {id?: number | string; first_name?: string; language_code?: string};
   };
@@ -103,10 +110,27 @@ interface TelegramUpdate {
     from?: {id?: number | string; first_name?: string; language_code?: string};
     message?: {
       message_id?: number;
+      text?: string;
+      caption?: string;
       chat?: {id?: number | string; type?: string};
     };
   };
 }
+
+export interface TelegramRichMediaConfig {
+  welcomeStickerId?: string;
+  successAnimationId?: string;
+  guideVideoR2Key?: string;
+  guideVideoFileId?: string;
+  guideMediaSize?: number;
+  guideMediaContentType?: string;
+  logoAnimationR2Key?: string;
+  logoAnimationFileId?: string;
+  logoAnimationSize?: number;
+  logoAnimationContentType?: string;
+}
+
+const BOT_LOGO_MEDIA_STATE_KEY = '__BOT_LOGO_MEDIA__';
 
 let telegramTablesReady = false;
 
@@ -145,6 +169,18 @@ export async function ensureTelegramTables(db: D1Database): Promise<void> {
            chat_id TEXT PRIMARY KEY,
            preferred_lang TEXT NOT NULL DEFAULT 'OM',
            state_json TEXT,
+           updated_at TEXT NOT NULL
+         )`,
+      )
+      .run();
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS telegram_media_config (
+           id INTEGER PRIMARY KEY CHECK (id = 1),
+           welcome_sticker_id TEXT,
+           success_animation_id TEXT,
+           guide_video_r2_key TEXT,
+           guide_video_file_id TEXT,
            updated_at TEXT NOT NULL
          )`,
       )
@@ -258,14 +294,58 @@ export async function sendTelegramMessage(
   return res.ok;
 }
 
+export async function editTelegramMessageCaption(
+  botToken: string,
+  chatId: string,
+  messageId: number,
+  captionHtml: string,
+  inlineKeyboard?: InlineButton[][],
+): Promise<{ok: boolean; notModified?: boolean; description?: string; errorCode?: number}> {
+  if (!botToken.trim() || !chatId.trim() || !messageId) return {ok: false};
+  if (captionHtml.length > 1020) {
+    return {ok: false, description: 'Caption exceeds 1024 character limit'};
+  }
+  const payload: Record<string, unknown> = {
+    chat_id: chatId.trim(),
+    message_id: messageId,
+    caption: captionHtml.slice(0, 1020),
+    parse_mode: 'HTML',
+    reply_markup: {
+      inline_keyboard: inlineKeyboard && inlineKeyboard.length > 0 ? inlineKeyboard : [],
+    },
+  };
+  const res = await callTelegramApi(botToken, 'editMessageCaption', payload);
+  if (!res.ok) {
+    const desc = (res.description || '').toLowerCase();
+    if (desc.includes('message is not modified')) {
+      return {ok: true, notModified: true};
+    }
+  }
+  return {
+    ok: res.ok,
+    description: res.description,
+    errorCode: res.errorCode,
+  };
+}
+
 export async function editTelegramMessage(
   botToken: string,
   chatId: string,
   messageId: number,
   htmlText: string,
   inlineKeyboard?: InlineButton[][],
+  isCaptionMessage?: boolean,
 ): Promise<{ok: boolean; notModified?: boolean; description?: string; errorCode?: number}> {
   if (!botToken.trim() || !chatId.trim() || !messageId) return {ok: false};
+  if (isCaptionMessage === true) {
+    return await editTelegramMessageCaption(
+      botToken,
+      chatId,
+      messageId,
+      htmlText,
+      inlineKeyboard,
+    );
+  }
   const payload: Record<string, unknown> = {
     chat_id: chatId.trim(),
     message_id: messageId,
@@ -281,6 +361,15 @@ export async function editTelegramMessage(
     const desc = (res.description || '').toLowerCase();
     if (desc.includes('message is not modified')) {
       return {ok: true, notModified: true};
+    }
+    if (desc.includes('there is no text in the message to edit') && htmlText.length <= 1020) {
+      return await editTelegramMessageCaption(
+        botToken,
+        chatId,
+        messageId,
+        htmlText,
+        inlineKeyboard,
+      );
     }
   }
   return {
@@ -316,6 +405,640 @@ async function answerCallbackQuery(
     callback_query_id: callbackQueryId,
     ...(text ? {text: text.slice(0, 180)} : {}),
   });
+}
+
+async function callTelegramFormApi<T = unknown>(
+  botToken: string,
+  method: string,
+  formData: FormData,
+  timeoutMs = 6000,
+): Promise<{ok: boolean; result?: T; description?: string; errorCode?: number}> {
+  if (!botToken.trim()) {
+    return {ok: false, description: 'Bot token missing'};
+  }
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${botToken.trim()}/${method}`, {
+      method: 'POST',
+      body: formData,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      result?: T;
+      description?: string;
+      error_code?: number;
+    } | null;
+    if (!res.ok || !data?.ok) {
+      return {
+        ok: false,
+        description: data?.description || `HTTP ${res.status}`,
+        errorCode: data?.error_code ?? res.status,
+      };
+    }
+    return {ok: true, result: data.result};
+  } catch (err) {
+    return {
+      ok: false,
+      description: err instanceof Error ? err.message : 'Telegram media request timed out',
+    };
+  }
+}
+
+function toBlobPart(data: ArrayBuffer | Uint8Array): ArrayBuffer {
+  if (data instanceof ArrayBuffer) return data;
+  const copy = new Uint8Array(data.byteLength);
+  copy.set(data);
+  return copy.buffer;
+}
+
+export async function sendTelegramPhotoBytes(
+  botToken: string,
+  chatId: string,
+  bytes: ArrayBuffer | Uint8Array,
+  contentType: string,
+  captionHtml?: string,
+  inlineKeyboard?: InlineButton[][],
+): Promise<{ok: boolean; messageId?: number}> {
+  if (!botToken.trim() || !chatId.trim()) return {ok: false};
+  try {
+    const ext = contentType.includes('png') ? 'png' : contentType.includes('webp') ? 'webp' : 'jpg';
+    const form = new FormData();
+    form.set('chat_id', chatId.trim());
+    form.set('photo', new Blob([toBlobPart(bytes)], {type: contentType || 'image/jpeg'}), `portrait.${ext}`);
+    if (captionHtml) {
+      form.set('caption', captionHtml.slice(0, 1020));
+      form.set('parse_mode', 'HTML');
+    }
+    if (inlineKeyboard && inlineKeyboard.length > 0) {
+      form.set('reply_markup', JSON.stringify({inline_keyboard: inlineKeyboard}));
+    }
+    const res = await callTelegramFormApi<{message_id?: number}>(botToken, 'sendPhoto', form, 6000);
+    return {
+      ok: res.ok,
+      messageId: typeof res.result?.message_id === 'number' ? res.result.message_id : undefined,
+    };
+  } catch {
+    return {ok: false};
+  }
+}
+
+type BinaryMediaInput = {
+  bytes: ArrayBuffer | Uint8Array;
+  contentType: string;
+  filename?: string;
+};
+
+export async function sendTelegramAnimation(
+  botToken: string,
+  chatId: string,
+  animation: string | BinaryMediaInput,
+  captionHtml?: string,
+  inlineKeyboard?: InlineButton[][],
+  disableNotification?: boolean,
+): Promise<{ok: boolean; messageId?: number; fileId?: string}> {
+  if (!botToken.trim() || !chatId.trim()) return {ok: false};
+  try {
+    type AnimApiResult = {
+      message_id?: number;
+      animation?: {file_id?: string};
+      video?: {file_id?: string};
+      document?: {file_id?: string};
+    };
+    const extractFileId = (r?: AnimApiResult): string | undefined =>
+      r?.animation?.file_id || r?.video?.file_id || r?.document?.file_id || undefined;
+
+    if (typeof animation === 'string') {
+      const ref = animation.trim();
+      if (!ref) return {ok: false};
+      const payload: Record<string, unknown> = {
+        chat_id: chatId.trim(),
+        animation: ref,
+      };
+      if (captionHtml) {
+        payload.caption = captionHtml.slice(0, 1020);
+        payload.parse_mode = 'HTML';
+      }
+      if (inlineKeyboard && inlineKeyboard.length > 0) {
+        payload.reply_markup = {inline_keyboard: inlineKeyboard};
+      }
+      if (disableNotification) {
+        payload.disable_notification = true;
+      }
+      const res = await callTelegramApi<AnimApiResult>(botToken, 'sendAnimation', payload);
+      return {
+        ok: res.ok,
+        messageId: typeof res.result?.message_id === 'number' ? res.result.message_id : undefined,
+        fileId: extractFileId(res.result),
+      };
+    }
+    const form = new FormData();
+    form.set('chat_id', chatId.trim());
+    const ext = animation.contentType.includes('mp4') ? 'mp4' : 'gif';
+    form.set(
+      'animation',
+      new Blob([toBlobPart(animation.bytes)], {type: animation.contentType || 'image/gif'}),
+      animation.filename || `guide.${ext}`,
+    );
+    if (captionHtml) {
+      form.set('caption', captionHtml.slice(0, 1020));
+      form.set('parse_mode', 'HTML');
+    }
+    if (inlineKeyboard && inlineKeyboard.length > 0) {
+      form.set('reply_markup', JSON.stringify({inline_keyboard: inlineKeyboard}));
+    }
+    if (disableNotification) {
+      form.set('disable_notification', 'true');
+    }
+    const res = await callTelegramFormApi<AnimApiResult>(
+      botToken,
+      'sendAnimation',
+      form,
+      6000,
+    );
+    return {
+      ok: res.ok,
+      messageId: typeof res.result?.message_id === 'number' ? res.result.message_id : undefined,
+      fileId: extractFileId(res.result),
+    };
+  } catch {
+    return {ok: false};
+  }
+}
+
+export async function sendTelegramSticker(
+  botToken: string,
+  chatId: string,
+  sticker: string | BinaryMediaInput,
+): Promise<{ok: boolean; messageId?: number}> {
+  if (!botToken.trim() || !chatId.trim()) return {ok: false};
+  try {
+    if (typeof sticker === 'string') {
+      const ref = sticker.trim();
+      if (!ref) return {ok: false};
+      const res = await callTelegramApi<{message_id?: number}>(botToken, 'sendSticker', {
+        chat_id: chatId.trim(),
+        sticker: ref,
+      });
+      return {
+        ok: res.ok,
+        messageId: typeof res.result?.message_id === 'number' ? res.result.message_id : undefined,
+      };
+    }
+    const form = new FormData();
+    form.set('chat_id', chatId.trim());
+    const ext = sticker.contentType.includes('tgs') ? 'tgs' : 'webp';
+    form.set(
+      'sticker',
+      new Blob([toBlobPart(sticker.bytes)], {type: sticker.contentType || 'image/webp'}),
+      sticker.filename || `sticker.${ext}`,
+    );
+    const res = await callTelegramFormApi<{message_id?: number}>(
+      botToken,
+      'sendSticker',
+      form,
+      6000,
+    );
+    return {
+      ok: res.ok,
+      messageId: typeof res.result?.message_id === 'number' ? res.result.message_id : undefined,
+    };
+  } catch {
+    return {ok: false};
+  }
+}
+
+export async function sendTelegramVideo(
+  botToken: string,
+  chatId: string,
+  video: string | BinaryMediaInput,
+  captionHtml?: string,
+  inlineKeyboard?: InlineButton[][],
+): Promise<{ok: boolean; messageId?: number}> {
+  if (!botToken.trim() || !chatId.trim()) return {ok: false};
+  try {
+    if (typeof video === 'string') {
+      const ref = video.trim();
+      if (!ref) return {ok: false};
+      const payload: Record<string, unknown> = {
+        chat_id: chatId.trim(),
+        video: ref,
+        supports_streaming: true,
+      };
+      if (captionHtml) {
+        payload.caption = captionHtml.slice(0, 1020);
+        payload.parse_mode = 'HTML';
+      }
+      if (inlineKeyboard && inlineKeyboard.length > 0) {
+        payload.reply_markup = {inline_keyboard: inlineKeyboard};
+      }
+      const res = await callTelegramApi<{message_id?: number}>(botToken, 'sendVideo', payload);
+      return {
+        ok: res.ok,
+        messageId: typeof res.result?.message_id === 'number' ? res.result.message_id : undefined,
+      };
+    }
+    const form = new FormData();
+    form.set('chat_id', chatId.trim());
+    form.set('supports_streaming', 'true');
+    form.set(
+      'video',
+      new Blob([toBlobPart(video.bytes)], {type: video.contentType || 'video/mp4'}),
+      video.filename || 'guide.mp4',
+    );
+    if (captionHtml) {
+      form.set('caption', captionHtml.slice(0, 1020));
+      form.set('parse_mode', 'HTML');
+    }
+    if (inlineKeyboard && inlineKeyboard.length > 0) {
+      form.set('reply_markup', JSON.stringify({inline_keyboard: inlineKeyboard}));
+    }
+    const res = await callTelegramFormApi<{message_id?: number}>(botToken, 'sendVideo', form, 6000);
+    return {
+      ok: res.ok,
+      messageId: typeof res.result?.message_id === 'number' ? res.result.message_id : undefined,
+    };
+  } catch {
+    return {ok: false};
+  }
+}
+
+export async function saveLogoAnimationConfigToD1(
+  db: D1Database,
+  patch: {logoAnimationR2Key?: string | null; logoAnimationFileId?: string | null},
+): Promise<void> {
+  await ensureTelegramTables(db);
+  const now = new Date().toISOString();
+  const existingRow = await db
+    .prepare(`SELECT state_json FROM telegram_chat_states WHERE chat_id = ? LIMIT 1`)
+    .bind(BOT_LOGO_MEDIA_STATE_KEY)
+    .first<{state_json: string | null}>()
+    .catch(() => null);
+  const prev = safeParseJson<{logoAnimationR2Key?: string; logoAnimationFileId?: string}>(
+    existingRow?.state_json,
+    {},
+  );
+  const next: {logoAnimationR2Key?: string; logoAnimationFileId?: string} = {
+    ...(prev.logoAnimationR2Key ? {logoAnimationR2Key: prev.logoAnimationR2Key} : {}),
+    ...(prev.logoAnimationFileId ? {logoAnimationFileId: prev.logoAnimationFileId} : {}),
+  };
+  if (patch.logoAnimationR2Key !== undefined) {
+    if (patch.logoAnimationR2Key) {
+      next.logoAnimationR2Key = patch.logoAnimationR2Key.trim();
+    } else {
+      delete next.logoAnimationR2Key;
+    }
+  }
+  if (patch.logoAnimationFileId !== undefined) {
+    if (patch.logoAnimationFileId) {
+      next.logoAnimationFileId = patch.logoAnimationFileId.trim();
+    } else {
+      delete next.logoAnimationFileId;
+    }
+  }
+
+  await db
+    .prepare(
+      `INSERT INTO telegram_chat_states (chat_id, preferred_lang, state_json, updated_at)
+       VALUES (?, 'OM', ?, ?)
+       ON CONFLICT (chat_id) DO UPDATE SET
+         state_json = excluded.state_json,
+         updated_at = excluded.updated_at`,
+    )
+    .bind(BOT_LOGO_MEDIA_STATE_KEY, JSON.stringify(next), now)
+    .run();
+
+  try {
+    const settingsRow = await db
+      .prepare(
+        `SELECT record_id, payload_json
+         FROM sync_records
+         WHERE collection = 'settings' AND deleted_at IS NULL
+         ORDER BY updated_at DESC
+         LIMIT 1`,
+      )
+      .first<{record_id: string; payload_json: string}>();
+    if (settingsRow?.record_id && settingsRow.payload_json) {
+      const parsed = safeParseJson<Record<string, unknown>>(settingsRow.payload_json, {});
+      if (patch.logoAnimationR2Key !== undefined) {
+        parsed.telegramLogoAnimationR2Key = patch.logoAnimationR2Key || '';
+      }
+      if (patch.logoAnimationFileId !== undefined) {
+        parsed.telegramLogoAnimationFileId = patch.logoAnimationFileId || '';
+      }
+      await db
+        .prepare(
+          `UPDATE sync_records SET payload_json = ?, updated_at = ? WHERE collection = 'settings' AND record_id = ?`,
+        )
+        .bind(JSON.stringify(parsed), now, settingsRow.record_id)
+        .run();
+    }
+  } catch {
+    // Settings row optional until first full sync
+  }
+}
+
+export async function primeTelegramLogoAnimationFileId(
+  env: TelegramBotEnv,
+  bytes: ArrayBuffer | Uint8Array,
+  contentType: string,
+): Promise<{fileId?: string; attempted: boolean}> {
+  const botToken = env.TELEGRAM_BOT_TOKEN?.trim() || '';
+  const adminChat = env.TELEGRAM_ADMIN_CHAT_ID?.trim() || '';
+  if (!botToken || !adminChat) {
+    return {attempted: false};
+  }
+  try {
+    const ext = contentType.includes('gif') ? 'gif' : 'mp4';
+    const res = await sendTelegramAnimation(
+      botToken,
+      adminChat,
+      {bytes, contentType, filename: `biftu-bari-logo.${ext}`},
+      'Animated /start logo cached for @BiftuBariSchoolBot.',
+      undefined,
+      true,
+    );
+    if (res.ok && res.fileId) {
+      await saveLogoAnimationConfigToD1(env.DB, {
+        logoAnimationR2Key: 'branding/biftu-bari-logo.mp4',
+        logoAnimationFileId: res.fileId,
+      });
+      return {attempted: true, fileId: res.fileId};
+    }
+    return {attempted: true};
+  } catch {
+    return {attempted: true};
+  }
+}
+
+export async function readTelegramRichMediaSettings(
+  env: Pick<TelegramBotEnv, 'DB' | 'MEDIA'>,
+): Promise<TelegramRichMediaConfig> {
+  await ensureTelegramTables(env.DB);
+  let welcomeStickerId = '';
+  let successAnimationId = '';
+  let guideVideoR2Key = '';
+  let guideVideoFileId = '';
+  let logoAnimationR2Key = '';
+  let logoAnimationFileId = '';
+
+  try {
+    const [configRow, logoStateRow, settingsRow] = await Promise.all([
+      env.DB.prepare(
+        `SELECT welcome_sticker_id, success_animation_id, guide_video_r2_key, guide_video_file_id
+         FROM telegram_media_config
+         WHERE id = 1
+         LIMIT 1`,
+      ).first<{
+        welcome_sticker_id: string | null;
+        success_animation_id: string | null;
+        guide_video_r2_key: string | null;
+        guide_video_file_id: string | null;
+      }>(),
+      env.DB.prepare(`SELECT state_json FROM telegram_chat_states WHERE chat_id = ? LIMIT 1`)
+        .bind(BOT_LOGO_MEDIA_STATE_KEY)
+        .first<{state_json: string | null}>(),
+      env.DB.prepare(
+        `SELECT payload_json
+         FROM sync_records
+         WHERE collection = 'settings' AND deleted_at IS NULL
+         ORDER BY updated_at DESC
+         LIMIT 1`,
+      ).first<{payload_json: string}>(),
+    ]);
+
+    if (configRow) {
+      welcomeStickerId = (configRow.welcome_sticker_id || '').trim();
+      successAnimationId = (configRow.success_animation_id || '').trim();
+      guideVideoR2Key = (configRow.guide_video_r2_key || '').trim();
+      guideVideoFileId = (configRow.guide_video_file_id || '').trim();
+    }
+
+    if (logoStateRow?.state_json) {
+      const parsedLogo = safeParseJson<{
+        logoAnimationR2Key?: string;
+        logoAnimationFileId?: string;
+      }>(logoStateRow.state_json, {});
+      if (typeof parsedLogo.logoAnimationR2Key === 'string') {
+        logoAnimationR2Key = parsedLogo.logoAnimationR2Key.trim();
+      }
+      if (typeof parsedLogo.logoAnimationFileId === 'string') {
+        logoAnimationFileId = parsedLogo.logoAnimationFileId.trim();
+      }
+    }
+
+    if (settingsRow?.payload_json) {
+      const parsed = safeParseJson<Record<string, unknown>>(settingsRow.payload_json, {});
+      if (!welcomeStickerId && typeof parsed.telegramWelcomeStickerId === 'string') {
+        welcomeStickerId = parsed.telegramWelcomeStickerId.trim();
+      }
+      if (!successAnimationId && typeof parsed.telegramSuccessAnimationId === 'string') {
+        successAnimationId = parsed.telegramSuccessAnimationId.trim();
+      }
+      if (!guideVideoR2Key && typeof parsed.telegramGuideVideoR2Key === 'string') {
+        guideVideoR2Key = parsed.telegramGuideVideoR2Key.trim();
+      }
+      if (!guideVideoFileId && typeof parsed.telegramGuideVideoFileId === 'string') {
+        guideVideoFileId = parsed.telegramGuideVideoFileId.trim();
+      }
+      if (!logoAnimationR2Key && typeof parsed.telegramLogoAnimationR2Key === 'string') {
+        logoAnimationR2Key = parsed.telegramLogoAnimationR2Key.trim();
+      }
+      if (!logoAnimationFileId && typeof parsed.telegramLogoAnimationFileId === 'string') {
+        logoAnimationFileId = parsed.telegramLogoAnimationFileId.trim();
+      }
+    }
+  } catch {
+    // Non-blocking D1 lookup fallback
+  }
+
+  let guideMediaSize: number | undefined;
+  let guideMediaContentType: string | undefined;
+  try {
+    const keyToHead = guideVideoR2Key || 'branding/telegramGuideMedia';
+    const head =
+      (await env.MEDIA.head(keyToHead)) ??
+      (keyToHead.startsWith('media/') ? null : await env.MEDIA.head(`media/${keyToHead}`));
+    if (head) {
+      guideMediaSize = head.size;
+      guideMediaContentType = head.httpMetadata?.contentType;
+      if (!guideVideoR2Key && !guideVideoFileId) {
+        guideVideoR2Key = keyToHead;
+      }
+    }
+  } catch {
+    // Ignore R2 head probe failures
+  }
+
+  let logoAnimationSize: number | undefined;
+  let logoAnimationContentType: string | undefined;
+  try {
+    const logoKeyToHead = logoAnimationR2Key || 'branding/biftu-bari-logo.mp4';
+    const logoHead =
+      (await env.MEDIA.head(logoKeyToHead)) ??
+      (logoKeyToHead.startsWith('media/') ? null : await env.MEDIA.head(`media/${logoKeyToHead}`));
+    if (logoHead) {
+      logoAnimationSize = logoHead.size;
+      logoAnimationContentType = logoHead.httpMetadata?.contentType;
+      if (!logoAnimationR2Key) {
+        logoAnimationR2Key = logoKeyToHead;
+      }
+    }
+  } catch {
+    // Ignore R2 head probe failures
+  }
+
+  return {
+    ...(welcomeStickerId ? {welcomeStickerId} : {}),
+    ...(successAnimationId ? {successAnimationId} : {}),
+    ...(guideVideoR2Key ? {guideVideoR2Key} : {}),
+    ...(guideVideoFileId ? {guideVideoFileId} : {}),
+    ...(guideMediaSize !== undefined ? {guideMediaSize} : {}),
+    ...(guideMediaContentType ? {guideMediaContentType} : {}),
+    ...(logoAnimationR2Key ? {logoAnimationR2Key} : {}),
+    ...(logoAnimationFileId ? {logoAnimationFileId} : {}),
+    ...(logoAnimationSize !== undefined ? {logoAnimationSize} : {}),
+    ...(logoAnimationContentType ? {logoAnimationContentType} : {}),
+  };
+}
+
+async function sendWelcomeStickerMedia(
+  botToken: string,
+  chatId: string,
+  env: TelegramBotEnv,
+): Promise<void> {
+  try {
+    const media = await readTelegramRichMediaSettings(env);
+    if (!media.welcomeStickerId) return;
+    await sendTelegramSticker(botToken, chatId, media.welcomeStickerId);
+  } catch {
+    // Non-blocking visual greeting
+  }
+}
+
+async function sendAnimatedStartCard(
+  botToken: string,
+  chatId: string,
+  env: TelegramBotEnv,
+  captionHtml: string,
+  inlineKeyboard: InlineButton[][],
+): Promise<{ok: boolean; messageId?: number}> {
+  try {
+    const media = await readTelegramRichMediaSettings(env);
+    if (media.logoAnimationFileId) {
+      const sentById = await sendTelegramAnimation(
+        botToken,
+        chatId,
+        media.logoAnimationFileId,
+        captionHtml,
+        inlineKeyboard,
+      );
+      if (sentById.ok && sentById.messageId) {
+        return {ok: true, messageId: sentById.messageId};
+      }
+    }
+
+    const r2Key = media.logoAnimationR2Key || 'branding/biftu-bari-logo.mp4';
+    const obj =
+      (await env.MEDIA.get(r2Key)) ??
+      (r2Key.startsWith('media/') ? null : await env.MEDIA.get(`media/${r2Key}`));
+    if (!obj) {
+      return {ok: false};
+    }
+    const bytes = await obj.arrayBuffer();
+    if (bytes.byteLength === 0) {
+      return {ok: false};
+    }
+    const contentType = obj.httpMetadata?.contentType || 'video/mp4';
+    const ext = contentType.includes('gif') ? 'gif' : 'mp4';
+    const sentByR2 = await sendTelegramAnimation(
+      botToken,
+      chatId,
+      {bytes, contentType, filename: `biftu-bari-logo.${ext}`},
+      captionHtml,
+      inlineKeyboard,
+    );
+    if (sentByR2.ok && sentByR2.fileId) {
+      await saveLogoAnimationConfigToD1(env.DB, {
+        logoAnimationR2Key: r2Key,
+        logoAnimationFileId: sentByR2.fileId,
+      }).catch(() => {});
+    }
+    return sentByR2.ok && sentByR2.messageId
+      ? {ok: true, messageId: sentByR2.messageId}
+      : {ok: false};
+  } catch {
+    return {ok: false};
+  }
+}
+
+export async function sendCelebrationMedia(
+  botToken: string,
+  chatId: string,
+  env: Pick<TelegramBotEnv, 'DB' | 'MEDIA'>,
+): Promise<void> {
+  try {
+    const media = await readTelegramRichMediaSettings(env);
+    if (!media.successAnimationId) return;
+    const animRes = await sendTelegramAnimation(botToken, chatId, media.successAnimationId);
+    if (!animRes.ok) {
+      await sendTelegramSticker(botToken, chatId, media.successAnimationId);
+    }
+  } catch {
+    // Non-blocking celebration sticker/GIF
+  }
+}
+
+async function sendGuidePreviewMedia(
+  botToken: string,
+  chatId: string,
+  lang: TelegramLang,
+  env: TelegramBotEnv,
+): Promise<void> {
+  try {
+    const media = await readTelegramRichMediaSettings(env);
+    const captionMap: Record<TelegramLang, string> = {
+      OM: '🎬 <b>Qajeelfama Galmee Online Biftuu Barii</b>\nViidiyoo gabaabaa tarkaanfii 4n galmee agarsiisu.',
+      AM: '🎬 <b>የቢፍቱ ባሪ የመስመር ላይ ምዝገባ መመሪያ</b>\nበ4 ደረጃዎች የሚጠናቀቅ አጭር የምዝገባ መመሪያ።',
+      EN: '🎬 <b>Biftu Bari Online Registration Preview</b>\nQuick 4-step walkthrough for online enrollment.',
+    };
+    const caption = captionMap[lang];
+
+    if (media.guideVideoFileId) {
+      const vidRes = await sendTelegramVideo(botToken, chatId, media.guideVideoFileId, caption);
+      if (!vidRes.ok) {
+        await sendTelegramAnimation(botToken, chatId, media.guideVideoFileId, caption);
+      }
+      return;
+    }
+
+    if (media.guideVideoR2Key) {
+      const key = media.guideVideoR2Key;
+      const obj =
+        (await env.MEDIA.get(key)) ??
+        (key.startsWith('media/') ? null : await env.MEDIA.get(`media/${key}`));
+      if (!obj) return;
+      const bytes = await obj.arrayBuffer();
+      if (bytes.byteLength === 0) return;
+      const contentType = obj.httpMetadata?.contentType || 'video/mp4';
+      if (contentType.includes('gif')) {
+        await sendTelegramAnimation(
+          botToken,
+          chatId,
+          {bytes, contentType, filename: 'biftu_guide.gif'},
+          caption,
+        );
+      } else {
+        await sendTelegramVideo(
+          botToken,
+          chatId,
+          {bytes, contentType, filename: 'biftu_guide.mp4'},
+          caption,
+        );
+      }
+    }
+  } catch {
+    // Non-blocking guide preview
+  }
 }
 
 const LABELS = {
@@ -387,7 +1110,12 @@ const LABELS = {
     adminOnly: '⛔ Ajajni kun Admin Mana Barumsaa qofaaf hayyamame.',
     cancelled: '✅ Adeemsi haqameera.',
     guideMsg:
-      '📘 <b>Qajeelfama Galmee fi Odeeffannoo</b>\nMarsariitii mana barumsaa banuuf qabduu armaan gadii tuqaa:',
+      '📘 <b>Qajeelfama Galmee Online Biftuu Barii</b>\n\n' +
+      '• <b>1/4 Gosoota:</b> Haaraa (Kutaa 9 / Jijjiirraa) ykn Barataa Deebi’aa (ENR-...)\n' +
+      '• <b>2/4 Kutaa &amp; Gosa Barnootaa:</b> Kutaa 9–12 fi Saayinsii Uumamaa / Hawaasaa\n' +
+      '• <b>3/4 Odeeffannoo Barataa:</b> Maqaa, E.C. dhaloota, teessoo fi bilbila hatattamaa\n' +
+      '• <b>4/4 Suuraa &amp; Kaffaltii:</b> Suuraa fuulaa qulqulluu (Selfie), Kaardii Ministeeraa / Tiraanskriiptii fi nagahee kaffaltii CBE\n\n' +
+      '<i>Yeroo xumurtan koodii <code>APP-...</code> ni argattu. Qabduu armaan gadii tuqaa:</i>',
     noTasks: '📚 Ammaaf hojiin manaa ykn yaadannoon kutaaf ergame hin jiru.',
     noNotices: '📢 Ammaaf beeksisni haaraan hin jiru.',
     noMarks: '📊 Qabxiin bara kanaa ammaaf hin galmoofne.',
@@ -462,7 +1190,12 @@ const LABELS = {
     adminOnly: '⛔ ይህ ትዕዛዝ ለትምህርት ቤቱ አድሚን ብቻ የተፈቀደ ነው።',
     cancelled: '✅ ሂደቱ ተሰርዟል።',
     guideMsg:
-      '📘 <b>የምዝገባ መመሪያ እና የትምህርት ቤት መረጃ</b>\nገጹን ለመክፈት ከታች ያለውን ቁልፍ ይንኩ:',
+      '📘 <b>የቢፍቱ ባሪ የመስመር ላይ ምዝገባ መመሪያ</b>\n\n' +
+      '• <b>1/4 ምድብ:</b> አዲስ (9ኛ ክፍል / ዝውውር) ወይም ነባር ተማሪ (ENR-...)\n' +
+      '• <b>2/4 ክፍል እና ዘርፍ:</b> ከ9–12ኛ ክፍል እና የተፈጥሮ / የማህበራዊ ሳይንስ\n' +
+      '• <b>3/4 የግል መረጃ:</b> ሙሉ ስም፣ የልደት ቀን (E.C.)፣ አድራሻ እና የአደጋ ጊዜ ስልክ\n' +
+      '• <b>4/4 ፎቶ እና ክፍያ:</b> ግልጽ የፊት ፎቶ (Selfie)፣ የ8ኛ ክፍል ካርድ / ትራንስክሪፕት እና የCBE ደረሰኝ\n\n' +
+      '<i>ሲጨርሱ <code>APP-...</code> ኮድ ያገኛሉ። ከታች ያለውን ቁልፍ ይንኩ:</i>',
     noTasks: '📚 ለአሁኑ ለክፍልዎ የተላከ የቤት ስራ ወይም ማስታወሻ የለም።',
     noNotices: '📢 ለአሁኑ አዲስ ማስታወቂያ የለም።',
     noMarks: '📊 ለዚህ የትምህርት ዘመን የተመዘገበ ውጤት ገና የለም።',
@@ -537,7 +1270,12 @@ const LABELS = {
     adminOnly: '⛔ This command is restricted to verified School Admin accounts.',
     cancelled: '✅ Cancelled.',
     guideMsg:
-      '📘 <b>School Information & Public Portal</b>\nTap a button below to open the official school page:',
+      '📘 <b>Biftu Bari Online Registration Guide</b>\n\n' +
+      '• <b>1/4 Category:</b> New (Grade 9 / Transfer) or Returning Student (ENR-...)\n' +
+      '• <b>2/4 Grade &amp; Stream:</b> Grade 9–12 and Natural / Social Science stream\n' +
+      '• <b>3/4 Student Info:</b> Full name, E.C. birth date, address &amp; emergency contact\n' +
+      '• <b>4/4 Portrait &amp; Fee:</b> Clear front-facing portrait photo, Grade 8 card / transcript &amp; CBE receipt\n\n' +
+      '<i>Once confirmed, you will receive an <code>APP-...</code> tracking code:</i>',
     noTasks: '📚 No assignments, worksheets, or notes posted for your section yet.',
     noNotices: '📢 No active announcements right now.',
     noMarks: '📊 No marks have been recorded for the active academic year yet.',
@@ -786,6 +1524,7 @@ async function editOrSendWithKeyboard(
   htmlText: string,
   inlineKeyboard?: InlineButton[][],
   targetMessageId?: number,
+  isCaptionMessage?: boolean,
 ): Promise<number | undefined> {
   if (targetMessageId) {
     const edited = await editTelegramMessage(
@@ -794,6 +1533,7 @@ async function editOrSendWithKeyboard(
       targetMessageId,
       htmlText,
       inlineKeyboard,
+      isCaptionMessage,
     );
     if (edited.ok) {
       return targetMessageId;
@@ -812,6 +1552,7 @@ async function restoreMainMenuInPlace(
   isAdminChat: boolean,
   targetMessageId?: number,
   prefixBanner?: string,
+  isCaptionMessage?: boolean,
 ): Promise<void> {
   const t = LABELS[lang];
   const body = prefixBanner
@@ -823,6 +1564,7 @@ async function restoreMainMenuInPlace(
     body,
     buildMainMenuKeyboard(lang, publicOrigin, link, isAdminChat),
     targetMessageId,
+    isCaptionMessage,
   );
 }
 
@@ -843,6 +1585,9 @@ function buildWizardHandlers(
     callTelegramApi,
     sendTelegramMessage,
     sendTelegramMessageWithId,
+    sendTelegramPhotoBytes,
+    sendCelebrationMedia: async (bToken, cId, wEnv) =>
+      sendCelebrationMedia(bToken, cId, wEnv as unknown as TelegramBotEnv),
     editTelegramMessage,
     deleteTelegramMessage,
     readPublicEnrollmentConfig: deps.readPublicEnrollmentConfig,
@@ -1911,6 +2656,7 @@ export async function handlePostTelegramWebhook(
               isAdminChat,
               targetMsgId,
               statusBanner,
+              cq.message?.caption !== undefined,
             );
           },
         );
@@ -1935,6 +2681,7 @@ export async function handlePostTelegramWebhook(
           isAdminChat,
           cq.message?.message_id ?? ctx.state.activeWizardMessageId,
           nt.langSaved,
+          cq.message?.caption !== undefined,
         );
       } else if (data === 'menu:lang') {
         await sendBotTransientPrompt(
@@ -1992,6 +2739,7 @@ export async function handlePostTelegramWebhook(
             `${t.schoolTitle}\n`,
             buildMainMenuKeyboard(ctx.lang, publicOrigin, ctx.link, isAdminChat),
             cq.message?.message_id,
+            cq.message?.caption !== undefined,
           );
         } else {
           await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
@@ -2130,6 +2878,7 @@ export async function handlePostTelegramWebhook(
           isAdminChat,
           cq.message?.message_id ?? ctx.state.activeWizardMessageId,
           t.cancelled,
+          cq.message?.caption !== undefined,
         );
       }
 
@@ -2142,10 +2891,19 @@ export async function handlePostTelegramWebhook(
     const msg = update.message;
     const chatId = msg?.chat?.id != null ? String(msg.chat.id) : '';
     const text = typeof msg?.text === 'string' ? msg.text.trim() : '';
+    const captionText = typeof msg?.caption === 'string' ? msg.caption.trim() : '';
     const hasMedia = Boolean(
       (Array.isArray(msg?.photo) && msg.photo.length > 0) || msg?.document?.file_id,
     );
-    if (!chatId || (!text && !hasMedia)) {
+    const hasUnsupportedMedia = Boolean(
+      msg?.sticker?.file_id ||
+        msg?.voice?.file_id ||
+        msg?.audio?.file_id ||
+        msg?.video?.file_id ||
+        msg?.video_note?.file_id ||
+        msg?.animation?.file_id,
+    );
+    if (!chatId || (!text && !captionText && !hasMedia && !hasUnsupportedMedia)) {
       return new Response(JSON.stringify({ok: true}), {
         status: 200,
         headers: {'Content-Type': 'application/json; charset=utf-8'},
@@ -2155,6 +2913,47 @@ export async function handlePostTelegramWebhook(
     const ctx = await getChatContext(env.DB, chatId);
     const isAdminChat = isConfiguredAdminChat(env, chatId);
     const t = LABELS[ctx.lang];
+
+    // Admin direct send of animated school logo with caption /setlogo
+    const captionCmd = captionText.split(/\s+/)[0]?.split('@')[0]?.toLowerCase() || '';
+    const textCmd = text.split(/\s+/)[0]?.split('@')[0]?.toLowerCase() || '';
+    if (captionCmd === '/setlogo' || (textCmd === '/setlogo' && isAdminChat)) {
+      if (!isAdminChat) {
+        await sendTelegramMessage(botToken, chatId, t.adminOnly);
+        return new Response(JSON.stringify({ok: true}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json; charset=utf-8'},
+        });
+      }
+      const docMime = (msg?.document?.mime_type || '').toLowerCase();
+      const extractedLogoFileId =
+        msg?.animation?.file_id ||
+        msg?.video?.file_id ||
+        (docMime.startsWith('video/') || docMime === 'image/gif' ? msg?.document?.file_id : undefined);
+      if (!extractedLogoFileId) {
+        await sendTelegramMessage(
+          botToken,
+          chatId,
+          '⚠️ Please attach <code>biftu-bari-logo.mp4</code> (or GIF/MP4 animation) with caption <code>/setlogo</code>.',
+        );
+        return new Response(JSON.stringify({ok: true}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json; charset=utf-8'},
+        });
+      }
+      await saveLogoAnimationConfigToD1(env.DB, {
+        logoAnimationFileId: extractedLogoFileId,
+      });
+      await sendTelegramMessage(
+        botToken,
+        chatId,
+        `✅ <b>Animated /start logo saved!</b>\nTelegram <code>file_id</code> cached in D1:\n<code>${escapeHtml(extractedLogoFileId)}</code>\n\nSend /start to preview the looping animated welcome.`,
+      );
+      return new Response(JSON.stringify({ok: true}), {
+        status: 200,
+        headers: {'Content-Type': 'application/json; charset=utf-8'},
+      });
+    }
 
     // If single-message `/link ID PASSWORD`, delete previous transient prompt + password message immediately
     if (/^\/link(?:@\w+)?\s+\S+\s+\S+/i.test(text)) {
@@ -2216,16 +3015,40 @@ export async function handlePostTelegramWebhook(
       if (cmd === '/start') {
         await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, collectBotTransientIds(ctx.state));
         await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
-        await sendBotTransientPrompt(
+        const animStart = await sendAnimatedStartCard(
           botToken,
-          env,
           chatId,
-          ctx.lang,
-          {step: 'await_lang_pick', findIdAttempts: ctx.state.findIdAttempts},
-          ctx.link,
+          env,
           TRILINGUAL_START_PROMPT,
           TRILINGUAL_LANG_BUTTONS,
         );
+        if (animStart.ok && animStart.messageId) {
+          await saveChatState(
+            env.DB,
+            chatId,
+            ctx.lang,
+            {
+              step: 'await_lang_pick',
+              findIdAttempts: ctx.state.findIdAttempts,
+              activeWizardMessageId: animStart.messageId,
+              lastPromptMessageId: animStart.messageId,
+              transientPromptIds: [animStart.messageId],
+            },
+            ctx.link,
+          );
+        } else {
+          await sendWelcomeStickerMedia(botToken, chatId, env).catch(() => {});
+          await sendBotTransientPrompt(
+            botToken,
+            env,
+            chatId,
+            ctx.lang,
+            {step: 'await_lang_pick', findIdAttempts: ctx.state.findIdAttempts},
+            ctx.link,
+            TRILINGUAL_START_PROMPT,
+            TRILINGUAL_LANG_BUTTONS,
+          );
+        }
       } else if (cmd === '/menu' || cmd === '/help') {
         await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, collectBotTransientIds(ctx.state));
         await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
@@ -2401,8 +3224,11 @@ export async function handlePostTelegramWebhook(
         cmd === '/about'
       ) {
         const buttons: InlineButton[][] = [];
-        if (publicOrigin) {
-          if (cmd === '/guide') buttons.push([{text: t.btnGuide, url: `${publicOrigin}/?guide=1`}]);
+        if (cmd === '/guide') {
+          await sendGuidePreviewMedia(botToken, chatId, ctx.lang, env).catch(() => {});
+          buttons.push([{text: t.btnEnrollOnline, callback_data: 'reg:start'}]);
+          if (publicOrigin) buttons.push([{text: t.btnGuide, url: `${publicOrigin}/?guide=1`}]);
+        } else if (publicOrigin) {
           if (cmd === '/verify') buttons.push([{text: t.btnVerify, url: `${publicOrigin}/?verify=1`}]);
           if (cmd === '/about') buttons.push([{text: t.btnAbout, url: `${publicOrigin}/?about=1`}]);
         }
@@ -2527,6 +3353,12 @@ export async function handlePostTelegramWebhook(
           text,
           photo: msg?.photo,
           document: msg?.document,
+          sticker: msg?.sticker,
+          voice: msg?.voice,
+          audio: msg?.audio,
+          video: msg?.video,
+          video_note: msg?.video_note,
+          animation: msg?.animation,
         },
         botToken,
         chatId,
@@ -2536,6 +3368,13 @@ export async function handlePostTelegramWebhook(
         wizardDeps,
         persistDraft,
       );
+      return new Response(JSON.stringify({ok: true}), {
+        status: 200,
+        headers: {'Content-Type': 'application/json; charset=utf-8'},
+      });
+    }
+
+    if (!text && !hasMedia && hasUnsupportedMedia) {
       return new Response(JSON.stringify({ok: true}), {
         status: 200,
         headers: {'Content-Type': 'application/json; charset=utf-8'},
@@ -2883,27 +3722,137 @@ export async function handleAdminTelegramSetup(
 ): Promise<Response> {
   await ensureTelegramTables(env.DB);
 
-  let body: {action?: unknown} = {};
+  let body: {
+    action?: unknown;
+    welcomeStickerId?: unknown;
+    successAnimationId?: unknown;
+    guideVideoR2Key?: unknown;
+    guideVideoFileId?: unknown;
+    logoAnimationR2Key?: unknown;
+    logoAnimationFileId?: unknown;
+    clearGuideMedia?: unknown;
+    clearLogoAnimation?: unknown;
+  } = {};
   if (request.method === 'POST') {
-    body = (await request.json().catch(() => ({}))) as {action?: unknown};
+    body = (await request.json().catch(() => ({}))) as typeof body;
   }
   const action =
     request.method === 'GET'
       ? 'status'
-      : body.action === 'status' || body.action === 'test_alert'
+      : body.action === 'status' || body.action === 'test_alert' || body.action === 'save_media'
         ? body.action
         : 'setup';
+
+  if (action === 'save_media') {
+    const existing = await readTelegramRichMediaSettings(env);
+    const welcomeStickerId =
+      typeof body.welcomeStickerId === 'string'
+        ? body.welcomeStickerId.trim().slice(0, 220)
+        : existing.welcomeStickerId || '';
+    const successAnimationId =
+      typeof body.successAnimationId === 'string'
+        ? body.successAnimationId.trim().slice(0, 220)
+        : existing.successAnimationId || '';
+    const guideVideoFileId =
+      typeof body.guideVideoFileId === 'string'
+        ? body.guideVideoFileId.trim().slice(0, 220)
+        : existing.guideVideoFileId || '';
+    let guideVideoR2Key =
+      body.clearGuideMedia === true
+        ? ''
+        : typeof body.guideVideoR2Key === 'string'
+          ? body.guideVideoR2Key.trim().slice(0, 180)
+          : existing.guideVideoR2Key || '';
+
+    if (body.clearGuideMedia === true) {
+      await env.MEDIA.delete('branding/telegramGuideMedia').catch(() => {});
+      await env.MEDIA.delete('media/branding/telegramGuideMedia').catch(() => {});
+      guideVideoR2Key = '';
+    }
+
+    let logoAnimationFileId =
+      body.clearLogoAnimation === true
+        ? ''
+        : typeof body.logoAnimationFileId === 'string'
+          ? body.logoAnimationFileId.trim().slice(0, 220)
+          : existing.logoAnimationFileId || '';
+    let logoAnimationR2Key =
+      body.clearLogoAnimation === true
+        ? ''
+        : typeof body.logoAnimationR2Key === 'string'
+          ? body.logoAnimationR2Key.trim().slice(0, 180)
+          : existing.logoAnimationR2Key || '';
+
+    if (body.clearLogoAnimation === true) {
+      await env.MEDIA.delete('branding/biftu-bari-logo.mp4').catch(() => {});
+      await env.MEDIA.delete('media/branding/biftu-bari-logo.mp4').catch(() => {});
+      logoAnimationFileId = '';
+      logoAnimationR2Key = '';
+    }
+
+    const now = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO telegram_media_config
+         (id, welcome_sticker_id, success_animation_id, guide_video_r2_key, guide_video_file_id, updated_at)
+       VALUES (1, ?, ?, ?, ?, ?)
+       ON CONFLICT (id) DO UPDATE SET
+         welcome_sticker_id = excluded.welcome_sticker_id,
+         success_animation_id = excluded.success_animation_id,
+         guide_video_r2_key = excluded.guide_video_r2_key,
+         guide_video_file_id = excluded.guide_video_file_id,
+         updated_at = excluded.updated_at`,
+    )
+      .bind(
+        welcomeStickerId || null,
+        successAnimationId || null,
+        guideVideoR2Key || null,
+        guideVideoFileId || null,
+        now,
+      )
+      .run();
+
+    if (
+      body.clearLogoAnimation === true ||
+      typeof body.logoAnimationFileId === 'string' ||
+      typeof body.logoAnimationR2Key === 'string'
+    ) {
+      await saveLogoAnimationConfigToD1(env.DB, {
+        logoAnimationR2Key: logoAnimationR2Key || null,
+        logoAnimationFileId: logoAnimationFileId || null,
+      });
+    }
+
+    const updatedMedia = await readTelegramRichMediaSettings(env);
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        mediaSaved: true,
+        mediaConfig: updatedMedia,
+      }),
+      {
+        status: 200,
+        headers: {
+          ...corsHeaders,
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+        },
+      },
+    );
+  }
 
   const botToken = env.TELEGRAM_BOT_TOKEN?.trim() || '';
   const webhookSecret = env.TELEGRAM_WEBHOOK_SECRET?.trim() || '';
   const adminChatConfigured = Boolean(env.TELEGRAM_ADMIN_CHAT_ID?.trim());
 
-  const linkCountsRes = await env.DB.prepare(
-    `SELECT role, COUNT(*) AS cnt
-     FROM telegram_links
-     WHERE linked_record_id != 'DRAFT' AND linked_record_id NOT LIKE 'APP-%'
-     GROUP BY role`,
-  ).all<{role: string; cnt: number}>();
+  const [linkCountsRes, mediaConfig] = await Promise.all([
+    env.DB.prepare(
+      `SELECT role, COUNT(*) AS cnt
+       FROM telegram_links
+       WHERE linked_record_id != 'DRAFT' AND linked_record_id NOT LIKE 'APP-%'
+       GROUP BY role`,
+    ).all<{role: string; cnt: number}>(),
+    readTelegramRichMediaSettings(env),
+  ]);
   let linkedStudents = 0;
   let linkedTeachers = 0;
   let linkedAdmins = 0;
@@ -2925,6 +3874,7 @@ export async function handleAdminTelegramSetup(
         webhookSecretConfigured: Boolean(webhookSecret),
         adminChatConfigured,
         expectedWebhookUrl,
+        mediaConfig,
         linkedCounts: {
           students: linkedStudents,
           teachers: linkedTeachers,
@@ -2976,6 +3926,7 @@ export async function handleAdminTelegramSetup(
       JSON.stringify({
         ok: sent,
         testAlertSent: sent,
+        mediaConfig,
         ...(sent ? {} : {error: 'Telegram rejected the message for TELEGRAM_ADMIN_CHAT_ID.'}),
       }),
       {
@@ -3005,6 +3956,7 @@ export async function handleAdminTelegramSetup(
       commands: [
         {command: 'start', description: 'Main menu (Afaan Oromo / Amharic / EN)'},
         {command: 'enroll', description: 'Start online self-registration inside Telegram'},
+        {command: 'guide', description: 'View registration steps & preview guide'},
         {command: 'status', description: 'Check online application status (APP-...)'},
         {command: 'findid', description: 'Find returning student ENR ID'},
         {command: 'link', description: 'Link Student or Staff portal account'},
@@ -3047,6 +3999,7 @@ export async function handleAdminTelegramSetup(
       webhookSynced,
       pendingUpdateCount: Number(infoRes.result?.pending_update_count || 0),
       lastErrorMessage: infoRes.result?.last_error_message || null,
+      mediaConfig,
       linkedCounts: {
         students: linkedStudents,
         teachers: linkedTeachers,

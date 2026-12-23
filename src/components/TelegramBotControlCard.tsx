@@ -1,28 +1,57 @@
-import React, {useCallback, useEffect, useState} from 'react';
+import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {
   AlertTriangle,
   Bot,
   CheckCircle2,
+  Film,
   Loader2,
   RefreshCw,
+  Save,
   Send,
+  Sparkles,
+  Trash2,
+  Upload,
   Users,
   Webhook,
 } from 'lucide-react';
 import {useSchool} from '../context/SchoolContext';
 import {
   callAdminTelegramSetup,
+  deleteTelegramGuideMedia,
+  deleteTelegramLogoAnimation,
+  uploadTelegramGuideMedia,
+  uploadTelegramLogoAnimation,
   type TelegramBotStatusResult,
 } from '../services/adminToolsService';
 import {resolveEffectiveCloudSyncConfig} from '../utils/cloudSyncConfig';
 
 export const TelegramBotControlCard: React.FC = () => {
-  const {isAdmin, session, settings, isOnline, showToast} = useSchool();
+  const {isAdmin, session, settings, updateSettings, isOnline, showToast} = useSchool();
   const [status, setStatus] = useState<TelegramBotStatusResult | null>(null);
   const [loadingStatus, setLoadingStatus] = useState(false);
   const [syncingWebhook, setSyncingWebhook] = useState(false);
   const [sendingTest, setSendingTest] = useState(false);
+  const [savingMedia, setSavingMedia] = useState(false);
+  const [uploadingGuide, setUploadingGuide] = useState(false);
+  const [removingGuide, setRemovingGuide] = useState(false);
+  const [uploadingLogoAnim, setUploadingLogoAnim] = useState(false);
+  const [removingLogoAnim, setRemovingLogoAnim] = useState(false);
   const [feedback, setFeedback] = useState<{ok: boolean; text: string} | null>(null);
+
+  const [welcomeStickerId, setWelcomeStickerId] = useState(
+    settings.telegramWelcomeStickerId || '',
+  );
+  const [successAnimationId, setSuccessAnimationId] = useState(
+    settings.telegramSuccessAnimationId || '',
+  );
+  const [guideVideoFileId, setGuideVideoFileId] = useState(
+    settings.telegramGuideVideoFileId || '',
+  );
+  const [logoAnimationFileId, setLogoAnimationFileId] = useState(
+    settings.telegramLogoAnimationFileId || '',
+  );
+  const guideFileInputRef = useRef<HTMLInputElement | null>(null);
+  const logoAnimInputRef = useRef<HTMLInputElement | null>(null);
 
   const effectiveSync = resolveEffectiveCloudSyncConfig(settings.cloudSync);
   const syncReady =
@@ -31,6 +60,17 @@ export const TelegramBotControlCard: React.FC = () => {
     Boolean(effectiveSync.publicKey?.trim());
   const roleHeader: 'Admin' | 'MASTER_ADMIN' =
     session.role === 'MASTER_ADMIN' ? 'MASTER_ADMIN' : 'Admin';
+
+  const applyServerMediaConfig = useCallback(
+    (res: TelegramBotStatusResult) => {
+      if (!res.mediaConfig) return;
+      setWelcomeStickerId(res.mediaConfig.welcomeStickerId || '');
+      setSuccessAnimationId(res.mediaConfig.successAnimationId || '');
+      setGuideVideoFileId(res.mediaConfig.guideVideoFileId || '');
+      setLogoAnimationFileId(res.mediaConfig.logoAnimationFileId || '');
+    },
+    [],
+  );
 
   const loadStatus = useCallback(async () => {
     if (!isAdmin || !syncReady || !isOnline) return;
@@ -43,10 +83,19 @@ export const TelegramBotControlCard: React.FC = () => {
         roleHeader,
       );
       setStatus(res);
+      applyServerMediaConfig(res);
     } finally {
       setLoadingStatus(false);
     }
-  }, [effectiveSync, isAdmin, isOnline, roleHeader, settings.deviceId, syncReady]);
+  }, [
+    applyServerMediaConfig,
+    effectiveSync,
+    isAdmin,
+    isOnline,
+    roleHeader,
+    settings.deviceId,
+    syncReady,
+  ]);
 
   useEffect(() => {
     if (isAdmin && syncReady && isOnline) {
@@ -67,6 +116,7 @@ export const TelegramBotControlCard: React.FC = () => {
         roleHeader,
       );
       setStatus(res);
+      applyServerMediaConfig(res);
       if (res.ok && res.configured && res.webhookSynced) {
         const msg = res.botUsername
           ? `Webhook synced for @${res.botUsername}.`
@@ -112,12 +162,232 @@ export const TelegramBotControlCard: React.FC = () => {
     }
   };
 
+  const handleSaveMediaConfig = async () => {
+    setSavingMedia(true);
+    setFeedback(null);
+    try {
+      const cleanWelcome = welcomeStickerId.trim();
+      const cleanSuccess = successAnimationId.trim();
+      const cleanGuideFileId = guideVideoFileId.trim();
+      const cleanLogoFileId = logoAnimationFileId.trim();
+      const currentR2Key =
+        status?.mediaConfig?.guideVideoR2Key || settings.telegramGuideVideoR2Key || '';
+      const currentLogoR2Key =
+        status?.mediaConfig?.logoAnimationR2Key || settings.telegramLogoAnimationR2Key || '';
+
+      const res = await callAdminTelegramSetup(
+        effectiveSync,
+        settings.deviceId,
+        'save_media',
+        roleHeader,
+        {
+          welcomeStickerId: cleanWelcome,
+          successAnimationId: cleanSuccess,
+          guideVideoFileId: cleanGuideFileId,
+          guideVideoR2Key: currentR2Key,
+          logoAnimationFileId: cleanLogoFileId,
+          logoAnimationR2Key: currentLogoR2Key,
+        },
+      );
+      if (res.ok && res.mediaSaved) {
+        if (res.mediaConfig) {
+          setStatus((prev) => (prev ? {...prev, mediaConfig: res.mediaConfig} : prev));
+        }
+        updateSettings({
+          telegramWelcomeStickerId: cleanWelcome,
+          telegramSuccessAnimationId: cleanSuccess,
+          telegramGuideVideoFileId: cleanGuideFileId,
+          telegramGuideVideoR2Key: res.mediaConfig?.guideVideoR2Key ?? currentR2Key,
+          telegramLogoAnimationFileId: cleanLogoFileId,
+          telegramLogoAnimationR2Key: res.mediaConfig?.logoAnimationR2Key ?? currentLogoR2Key,
+        });
+        const msg = 'Telegram rich media & animated logo settings saved.';
+        setFeedback({ok: true, text: msg});
+        showToast(msg);
+      } else {
+        const msg = res.error || 'Could not save Telegram rich media settings.';
+        setFeedback({ok: false, text: msg});
+        showToast(msg);
+      }
+    } finally {
+      setSavingMedia(false);
+    }
+  };
+
+  const handleLogoAnimFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > 4 * 1024 * 1024) {
+      const msg = 'Animated /start logo must be 4 MB or smaller (.mp4 or .gif).';
+      setFeedback({ok: false, text: msg});
+      showToast(msg);
+      return;
+    }
+    setUploadingLogoAnim(true);
+    setFeedback(null);
+    try {
+      const res = await uploadTelegramLogoAnimation(
+        effectiveSync,
+        settings.deviceId,
+        file,
+        roleHeader,
+      );
+      if (res.ok) {
+        updateSettings({
+          telegramLogoAnimationR2Key: 'branding/biftu-bari-logo.mp4',
+          ...(res.fileId ? {telegramLogoAnimationFileId: res.fileId} : {}),
+        });
+        if (res.fileId) {
+          setLogoAnimationFileId(res.fileId);
+        }
+        await loadStatus();
+        const msg = res.primedOnTelegram
+          ? 'Animated /start logo uploaded and cached on Telegram CDN.'
+          : 'Animated /start logo uploaded to private R2 (will cache file_id on first /start).';
+        setFeedback({ok: true, text: msg});
+        showToast(msg);
+      } else {
+        const msg = res.error || 'Could not upload animated /start logo.';
+        setFeedback({ok: false, text: msg});
+        showToast(msg);
+      }
+    } finally {
+      setUploadingLogoAnim(false);
+    }
+  };
+
+  const handleRemoveLogoAnim = async () => {
+    setRemovingLogoAnim(true);
+    setFeedback(null);
+    try {
+      const res = await deleteTelegramLogoAnimation(
+        effectiveSync,
+        settings.deviceId,
+        roleHeader,
+      );
+      if (res.ok) {
+        setLogoAnimationFileId('');
+        updateSettings({
+          telegramLogoAnimationR2Key: '',
+          telegramLogoAnimationFileId: '',
+        });
+        setStatus((prev) =>
+          prev
+            ? {
+                ...prev,
+                mediaConfig: {
+                  ...prev.mediaConfig,
+                  logoAnimationR2Key: undefined,
+                  logoAnimationFileId: undefined,
+                  logoAnimationSize: undefined,
+                  logoAnimationContentType: undefined,
+                },
+              }
+            : prev,
+        );
+        const msg = 'Animated /start logo removed. /start will show standard text welcome.';
+        setFeedback({ok: true, text: msg});
+        showToast(msg);
+      } else {
+        const msg = res.error || 'Could not remove animated /start logo.';
+        setFeedback({ok: false, text: msg});
+        showToast(msg);
+      }
+    } finally {
+      setRemovingLogoAnim(false);
+    }
+  };
+
+  const handleGuideFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > 12 * 1024 * 1024) {
+      const msg = 'Guide video or GIF must be 12 MB or smaller.';
+      setFeedback({ok: false, text: msg});
+      showToast(msg);
+      return;
+    }
+    setUploadingGuide(true);
+    setFeedback(null);
+    try {
+      const res = await uploadTelegramGuideMedia(
+        effectiveSync,
+        settings.deviceId,
+        file,
+        roleHeader,
+      );
+      if (res.ok) {
+        updateSettings({telegramGuideVideoR2Key: 'branding/telegramGuideMedia'});
+        await loadStatus();
+        const msg = 'Guide video / GIF uploaded for /guide command.';
+        setFeedback({ok: true, text: msg});
+        showToast(msg);
+      } else {
+        const msg = res.error || 'Could not upload guide media.';
+        setFeedback({ok: false, text: msg});
+        showToast(msg);
+      }
+    } finally {
+      setUploadingGuide(false);
+    }
+  };
+
+  const handleRemoveGuideClip = async () => {
+    setRemovingGuide(true);
+    setFeedback(null);
+    try {
+      const res = await deleteTelegramGuideMedia(effectiveSync, settings.deviceId, roleHeader);
+      if (res.ok) {
+        updateSettings({telegramGuideVideoR2Key: ''});
+        setStatus((prev) =>
+          prev
+            ? {
+                ...prev,
+                mediaConfig: {
+                  ...prev.mediaConfig,
+                  guideVideoR2Key: undefined,
+                  guideMediaSize: undefined,
+                  guideMediaContentType: undefined,
+                },
+              }
+            : prev,
+        );
+        const msg = 'Guide video / GIF removed from R2 storage.';
+        setFeedback({ok: true, text: msg});
+        showToast(msg);
+      } else {
+        const msg = res.error || 'Could not remove guide clip.';
+        setFeedback({ok: false, text: msg});
+        showToast(msg);
+      }
+    } finally {
+      setRemovingGuide(false);
+    }
+  };
+
   const connected = Boolean(status?.ok && status.configured && status.botUsername);
   const secretsNotSet =
     status !== null && (!status.botTokenConfigured || !status.webhookSecretConfigured);
   const linkedStudents = status?.linkedCounts?.students ?? 0;
   const linkedStaff =
     (status?.linkedCounts?.teachers ?? 0) + (status?.linkedCounts?.admins ?? 0);
+  const hasGuideR2Clip = Boolean(
+    status?.mediaConfig?.guideVideoR2Key || status?.mediaConfig?.guideMediaSize,
+  );
+  const guideSizeLabel = status?.mediaConfig?.guideMediaSize
+    ? `${(status.mediaConfig.guideMediaSize / (1024 * 1024)).toFixed(2)} MB`
+    : 'Uploaded';
+  const hasLogoAnimation = Boolean(
+    status?.mediaConfig?.logoAnimationR2Key ||
+      status?.mediaConfig?.logoAnimationSize ||
+      status?.mediaConfig?.logoAnimationFileId ||
+      logoAnimationFileId.trim(),
+  );
+  const logoSizeLabel = status?.mediaConfig?.logoAnimationSize
+    ? `${(status.mediaConfig.logoAnimationSize / (1024 * 1024)).toFixed(2)} MB`
+    : 'Ready';
 
   return (
     <div
@@ -262,6 +532,219 @@ export const TelegramBotControlCard: React.FC = () => {
             <Send className="w-4 h-4 shrink-0" />
           )}
           <span>Send Test Alert to Admin Chat</span>
+        </button>
+      </div>
+
+      {/* Bot Rich Media & Stickers (Admin & MASTER_ADMIN only) */}
+      <div
+        className="rounded-xl border p-3.5 space-y-3"
+        style={{
+          backgroundColor: 'var(--surface-card)',
+          borderColor: 'var(--border-subtle)',
+        }}
+      >
+        <div className="flex items-start gap-2 min-w-0">
+          <Sparkles
+            className="w-4 h-4 shrink-0 mt-0.5"
+            style={{color: 'var(--brand-accent)'}}
+          />
+          <div className="min-w-0">
+            <h5 className="text-xs font-bold leading-tight">Bot Rich Media &amp; Stickers</h5>
+            <p className="text-[11px] mt-0.5 break-words" style={{color: 'var(--text-muted)'}}>
+              Configure optional greeting stickers, approval/submission celebrations, and the short /guide walkthrough clip. Leave blank to send text-only replies.
+            </p>
+          </div>
+        </div>
+
+        {/* R2 Animated /start Logo (.mp4 or .gif, max 4 MB) */}
+        <div
+          className="rounded-lg border p-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+          style={{borderColor: 'var(--border-subtle)', backgroundColor: 'var(--surface-elevated)'}}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <Film className="w-4 h-4 shrink-0" style={{color: 'var(--brand-accent)'}} />
+            <div className="min-w-0 text-xs">
+              <div className="font-semibold break-words">
+                Animated /start Logo (.mp4 or .gif)
+              </div>
+              <div className="text-[11px] break-words" style={{color: 'var(--text-muted)'}}>
+                {hasLogoAnimation
+                  ? `Active (${logoSizeLabel} · ${logoAnimationFileId.trim() ? 'Telegram CDN cached' : 'R2 stream ready'})`
+                  : 'Not uploaded (max 4 MB) · or send biftu-bari-logo.mp4 with /setlogo to bot'}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-col sm:flex-row gap-2 shrink-0">
+            <input
+              ref={logoAnimInputRef}
+              type="file"
+              accept="video/mp4,image/gif"
+              className="hidden"
+              onChange={(e) => void handleLogoAnimFileSelected(e)}
+            />
+            <button
+              type="button"
+              onClick={() => logoAnimInputRef.current?.click()}
+              disabled={uploadingLogoAnim || !syncReady || !isOnline}
+              className="bb-btn-secondary min-h-[44px] px-3 text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+            >
+              {uploadingLogoAnim ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Upload className="w-3.5 h-3.5" />
+              )}
+              <span>{hasLogoAnimation ? 'Replace Logo' : 'Upload Logo'}</span>
+            </button>
+            {hasLogoAnimation && (
+              <button
+                type="button"
+                onClick={() => void handleRemoveLogoAnim()}
+                disabled={removingLogoAnim || !syncReady || !isOnline}
+                className="bb-btn-secondary min-h-[44px] px-3 text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                style={{color: 'var(--status-danger-text)'}}
+              >
+                {removingLogoAnim ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="w-3.5 h-3.5" />
+                )}
+                <span>Remove</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* R2 Guide Video / GIF Upload */}
+        <div
+          className="rounded-lg border p-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+          style={{borderColor: 'var(--border-subtle)', backgroundColor: 'var(--surface-elevated)'}}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <Film className="w-4 h-4 shrink-0" style={{color: 'var(--brand-primary)'}} />
+            <div className="min-w-0 text-xs">
+              <div className="font-semibold break-words">
+                /guide Tutorial Clip (.mp4 or .gif)
+              </div>
+              <div className="text-[11px] break-words" style={{color: 'var(--text-muted)'}}>
+                {hasGuideR2Clip
+                  ? `Stored in private R2 (${guideSizeLabel} · ${status?.mediaConfig?.guideMediaContentType || 'video/mp4'})`
+                  : 'No clip uploaded (max 12 MB)'}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-col sm:flex-row gap-2 shrink-0">
+            <input
+              ref={guideFileInputRef}
+              type="file"
+              accept="video/mp4,image/gif,image/webp"
+              className="hidden"
+              onChange={(e) => void handleGuideFileSelected(e)}
+            />
+            <button
+              type="button"
+              onClick={() => guideFileInputRef.current?.click()}
+              disabled={uploadingGuide || !syncReady || !isOnline}
+              className="bb-btn-secondary min-h-[44px] px-3 text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+            >
+              {uploadingGuide ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Upload className="w-3.5 h-3.5" />
+              )}
+              <span>{hasGuideR2Clip ? 'Replace Clip' : 'Upload Clip'}</span>
+            </button>
+            {hasGuideR2Clip && (
+              <button
+                type="button"
+                onClick={() => void handleRemoveGuideClip()}
+                disabled={removingGuide || !syncReady || !isOnline}
+                className="bb-btn-secondary min-h-[44px] px-3 text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                style={{color: 'var(--status-danger-text)'}}
+              >
+                {removingGuide ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="w-3.5 h-3.5" />
+                )}
+                <span>Remove</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Optional Telegram file_ids */}
+        <div className="grid grid-cols-1 gap-2.5">
+          <label className="block space-y-1">
+            <span className="text-[11px] font-semibold block">
+              /start Animated Logo Telegram file_id (Auto-cached or paste manually)
+            </span>
+            <input
+              type="text"
+              value={logoAnimationFileId}
+              onChange={(e) => setLogoAnimationFileId(e.target.value)}
+              placeholder="Cached automatically after upload or /setlogo"
+              className="bb-input w-full min-h-[44px] text-xs font-mono"
+              maxLength={220}
+            />
+          </label>
+
+          <label className="block space-y-1">
+            <span className="text-[11px] font-semibold block">
+              /start Welcome Sticker file_id (.webp / .tgs)
+            </span>
+            <input
+              type="text"
+              value={welcomeStickerId}
+              onChange={(e) => setWelcomeStickerId(e.target.value)}
+              placeholder="Optional Telegram sticker file_id (CAACAg...)"
+              className="bb-input w-full min-h-[44px] text-xs font-mono"
+              maxLength={220}
+            />
+          </label>
+
+          <label className="block space-y-1">
+            <span className="text-[11px] font-semibold block">
+              Submission &amp; Approval Celebration GIF / Sticker file_id
+            </span>
+            <input
+              type="text"
+              value={successAnimationId}
+              onChange={(e) => setSuccessAnimationId(e.target.value)}
+              placeholder="Optional GIF, MP4, or animated sticker file_id"
+              className="bb-input w-full min-h-[44px] text-xs font-mono"
+              maxLength={220}
+            />
+          </label>
+
+          <label className="block space-y-1">
+            <span className="text-[11px] font-semibold block">
+              /guide Video Telegram file_id (Overrides R2 upload if set)
+            </span>
+            <input
+              type="text"
+              value={guideVideoFileId}
+              onChange={(e) => setGuideVideoFileId(e.target.value)}
+              placeholder="Optional Telegram video or animation file_id"
+              className="bb-input w-full min-h-[44px] text-xs font-mono"
+              maxLength={220}
+            />
+          </label>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => void handleSaveMediaConfig()}
+          disabled={savingMedia || !syncReady || !isOnline}
+          className="bb-btn-primary min-h-[44px] w-full sm:w-auto px-3.5 text-xs font-semibold inline-flex items-center justify-center gap-2"
+        >
+          {savingMedia ? (
+            <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+          ) : (
+            <Save className="w-4 h-4 shrink-0" />
+          )}
+          <span>Save Media Settings</span>
         </button>
       </div>
     </div>

@@ -835,6 +835,12 @@ export interface SchoolSettings {
   assistantDefaultLang?: 'en' | 'om' | 'am';
   assistantAutoRunSafeActions?: boolean;
   uiLanguage?: 'en' | 'om' | 'am';
+  telegramWelcomeStickerId?: string;
+  telegramSuccessAnimationId?: string;
+  telegramGuideVideoR2Key?: string;
+  telegramGuideVideoFileId?: string;
+  telegramLogoAnimationR2Key?: string;
+  telegramLogoAnimationFileId?: string;
   lastSavedAt?: string;
 }
 

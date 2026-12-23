@@ -689,6 +689,19 @@ export async function deleteAssistantMemory(
   }
 }
 
+export interface TelegramBotRichMediaConfig {
+  welcomeStickerId?: string;
+  successAnimationId?: string;
+  guideVideoR2Key?: string;
+  guideVideoFileId?: string;
+  guideMediaSize?: number;
+  guideMediaContentType?: string;
+  logoAnimationR2Key?: string;
+  logoAnimationFileId?: string;
+  logoAnimationSize?: number;
+  logoAnimationContentType?: string;
+}
+
 export interface TelegramBotStatusResult {
   ok: boolean;
   configured: boolean;
@@ -708,6 +721,8 @@ export interface TelegramBotStatusResult {
     admins: number;
   };
   testAlertSent?: boolean;
+  mediaSaved?: boolean;
+  mediaConfig?: TelegramBotRichMediaConfig;
   message?: string;
   error?: string;
 }
@@ -715,8 +730,12 @@ export interface TelegramBotStatusResult {
 export async function callAdminTelegramSetup(
   cloudSync: CloudSyncConfig,
   deviceId: string,
-  action: 'status' | 'setup' | 'test_alert',
+  action: 'status' | 'setup' | 'test_alert' | 'save_media',
   role: 'Admin' | 'MASTER_ADMIN' = 'Admin',
+  mediaPayload?: TelegramBotRichMediaConfig & {
+    clearGuideMedia?: boolean;
+    clearLogoAnimation?: boolean;
+  },
 ): Promise<TelegramBotStatusResult> {
   const emptyFail = (error: string): TelegramBotStatusResult => ({
     ok: false,
@@ -743,7 +762,9 @@ export async function callAdminTelegramSetup(
         ...(action === 'status' ? {} : {'Content-Type': 'application/json'}),
         'Cache-Control': 'no-store',
       },
-      ...(action === 'status' ? {} : {body: JSON.stringify({action})}),
+      ...(action === 'status'
+        ? {}
+        : {body: JSON.stringify({action, ...(mediaPayload || {})})}),
       cache: 'no-store',
     });
     const data = (await res.json().catch(() => null)) as TelegramBotStatusResult | null;
@@ -761,6 +782,7 @@ export async function callAdminTelegramSetup(
         adminChatConfigured: Boolean(data?.adminChatConfigured),
         configured: Boolean(data?.configured),
         botUsername: data?.botUsername ?? null,
+        mediaConfig: data?.mediaConfig,
         linkedCounts: data?.linkedCounts,
       };
     }
@@ -769,5 +791,167 @@ export async function callAdminTelegramSetup(
     return emptyFail('Could not reach Worker /admin/telegram/setup endpoint.');
   }
 }
+
+export async function uploadTelegramGuideMedia(
+  cloudSync: CloudSyncConfig,
+  deviceId: string,
+  file: File,
+  role: 'Admin' | 'MASTER_ADMIN' = 'Admin',
+): Promise<{ok: boolean; contentType?: string; size?: number; error?: string}> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {ok: false, error: 'Offline. Connect to internet before uploading guide media.'};
+  }
+  const baseUrl = resolveEnrollmentWorkerBaseUrl(cloudSync);
+  if (!baseUrl || !cloudSync.publicKey?.trim()) {
+    return {ok: false, error: 'Configure Cloudflare Worker URL and Sync Key first.'};
+  }
+  const form = new FormData();
+  form.set('file', file);
+  try {
+    const res = await fetch(`${baseUrl}/media/branding/telegramGuideMedia`, {
+      method: 'PUT',
+      headers: {
+        ...adminHeaders(cloudSync, deviceId, role),
+        'Cache-Control': 'no-store',
+      },
+      body: form,
+      cache: 'no-store',
+    });
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      contentType?: string;
+      size?: number;
+      error?: string;
+    } | null;
+    if (!res.ok || !data?.ok) {
+      return {ok: false, error: data?.error || `Upload failed (HTTP ${res.status}).`};
+    }
+    return {ok: true, contentType: data.contentType, size: data.size};
+  } catch {
+    return {ok: false, error: 'Could not upload guide clip to Worker R2 bucket.'};
+  }
+}
+
+export async function deleteTelegramGuideMedia(
+  cloudSync: CloudSyncConfig,
+  deviceId: string,
+  role: 'Admin' | 'MASTER_ADMIN' = 'Admin',
+): Promise<{ok: boolean; error?: string}> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {ok: false, error: 'Offline. Connect to internet first.'};
+  }
+  const baseUrl = resolveEnrollmentWorkerBaseUrl(cloudSync);
+  if (!baseUrl || !cloudSync.publicKey?.trim()) {
+    return {ok: false, error: 'Configure Cloudflare Worker URL and Sync Key first.'};
+  }
+  try {
+    const res = await fetch(`${baseUrl}/media/branding/telegramGuideMedia`, {
+      method: 'DELETE',
+      headers: {
+        ...adminHeaders(cloudSync, deviceId, role),
+        'Cache-Control': 'no-store',
+      },
+      cache: 'no-store',
+    });
+    const data = (await res.json().catch(() => null)) as {ok?: boolean; error?: string} | null;
+    if (!res.ok || !data?.ok) {
+      return {ok: false, error: data?.error || `Delete failed (HTTP ${res.status}).`};
+    }
+    return {ok: true};
+  } catch {
+    return {ok: false, error: 'Could not remove guide clip from Worker R2 bucket.'};
+  }
+}
+
+export async function uploadTelegramLogoAnimation(
+  cloudSync: CloudSyncConfig,
+  deviceId: string,
+  file: File,
+  role: 'Admin' | 'MASTER_ADMIN' = 'Admin',
+): Promise<{
+  ok: boolean;
+  contentType?: string;
+  size?: number;
+  fileId?: string | null;
+  primedOnTelegram?: boolean;
+  adminChatConfigured?: boolean;
+  error?: string;
+}> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {ok: false, error: 'Offline. Connect to internet before uploading animated logo.'};
+  }
+  const baseUrl = resolveEnrollmentWorkerBaseUrl(cloudSync);
+  if (!baseUrl || !cloudSync.publicKey?.trim()) {
+    return {ok: false, error: 'Configure Cloudflare Worker URL and Sync Key first.'};
+  }
+  const form = new FormData();
+  form.set('file', file);
+  try {
+    const res = await fetch(`${baseUrl}/media/branding/biftu-bari-logo.mp4`, {
+      method: 'PUT',
+      headers: {
+        ...adminHeaders(cloudSync, deviceId, role),
+        'Cache-Control': 'no-store',
+      },
+      body: form,
+      cache: 'no-store',
+    });
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      contentType?: string;
+      size?: number;
+      fileId?: string | null;
+      primedOnTelegram?: boolean;
+      adminChatConfigured?: boolean;
+      error?: string;
+    } | null;
+    if (!res.ok || !data?.ok) {
+      return {ok: false, error: data?.error || `Upload failed (HTTP ${res.status}).`};
+    }
+    return {
+      ok: true,
+      contentType: data.contentType,
+      size: data.size,
+      fileId: data.fileId ?? null,
+      primedOnTelegram: Boolean(data.primedOnTelegram),
+      adminChatConfigured: Boolean(data.adminChatConfigured),
+    };
+  } catch {
+    return {ok: false, error: 'Could not upload animated logo to Worker R2 bucket.'};
+  }
+}
+
+export async function deleteTelegramLogoAnimation(
+  cloudSync: CloudSyncConfig,
+  deviceId: string,
+  role: 'Admin' | 'MASTER_ADMIN' = 'Admin',
+): Promise<{ok: boolean; error?: string}> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {ok: false, error: 'Offline. Connect to internet first.'};
+  }
+  const baseUrl = resolveEnrollmentWorkerBaseUrl(cloudSync);
+  if (!baseUrl || !cloudSync.publicKey?.trim()) {
+    return {ok: false, error: 'Configure Cloudflare Worker URL and Sync Key first.'};
+  }
+  try {
+    const res = await fetch(`${baseUrl}/media/branding/biftu-bari-logo.mp4`, {
+      method: 'DELETE',
+      headers: {
+        ...adminHeaders(cloudSync, deviceId, role),
+        'Cache-Control': 'no-store',
+      },
+      cache: 'no-store',
+    });
+    const data = (await res.json().catch(() => null)) as {ok?: boolean; error?: string} | null;
+    if (!res.ok || !data?.ok) {
+      return {ok: false, error: data?.error || `Delete failed (HTTP ${res.status}).`};
+    }
+    return {ok: true};
+  } catch {
+    return {ok: false, error: 'Could not remove animated logo from Worker R2 bucket.'};
+  }
+}
+
+
 
 

@@ -9,10 +9,13 @@ import {
   ensureTelegramTables,
   handleAdminTelegramSetup,
   handlePostTelegramWebhook,
+  primeTelegramLogoAnimationFileId,
   pushAdminCbePaymentSmsAlert,
   pushAdminNewEnrollmentAlert,
   pushLinkedAnnouncementTelegramAlerts,
   pushSectionMaterialTelegramAlerts,
+  saveLogoAnimationConfigToD1,
+  sendCelebrationMedia,
   sendTelegramMessage,
   type TelegramBotDeps,
 } from './telegramBot';
@@ -1712,6 +1715,385 @@ async function handleGetMedia(
     headers['Content-Security-Policy'] = 'sandbox';
   }
   return new Response(obj.body, {status: 200, headers});
+}
+
+const MAX_TELEGRAM_GUIDE_MEDIA_BYTES = 12 * 1024 * 1024;
+const ALLOWED_TELEGRAM_GUIDE_MEDIA_TYPES = new Set(['video/mp4', 'image/gif', 'image/webp']);
+
+function detectTelegramGuideMediaType(bytes: Uint8Array, declaredType: string): string | null {
+  if (bytes.byteLength < 12) return null;
+  // GIF87a or GIF89a
+  if (
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38 &&
+    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+    bytes[5] === 0x61
+  ) {
+    return 'image/gif';
+  }
+  // RIFF....WEBP
+  if (
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+  // ISO BMFF / MP4 ('ftyp' box at offset 4)
+  if (
+    bytes[4] === 0x66 &&
+    bytes[5] === 0x74 &&
+    bytes[6] === 0x79 &&
+    bytes[7] === 0x70
+  ) {
+    return 'video/mp4';
+  }
+  if (ALLOWED_TELEGRAM_GUIDE_MEDIA_TYPES.has(declaredType)) {
+    return declaredType;
+  }
+  return null;
+}
+
+async function handleTelegramGuideMedia(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  const objectKey = 'branding/telegramGuideMedia';
+
+  if (request.method === 'GET') {
+    const obj =
+      (await env.MEDIA.get(objectKey)) ?? (await env.MEDIA.get(`media/${objectKey}`));
+    if (!obj) {
+      return jsonResponse({error: 'Telegram guide media not found'}, 404, corsHeaders);
+    }
+    const contentType = obj.httpMetadata?.contentType || 'video/mp4';
+    return new Response(obj.body, {
+      status: 200,
+      headers: {
+        ...corsHeaders,
+        'Content-Type': contentType,
+        ETag: obj.httpEtag,
+        'Cache-Control': 'private, max-age=1800',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  }
+
+  const headerRole = request.headers.get('X-School-Role')?.trim();
+  if (headerRole && headerRole !== 'Admin' && headerRole !== 'MASTER_ADMIN') {
+    return jsonResponse(
+      {ok: false, error: 'Admin access required to update Telegram guide media.'},
+      403,
+      corsHeaders,
+    );
+  }
+  const bannedResp = await getBannedDeviceResponse(
+    env.DB,
+    resolveRequestDeviceId(request),
+    corsHeaders,
+  );
+  if (bannedResp) return bannedResp;
+
+  await ensureTelegramTables(env.DB);
+  const now = new Date().toISOString();
+
+  if (request.method === 'DELETE') {
+    await env.MEDIA.delete(objectKey).catch(() => {});
+    await env.MEDIA.delete(`media/${objectKey}`).catch(() => {});
+    await env.DB.prepare(
+      `INSERT INTO telegram_media_config
+         (id, welcome_sticker_id, success_animation_id, guide_video_r2_key, guide_video_file_id, updated_at)
+       VALUES (1, NULL, NULL, NULL, NULL, ?)
+       ON CONFLICT (id) DO UPDATE SET
+         guide_video_r2_key = NULL,
+         updated_at = excluded.updated_at`,
+    )
+      .bind(now)
+      .run();
+    return jsonResponse({ok: true, deleted: true}, 200, corsHeaders);
+  }
+
+  if (request.method !== 'PUT' && request.method !== 'POST') {
+    return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
+  }
+
+  const rawType = (request.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+  let binaryBytes: ArrayBuffer;
+  let declaredType = rawType;
+
+  if (rawType === 'multipart/form-data') {
+    let formData: FormData;
+    try {
+      formData = await request.formData();
+    } catch {
+      return jsonResponse({error: 'Invalid multipart payload'}, 400, corsHeaders);
+    }
+    const entry = formData.get('file') ?? formData.get('media') ?? formData.get('video');
+    if (!entry || typeof entry === 'string') {
+      return jsonResponse({error: 'Missing guide media file'}, 400, corsHeaders);
+    }
+    const fileLike = entry as unknown as {
+      type?: string;
+      arrayBuffer?: () => Promise<ArrayBuffer>;
+    };
+    if (typeof fileLike.arrayBuffer !== 'function') {
+      return jsonResponse({error: 'Invalid file payload'}, 400, corsHeaders);
+    }
+    binaryBytes = await fileLike.arrayBuffer();
+    declaredType = (fileLike.type || '').split(';')[0].trim().toLowerCase();
+  } else {
+    if (
+      !ALLOWED_TELEGRAM_GUIDE_MEDIA_TYPES.has(rawType) &&
+      rawType !== 'application/octet-stream'
+    ) {
+      return jsonResponse(
+        {error: 'Only MP4, GIF, or WebP guide media files are supported.'},
+        415,
+        corsHeaders,
+      );
+    }
+    binaryBytes = await request.arrayBuffer();
+  }
+
+  if (binaryBytes.byteLength === 0) {
+    return jsonResponse({error: 'Empty media file'}, 400, corsHeaders);
+  }
+  if (binaryBytes.byteLength > MAX_TELEGRAM_GUIDE_MEDIA_BYTES) {
+    return jsonResponse({error: 'Telegram guide clip exceeds 12 MB limit'}, 413, corsHeaders);
+  }
+
+  const u8 = new Uint8Array(binaryBytes);
+  const storedContentType = detectTelegramGuideMediaType(u8, declaredType);
+  if (!storedContentType) {
+    return jsonResponse(
+      {error: 'Invalid file signature. Upload a valid MP4 video or GIF animation.'},
+      415,
+      corsHeaders,
+    );
+  }
+
+  await env.MEDIA.put(objectKey, binaryBytes, {
+    httpMetadata: {
+      contentType: storedContentType,
+      cacheControl: 'private, max-age=1800',
+    },
+    customMetadata: {
+      assetKey: objectKey,
+      updatedAt: now,
+    },
+  });
+
+  await env.DB.prepare(
+    `INSERT INTO telegram_media_config
+       (id, welcome_sticker_id, success_animation_id, guide_video_r2_key, guide_video_file_id, updated_at)
+     VALUES (1, NULL, NULL, ?, NULL, ?)
+     ON CONFLICT (id) DO UPDATE SET
+       guide_video_r2_key = excluded.guide_video_r2_key,
+       updated_at = excluded.updated_at`,
+  )
+    .bind(objectKey, now)
+    .run();
+
+  const actor = await resolveAuditActor(request, env, null);
+  await recordAuditEvent(env, {
+    actionType: 'STORED_MEDIA',
+    collection: 'media',
+    recordId: objectKey,
+    summary: `Stored Telegram guide clip (${storedContentType}, ${binaryBytes.byteLength} bytes)`,
+    actorId: actor.actorId,
+    actorName: actor.actorName,
+    actorRole: actor.actorRole,
+    beforeJson: null,
+    afterJson: JSON.stringify({objectKey, contentType: storedContentType, size: binaryBytes.byteLength}),
+  });
+
+  return jsonResponse(
+    {
+      ok: true,
+      assetKey: objectKey,
+      contentType: storedContentType,
+      size: binaryBytes.byteLength,
+      updatedAt: now,
+    },
+    200,
+    corsHeaders,
+  );
+}
+
+const MAX_TELEGRAM_LOGO_ANIMATION_BYTES = 4 * 1024 * 1024;
+const ALLOWED_TELEGRAM_LOGO_ANIMATION_TYPES = new Set(['video/mp4', 'image/gif']);
+
+async function handleTelegramLogoAnimationMedia(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  const objectKey = 'branding/biftu-bari-logo.mp4';
+
+  if (request.method === 'GET') {
+    const obj =
+      (await env.MEDIA.get(objectKey)) ?? (await env.MEDIA.get(`media/${objectKey}`));
+    if (!obj) {
+      return jsonResponse({error: 'Telegram animated logo not found'}, 404, corsHeaders);
+    }
+    const contentType = obj.httpMetadata?.contentType || 'video/mp4';
+    return new Response(obj.body, {
+      status: 200,
+      headers: {
+        ...corsHeaders,
+        'Content-Type': contentType,
+        ETag: obj.httpEtag,
+        'Cache-Control': 'private, max-age=1800',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  }
+
+  const headerRole = request.headers.get('X-School-Role')?.trim();
+  if (headerRole && headerRole !== 'Admin' && headerRole !== 'MASTER_ADMIN') {
+    return jsonResponse(
+      {ok: false, error: 'Admin access required to update animated Telegram logo.'},
+      403,
+      corsHeaders,
+    );
+  }
+  const bannedResp = await getBannedDeviceResponse(
+    env.DB,
+    resolveRequestDeviceId(request),
+    corsHeaders,
+  );
+  if (bannedResp) return bannedResp;
+
+  await ensureTelegramTables(env.DB);
+  const now = new Date().toISOString();
+
+  if (request.method === 'DELETE') {
+    await env.MEDIA.delete(objectKey).catch(() => {});
+    await env.MEDIA.delete(`media/${objectKey}`).catch(() => {});
+    await saveLogoAnimationConfigToD1(env.DB, {
+      logoAnimationR2Key: null,
+      logoAnimationFileId: null,
+    });
+    return jsonResponse({ok: true, deleted: true}, 200, corsHeaders);
+  }
+
+  if (request.method !== 'PUT' && request.method !== 'POST') {
+    return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
+  }
+
+  const rawType = (request.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+  let binaryBytes: ArrayBuffer;
+  let declaredType = rawType;
+
+  if (rawType === 'multipart/form-data') {
+    let formData: FormData;
+    try {
+      formData = await request.formData();
+    } catch {
+      return jsonResponse({error: 'Invalid multipart payload'}, 400, corsHeaders);
+    }
+    const entry = formData.get('file') ?? formData.get('media') ?? formData.get('video');
+    if (!entry || typeof entry === 'string') {
+      return jsonResponse({error: 'Missing animated logo file'}, 400, corsHeaders);
+    }
+    const fileLike = entry as unknown as {
+      type?: string;
+      arrayBuffer?: () => Promise<ArrayBuffer>;
+    };
+    if (typeof fileLike.arrayBuffer !== 'function') {
+      return jsonResponse({error: 'Invalid file payload'}, 400, corsHeaders);
+    }
+    binaryBytes = await fileLike.arrayBuffer();
+    declaredType = (fileLike.type || '').split(';')[0].trim().toLowerCase();
+  } else {
+    if (
+      !ALLOWED_TELEGRAM_LOGO_ANIMATION_TYPES.has(rawType) &&
+      rawType !== 'application/octet-stream'
+    ) {
+      return jsonResponse(
+        {error: 'Only .mp4 or .gif files up to 4 MB are supported for /start animated logo.'},
+        415,
+        corsHeaders,
+      );
+    }
+    binaryBytes = await request.arrayBuffer();
+  }
+
+  if (binaryBytes.byteLength === 0) {
+    return jsonResponse({error: 'Empty logo animation file'}, 400, corsHeaders);
+  }
+  if (binaryBytes.byteLength > MAX_TELEGRAM_LOGO_ANIMATION_BYTES) {
+    return jsonResponse({error: 'Animated /start logo exceeds 4 MB limit'}, 413, corsHeaders);
+  }
+
+  const u8 = new Uint8Array(binaryBytes);
+  const detected = detectTelegramGuideMediaType(u8, declaredType);
+  if (detected !== 'video/mp4' && detected !== 'image/gif') {
+    return jsonResponse(
+      {error: 'Invalid file signature. Upload a valid MP4 animation or GIF.'},
+      415,
+      corsHeaders,
+    );
+  }
+
+  await env.MEDIA.put(objectKey, binaryBytes, {
+    httpMetadata: {
+      contentType: detected,
+      cacheControl: 'private, max-age=1800',
+    },
+    customMetadata: {
+      assetKey: objectKey,
+      updatedAt: now,
+    },
+  });
+
+  await saveLogoAnimationConfigToD1(env.DB, {
+    logoAnimationR2Key: objectKey,
+    logoAnimationFileId: null,
+  });
+
+  const primeRes = await primeTelegramLogoAnimationFileId(env, binaryBytes, detected);
+
+  const actor = await resolveAuditActor(request, env, null);
+  await recordAuditEvent(env, {
+    actionType: 'STORED_MEDIA',
+    collection: 'media',
+    recordId: objectKey,
+    summary: `Stored Telegram animated /start logo (${detected}, ${binaryBytes.byteLength} bytes)`,
+    actorId: actor.actorId,
+    actorName: actor.actorName,
+    actorRole: actor.actorRole,
+    beforeJson: null,
+    afterJson: JSON.stringify({
+      objectKey,
+      contentType: detected,
+      size: binaryBytes.byteLength,
+      primedOnTelegram: Boolean(primeRes.fileId),
+    }),
+  });
+
+  return jsonResponse(
+    {
+      ok: true,
+      assetKey: objectKey,
+      contentType: detected,
+      size: binaryBytes.byteLength,
+      updatedAt: now,
+      fileId: primeRes.fileId || null,
+      primedOnTelegram: Boolean(primeRes.fileId),
+      adminChatConfigured: Boolean(env.TELEGRAM_ADMIN_CHAT_ID?.trim()),
+    },
+    200,
+    corsHeaders,
+  );
 }
 
 async function buildDevicesOverview(db: D1Database): Promise<{
@@ -5891,7 +6273,12 @@ async function handlePostAdminEnrollmentDecide(
   if (existing.decision_status === 'PENDING_APPROVAL') {
     const notifyTask = pushApplicantDecisionTelegramAlert(
       env,
-      {sendTelegramMessage, resolvePublicSiteOrigin},
+      {
+        sendTelegramMessage,
+        resolvePublicSiteOrigin,
+        sendCelebrationMedia: async (bToken, cId, wEnv) =>
+          sendCelebrationMedia(bToken, cId, wEnv as unknown as Env),
+      },
       {
         applicationCode,
         decision,
@@ -9656,6 +10043,18 @@ export default {
 
       if (pathname.startsWith('/media/')) {
         const rawKey = pathname.slice('/media/'.length);
+        let decodedRawKey = rawKey;
+        try {
+          decodedRawKey = decodeURIComponent(rawKey).trim();
+        } catch {
+          return jsonResponse({error: 'Invalid media asset key'}, 400, corsHeaders);
+        }
+        if (decodedRawKey === 'branding/telegramGuideMedia') {
+          return await handleTelegramGuideMedia(request, env, corsHeaders);
+        }
+        if (decodedRawKey === 'branding/biftu-bari-logo.mp4') {
+          return await handleTelegramLogoAnimationMedia(request, env, corsHeaders);
+        }
         const privateEnrollKey = sanitizePrivateEnrollmentMediaKey(rawKey);
         if (privateEnrollKey) {
           if (request.method === 'GET') {
