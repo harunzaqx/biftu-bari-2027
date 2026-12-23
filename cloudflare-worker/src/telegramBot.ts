@@ -1399,7 +1399,8 @@ export async function renderBotCard(
       : htmlCaption;
   const cardKeyboard = shouldSplitLong ? undefined : inlineKeyboard;
 
-  // Resolve media source: welcome prefers configured animated logo first
+  // Resolve media source: custom telegramSectionMedia entry takes priority (including /start welcome).
+  // For welcome, fall back to animated logo when no custom welcome card is set, then auto banner.
   let mediaSource: 'auto' | 'custom' | 'logo' = 'auto';
   let mediaType: 'photo' | 'animation' = 'photo';
   let cachedFileId = '';
@@ -1407,31 +1408,29 @@ export async function renderBotCard(
   let customContentType = 'image/png';
   let customSize: number | undefined;
 
-  if (slotKey === 'welcome') {
-    const rich = await readTelegramRichMediaSettings(env);
-    if (rich.logoAnimationFileId || rich.logoAnimationR2Key) {
-      mediaSource = 'logo';
-      mediaType = 'animation';
-      cachedFileId = rich.logoAnimationFileId || '';
-      customR2Key = rich.logoAnimationR2Key || 'branding/biftu-bari-logo.mp4';
-      customContentType = rich.logoAnimationContentType || 'video/mp4';
-      customSize = rich.logoAnimationSize;
+  const map = await readTelegramSectionMediaMap(env.DB);
+  const entry = map[slotKey];
+  if (entry && entry.source === 'custom' && (entry.fileId || entry.r2Key)) {
+    mediaSource = 'custom';
+    mediaType = entry.mediaType === 'animation' ? 'animation' : 'photo';
+    cachedFileId = entry.fileId || '';
+    customR2Key = entry.r2Key || `branding/telegram-custom/${slotKey}`;
+    customContentType =
+      entry.contentType || (mediaType === 'animation' ? 'video/mp4' : 'image/png');
+    customSize = entry.size;
+  } else {
+    if (slotKey === 'welcome') {
+      const rich = await readTelegramRichMediaSettings(env);
+      if (rich.logoAnimationFileId || rich.logoAnimationR2Key) {
+        mediaSource = 'logo';
+        mediaType = 'animation';
+        cachedFileId = rich.logoAnimationFileId || '';
+        customR2Key = rich.logoAnimationR2Key || 'branding/biftu-bari-logo.mp4';
+        customContentType = rich.logoAnimationContentType || 'video/mp4';
+        customSize = rich.logoAnimationSize;
+      }
     }
-  }
-
-  if (mediaSource !== 'logo') {
-    const map = await readTelegramSectionMediaMap(env.DB);
-    const entry = map[slotKey];
-    if (entry && entry.source === 'custom' && (entry.fileId || entry.r2Key)) {
-      mediaSource = 'custom';
-      mediaType = entry.mediaType === 'animation' ? 'animation' : 'photo';
-      cachedFileId = entry.fileId || '';
-      customR2Key = entry.r2Key || `branding/telegram-custom/${slotKey}`;
-      customContentType =
-        entry.contentType || (mediaType === 'animation' ? 'video/mp4' : 'image/png');
-      customSize = entry.size;
-    } else if (entry && entry.source === 'auto') {
-      mediaSource = 'auto';
+    if (mediaSource === 'auto' && entry && entry.source === 'auto') {
       mediaType = 'photo';
       cachedFileId = entry.fileId || '';
     }

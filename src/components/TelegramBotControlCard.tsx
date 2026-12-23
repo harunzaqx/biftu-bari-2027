@@ -50,7 +50,7 @@ const CARD_SLOT_GROUPS: Array<{
 ];
 
 const CARD_SLOTS: CardSlotDef[] = [
-  {slot: 'welcome', label: '/start Welcome', description: 'Trilingual greeting (uses animated logo when set)', group: 'core'},
+  {slot: 'welcome', label: '/start Welcome', description: 'Trilingual greeting (overrides animated logo when set)', group: 'core'},
   {slot: 'menu', label: 'Main Menu HUD', description: 'Biftu Bari Digital Campus OS dashboard', group: 'core'},
   {slot: 'register_home', label: 'Step 0/4 • Start', description: 'New vs Returning student gate', group: 'registration'},
   {slot: 'register_step1_category', label: 'Step 1/4 • Category', description: 'Grade 9 / Transferred / ENR ID', group: 'registration'},
