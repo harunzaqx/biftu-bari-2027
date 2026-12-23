@@ -87,6 +87,8 @@ const WorkspaceRouter: React.FC = () => {
     currentTeacher,
     visibleFolders,
     visibleSubjects,
+    visibleStudents,
+    snapshot,
     studentTrackData,
     signOut,
     activeRoute,
@@ -296,7 +298,16 @@ const WorkspaceRouter: React.FC = () => {
         case 'analytics':
           content = isAdmin ? (
             <Suspense fallback={<ViewFallback />}>
-              <AnalyticsView />
+              <AnalyticsView
+                students={visibleStudents ?? []}
+                teachers={snapshot?.teachers ?? []}
+                subjects={snapshot?.subjects ?? []}
+                classFolders={snapshot?.classFolders ?? []}
+                marks={snapshot?.marks ?? []}
+                attendance={snapshot?.attendance ?? []}
+                settings={settings ?? {}}
+                role={session?.role ?? 'Admin'}
+              />
             </Suspense>
           ) : (
             <DashboardView />

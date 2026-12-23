@@ -46,8 +46,8 @@ export class ModuleErrorBoundary extends Component<Props, State> {
   public render() {
     if (this.state.hasError) {
       const safeMsg = this.state.error?.message
-        ? this.state.error.message.length > 50
-          ? `${this.state.error.message.slice(0, 50)}...`
+        ? this.state.error.message.length > 120
+          ? `${this.state.error.message.slice(0, 120)}...`
           : this.state.error.message
         : '';
 
@@ -66,7 +66,7 @@ export class ModuleErrorBoundary extends Component<Props, State> {
             >
               <AlertCircle className="w-6 h-6" />
             </div>
-            <div className="space-y-1">
+            <div className="space-y-1.5">
               <h2 className="text-base font-bold" style={{color: 'var(--text-primary)'}}>
                 Module failed to load — tap Reload to update
               </h2>
@@ -75,7 +75,7 @@ export class ModuleErrorBoundary extends Component<Props, State> {
               </p>
               {safeMsg && (
                 <p
-                  className="text-[11px] font-mono opacity-80 px-2.5 py-1 rounded-lg bg-black/5 dark:bg-white/5 truncate max-w-xs mx-auto mt-2"
+                  className="text-xs font-mono opacity-90 px-3 py-1.5 rounded-lg bg-black/5 dark:bg-white/5 break-words whitespace-normal max-w-sm mx-auto mt-2 text-left"
                   title={safeMsg}
                 >
                   Error: {safeMsg}

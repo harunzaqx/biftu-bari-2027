@@ -5,6 +5,15 @@ import {AdminAiStrategyChat} from '../components/AdminAiStrategyChat';
 import {TermReadinessBanner} from '../components/TermReadinessBanner';
 import {useSchool} from '../context/SchoolContext';
 import {subjectAppliesToFolder} from '../data/subjectPresets';
+import type {
+  AttendanceRecord,
+  ClassFolder,
+  MarkRecord,
+  SchoolSettings,
+  StudentRecord,
+  Subject,
+  TeacherRecord,
+} from '../types/school';
 import {
   requestAdminAiAssist,
   type AdminAiLanguage,
@@ -24,8 +33,36 @@ function escapeCsvCell(raw: string): string {
   return safe;
 }
 
-export const AnalyticsView: React.FC = () => {
-  const {snapshot, visibleStudents, settings, isAdmin, showToast} = useSchool();
+export interface AnalyticsViewProps {
+  students?: StudentRecord[];
+  teachers?: TeacherRecord[];
+  subjects?: Subject[];
+  classFolders?: ClassFolder[];
+  marks?: MarkRecord[];
+  attendance?: AttendanceRecord[];
+  settings?: SchoolSettings;
+  role?: string;
+}
+
+export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
+  students: propStudents,
+  teachers: propTeachers,
+  subjects: propSubjects,
+  classFolders: propFolders,
+  marks: propMarks,
+  attendance: propAttendance,
+  settings: propSettings,
+  role: propRole,
+}) => {
+  const school = useSchool();
+  const snapshot = school?.snapshot ?? {};
+  const visibleStudents = propStudents ?? school?.visibleStudents ?? [];
+  const subjects = propSubjects ?? snapshot?.subjects ?? [];
+  const marks = propMarks ?? snapshot?.marks ?? [];
+  const settings = propSettings ?? school?.settings ?? {};
+  const isAdmin = propRole ? propRole === 'Admin' || propRole === 'MASTER_ADMIN' : school?.isAdmin ?? true;
+  const showToast = school?.showToast ?? (() => {});
+
   const [insightLang, setInsightLang] = useState<AdminAiLanguage>('om');
   const [insightText, setInsightText] = useState('');
   const [insightLoading, setInsightLoading] = useState(false);
@@ -46,18 +83,18 @@ export const AnalyticsView: React.FC = () => {
       };
     });
 
-    const marks = (snapshot?.marks ?? []).filter(
+    const activeMarks = (marks ?? []).filter(
       (m) =>
         m &&
         m.academicYear === settings?.academicYear &&
         m.semester === settings?.activeSemester &&
         !m.deletedAt,
     );
-    const subjects = snapshot?.subjects ?? [];
-    const subjectStats = subjects
+    const activeSubjects = subjects ?? [];
+    const subjectStats = activeSubjects
       .filter((sub) => sub && sub.status !== 'archived')
       .map((sub) => {
-        const subMarks = marks.filter((m) => m && m.subjectId === sub.id);
+        const subMarks = activeMarks.filter((m) => m && m.subjectId === sub.id);
         if (subMarks.length === 0) return null;
         const validTotals = subMarks.map((m) => Number(m?.total ?? 0)).filter(Number.isFinite);
         if (validTotals.length === 0) return null;
@@ -75,7 +112,7 @@ export const AnalyticsView: React.FC = () => {
       .filter((x): x is NonNullable<typeof x> => Boolean(x));
 
     const maxGradeTotal = Math.max(1, ...byGrade.map((b) => b.total), 1);
-    const totalMarksValues = marks.map((m) => Number(m?.total ?? 0)).filter(Number.isFinite);
+    const totalMarksValues = activeMarks.map((m) => Number(m?.total ?? 0)).filter(Number.isFinite);
     const totalMarksAvg =
       totalMarksValues.length > 0
         ? (totalMarksValues.reduce((a, b) => a + b, 0) / totalMarksValues.length).toFixed(1)
@@ -96,7 +133,7 @@ export const AnalyticsView: React.FC = () => {
       totalMarksAvg,
       overallPassRate,
     };
-  }, [visibleStudents, snapshot?.marks, snapshot?.subjects, settings?.academicYear, settings?.activeSemester]);
+  }, [visibleStudents, marks, subjects, settings?.academicYear, settings?.activeSemester]);
 
   // Grade 12 National Exam (ESSLCE) Readiness computation (Admin only)
   const esslceReadiness = useMemo(() => {
@@ -128,8 +165,8 @@ export const AnalyticsView: React.FC = () => {
       .filter((s) => s && s.registrationStatus === 'Active' && Number(s.grade) === 12)
       .sort(compareStudentsByRollThenName);
 
-    const activeSubjects = (snapshot?.subjects ?? []).filter((sub) => sub && sub.status !== 'archived');
-    const yearMarks = (snapshot?.marks ?? []).filter(
+    const activeSubjects = (subjects ?? []).filter((sub) => sub && sub.status !== 'archived');
+    const yearMarks = (marks ?? []).filter(
       (m) => m && m.academicYear === settings?.academicYear && !m.deletedAt,
     );
 
@@ -185,7 +222,7 @@ export const AnalyticsView: React.FC = () => {
       missingPortraitCount: rows.filter((r) => r.missingPortrait).length,
       weakSubjectStudentCount: rows.filter((r) => r.weakSubjects.length > 0).length,
     };
-  }, [isAdmin, visibleStudents, snapshot?.subjects, snapshot?.marks, settings?.academicYear]);
+  }, [isAdmin, visibleStudents, subjects, marks, settings?.academicYear]);
 
   const filteredEsslceRows = useMemo(() => {
     return (esslceReadiness?.rows ?? []).filter((r) => {
@@ -210,7 +247,7 @@ export const AnalyticsView: React.FC = () => {
   const handleGenerateInsight = async () => {
     setInsightLoading(true);
     setInsightError('');
-    const res = await requestAdminAiAssist(settings.cloudSync, settings.deviceId, {
+    const res = await requestAdminAiAssist(settings.cloudSync ?? {provider: 'none', endpointUrl: '', publicKey: ''}, settings.deviceId ?? 'device', {
       mode: 'analytics_insight',
       language: insightLang,
       metrics: {
