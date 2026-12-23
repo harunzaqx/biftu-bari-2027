@@ -1,10 +1,20 @@
-import type {D1Database} from './worker-types';
+import type {D1Database, R2Bucket} from './worker-types';
+import {
+  cleanupDraftR2Files,
+  handleRegistrationCallback,
+  handleRegistrationMessage,
+  startRegistrationWizard,
+  type EnrollmentWizardDeps,
+  type PublicEnrollmentConfigLite,
+  type TelegramRegDraft,
+} from './telegramEnrollment';
 
 export type TelegramLang = 'OM' | 'AM' | 'EN';
 export type TelegramLinkRole = 'STUDENT' | 'TEACHER' | 'ADMIN';
 
 export interface TelegramBotEnv {
   DB: D1Database;
+  MEDIA: R2Bucket;
   SCHOOL_SYNC_KEY: string;
   ALLOWED_ORIGINS?: string;
   PUBLIC_SITE_URL?: string;
@@ -27,6 +37,9 @@ export interface TelegramBotDeps {
   normalizeNameExact: (raw: unknown) => string;
   normalizePhoneComparable: (raw: unknown) => string;
   extractEmergencyNumber: (obj: Record<string, unknown>) => string;
+  extractEmergencyName: (obj: Record<string, unknown>) => string;
+  readPublicEnrollmentConfig: (db: D1Database) => Promise<PublicEnrollmentConfigLite>;
+  isEnrollmentPaused: (env: TelegramBotEnv) => Promise<{paused: boolean; message?: string}>;
 }
 
 interface TelegramLinkRow {
@@ -60,6 +73,7 @@ interface TelegramConversationState {
   pendingLinkRoleHint?: TelegramLinkRole;
   pendingLinkIdentifier?: string;
   findIdAttempts?: number[];
+  reg?: TelegramRegDraft;
 }
 
 interface InlineButton {
@@ -73,6 +87,8 @@ interface TelegramUpdate {
   message?: {
     message_id?: number;
     text?: string;
+    photo?: Array<{file_id?: string; width?: number; height?: number; file_size?: number}>;
+    document?: {file_id?: string; mime_type?: string; file_name?: string; file_size?: number};
     chat?: {id?: number | string; type?: string};
     from?: {id?: number | string; first_name?: string; language_code?: string};
   };
@@ -259,7 +275,8 @@ const LABELS = {
     btnTeacherPortal: '👩‍🏫 Poortaalii Barsiisaa',
     btnGuide: '📘 Qajeelfama Galmee',
     btnAbout: 'ℹ️ Odeeffannoo Mana Barumsaa',
-    btnEnroll: '📝 Galmee Online',
+    btnEnrollOnline: '📝 Galmee Online (Telegram Irratti)',
+    btnEnroll: '🌐 Galmee Marsariitii',
     btnVerify: '✅ Mirkaneessa ID Barataa',
     btnLang: '🌐 Afaan: Afaan Oromo / አማርኛ / EN',
     btnPending: '⏳ Galmee Eeggachaa Jiran',
@@ -330,7 +347,8 @@ const LABELS = {
     btnTeacherPortal: '👩‍🏫 የመምህር ፖርታል',
     btnGuide: '📘 የምዝገባ መመሪያ',
     btnAbout: 'ℹ️ ስለ ትምህርት ቤቱ',
-    btnEnroll: '📝 በመስመር ላይ ይመዝገቡ',
+    btnEnrollOnline: '📝 በመስመር ላይ ይመዝገቡ (Telegram)',
+    btnEnroll: '🌐 በድረ-ገጽ ይመዝገቡ',
     btnVerify: '✅ መታወቂያ ማረጋገጫ',
     btnLang: '🌐 ቋንቋ: Afaan Oromo / አማርኛ / EN',
     btnPending: '⏳ በመጠባበቅ ላይ ያሉ ማመልከቻዎች',
@@ -401,7 +419,8 @@ const LABELS = {
     btnTeacherPortal: '👩‍🏫 Teacher Portal',
     btnGuide: '📘 Registration Guide',
     btnAbout: 'ℹ️ School Info',
-    btnEnroll: '📝 Enroll Online',
+    btnEnrollOnline: '📝 Online Registration',
+    btnEnroll: '🌐 Web Registration',
     btnVerify: '✅ Verify Student ID',
     btnLang: '🌐 Language: Afaan Oromo / አማርኛ / EN',
     btnPending: '⏳ Pending Approvals',
@@ -501,13 +520,31 @@ async function getChatContext(
   return {link: linkRow ?? null, lang, state: mergedState};
 }
 
+function isVerifiedLinkRecord(link: TelegramLinkRow | null): boolean {
+  if (!link) return false;
+  const id = (link.linked_record_id || '').trim();
+  return id !== '' && id !== 'DRAFT' && !id.startsWith('APP-');
+}
+
+function isVerifiedStudentLink(link: TelegramLinkRow | null): boolean {
+  return isVerifiedLinkRecord(link) && link?.role === 'STUDENT';
+}
+
+function isVerifiedTeacherLink(link: TelegramLinkRow | null): boolean {
+  return isVerifiedLinkRecord(link) && link?.role === 'TEACHER';
+}
+
+function isVerifiedAdminLink(link: TelegramLinkRow | null): boolean {
+  return isVerifiedLinkRecord(link) && link?.role === 'ADMIN';
+}
+
 async function saveChatState(
   db: D1Database,
   chatId: string,
   lang: TelegramLang,
   state: TelegramConversationState,
   linkRow: TelegramLinkRow | null,
-): Promise<void> {
+): Promise<TelegramLinkRow | null> {
   const now = new Date().toISOString();
   const stateJson = Object.keys(state).length > 0 ? JSON.stringify(state) : null;
   await db
@@ -529,7 +566,117 @@ async function saveChatState(
       )
       .bind(lang, stateJson, now, chatId)
       .run();
+    return {
+      ...linkRow,
+      preferred_lang: lang,
+      state_json: stateJson,
+      updated_at: now,
+    };
   }
+
+  if (state.reg) {
+    await db
+      .prepare(
+        `INSERT INTO telegram_links (chat_id, role, linked_record_id, section_id, preferred_lang, state_json, linked_at, updated_at)
+         VALUES (?, 'STUDENT', 'DRAFT', NULL, ?, ?, ?, ?)
+         ON CONFLICT (chat_id) DO UPDATE SET
+           preferred_lang = excluded.preferred_lang,
+           state_json = excluded.state_json,
+           updated_at = excluded.updated_at`,
+      )
+      .bind(chatId, lang, stateJson, now, now)
+      .run();
+    return {
+      chat_id: chatId,
+      role: 'STUDENT',
+      linked_record_id: 'DRAFT',
+      section_id: null,
+      preferred_lang: lang,
+      state_json: stateJson,
+      linked_at: now,
+      updated_at: now,
+    };
+  }
+
+  return null;
+}
+
+function buildWizardHandlers(
+  env: TelegramBotEnv,
+  deps: TelegramBotDeps,
+  chatId: string,
+  lang: TelegramLang,
+  initialAttempts: number[] | undefined,
+  initialLink: TelegramLinkRow | null,
+): {
+  wizardDeps: EnrollmentWizardDeps;
+  persistDraft: (next?: TelegramRegDraft) => Promise<void>;
+  clearDraftAndLinkApp: (applicationCode: string) => Promise<void>;
+} {
+  let activeLink = initialLink;
+  const wizardDeps: EnrollmentWizardDeps = {
+    callTelegramApi,
+    sendTelegramMessage,
+    deleteTelegramMessage,
+    readPublicEnrollmentConfig: deps.readPublicEnrollmentConfig,
+    resolvePublicSiteOrigin: (wEnv, req) =>
+      deps.resolvePublicSiteOrigin(wEnv as unknown as TelegramBotEnv, req),
+    normalizePhoneComparable: deps.normalizePhoneComparable,
+    extractEmergencyNumber: deps.extractEmergencyNumber,
+    extractEmergencyName: deps.extractEmergencyName,
+    isEnrollmentPaused: (wEnv) => deps.isEnrollmentPaused(wEnv as unknown as TelegramBotEnv),
+  };
+
+  const persistDraft = async (next?: TelegramRegDraft): Promise<void> => {
+    const nextState: TelegramConversationState = {
+      ...(initialAttempts ? {findIdAttempts: initialAttempts} : {}),
+      ...(next ? {reg: next} : {}),
+    };
+    activeLink = await saveChatState(env.DB, chatId, lang, nextState, activeLink);
+  };
+
+  const clearDraftAndLinkApp = async (applicationCode: string): Promise<void> => {
+    const now = new Date().toISOString();
+    const cleanedState: TelegramConversationState = initialAttempts
+      ? {findIdAttempts: initialAttempts}
+      : {};
+    const stateJson = Object.keys(cleanedState).length > 0 ? JSON.stringify(cleanedState) : null;
+
+    await env.DB.prepare(
+      `INSERT INTO telegram_chat_states (chat_id, preferred_lang, state_json, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT (chat_id) DO UPDATE SET
+         preferred_lang = excluded.preferred_lang,
+         state_json = excluded.state_json,
+         updated_at = excluded.updated_at`,
+    )
+      .bind(chatId, lang, stateJson, now)
+      .run();
+
+    if (isVerifiedLinkRecord(activeLink)) {
+      await env.DB.prepare(
+        `UPDATE telegram_links SET preferred_lang = ?, state_json = ?, updated_at = ? WHERE chat_id = ?`,
+      )
+        .bind(lang, stateJson, now, chatId)
+        .run();
+    } else {
+      await env.DB.prepare(
+        `INSERT INTO telegram_links (chat_id, role, linked_record_id, section_id, preferred_lang, state_json, linked_at, updated_at)
+         VALUES (?, 'STUDENT', ?, NULL, ?, ?, ?, ?)
+         ON CONFLICT (chat_id) DO UPDATE SET
+           role = 'STUDENT',
+           linked_record_id = excluded.linked_record_id,
+           section_id = NULL,
+           preferred_lang = excluded.preferred_lang,
+           state_json = excluded.state_json,
+           updated_at = excluded.updated_at`,
+      )
+        .bind(chatId, applicationCode, lang, stateJson, now, now)
+        .run();
+    }
+  };
+
+  return {wizardDeps, persistDraft, clearDraftAndLinkApp};
 }
 
 function buildMainMenuKeyboard(
@@ -540,6 +687,7 @@ function buildMainMenuKeyboard(
 ): InlineButton[][] {
   const t = LABELS[lang];
   const rows: InlineButton[][] = [
+    [{text: t.btnEnrollOnline, callback_data: 'reg:start'}],
     [
       {text: t.btnStatus, callback_data: 'menu:status'},
       {text: t.btnFindId, callback_data: 'menu:findid'},
@@ -561,7 +709,7 @@ function buildMainMenuKeyboard(
     ]);
   }
 
-  if (link?.role === 'STUDENT') {
+  if (isVerifiedStudentLink(link)) {
     rows.push([
       {text: t.btnMarks, callback_data: 'action:marks'},
       {text: t.btnTasks, callback_data: 'action:tasks'},
@@ -570,14 +718,14 @@ function buildMainMenuKeyboard(
       {text: t.btnNotices, callback_data: 'action:notices'},
       {text: t.btnUnlink, callback_data: 'action:unlink'},
     ]);
-  } else if (link?.role === 'TEACHER') {
+  } else if (isVerifiedTeacherLink(link)) {
     rows.push([
       {text: t.btnMyClasses, callback_data: 'action:myclasses'},
       {text: t.btnUnlink, callback_data: 'action:unlink'},
     ]);
   }
 
-  if (isAdminChat || link?.role === 'ADMIN') {
+  if (isAdminChat || isVerifiedAdminLink(link)) {
     rows.push([
       {text: t.btnPending, callback_data: 'action:pending'},
       {text: t.btnSummary, callback_data: 'action:summary'},
@@ -1111,7 +1259,10 @@ async function sendAdminSummary(
     ).first<{cnt: number}>(),
     env.DB.prepare(`SELECT COUNT(*) AS cnt FROM cbe_payment_sms`).first<{cnt: number}>(),
     env.DB.prepare(
-      `SELECT role, COUNT(*) AS cnt FROM telegram_links GROUP BY role`,
+      `SELECT role, COUNT(*) AS cnt
+       FROM telegram_links
+       WHERE linked_record_id != 'DRAFT' AND linked_record_id NOT LIKE 'APP-%'
+       GROUP BY role`,
     ).all<{role: string; cnt: number}>(),
   ]);
 
@@ -1418,8 +1569,29 @@ export async function handlePostTelegramWebhook(
       const isAdminChat = isConfiguredAdminChat(env, chatId);
       const t = LABELS[ctx.lang];
 
-      if (data.startsWith('lang:')) {
+      if (data.startsWith('reg:')) {
+        const {wizardDeps, persistDraft, clearDraftAndLinkApp} = buildWizardHandlers(
+          env,
+          deps,
+          chatId,
+          ctx.lang,
+          ctx.state.findIdAttempts,
+          ctx.link,
+        );
+        await handleRegistrationCallback(
+          data,
+          botToken,
+          chatId,
+          ctx.lang,
+          ctx.state.reg,
+          env,
+          wizardDeps,
+          persistDraft,
+          clearDraftAndLinkApp,
+        );
+      } else if (data.startsWith('lang:')) {
         const nextLang = normalizeTelegramLang(data.slice(5));
+        await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
         await saveChatState(
           env.DB,
           chatId,
@@ -1443,6 +1615,7 @@ export async function handlePostTelegramWebhook(
           ],
         ]);
       } else if (data === 'menu:status') {
+        await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
         await saveChatState(
           env.DB,
           chatId,
@@ -1454,6 +1627,7 @@ export async function handlePostTelegramWebhook(
           [{text: t.btnCancel, callback_data: 'action:cancel'}],
         ]);
       } else if (data === 'menu:findid') {
+        await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
         await saveChatState(
           env.DB,
           chatId,
@@ -1465,7 +1639,7 @@ export async function handlePostTelegramWebhook(
           [{text: t.btnCancel, callback_data: 'action:cancel'}],
         ]);
       } else if (data === 'menu:student') {
-        if (ctx.link?.role === 'STUDENT') {
+        if (isVerifiedStudentLink(ctx.link)) {
           await sendTelegramMessage(
             botToken,
             chatId,
@@ -1489,8 +1663,8 @@ export async function handlePostTelegramWebhook(
           ]);
         }
       } else if (data === 'menu:teacher') {
-        if (ctx.link?.role === 'TEACHER') {
-          await sendTeacherClasses(botToken, chatId, env, ctx.link.linked_record_id);
+        if (isVerifiedTeacherLink(ctx.link)) {
+          await sendTeacherClasses(botToken, chatId, env, ctx.link!.linked_record_id);
         } else {
           await saveChatState(
             env.DB,
@@ -1508,49 +1682,50 @@ export async function handlePostTelegramWebhook(
           ]);
         }
       } else if (data === 'action:marks') {
-        if (ctx.link?.role === 'STUDENT') {
-          await sendStudentMarks(botToken, chatId, ctx.lang, env, ctx.link.linked_record_id);
+        if (isVerifiedStudentLink(ctx.link)) {
+          await sendStudentMarks(botToken, chatId, ctx.lang, env, ctx.link!.linked_record_id);
         } else {
           await sendTelegramMessage(botToken, chatId, t.notLinkedStudent);
         }
       } else if (data === 'action:tasks') {
-        if (ctx.link?.role === 'STUDENT') {
-          await sendStudentTasks(botToken, chatId, ctx.lang, env, ctx.link.section_id);
+        if (isVerifiedStudentLink(ctx.link)) {
+          await sendStudentTasks(botToken, chatId, ctx.lang, env, ctx.link!.section_id);
         } else {
           await sendTelegramMessage(botToken, chatId, t.notLinkedStudent);
         }
       } else if (data === 'action:notices') {
-        if (ctx.link?.role === 'STUDENT') {
+        if (isVerifiedStudentLink(ctx.link)) {
           await sendStudentNotices(
             botToken,
             chatId,
             ctx.lang,
             env,
-            ctx.link.linked_record_id,
-            ctx.link.section_id,
+            ctx.link!.linked_record_id,
+            ctx.link!.section_id,
           );
         } else {
           await sendTelegramMessage(botToken, chatId, t.notLinkedStudent);
         }
       } else if (data === 'action:myclasses') {
-        if (ctx.link?.role === 'TEACHER') {
-          await sendTeacherClasses(botToken, chatId, env, ctx.link.linked_record_id);
+        if (isVerifiedTeacherLink(ctx.link)) {
+          await sendTeacherClasses(botToken, chatId, env, ctx.link!.linked_record_id);
         } else {
           await sendTelegramMessage(botToken, chatId, t.notLinkedTeacher);
         }
       } else if (data === 'action:pending') {
-        if (isAdminChat || ctx.link?.role === 'ADMIN') {
+        if (isAdminChat || isVerifiedAdminLink(ctx.link)) {
           await sendAdminPendingApprovals(botToken, chatId, env, publicOrigin);
         } else {
           await sendTelegramMessage(botToken, chatId, t.adminOnly);
         }
       } else if (data === 'action:summary') {
-        if (isAdminChat || ctx.link?.role === 'ADMIN') {
+        if (isAdminChat || isVerifiedAdminLink(ctx.link)) {
           await sendAdminSummary(botToken, chatId, env, publicOrigin);
         } else {
           await sendTelegramMessage(botToken, chatId, t.adminOnly);
         }
       } else if (data === 'action:unlink') {
+        await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
         await env.DB.prepare(`DELETE FROM telegram_links WHERE chat_id = ?`).bind(chatId).run();
         await saveChatState(
           env.DB,
@@ -1561,6 +1736,7 @@ export async function handlePostTelegramWebhook(
         );
         await sendTelegramMessage(botToken, chatId, t.unlinked);
       } else if (data === 'action:cancel') {
+        await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
         await saveChatState(
           env.DB,
           chatId,
@@ -1580,7 +1756,10 @@ export async function handlePostTelegramWebhook(
     const msg = update.message;
     const chatId = msg?.chat?.id != null ? String(msg.chat.id) : '';
     const text = typeof msg?.text === 'string' ? msg.text.trim() : '';
-    if (!chatId || !text) {
+    const hasMedia = Boolean(
+      (Array.isArray(msg?.photo) && msg.photo.length > 0) || msg?.document?.file_id,
+    );
+    if (!chatId || (!text && !hasMedia)) {
       return new Response(JSON.stringify({ok: true}), {
         status: 200,
         headers: {'Content-Type': 'application/json; charset=utf-8'},
@@ -1620,6 +1799,7 @@ export async function handlePostTelegramWebhook(
       const argText = args.join(' ').trim();
 
       if (cmd === '/start' || cmd === '/menu' || cmd === '/help') {
+        await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
         await saveChatState(
           env.DB,
           chatId,
@@ -1634,6 +1814,7 @@ export async function handlePostTelegramWebhook(
           buildMainMenuKeyboard(ctx.lang, publicOrigin, ctx.link, isAdminChat),
         );
       } else if (cmd === '/cancel') {
+        await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
         await saveChatState(
           env.DB,
           chatId,
@@ -1649,7 +1830,7 @@ export async function handlePostTelegramWebhook(
             env.DB,
             chatId,
             nextLang,
-            {findIdAttempts: ctx.state.findIdAttempts},
+            {findIdAttempts: ctx.state.findIdAttempts, ...(ctx.state.reg ? {reg: ctx.state.reg} : {})},
             ctx.link,
           );
           await sendTelegramMessage(botToken, chatId, LABELS[nextLang].langSaved);
@@ -1663,6 +1844,7 @@ export async function handlePostTelegramWebhook(
           ]);
         }
       } else if (cmd === '/status') {
+        await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
         if (argText) {
           const done = await sendApplicationStatusResult(botToken, chatId, ctx.lang, env, argText);
           if (done) {
@@ -1687,6 +1869,7 @@ export async function handlePostTelegramWebhook(
           ]);
         }
       } else if (cmd === '/findid') {
+        await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
         await saveChatState(
           env.DB,
           chatId,
@@ -1697,21 +1880,31 @@ export async function handlePostTelegramWebhook(
         await sendTelegramMessage(botToken, chatId, t.findIdStart, [
           [{text: t.btnCancel, callback_data: 'action:cancel'}],
         ]);
+      } else if (cmd === '/register' || cmd === '/enroll') {
+        await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
+        const {wizardDeps, persistDraft} = buildWizardHandlers(
+          env,
+          deps,
+          chatId,
+          ctx.lang,
+          ctx.state.findIdAttempts,
+          ctx.link,
+        );
+        await startRegistrationWizard(botToken, chatId, ctx.lang, env, wizardDeps, persistDraft);
       } else if (
-        cmd === '/register' ||
         cmd === '/guide' ||
         cmd === '/verify' ||
         cmd === '/about'
       ) {
         const buttons: InlineButton[][] = [];
         if (publicOrigin) {
-          if (cmd === '/register') buttons.push([{text: t.btnEnroll, url: `${publicOrigin}/?enroll=1`}]);
           if (cmd === '/guide') buttons.push([{text: t.btnGuide, url: `${publicOrigin}/?guide=1`}]);
           if (cmd === '/verify') buttons.push([{text: t.btnVerify, url: `${publicOrigin}/?verify=1`}]);
           if (cmd === '/about') buttons.push([{text: t.btnAbout, url: `${publicOrigin}/?about=1`}]);
         }
         await sendTelegramMessage(botToken, chatId, t.guideMsg, buttons);
       } else if (cmd === '/link') {
+        await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
         if (argText) {
           await saveChatState(
             env.DB,
@@ -1740,6 +1933,7 @@ export async function handlePostTelegramWebhook(
           ]);
         }
       } else if (cmd === '/unlink') {
+        await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
         await env.DB.prepare(`DELETE FROM telegram_links WHERE chat_id = ?`).bind(chatId).run();
         await saveChatState(
           env.DB,
@@ -1750,44 +1944,44 @@ export async function handlePostTelegramWebhook(
         );
         await sendTelegramMessage(botToken, chatId, t.unlinked);
       } else if (cmd === '/marks') {
-        if (ctx.link?.role === 'STUDENT') {
-          await sendStudentMarks(botToken, chatId, ctx.lang, env, ctx.link.linked_record_id);
+        if (isVerifiedStudentLink(ctx.link)) {
+          await sendStudentMarks(botToken, chatId, ctx.lang, env, ctx.link!.linked_record_id);
         } else {
           await sendTelegramMessage(botToken, chatId, t.notLinkedStudent);
         }
       } else if (cmd === '/tasks') {
-        if (ctx.link?.role === 'STUDENT') {
-          await sendStudentTasks(botToken, chatId, ctx.lang, env, ctx.link.section_id);
+        if (isVerifiedStudentLink(ctx.link)) {
+          await sendStudentTasks(botToken, chatId, ctx.lang, env, ctx.link!.section_id);
         } else {
           await sendTelegramMessage(botToken, chatId, t.notLinkedStudent);
         }
       } else if (cmd === '/notices') {
-        if (ctx.link?.role === 'STUDENT') {
+        if (isVerifiedStudentLink(ctx.link)) {
           await sendStudentNotices(
             botToken,
             chatId,
             ctx.lang,
             env,
-            ctx.link.linked_record_id,
-            ctx.link.section_id,
+            ctx.link!.linked_record_id,
+            ctx.link!.section_id,
           );
         } else {
           await sendTelegramMessage(botToken, chatId, t.notLinkedStudent);
         }
       } else if (cmd === '/myclasses') {
-        if (ctx.link?.role === 'TEACHER') {
-          await sendTeacherClasses(botToken, chatId, env, ctx.link.linked_record_id);
+        if (isVerifiedTeacherLink(ctx.link)) {
+          await sendTeacherClasses(botToken, chatId, env, ctx.link!.linked_record_id);
         } else {
           await sendTelegramMessage(botToken, chatId, t.notLinkedTeacher);
         }
       } else if (cmd === '/pending') {
-        if (isAdminChat || ctx.link?.role === 'ADMIN') {
+        if (isAdminChat || isVerifiedAdminLink(ctx.link)) {
           await sendAdminPendingApprovals(botToken, chatId, env, publicOrigin);
         } else {
           await sendTelegramMessage(botToken, chatId, t.adminOnly);
         }
       } else if (cmd === '/summary') {
-        if (isAdminChat || ctx.link?.role === 'ADMIN') {
+        if (isAdminChat || isVerifiedAdminLink(ctx.link)) {
           await sendAdminSummary(botToken, chatId, env, publicOrigin);
         } else {
           await sendTelegramMessage(botToken, chatId, t.adminOnly);
@@ -1801,6 +1995,36 @@ export async function handlePostTelegramWebhook(
         );
       }
 
+      return new Response(JSON.stringify({ok: true}), {
+        status: 200,
+        headers: {'Content-Type': 'application/json; charset=utf-8'},
+      });
+    }
+
+    if (ctx.state.reg) {
+      const {wizardDeps, persistDraft} = buildWizardHandlers(
+        env,
+        deps,
+        chatId,
+        ctx.lang,
+        ctx.state.findIdAttempts,
+        ctx.link,
+      );
+      await handleRegistrationMessage(
+        {
+          message_id: msg?.message_id,
+          text,
+          photo: msg?.photo,
+          document: msg?.document,
+        },
+        botToken,
+        chatId,
+        ctx.lang,
+        ctx.state.reg,
+        env,
+        wizardDeps,
+        persistDraft,
+      );
       return new Response(JSON.stringify({ok: true}), {
         status: 200,
         headers: {'Content-Type': 'application/json; charset=utf-8'},
@@ -1985,7 +2209,10 @@ export async function pushSectionMaterialTelegramAlerts(
   const linked = await env.DB.prepare(
     `SELECT chat_id, preferred_lang
      FROM telegram_links
-     WHERE role = 'STUDENT' AND section_id IN (${placeholders})`,
+     WHERE role = 'STUDENT'
+       AND linked_record_id != 'DRAFT'
+       AND linked_record_id NOT LIKE 'APP-%'
+       AND section_id IN (${placeholders})`,
   )
     .bind(...params.sectionIds)
     .all<{chat_id: string; preferred_lang: string}>();
@@ -2034,7 +2261,9 @@ export async function pushLinkedAnnouncementTelegramAlerts(
     const staffLinks = await env.DB.prepare(
       `SELECT chat_id, linked_record_id, preferred_lang
        FROM telegram_links
-       WHERE role IN ('TEACHER', 'ADMIN')`,
+       WHERE role IN ('TEACHER', 'ADMIN')
+         AND linked_record_id != 'DRAFT'
+         AND linked_record_id NOT LIKE 'APP-%'`,
     ).all<{chat_id: string; linked_record_id: string; preferred_lang: string}>();
 
     const targetSet = new Set(params.targetTeacherIds);
@@ -2049,7 +2278,9 @@ export async function pushLinkedAnnouncementTelegramAlerts(
     const stuLinks = await env.DB.prepare(
       `SELECT chat_id, linked_record_id, section_id, preferred_lang
        FROM telegram_links
-       WHERE role = 'STUDENT'`,
+       WHERE role = 'STUDENT'
+         AND linked_record_id != 'DRAFT'
+         AND linked_record_id NOT LIKE 'APP-%'`,
     ).all<{
       chat_id: string;
       linked_record_id: string;
@@ -2105,7 +2336,10 @@ export async function handleAdminTelegramSetup(
   const adminChatConfigured = Boolean(env.TELEGRAM_ADMIN_CHAT_ID?.trim());
 
   const linkCountsRes = await env.DB.prepare(
-    `SELECT role, COUNT(*) AS cnt FROM telegram_links GROUP BY role`,
+    `SELECT role, COUNT(*) AS cnt
+     FROM telegram_links
+     WHERE linked_record_id != 'DRAFT' AND linked_record_id NOT LIKE 'APP-%'
+     GROUP BY role`,
   ).all<{role: string; cnt: number}>();
   let linkedStudents = 0;
   let linkedTeachers = 0;
@@ -2207,6 +2441,7 @@ export async function handleAdminTelegramSetup(
     await callTelegramApi(botToken, 'setMyCommands', {
       commands: [
         {command: 'start', description: 'Main menu (Afaan Oromo / Amharic / EN)'},
+        {command: 'enroll', description: 'Start online self-registration inside Telegram'},
         {command: 'status', description: 'Check online application status (APP-...)'},
         {command: 'findid', description: 'Find returning student ENR ID'},
         {command: 'link', description: 'Link Student or Staff portal account'},

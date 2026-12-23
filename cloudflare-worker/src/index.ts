@@ -13,8 +13,10 @@ import {
   pushAdminNewEnrollmentAlert,
   pushLinkedAnnouncementTelegramAlerts,
   pushSectionMaterialTelegramAlerts,
+  sendTelegramMessage,
   type TelegramBotDeps,
 } from './telegramBot';
+import {pushApplicantDecisionTelegramAlert} from './telegramEnrollment';
 
 export interface Env {
   DB: D1Database;
@@ -485,6 +487,15 @@ function getTelegramBotDeps(): TelegramBotDeps {
     normalizeNameExact,
     normalizePhoneComparable,
     extractEmergencyNumber,
+    extractEmergencyName,
+    readPublicEnrollmentConfig: readPublicEnrollmentConfigFromDb,
+    isEnrollmentPaused: async (wEnv) => {
+      const state = await getLockdownState(wEnv as unknown as Env);
+      return {
+        paused: Boolean(state.pauseEnrollments),
+        message: state.bannerMessage,
+      };
+    },
   };
 }
 
@@ -5335,6 +5346,7 @@ async function handlePostAdminEnrollmentDecide(
   request: Request,
   env: Env,
   corsHeaders: Record<string, string>,
+  ctx?: ExecutionContext,
 ): Promise<Response> {
   await ensureSchemaUpgrades(env.DB);
   let body: {
@@ -5874,6 +5886,27 @@ async function handlePostAdminEnrollmentDecide(
       beforeJson: JSON.stringify({decisionStatus: existing.decision_status}),
       afterJson: JSON.stringify({decisionStatus: 'REJECTED', adminFeedback}),
     });
+  }
+
+  if (existing.decision_status === 'PENDING_APPROVAL') {
+    const notifyTask = pushApplicantDecisionTelegramAlert(
+      env,
+      {sendTelegramMessage, resolvePublicSiteOrigin},
+      {
+        applicationCode,
+        decision,
+        assignedEnrollmentId,
+        assignedGrade,
+        assignedSection,
+        adminFeedback,
+        request,
+      },
+    ).catch(() => {});
+    if (ctx) {
+      ctx.waitUntil(notifyTask);
+    } else {
+      await notifyTask;
+    }
   }
 
   const summary = await buildEnrollmentSummary(env.DB);
@@ -9452,7 +9485,7 @@ export default {
 
       if (pathname === '/admin/enrollments/decide') {
         if (request.method === 'POST') {
-          return await handlePostAdminEnrollmentDecide(request, env, corsHeaders);
+          return await handlePostAdminEnrollmentDecide(request, env, corsHeaders, ctx);
         }
         return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
       }
