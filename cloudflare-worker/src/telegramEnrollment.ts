@@ -77,6 +77,7 @@ export interface TelegramRegDraft {
   ministryCardFile?: TelegramRegFileMeta;
   transcriptFile?: TelegramRegFileMeta;
   receiptFile?: TelegramRegFileMeta;
+  activeWizardMessageId?: number;
   lastPromptMessageId?: number;
   transientPromptIds?: number[];
   startedAt: string;
@@ -124,6 +125,13 @@ export interface EnrollmentWizardDeps {
     htmlText: string,
     inlineKeyboard?: InlineBtn[][],
   ) => Promise<{ok: boolean; messageId?: number}>;
+  editTelegramMessage: (
+    botToken: string,
+    chatId: string,
+    messageId: number,
+    htmlText: string,
+    inlineKeyboard?: InlineBtn[][],
+  ) => Promise<{ok: boolean; notModified?: boolean; description?: string; errorCode?: number}>;
   deleteTelegramMessage: (botToken: string, chatId: string, messageId?: number) => Promise<void>;
   readPublicEnrollmentConfig: (db: D1Database) => Promise<PublicEnrollmentConfigLite>;
   resolvePublicSiteOrigin: (env: TelegramEnrollmentEnv, request?: Request) => string;
@@ -259,11 +267,13 @@ async function cleanupWizardPrompts(
   ...extraIds: Array<number | undefined | null>
 ): Promise<void> {
   const toDelete: Array<number | undefined | null> = [
+    draft?.activeWizardMessageId,
     draft?.lastPromptMessageId,
     ...(draft?.transientPromptIds ?? []),
     ...extraIds,
   ];
   if (draft) {
+    draft.activeWizardMessageId = undefined;
     draft.lastPromptMessageId = undefined;
     draft.transientPromptIds = undefined;
   }
@@ -278,11 +288,34 @@ async function sendWizardPrompt(
   persistDraft: (draft?: TelegramRegDraft) => Promise<void>,
   htmlText: string,
   inlineKeyboard?: InlineBtn[][],
+  preferredMessageId?: number,
 ): Promise<void> {
-  await cleanupWizardPrompts(botToken, chatId, draft, deps);
+  const targetMessageId = preferredMessageId ?? draft.activeWizardMessageId ?? draft.lastPromptMessageId;
+  if (targetMessageId) {
+    draft.activeWizardMessageId = targetMessageId;
+    draft.lastPromptMessageId = targetMessageId;
+    draft.transientPromptIds = [targetMessageId];
+  }
+  // Persist draft.step and activeWizardMessageId in D1 before calling Telegram API
   await persistDraft(draft);
+
+  if (targetMessageId) {
+    const edited = await deps.editTelegramMessage(
+      botToken,
+      chatId,
+      targetMessageId,
+      htmlText,
+      inlineKeyboard,
+    );
+    if (edited.ok) {
+      return;
+    }
+  }
+
+  // Fallback to sendMessage and update activeWizardMessageId only if uneditable or missing
   const sent = await deps.sendTelegramMessageWithId(botToken, chatId, htmlText, inlineKeyboard);
   if (sent.messageId) {
+    draft.activeWizardMessageId = sent.messageId;
     draft.lastPromptMessageId = sent.messageId;
     draft.transientPromptIds = [sent.messageId];
     await persistDraft(draft);
@@ -633,23 +666,26 @@ export async function startRegistrationWizard(
   env: TelegramEnrollmentEnv,
   deps: EnrollmentWizardDeps,
   persistDraft: (draft?: TelegramRegDraft) => Promise<void>,
+  existingWizardMessageId?: number,
 ): Promise<void> {
   const paused = await deps.isEnrollmentPaused(env);
   if (paused.paused) {
-    await deps.sendTelegramMessage(
-      botToken,
-      chatId,
-      `⏸ <b>Online Registration Paused</b>\n${escapeHtml(
-        paused.message ||
-          'Online enrollment submissions are temporarily paused for maintenance.',
-      )}`,
-    );
+    const pausedText = `⏸ <b>Online Registration Paused</b>\n${escapeHtml(
+      paused.message ||
+        'Online enrollment submissions are temporarily paused for maintenance.',
+    )}`;
+    if (existingWizardMessageId) {
+      const edited = await deps.editTelegramMessage(botToken, chatId, existingWizardMessageId, pausedText, []);
+      if (edited.ok) return;
+    }
+    await deps.sendTelegramMessage(botToken, chatId, pausedText);
     return;
   }
 
   const draft: TelegramRegDraft = {
     step: 'choose_category',
     startedAt: new Date().toISOString(),
+    ...(existingWizardMessageId ? {activeWizardMessageId: existingWizardMessageId} : {}),
   };
 
   const c = REG_COPY[lang];
@@ -669,6 +705,7 @@ export async function startRegistrationWizard(
       ],
       cancelButtonRow(lang),
     ],
+    existingWizardMessageId,
   );
 }
 
@@ -827,59 +864,7 @@ async function sendLivePreviewAndConfirm(
   const cfg = await deps.readPublicEnrollmentConfig(env.DB);
   const fee = resolveDraftFee(draft, cfg);
 
-  await cleanupWizardPrompts(botToken, chatId, draft, deps);
   draft.step = 'confirm_preview';
-  await persistDraft(draft);
-
-  // Send back uploaded files visually so the applicant can inspect them
-  const files: TelegramRegFileMeta[] = [
-    draft.portraitFile,
-    draft.ministryCardFile,
-    draft.transcriptFile,
-    draft.receiptFile,
-  ].filter((f): f is TelegramRegFileMeta => Boolean(f));
-
-  const photoFiles = files.filter((f) => f.kind === 'photo');
-  const docFiles = files.filter((f) => f.kind === 'document');
-  const previewMessageIds: number[] = [];
-
-  if (photoFiles.length >= 2) {
-    const grp = await deps.callTelegramApi<Array<{message_id?: number}>>(
-      botToken,
-      'sendMediaGroup',
-      {
-        chat_id: chatId,
-        media: photoFiles.map((p, idx) => ({
-          type: 'photo',
-          media: p.telegramFileId,
-          ...(idx === 0 ? {caption: c.mediaAlbumCaption} : {}),
-        })),
-      },
-    );
-    if (grp.ok && Array.isArray(grp.result)) {
-      for (const item of grp.result) {
-        if (typeof item?.message_id === 'number') previewMessageIds.push(item.message_id);
-      }
-    }
-  } else if (photoFiles.length === 1) {
-    const ph = await deps.callTelegramApi<{message_id?: number}>(botToken, 'sendPhoto', {
-      chat_id: chatId,
-      photo: photoFiles[0].telegramFileId,
-      caption: c.mediaAlbumCaption,
-    });
-    if (ph.ok && typeof ph.result?.message_id === 'number') {
-      previewMessageIds.push(ph.result.message_id);
-    }
-  }
-  for (const doc of docFiles) {
-    const dm = await deps.callTelegramApi<{message_id?: number}>(botToken, 'sendDocument', {
-      chat_id: chatId,
-      document: doc.telegramFileId,
-    });
-    if (dm.ok && typeof dm.result?.message_id === 'number') {
-      previewMessageIds.push(dm.result.message_id);
-    }
-  }
 
   const catLabel =
     draft.studentType === 'New'
@@ -887,6 +872,13 @@ async function sendLivePreviewAndConfirm(
         ? 'New • Transferred'
         : 'New • Grade 9'
       : draft.studentType || 'New';
+
+  const formatFileStat = (label: string, meta?: TelegramRegFileMeta): string => {
+    if (!meta) return `• ${label}: Missing`;
+    const kb = Math.max(1, Math.round(meta.byteSize / 1024));
+    const kindTag = meta.contentType === 'application/pdf' ? 'PDF' : 'Photo';
+    return `• ${label}: Attached ✓ (${kindTag}, ${kb} KB)`;
+  };
 
   const lines: string[] = [
     c.previewHeader,
@@ -925,33 +917,25 @@ async function sendLivePreviewAndConfirm(
       draft.paymentTxRef ? `<code>${escapeHtml(draft.paymentTxRef)}</code>` : 'Skipped'
     }`,
     '',
-    `• Portrait Photo: ${draft.portraitFile ? 'Attached ✓' : 'Missing'}`,
+    formatFileStat('Portrait Photo', draft.portraitFile),
     draft.studentType === 'New' && draft.newAdmissionSubtype === 'GRADE_9'
-      ? `• Grade 8 Ministry Card: ${draft.ministryCardFile ? 'Attached ✓' : 'Missing'}`
+      ? formatFileStat('Grade 8 Ministry Card', draft.ministryCardFile)
       : '',
     draft.studentType === 'New' && draft.newAdmissionSubtype === 'TRANSFERRED'
-      ? `• Previous Transcript: ${draft.transcriptFile ? 'Attached ✓' : 'Missing'}`
+      ? formatFileStat('Previous Transcript', draft.transcriptFile)
       : '',
-    `• Payment Receipt: ${draft.receiptFile ? 'Attached ✓' : 'Missing'}`,
+    formatFileStat('Payment Receipt', draft.receiptFile),
     '',
     c.previewFooter,
   ].filter(Boolean);
 
-  const previewCard = await deps.sendTelegramMessageWithId(botToken, chatId, lines.join('\n'), [
+  await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, lines.join('\n'), [
     [{text: c.btnConfirmSubmit, callback_data: 'reg:confirm'}],
     [
       {text: c.btnRestart, callback_data: 'reg:restart'},
       {text: c.btnCancelReg, callback_data: 'reg:cancel'},
     ],
   ]);
-  if (previewCard.messageId) {
-    draft.lastPromptMessageId = previewCard.messageId;
-    previewMessageIds.push(previewCard.messageId);
-  }
-  if (previewMessageIds.length > 0) {
-    draft.transientPromptIds = previewMessageIds;
-    await persistDraft(draft);
-  }
 }
 
 async function generateEcApplicationCode(
@@ -1217,37 +1201,73 @@ export async function handleRegistrationCallback(
   persistDraft: (next?: TelegramRegDraft) => Promise<void>,
   clearDraftAndLinkApp: (applicationCode: string) => Promise<void>,
   callbackMessageId?: number,
+  onRestoreMainMenu?: (targetMessageId?: number, statusBanner?: string) => Promise<void>,
 ): Promise<boolean> {
   if (!data.startsWith('reg:')) return false;
   const c = REG_COPY[lang];
 
   if (data === 'reg:start') {
-    await cleanupWizardPrompts(botToken, chatId, draft, deps);
+    if (draft?.activeWizardMessageId && callbackMessageId && draft.activeWizardMessageId !== callbackMessageId) {
+      await cleanupWizardPrompts(botToken, chatId, draft, deps);
+    }
     await cleanupDraftR2Files(env.MEDIA, draft);
-    await startRegistrationWizard(botToken, chatId, lang, env, deps, persistDraft);
+    await startRegistrationWizard(
+      botToken,
+      chatId,
+      lang,
+      env,
+      deps,
+      persistDraft,
+      callbackMessageId,
+    );
     return true;
   }
 
   if (data === 'reg:cancel') {
-    await cleanupWizardPrompts(botToken, chatId, draft, deps, callbackMessageId);
     await cleanupDraftR2Files(env.MEDIA, draft);
+    const editId = callbackMessageId ?? draft?.activeWizardMessageId;
     await persistDraft(undefined);
-    await deps.sendTelegramMessage(botToken, chatId, c.cancelled);
+    if (onRestoreMainMenu) {
+      await onRestoreMainMenu(editId, c.cancelled);
+    } else if (editId) {
+      const edited = await deps.editTelegramMessage(botToken, chatId, editId, c.cancelled, []);
+      if (!edited.ok) await deps.sendTelegramMessage(botToken, chatId, c.cancelled);
+    } else {
+      await deps.sendTelegramMessage(botToken, chatId, c.cancelled);
+    }
     return true;
   }
 
   if (data === 'reg:restart') {
-    await cleanupWizardPrompts(botToken, chatId, draft, deps, callbackMessageId);
     await cleanupDraftR2Files(env.MEDIA, draft);
-    await startRegistrationWizard(botToken, chatId, lang, env, deps, persistDraft);
+    await startRegistrationWizard(
+      botToken,
+      chatId,
+      lang,
+      env,
+      deps,
+      persistDraft,
+      callbackMessageId ?? draft?.activeWizardMessageId,
+    );
     return true;
   }
 
-  await cleanupWizardPrompts(botToken, chatId, draft, deps, callbackMessageId);
-
   if (!draft) {
-    await startRegistrationWizard(botToken, chatId, lang, env, deps, persistDraft);
+    await startRegistrationWizard(
+      botToken,
+      chatId,
+      lang,
+      env,
+      deps,
+      persistDraft,
+      callbackMessageId,
+    );
     return true;
+  }
+
+  if (callbackMessageId) {
+    draft.activeWizardMessageId = callbackMessageId;
+    draft.lastPromptMessageId = callbackMessageId;
   }
 
   if (data.startsWith('reg:cat:')) {
@@ -1455,14 +1475,10 @@ export async function handleRegistrationMessage(
   const hasMedia = Boolean(
     (Array.isArray(msg.photo) && msg.photo.length > 0) || msg.document?.file_id,
   );
-  // Clean up previous prompt + user's transient text input safely in isolated try/catch
-  await cleanupWizardPrompts(
-    botToken,
-    chatId,
-    draft,
-    deps,
-    !hasMedia ? msg.message_id : undefined,
-  );
+  // Delete only the user's transient text input immediately (isolated try/catch); keep activeWizardMessageId for editMessageText
+  if (!hasMedia && msg.message_id) {
+    await cleanTrackedMessages(botToken, chatId, deps.deleteTelegramMessage, [msg.message_id]);
+  }
 
   if (draft.step === 'enr_id') {
     const enr = text.toUpperCase();
@@ -1761,6 +1777,9 @@ export async function handleRegistrationMessage(
       slot: 'portrait',
       portraitOnly: true,
     });
+    if (msg.message_id) {
+      await cleanTrackedMessages(botToken, chatId, deps.deleteTelegramMessage, [msg.message_id]);
+    }
     if (!res.ok) {
       await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.invalidPortrait, [
         cancelButtonRow(lang),
@@ -1791,6 +1810,9 @@ export async function handleRegistrationMessage(
       slot: 'ministryCard',
       portraitOnly: false,
     });
+    if (msg.message_id) {
+      await cleanTrackedMessages(botToken, chatId, deps.deleteTelegramMessage, [msg.message_id]);
+    }
     if (!res.ok) {
       await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.invalidDoc, [
         cancelButtonRow(lang),
@@ -1807,6 +1829,9 @@ export async function handleRegistrationMessage(
       slot: 'transcript',
       portraitOnly: false,
     });
+    if (msg.message_id) {
+      await cleanTrackedMessages(botToken, chatId, deps.deleteTelegramMessage, [msg.message_id]);
+    }
     if (!res.ok) {
       await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.invalidDoc, [
         cancelButtonRow(lang),
@@ -1833,6 +1858,9 @@ export async function handleRegistrationMessage(
       slot: 'receipt',
       portraitOnly: false,
     });
+    if (msg.message_id) {
+      await cleanTrackedMessages(botToken, chatId, deps.deleteTelegramMessage, [msg.message_id]);
+    }
     if (!res.ok) {
       await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.invalidDoc, [
         cancelButtonRow(lang),

@@ -23,6 +23,7 @@ import {
   QrCode,
   RefreshCw,
   Search,
+  Send,
   ShieldCheck,
   Sparkles,
   Upload,
@@ -32,6 +33,10 @@ import {
   XCircle,
 } from 'lucide-react';
 import {SCHOOL_CREST_URL} from '../data/defaults';
+import {
+  OFFICIAL_TELEGRAM_BOT_HANDLE,
+  OFFICIAL_TELEGRAM_BOT_URL,
+} from '../utils/telegramLink';
 import {
   DEFAULT_ENROLLMENT_WORKER_URL,
   extractEnrollmentIdFromQrText,
@@ -1527,6 +1532,33 @@ export const OnlineEnrollmentPage: React.FC = () => {
       </header>
 
       <main className="flex-1 w-full max-w-3xl mx-auto px-3 sm:px-6 py-5 sm:py-7 space-y-5">
+        {/* Compact @BiftuBariSchoolBot Top Helper Bar */}
+        <a
+          href={OFFICIAL_TELEGRAM_BOT_URL}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border flex items-center justify-between gap-2.5 text-xs transition-colors hover:bg-slate-50"
+          style={{
+            backgroundColor: 'var(--surface-card)',
+            borderColor: 'var(--border-subtle)',
+            color: '#0B2545',
+          }}
+        >
+          <span className="flex items-center gap-2 min-w-0 font-semibold">
+            <Send className="w-3.5 h-3.5 shrink-0 text-[#D99B26]" aria-hidden="true" />
+            <span className="leading-snug">
+              {portalLang === 'om'
+                ? `Telegram filattaa? ${OFFICIAL_TELEGRAM_BOT_HANDLE} irratti galmaa'i ykn APP-... hordofi`
+                : portalLang === 'am'
+                  ? `ቴሌግራም ይመርጣሉ? በ ${OFFICIAL_TELEGRAM_BOT_HANDLE} ይመዝገቡ ወይም APP-... ይከታተሉ`
+                  : `Prefer Telegram? Register or track via ${OFFICIAL_TELEGRAM_BOT_HANDLE}`}
+            </span>
+          </span>
+          <span className="text-[11px] font-bold text-[#0B2545] underline underline-offset-2 shrink-0 whitespace-nowrap">
+            {portalLang === 'om' ? 'Bani' : portalLang === 'am' ? 'ክፈት' : 'Open Bot'}
+          </span>
+        </a>
+
         {/* Tabs */}
         <div
           className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl border"

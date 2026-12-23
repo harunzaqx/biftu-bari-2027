@@ -12,6 +12,7 @@ import {
   Loader2,
   Lock,
   RefreshCw,
+  Send,
   ShieldCheck,
   Upload,
   User,
@@ -43,6 +44,10 @@ import {
   msUntilNextLocalMidnight,
 } from '../utils/ethiopianDate';
 import {getEffectiveSchoolLogo} from '../utils/schoolLogo';
+import {
+  OFFICIAL_TELEGRAM_BOT_HANDLE,
+  OFFICIAL_TELEGRAM_BOT_URL,
+} from '../utils/telegramLink';
 
 type SignInLang = 'en' | 'om' | 'am';
 
@@ -58,6 +63,8 @@ const SIGNIN_COPY: Record<
     refreshBtn: string;
     enrollBtn: string;
     enrollSub: string;
+    tgTitle: string;
+    tgSub: string;
     guideTitle: string;
     guideBody: string;
     aboutTitle: string;
@@ -75,10 +82,13 @@ const SIGNIN_COPY: Record<
     refreshBtn: 'Refresh Login Credentials',
     enrollBtn: 'Student Online Registration (New & Returning)',
     enrollSub: 'New Grade 9, Transferred, Promoted & Repeated students',
+    tgTitle: `${OFFICIAL_TELEGRAM_BOT_HANDLE} — Telegram Assistant`,
+    tgSub:
+      'Register, track APP-... status, find ENR ID & get class notices in Afaan Oromo, Amharic & English',
     guideTitle: 'Online Self-Registration Guide',
     guideBody: 'Step-by-step instructions, required codes, portrait & receipt rules',
     aboutTitle: 'About Biftu Bari Secondary School',
-    aboutBody: 'Grades 9–12 streams, Kore Woreda campus & digital services',
+    aboutBody: 'Kore Woreda, West Arsi Zone, Oromia • Grades 9–12 & Digital Campus',
     footerLine: 'Quality Education • Academic Excellence • Bright Future',
   },
   om: {
@@ -91,10 +101,13 @@ const SIGNIN_COPY: Record<
     refreshBtn: 'Ragaa Seensaa Haaromsi',
     enrollBtn: 'Galmee Barattootaa Toora Interneetii (Haaraa & Kan Deebi\'an)',
     enrollSub: 'Barattoota Kutaa 9ffaa, Jijjiirraa, Kan Darban & Kan Irra Deebi\'an',
+    tgTitle: `${OFFICIAL_TELEGRAM_BOT_HANDLE} — Gargaaraa Telegram`,
+    tgSub:
+      'Afaan Oromoo, Amaariffaa & Ingiliffaan galmaa\'i, haala APP-... hordofi, ID ENR barbaadi & beeksisa argadhu',
     guideTitle: 'Qajeelfama Galmee Toora Interneetii',
     guideBody: 'Tarkaanfiiwwan galmee, koodii barbaachisu, suuraa & nagahee',
     aboutTitle: 'Waa\'ee M.B. Sad. 2ffaa Biiftuu Barii',
-    aboutBody: 'Kutaa 9–12, Aanaa Koree fi tajaajila dijitaalaa mana barumsaa',
+    aboutBody: 'Aanaa Koree, Godina Arsii Lixaa, Oromiyaa • Kutaa 9–12 & Kaampaasii Dijitaalaa',
     footerLine: 'Barnoota Qulqullina Qabu • Caalmaa Barnootaa • Egeree Ifa',
   },
   am: {
@@ -107,10 +120,13 @@ const SIGNIN_COPY: Record<
     refreshBtn: 'የመግቢያ መረጃ አድስ',
     enrollBtn: 'የተማሪ የመስመር ላይ ምዝገባ (አዲስና ነባር)',
     enrollSub: 'አዲስ 9ኛ ክፍል፣ ዝውውር፣ የታለፉ እና የሚደግሙ ተማሪዎች',
+    tgTitle: `${OFFICIAL_TELEGRAM_BOT_HANDLE} — የቴሌግራም ረዳት`,
+    tgSub:
+      'በአፋን ኦሮሞ፣ በአማርኛ እና በእንግሊዝኛ ይመዝገቡ፣ APP-... ይከታተሉ፣ ENR መለያ ይፈልጉ እና ማስታወቂያ ያግኙ',
     guideTitle: 'የመስመር ላይ ምዝገባ መመሪያ',
     guideBody: 'የደረጃ በደረጃ መመሪያ፣ የሚያስፈልጉ ኮዶች፣ ፎቶና ደረሰኝ',
     aboutTitle: 'ስለ ቢፍቱ ባሪ ሁለተኛ ደረጃ ትምህርት ቤት',
-    aboutBody: 'ከ9ኛ–12ኛ ክፍል፣ ኮሬ ወረዳ እና ዲጂታል አገልግሎቶች',
+    aboutBody: 'ኮሬ ወረዳ፣ ምዕራብ አርሲ ዞን፣ ኦሮሚያ • ከ9ኛ–12ኛ ክፍል እና ዲጂታል ካምፓስ',
     footerLine: 'ጥራት ያለው ትምህርት • የትምህርት ልህቀት • ብሩህ ተስፋ',
   },
 };
@@ -1407,6 +1423,26 @@ export const SignInPage: React.FC = () => {
                 <ChevronRight className="w-4 h-4 shrink-0 text-[#0B2545]" aria-hidden="true" />
               </a>
 
+              <a
+                href={OFFICIAL_TELEGRAM_BOT_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="w-full min-h-[52px] px-4 py-2.5 rounded-xl border border-[#D99B26]/65 bg-[#0B2545] text-white text-left transition-colors hover:bg-[#13345e] flex items-center gap-3 shadow-sm"
+              >
+                <span className="w-9 h-9 rounded-lg bg-[#D99B26]/20 border border-[#D99B26]/55 text-[#F6C453] inline-flex items-center justify-center shrink-0">
+                  <Send className="w-4 h-4" aria-hidden="true" />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block text-xs font-extrabold leading-tight text-white">
+                    {t.tgTitle}
+                  </span>
+                  <span className="block text-[11px] font-medium text-slate-200 leading-snug mt-0.5">
+                    {t.tgSub}
+                  </span>
+                </span>
+                <ChevronRight className="w-4 h-4 shrink-0 text-[#F6C453]" aria-hidden="true" />
+              </a>
+
               <div className="flex flex-wrap items-center justify-center gap-2 text-[11px]">
                 <span
                   className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border font-medium"
@@ -1469,7 +1505,7 @@ export const SignInPage: React.FC = () => {
             >
               <span className="min-w-0">
                 <span className="block text-xs font-bold text-[#0B2545]">{t.aboutTitle}</span>
-                <span className="block text-[11px] text-slate-600 truncate">{t.aboutBody}</span>
+                <span className="block text-[11px] text-slate-600 leading-snug">{t.aboutBody}</span>
               </span>
               <ChevronRight className="w-4 h-4 shrink-0 text-[#D99B26]" aria-hidden="true" />
             </a>

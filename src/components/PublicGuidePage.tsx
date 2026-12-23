@@ -6,10 +6,15 @@ import {
   FileText,
   IdCard,
   Receipt,
+  Send,
   UserCheck,
   XCircle,
 } from 'lucide-react';
 import {SCHOOL_CREST_URL} from '../data/defaults';
+import {
+  OFFICIAL_TELEGRAM_BOT_HANDLE,
+  OFFICIAL_TELEGRAM_BOT_URL,
+} from '../utils/telegramLink';
 
 type GuideLang = 'om' | 'am' | 'en';
 
@@ -42,6 +47,8 @@ interface GuideCopy {
   neverItems: string[];
   ctaBtn: string;
   aboutLink: string;
+  tgBannerText: string;
+  tgBannerBtn: string;
   footerLine: string;
 }
 
@@ -96,6 +103,8 @@ const GUIDE_COPY: Record<GuideLang, GuideCopy> = {
     ],
     ctaBtn: 'Galmee Toora Interneetii Amma Jalqabi',
     aboutLink: 'Waa\'ee Mana Barumsaa Dubbisi',
+    tgBannerText: `Telegram filattaa? ${OFFICIAL_TELEGRAM_BOT_HANDLE} irratti galmaa'i ykn APP-... hordofi`,
+    tgBannerBtn: `${OFFICIAL_TELEGRAM_BOT_HANDLE} Bani`,
     footerLine: 'Barnoota • Hoggansa • Caalmaa',
   },
   am: {
@@ -148,6 +157,8 @@ const GUIDE_COPY: Record<GuideLang, GuideCopy> = {
     ],
     ctaBtn: 'የመስመር ላይ ምዝገባ አሁን ይጀምሩ',
     aboutLink: 'ስለ ትምህርት ቤቱ ያንብቡ',
+    tgBannerText: `ቴሌግራም ይመርጣሉ? በ ${OFFICIAL_TELEGRAM_BOT_HANDLE} ይመዝገቡ ወይም APP-... ይከታተሉ`,
+    tgBannerBtn: `${OFFICIAL_TELEGRAM_BOT_HANDLE} ክፈት`,
     footerLine: 'ትምህርት • አመራር • ልህቀት',
   },
   en: {
@@ -200,6 +211,8 @@ const GUIDE_COPY: Record<GuideLang, GuideCopy> = {
     ],
     ctaBtn: 'Start Online Registration Now',
     aboutLink: 'Read About Biftu Bari School',
+    tgBannerText: `Prefer Telegram? Register or track via ${OFFICIAL_TELEGRAM_BOT_HANDLE}`,
+    tgBannerBtn: `Open ${OFFICIAL_TELEGRAM_BOT_HANDLE}`,
     footerLine: 'Learning • Leadership • Excellence',
   },
 };
@@ -301,6 +314,23 @@ export const PublicGuidePage: React.FC = () => {
         >
           <UserCheck className="w-5 h-5 shrink-0 mt-0.5 text-[#0B2545]" aria-hidden="true" />
           <p className="leading-relaxed">{t.heroNotice}</p>
+        </section>
+
+        {/* Compact @BiftuBariSchoolBot Companion Link */}
+        <section className="rounded-2xl border border-slate-200 bg-white px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shadow-sm">
+          <div className="flex items-center gap-2.5 min-w-0 text-xs font-semibold text-[#0B2545]">
+            <Send className="w-4 h-4 text-[#D99B26] shrink-0" aria-hidden="true" />
+            <span className="leading-snug">{t.tgBannerText}</span>
+          </div>
+          <a
+            href={OFFICIAL_TELEGRAM_BOT_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="min-h-[44px] px-4 rounded-xl bg-[#0B2545] text-[#F6C453] text-xs font-bold inline-flex items-center justify-center gap-1.5 hover:bg-[#13345e] transition-colors shrink-0 whitespace-nowrap"
+          >
+            <Send className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span>{t.tgBannerBtn}</span>
+          </a>
         </section>
 
         {/* Visual Flow Diagram (Vector SVG — zero external assets) */}
