@@ -17,8 +17,10 @@ import {
 import {useSchool} from '../context/SchoolContext';
 import {
   callAdminTelegramSetup,
+  deleteTelegramCelebrationSticker,
   deleteTelegramGuideMedia,
   deleteTelegramLogoAnimation,
+  uploadTelegramCelebrationSticker,
   uploadTelegramGuideMedia,
   uploadTelegramLogoAnimation,
   type TelegramBotStatusResult,
@@ -36,6 +38,8 @@ export const TelegramBotControlCard: React.FC = () => {
   const [removingGuide, setRemovingGuide] = useState(false);
   const [uploadingLogoAnim, setUploadingLogoAnim] = useState(false);
   const [removingLogoAnim, setRemovingLogoAnim] = useState(false);
+  const [uploadingCelebrationSticker, setUploadingCelebrationSticker] = useState(false);
+  const [removingCelebrationSticker, setRemovingCelebrationSticker] = useState(false);
   const [feedback, setFeedback] = useState<{ok: boolean; text: string} | null>(null);
 
   const [welcomeStickerId, setWelcomeStickerId] = useState(
@@ -43,6 +47,9 @@ export const TelegramBotControlCard: React.FC = () => {
   );
   const [successAnimationId, setSuccessAnimationId] = useState(
     settings.telegramSuccessAnimationId || '',
+  );
+  const [celebrationStickerId, setCelebrationStickerId] = useState(
+    settings.telegramCelebrationStickerId || '',
   );
   const [guideVideoFileId, setGuideVideoFileId] = useState(
     settings.telegramGuideVideoFileId || '',
@@ -52,6 +59,7 @@ export const TelegramBotControlCard: React.FC = () => {
   );
   const guideFileInputRef = useRef<HTMLInputElement | null>(null);
   const logoAnimInputRef = useRef<HTMLInputElement | null>(null);
+  const celebrationStickerInputRef = useRef<HTMLInputElement | null>(null);
 
   const effectiveSync = resolveEffectiveCloudSyncConfig(settings.cloudSync);
   const syncReady =
@@ -66,6 +74,7 @@ export const TelegramBotControlCard: React.FC = () => {
       if (!res.mediaConfig) return;
       setWelcomeStickerId(res.mediaConfig.welcomeStickerId || '');
       setSuccessAnimationId(res.mediaConfig.successAnimationId || '');
+      setCelebrationStickerId(res.mediaConfig.celebrationStickerId || '');
       setGuideVideoFileId(res.mediaConfig.guideVideoFileId || '');
       setLogoAnimationFileId(res.mediaConfig.logoAnimationFileId || '');
     },
@@ -168,12 +177,14 @@ export const TelegramBotControlCard: React.FC = () => {
     try {
       const cleanWelcome = welcomeStickerId.trim();
       const cleanSuccess = successAnimationId.trim();
+      const cleanCelebrationSticker = celebrationStickerId.trim();
       const cleanGuideFileId = guideVideoFileId.trim();
       const cleanLogoFileId = logoAnimationFileId.trim();
       const currentR2Key =
         status?.mediaConfig?.guideVideoR2Key || settings.telegramGuideVideoR2Key || '';
       const currentLogoR2Key =
         status?.mediaConfig?.logoAnimationR2Key || settings.telegramLogoAnimationR2Key || '';
+      const currentCelebrationR2Key = status?.mediaConfig?.celebrationStickerR2Key || '';
 
       const res = await callAdminTelegramSetup(
         effectiveSync,
@@ -183,6 +194,8 @@ export const TelegramBotControlCard: React.FC = () => {
         {
           welcomeStickerId: cleanWelcome,
           successAnimationId: cleanSuccess,
+          celebrationStickerId: cleanCelebrationSticker,
+          celebrationStickerR2Key: currentCelebrationR2Key,
           guideVideoFileId: cleanGuideFileId,
           guideVideoR2Key: currentR2Key,
           logoAnimationFileId: cleanLogoFileId,
@@ -196,6 +209,7 @@ export const TelegramBotControlCard: React.FC = () => {
         updateSettings({
           telegramWelcomeStickerId: cleanWelcome,
           telegramSuccessAnimationId: cleanSuccess,
+          telegramCelebrationStickerId: cleanCelebrationSticker,
           telegramGuideVideoFileId: cleanGuideFileId,
           telegramGuideVideoR2Key: res.mediaConfig?.guideVideoR2Key ?? currentR2Key,
           telegramLogoAnimationFileId: cleanLogoFileId,
@@ -367,6 +381,87 @@ export const TelegramBotControlCard: React.FC = () => {
     }
   };
 
+  const handleCelebrationStickerFileSelected = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > 2 * 1024 * 1024) {
+      const msg = 'Celebration sticker must be 2 MB or smaller (.webp or .tgs).';
+      setFeedback({ok: false, text: msg});
+      showToast(msg);
+      return;
+    }
+    setUploadingCelebrationSticker(true);
+    setFeedback(null);
+    try {
+      const res = await uploadTelegramCelebrationSticker(
+        effectiveSync,
+        settings.deviceId,
+        file,
+        roleHeader,
+      );
+      if (res.ok) {
+        if (res.fileId) {
+          setCelebrationStickerId(res.fileId);
+          updateSettings({telegramCelebrationStickerId: res.fileId});
+        }
+        await loadStatus();
+        const msg = res.primedOnTelegram
+          ? 'Celebration sticker uploaded and cached on Telegram CDN.'
+          : 'Celebration sticker stored in private R2 (will cache file_id on first send).';
+        setFeedback({ok: true, text: msg});
+        showToast(msg);
+      } else {
+        const msg = res.error || 'Could not upload celebration sticker.';
+        setFeedback({ok: false, text: msg});
+        showToast(msg);
+      }
+    } finally {
+      setUploadingCelebrationSticker(false);
+    }
+  };
+
+  const handleRemoveCelebrationSticker = async () => {
+    setRemovingCelebrationSticker(true);
+    setFeedback(null);
+    try {
+      const res = await deleteTelegramCelebrationSticker(
+        effectiveSync,
+        settings.deviceId,
+        roleHeader,
+      );
+      if (res.ok) {
+        setCelebrationStickerId('');
+        updateSettings({telegramCelebrationStickerId: ''});
+        setStatus((prev) =>
+          prev
+            ? {
+                ...prev,
+                mediaConfig: {
+                  ...prev.mediaConfig,
+                  celebrationStickerId: undefined,
+                  celebrationStickerR2Key: undefined,
+                  celebrationStickerSize: undefined,
+                  celebrationStickerContentType: undefined,
+                },
+              }
+            : prev,
+        );
+        const msg = 'Celebration sticker removed.';
+        setFeedback({ok: true, text: msg});
+        showToast(msg);
+      } else {
+        const msg = res.error || 'Could not remove celebration sticker.';
+        setFeedback({ok: false, text: msg});
+        showToast(msg);
+      }
+    } finally {
+      setRemovingCelebrationSticker(false);
+    }
+  };
+
   const connected = Boolean(status?.ok && status.configured && status.botUsername);
   const secretsNotSet =
     status !== null && (!status.botTokenConfigured || !status.webhookSecretConfigured);
@@ -387,6 +482,15 @@ export const TelegramBotControlCard: React.FC = () => {
   );
   const logoSizeLabel = status?.mediaConfig?.logoAnimationSize
     ? `${(status.mediaConfig.logoAnimationSize / (1024 * 1024)).toFixed(2)} MB`
+    : 'Ready';
+  const hasCelebrationSticker = Boolean(
+    status?.mediaConfig?.celebrationStickerId ||
+      status?.mediaConfig?.celebrationStickerR2Key ||
+      status?.mediaConfig?.celebrationStickerSize ||
+      celebrationStickerId.trim(),
+  );
+  const celebrationStickerSizeLabel = status?.mediaConfig?.celebrationStickerSize
+    ? `${Math.max(1, Math.round(status.mediaConfig.celebrationStickerSize / 1024))} KB`
     : 'Ready';
 
   return (
@@ -674,6 +778,65 @@ export const TelegramBotControlCard: React.FC = () => {
           </div>
         </div>
 
+        {/* Optional Celebration Sticker (.webp / .tgs) */}
+        <div
+          className="rounded-lg border p-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+          style={{borderColor: 'var(--border-subtle)', backgroundColor: 'var(--surface-elevated)'}}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <Sparkles className="w-4 h-4 shrink-0" style={{color: 'var(--brand-accent)'}} />
+            <div className="min-w-0 text-xs">
+              <div className="font-semibold break-words">
+                Celebration Sticker (.webp or .tgs)
+              </div>
+              <div className="text-[11px] break-words" style={{color: 'var(--text-muted)'}}>
+                {hasCelebrationSticker
+                  ? `Active (${celebrationStickerSizeLabel} · ${celebrationStickerId.trim() ? 'Telegram CDN cached' : 'R2 stream ready'})`
+                  : 'Not set (max 2 MB) · or send any sticker in Admin chat with /setsticker'}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-col sm:flex-row gap-2 shrink-0">
+            <input
+              ref={celebrationStickerInputRef}
+              type="file"
+              accept="image/webp,.webp,.tgs,application/x-tgsticker"
+              className="hidden"
+              onChange={(e) => void handleCelebrationStickerFileSelected(e)}
+            />
+            <button
+              type="button"
+              onClick={() => celebrationStickerInputRef.current?.click()}
+              disabled={uploadingCelebrationSticker || !syncReady || !isOnline}
+              className="bb-btn-secondary min-h-[44px] px-3 text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+            >
+              {uploadingCelebrationSticker ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Upload className="w-3.5 h-3.5" />
+              )}
+              <span>{hasCelebrationSticker ? 'Replace Sticker' : 'Upload Sticker'}</span>
+            </button>
+            {hasCelebrationSticker && (
+              <button
+                type="button"
+                onClick={() => void handleRemoveCelebrationSticker()}
+                disabled={removingCelebrationSticker || !syncReady || !isOnline}
+                className="bb-btn-secondary min-h-[44px] px-3 text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                style={{color: 'var(--status-danger-text)'}}
+              >
+                {removingCelebrationSticker ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="w-3.5 h-3.5" />
+                )}
+                <span>Remove</span>
+              </button>
+            )}
+          </div>
+        </div>
+
         {/* Optional Telegram file_ids */}
         <div className="grid grid-cols-1 gap-2.5">
           <label className="block space-y-1">
@@ -685,6 +848,20 @@ export const TelegramBotControlCard: React.FC = () => {
               value={logoAnimationFileId}
               onChange={(e) => setLogoAnimationFileId(e.target.value)}
               placeholder="Cached automatically after upload or /setlogo"
+              className="bb-input w-full min-h-[44px] text-xs font-mono"
+              maxLength={220}
+            />
+          </label>
+
+          <label className="block space-y-1">
+            <span className="text-[11px] font-semibold block">
+              Celebration Sticker Telegram file_id (Auto-cached via /setsticker or upload)
+            </span>
+            <input
+              type="text"
+              value={celebrationStickerId}
+              onChange={(e) => setCelebrationStickerId(e.target.value)}
+              placeholder="Plays on registration, portal link & approval (CAACAg...)"
               className="bb-input w-full min-h-[44px] text-xs font-mono"
               maxLength={220}
             />
@@ -706,7 +883,7 @@ export const TelegramBotControlCard: React.FC = () => {
 
           <label className="block space-y-1">
             <span className="text-[11px] font-semibold block">
-              Submission &amp; Approval Celebration GIF / Sticker file_id
+              Submission &amp; Approval Celebration GIF / Sticker file_id (Fallback)
             </span>
             <input
               type="text"

@@ -9,6 +9,7 @@ import {
   ensureTelegramTables,
   handleAdminTelegramSetup,
   handlePostTelegramWebhook,
+  primeTelegramCelebrationStickerFileId,
   primeTelegramLogoAnimationFileId,
   pushAdminCbePaymentSmsAlert,
   pushAdminNewEnrollmentAlert,
@@ -2068,6 +2069,216 @@ async function handleTelegramLogoAnimationMedia(
     collection: 'media',
     recordId: objectKey,
     summary: `Stored Telegram animated /start logo (${detected}, ${binaryBytes.byteLength} bytes)`,
+    actorId: actor.actorId,
+    actorName: actor.actorName,
+    actorRole: actor.actorRole,
+    beforeJson: null,
+    afterJson: JSON.stringify({
+      objectKey,
+      contentType: detected,
+      size: binaryBytes.byteLength,
+      primedOnTelegram: Boolean(primeRes.fileId),
+    }),
+  });
+
+  return jsonResponse(
+    {
+      ok: true,
+      assetKey: objectKey,
+      contentType: detected,
+      size: binaryBytes.byteLength,
+      updatedAt: now,
+      fileId: primeRes.fileId || null,
+      primedOnTelegram: Boolean(primeRes.fileId),
+      adminChatConfigured: Boolean(env.TELEGRAM_ADMIN_CHAT_ID?.trim()),
+    },
+    200,
+    corsHeaders,
+  );
+}
+
+const MAX_TELEGRAM_CELEBRATION_STICKER_BYTES = 2 * 1024 * 1024;
+const ALLOWED_TELEGRAM_CELEBRATION_STICKER_TYPES = new Set([
+  'image/webp',
+  'application/x-tgsticker',
+]);
+
+function detectTelegramCelebrationStickerType(
+  bytes: Uint8Array,
+  declaredType: string,
+  filename: string,
+): string | null {
+  if (bytes.byteLength < 12) return null;
+  if (
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+  if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    return 'application/x-tgsticker';
+  }
+  if (ALLOWED_TELEGRAM_CELEBRATION_STICKER_TYPES.has(declaredType)) {
+    return declaredType;
+  }
+  if (/\.tgs$/i.test(filename)) return 'application/x-tgsticker';
+  if (/\.webp$/i.test(filename)) return 'image/webp';
+  return null;
+}
+
+async function handleTelegramCelebrationStickerMedia(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  const objectKey = 'branding/celebration-sticker';
+
+  if (request.method === 'GET') {
+    const obj =
+      (await env.MEDIA.get(objectKey)) ?? (await env.MEDIA.get(`media/${objectKey}`));
+    if (!obj) {
+      return jsonResponse({error: 'Telegram celebration sticker not found'}, 404, corsHeaders);
+    }
+    const contentType = obj.httpMetadata?.contentType || 'image/webp';
+    return new Response(obj.body, {
+      status: 200,
+      headers: {
+        ...corsHeaders,
+        'Content-Type': contentType,
+        ETag: obj.httpEtag,
+        'Cache-Control': 'private, max-age=1800',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  }
+
+  const headerRole = request.headers.get('X-School-Role')?.trim();
+  if (headerRole && headerRole !== 'Admin' && headerRole !== 'MASTER_ADMIN') {
+    return jsonResponse(
+      {ok: false, error: 'Admin access required to update Telegram celebration sticker.'},
+      403,
+      corsHeaders,
+    );
+  }
+  const bannedResp = await getBannedDeviceResponse(
+    env.DB,
+    resolveRequestDeviceId(request),
+    corsHeaders,
+  );
+  if (bannedResp) return bannedResp;
+
+  await ensureTelegramTables(env.DB);
+  const now = new Date().toISOString();
+
+  if (request.method === 'DELETE') {
+    await env.MEDIA.delete(objectKey).catch(() => {});
+    await env.MEDIA.delete(`media/${objectKey}`).catch(() => {});
+    await saveLogoAnimationConfigToD1(env.DB, {
+      celebrationStickerR2Key: null,
+      celebrationStickerId: null,
+    });
+    return jsonResponse({ok: true, deleted: true}, 200, corsHeaders);
+  }
+
+  if (request.method !== 'PUT' && request.method !== 'POST') {
+    return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
+  }
+
+  const rawType = (request.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+  let binaryBytes: ArrayBuffer;
+  let declaredType = rawType;
+  let filename = 'celebration.webp';
+
+  if (rawType === 'multipart/form-data') {
+    let formData: FormData;
+    try {
+      formData = await request.formData();
+    } catch {
+      return jsonResponse({error: 'Invalid multipart payload'}, 400, corsHeaders);
+    }
+    const entry = formData.get('file') ?? formData.get('sticker') ?? formData.get('media');
+    if (!entry || typeof entry === 'string') {
+      return jsonResponse({error: 'Missing celebration sticker file'}, 400, corsHeaders);
+    }
+    const fileLike = entry as unknown as {
+      name?: string;
+      type?: string;
+      arrayBuffer?: () => Promise<ArrayBuffer>;
+    };
+    if (typeof fileLike.arrayBuffer !== 'function') {
+      return jsonResponse({error: 'Invalid file payload'}, 400, corsHeaders);
+    }
+    binaryBytes = await fileLike.arrayBuffer();
+    declaredType = (fileLike.type || '').split(';')[0].trim().toLowerCase();
+    filename = fileLike.name || filename;
+  } else {
+    if (
+      !ALLOWED_TELEGRAM_CELEBRATION_STICKER_TYPES.has(rawType) &&
+      rawType !== 'application/octet-stream' &&
+      rawType !== 'application/gzip'
+    ) {
+      return jsonResponse(
+        {error: 'Only .webp or .tgs sticker files up to 2 MB are supported.'},
+        415,
+        corsHeaders,
+      );
+    }
+    binaryBytes = await request.arrayBuffer();
+  }
+
+  if (binaryBytes.byteLength === 0) {
+    return jsonResponse({error: 'Empty sticker file'}, 400, corsHeaders);
+  }
+  if (binaryBytes.byteLength > MAX_TELEGRAM_CELEBRATION_STICKER_BYTES) {
+    return jsonResponse({error: 'Celebration sticker exceeds 2 MB limit'}, 413, corsHeaders);
+  }
+
+  const u8 = new Uint8Array(binaryBytes);
+  const detected = detectTelegramCelebrationStickerType(u8, declaredType, filename);
+  if (!detected) {
+    return jsonResponse(
+      {error: 'Invalid sticker file. Upload a valid Telegram .webp or .tgs sticker.'},
+      415,
+      corsHeaders,
+    );
+  }
+
+  const ext = detected === 'application/x-tgsticker' ? 'tgs' : 'webp';
+  await env.MEDIA.put(objectKey, binaryBytes, {
+    httpMetadata: {
+      contentType: detected,
+      cacheControl: 'private, max-age=1800',
+    },
+    customMetadata: {
+      assetKey: objectKey,
+      updatedAt: now,
+    },
+  });
+
+  await saveLogoAnimationConfigToD1(env.DB, {
+    celebrationStickerR2Key: objectKey,
+    celebrationStickerId: null,
+  });
+
+  const primeRes = await primeTelegramCelebrationStickerFileId(
+    env,
+    binaryBytes,
+    detected,
+    `celebration.${ext}`,
+  );
+
+  const actor = await resolveAuditActor(request, env, null);
+  await recordAuditEvent(env, {
+    actionType: 'STORED_MEDIA',
+    collection: 'media',
+    recordId: objectKey,
+    summary: `Stored Telegram celebration sticker (${detected}, ${binaryBytes.byteLength} bytes)`,
     actorId: actor.actorId,
     actorName: actor.actorName,
     actorRole: actor.actorRole,
@@ -10054,6 +10265,9 @@ export default {
         }
         if (decodedRawKey === 'branding/biftu-bari-logo.mp4') {
           return await handleTelegramLogoAnimationMedia(request, env, corsHeaders);
+        }
+        if (decodedRawKey === 'branding/celebration-sticker') {
+          return await handleTelegramCelebrationStickerMedia(request, env, corsHeaders);
         }
         const privateEnrollKey = sanitizePrivateEnrollmentMediaKey(rawKey);
         if (privateEnrollKey) {

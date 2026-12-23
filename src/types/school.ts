@@ -837,6 +837,7 @@ export interface SchoolSettings {
   uiLanguage?: 'en' | 'om' | 'am';
   telegramWelcomeStickerId?: string;
   telegramSuccessAnimationId?: string;
+  telegramCelebrationStickerId?: string;
   telegramGuideVideoR2Key?: string;
   telegramGuideVideoFileId?: string;
   telegramLogoAnimationR2Key?: string;

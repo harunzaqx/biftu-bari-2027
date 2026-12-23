@@ -65,6 +65,7 @@ interface TelegramConversationState {
   step?:
     | 'await_status_code'
     | 'await_lang_pick'
+    | 'await_celebration_sticker'
     | 'findid_name'
     | 'findid_dob'
     | 'findid_phone'
@@ -85,6 +86,7 @@ interface InlineButton {
   text: string;
   callback_data?: string;
   url?: string;
+  web_app?: {url: string};
 }
 
 interface TelegramUpdate {
@@ -95,12 +97,17 @@ interface TelegramUpdate {
     caption?: string;
     photo?: Array<{file_id?: string; width?: number; height?: number; file_size?: number}>;
     document?: {file_id?: string; mime_type?: string; file_name?: string; file_size?: number};
-    sticker?: {file_id?: string};
+    sticker?: {file_id?: string; is_animated?: boolean; is_video?: boolean; file_size?: number};
     voice?: {file_id?: string};
     audio?: {file_id?: string};
     video?: {file_id?: string; mime_type?: string; file_size?: number};
     video_note?: {file_id?: string};
     animation?: {file_id?: string; mime_type?: string; file_size?: number};
+    reply_to_message?: {
+      message_id?: number;
+      sticker?: {file_id?: string; is_animated?: boolean; is_video?: boolean; file_size?: number};
+      document?: {file_id?: string; mime_type?: string; file_name?: string; file_size?: number};
+    };
     chat?: {id?: number | string; type?: string};
     from?: {id?: number | string; first_name?: string; language_code?: string};
   };
@@ -120,6 +127,10 @@ interface TelegramUpdate {
 export interface TelegramRichMediaConfig {
   welcomeStickerId?: string;
   successAnimationId?: string;
+  celebrationStickerId?: string;
+  celebrationStickerR2Key?: string;
+  celebrationStickerSize?: number;
+  celebrationStickerContentType?: string;
   guideVideoR2Key?: string;
   guideVideoFileId?: string;
   guideMediaSize?: number;
@@ -569,30 +580,46 @@ export async function sendTelegramSticker(
   botToken: string,
   chatId: string,
   sticker: string | BinaryMediaInput,
-): Promise<{ok: boolean; messageId?: number}> {
+  disableNotification?: boolean,
+): Promise<{ok: boolean; messageId?: number; fileId?: string}> {
   if (!botToken.trim() || !chatId.trim()) return {ok: false};
   try {
+    type StickerApiResult = {
+      message_id?: number;
+      sticker?: {file_id?: string};
+      document?: {file_id?: string};
+    };
+    const extractFileId = (r?: StickerApiResult): string | undefined =>
+      r?.sticker?.file_id || r?.document?.file_id || undefined;
+
     if (typeof sticker === 'string') {
       const ref = sticker.trim();
       if (!ref) return {ok: false};
-      const res = await callTelegramApi<{message_id?: number}>(botToken, 'sendSticker', {
+      const res = await callTelegramApi<StickerApiResult>(botToken, 'sendSticker', {
         chat_id: chatId.trim(),
         sticker: ref,
+        ...(disableNotification ? {disable_notification: true} : {}),
       });
       return {
         ok: res.ok,
         messageId: typeof res.result?.message_id === 'number' ? res.result.message_id : undefined,
+        fileId: extractFileId(res.result) || (res.ok ? ref : undefined),
       };
     }
     const form = new FormData();
     form.set('chat_id', chatId.trim());
-    const ext = sticker.contentType.includes('tgs') ? 'tgs' : 'webp';
+    const ext = sticker.contentType.includes('tgsticker') || sticker.filename?.endsWith('.tgs')
+      ? 'tgs'
+      : 'webp';
     form.set(
       'sticker',
       new Blob([toBlobPart(sticker.bytes)], {type: sticker.contentType || 'image/webp'}),
       sticker.filename || `sticker.${ext}`,
     );
-    const res = await callTelegramFormApi<{message_id?: number}>(
+    if (disableNotification) {
+      form.set('disable_notification', 'true');
+    }
+    const res = await callTelegramFormApi<StickerApiResult>(
       botToken,
       'sendSticker',
       form,
@@ -601,6 +628,7 @@ export async function sendTelegramSticker(
     return {
       ok: res.ok,
       messageId: typeof res.result?.message_id === 'number' ? res.result.message_id : undefined,
+      fileId: extractFileId(res.result),
     };
   } catch {
     return {ok: false};
@@ -664,7 +692,12 @@ export async function sendTelegramVideo(
 
 export async function saveLogoAnimationConfigToD1(
   db: D1Database,
-  patch: {logoAnimationR2Key?: string | null; logoAnimationFileId?: string | null},
+  patch: {
+    logoAnimationR2Key?: string | null;
+    logoAnimationFileId?: string | null;
+    celebrationStickerId?: string | null;
+    celebrationStickerR2Key?: string | null;
+  },
 ): Promise<void> {
   await ensureTelegramTables(db);
   const now = new Date().toISOString();
@@ -673,13 +706,24 @@ export async function saveLogoAnimationConfigToD1(
     .bind(BOT_LOGO_MEDIA_STATE_KEY)
     .first<{state_json: string | null}>()
     .catch(() => null);
-  const prev = safeParseJson<{logoAnimationR2Key?: string; logoAnimationFileId?: string}>(
-    existingRow?.state_json,
-    {},
-  );
-  const next: {logoAnimationR2Key?: string; logoAnimationFileId?: string} = {
+  const prev = safeParseJson<{
+    logoAnimationR2Key?: string;
+    logoAnimationFileId?: string;
+    celebrationStickerId?: string;
+    celebrationStickerR2Key?: string;
+  }>(existingRow?.state_json, {});
+  const next: {
+    logoAnimationR2Key?: string;
+    logoAnimationFileId?: string;
+    celebrationStickerId?: string;
+    celebrationStickerR2Key?: string;
+  } = {
     ...(prev.logoAnimationR2Key ? {logoAnimationR2Key: prev.logoAnimationR2Key} : {}),
     ...(prev.logoAnimationFileId ? {logoAnimationFileId: prev.logoAnimationFileId} : {}),
+    ...(prev.celebrationStickerId ? {celebrationStickerId: prev.celebrationStickerId} : {}),
+    ...(prev.celebrationStickerR2Key
+      ? {celebrationStickerR2Key: prev.celebrationStickerR2Key}
+      : {}),
   };
   if (patch.logoAnimationR2Key !== undefined) {
     if (patch.logoAnimationR2Key) {
@@ -693,6 +737,20 @@ export async function saveLogoAnimationConfigToD1(
       next.logoAnimationFileId = patch.logoAnimationFileId.trim();
     } else {
       delete next.logoAnimationFileId;
+    }
+  }
+  if (patch.celebrationStickerId !== undefined) {
+    if (patch.celebrationStickerId) {
+      next.celebrationStickerId = patch.celebrationStickerId.trim();
+    } else {
+      delete next.celebrationStickerId;
+    }
+  }
+  if (patch.celebrationStickerR2Key !== undefined) {
+    if (patch.celebrationStickerR2Key) {
+      next.celebrationStickerR2Key = patch.celebrationStickerR2Key.trim();
+    } else {
+      delete next.celebrationStickerR2Key;
     }
   }
 
@@ -725,6 +783,9 @@ export async function saveLogoAnimationConfigToD1(
       if (patch.logoAnimationFileId !== undefined) {
         parsed.telegramLogoAnimationFileId = patch.logoAnimationFileId || '';
       }
+      if (patch.celebrationStickerId !== undefined) {
+        parsed.telegramCelebrationStickerId = patch.celebrationStickerId || '';
+      }
       await db
         .prepare(
           `UPDATE sync_records SET payload_json = ?, updated_at = ? WHERE collection = 'settings' AND record_id = ?`,
@@ -734,6 +795,37 @@ export async function saveLogoAnimationConfigToD1(
     }
   } catch {
     // Settings row optional until first full sync
+  }
+}
+
+export async function primeTelegramCelebrationStickerFileId(
+  env: TelegramBotEnv,
+  bytes: ArrayBuffer | Uint8Array,
+  contentType: string,
+  filename?: string,
+): Promise<{fileId?: string; attempted: boolean}> {
+  const botToken = env.TELEGRAM_BOT_TOKEN?.trim() || '';
+  const adminChat = env.TELEGRAM_ADMIN_CHAT_ID?.trim() || '';
+  if (!botToken || !adminChat) {
+    return {attempted: false};
+  }
+  try {
+    const res = await sendTelegramSticker(
+      botToken,
+      adminChat,
+      {bytes, contentType, filename},
+      true,
+    );
+    if (res.ok && res.fileId) {
+      await saveLogoAnimationConfigToD1(env.DB, {
+        celebrationStickerR2Key: 'branding/celebration-sticker',
+        celebrationStickerId: res.fileId,
+      });
+      return {attempted: true, fileId: res.fileId};
+    }
+    return {attempted: true};
+  } catch {
+    return {attempted: true};
   }
 }
 
@@ -753,7 +845,7 @@ export async function primeTelegramLogoAnimationFileId(
       botToken,
       adminChat,
       {bytes, contentType, filename: `biftu-bari-logo.${ext}`},
-      'Animated /start logo cached for @BiftuBariSchoolBot.',
+      '✅ <b>Animated /start logo cached</b> for <code>@BiftuBariSchoolBot</code>.',
       undefined,
       true,
     );
@@ -776,6 +868,8 @@ export async function readTelegramRichMediaSettings(
   await ensureTelegramTables(env.DB);
   let welcomeStickerId = '';
   let successAnimationId = '';
+  let celebrationStickerId = '';
+  let celebrationStickerR2Key = '';
   let guideVideoR2Key = '';
   let guideVideoFileId = '';
   let logoAnimationR2Key = '';
@@ -817,12 +911,20 @@ export async function readTelegramRichMediaSettings(
       const parsedLogo = safeParseJson<{
         logoAnimationR2Key?: string;
         logoAnimationFileId?: string;
+        celebrationStickerId?: string;
+        celebrationStickerR2Key?: string;
       }>(logoStateRow.state_json, {});
       if (typeof parsedLogo.logoAnimationR2Key === 'string') {
         logoAnimationR2Key = parsedLogo.logoAnimationR2Key.trim();
       }
       if (typeof parsedLogo.logoAnimationFileId === 'string') {
         logoAnimationFileId = parsedLogo.logoAnimationFileId.trim();
+      }
+      if (typeof parsedLogo.celebrationStickerId === 'string') {
+        celebrationStickerId = parsedLogo.celebrationStickerId.trim();
+      }
+      if (typeof parsedLogo.celebrationStickerR2Key === 'string') {
+        celebrationStickerR2Key = parsedLogo.celebrationStickerR2Key.trim();
       }
     }
 
@@ -833,6 +935,9 @@ export async function readTelegramRichMediaSettings(
       }
       if (!successAnimationId && typeof parsed.telegramSuccessAnimationId === 'string') {
         successAnimationId = parsed.telegramSuccessAnimationId.trim();
+      }
+      if (!celebrationStickerId && typeof parsed.telegramCelebrationStickerId === 'string') {
+        celebrationStickerId = parsed.telegramCelebrationStickerId.trim();
       }
       if (!guideVideoR2Key && typeof parsed.telegramGuideVideoR2Key === 'string') {
         guideVideoR2Key = parsed.telegramGuideVideoR2Key.trim();
@@ -887,9 +992,33 @@ export async function readTelegramRichMediaSettings(
     // Ignore R2 head probe failures
   }
 
+  let celebrationStickerSize: number | undefined;
+  let celebrationStickerContentType: string | undefined;
+  try {
+    const stickerKeyToHead = celebrationStickerR2Key || 'branding/celebration-sticker';
+    const stickerHead =
+      (await env.MEDIA.head(stickerKeyToHead)) ??
+      (stickerKeyToHead.startsWith('media/')
+        ? null
+        : await env.MEDIA.head(`media/${stickerKeyToHead}`));
+    if (stickerHead) {
+      celebrationStickerSize = stickerHead.size;
+      celebrationStickerContentType = stickerHead.httpMetadata?.contentType;
+      if (!celebrationStickerR2Key) {
+        celebrationStickerR2Key = stickerKeyToHead;
+      }
+    }
+  } catch {
+    // Ignore R2 head probe failures
+  }
+
   return {
     ...(welcomeStickerId ? {welcomeStickerId} : {}),
     ...(successAnimationId ? {successAnimationId} : {}),
+    ...(celebrationStickerId ? {celebrationStickerId} : {}),
+    ...(celebrationStickerR2Key ? {celebrationStickerR2Key} : {}),
+    ...(celebrationStickerSize !== undefined ? {celebrationStickerSize} : {}),
+    ...(celebrationStickerContentType ? {celebrationStickerContentType} : {}),
     ...(guideVideoR2Key ? {guideVideoR2Key} : {}),
     ...(guideVideoFileId ? {guideVideoFileId} : {}),
     ...(guideMediaSize !== undefined ? {guideMediaSize} : {}),
@@ -978,6 +1107,36 @@ export async function sendCelebrationMedia(
 ): Promise<void> {
   try {
     const media = await readTelegramRichMediaSettings(env);
+    if (media.celebrationStickerId) {
+      const stickerRes = await sendTelegramSticker(botToken, chatId, media.celebrationStickerId);
+      if (stickerRes.ok) return;
+    }
+    if (media.celebrationStickerR2Key) {
+      const obj =
+        (await env.MEDIA.get(media.celebrationStickerR2Key)) ??
+        (media.celebrationStickerR2Key.startsWith('media/')
+          ? null
+          : await env.MEDIA.get(`media/${media.celebrationStickerR2Key}`));
+      if (obj) {
+        const bytes = await obj.arrayBuffer();
+        if (bytes.byteLength > 0) {
+          const ct = obj.httpMetadata?.contentType || 'image/webp';
+          const ext = ct.includes('tgsticker') ? 'tgs' : 'webp';
+          const sent = await sendTelegramSticker(botToken, chatId, {
+            bytes,
+            contentType: ct,
+            filename: `celebration.${ext}`,
+          });
+          if (sent.ok && sent.fileId) {
+            await saveLogoAnimationConfigToD1(env.DB, {
+              celebrationStickerR2Key: media.celebrationStickerR2Key,
+              celebrationStickerId: sent.fileId,
+            }).catch(() => {});
+          }
+          if (sent.ok) return;
+        }
+      }
+    }
     if (!media.successAnimationId) return;
     const animRes = await sendTelegramAnimation(botToken, chatId, media.successAnimationId);
     if (!animRes.ok) {
@@ -1043,254 +1202,274 @@ async function sendGuidePreviewMedia(
 
 const LABELS = {
   OM: {
-    schoolTitle: '🏫 <b>Mana Barumsaa Sadarkaa 2ffaa Biftuu Barii</b>',
+    schoolTitle: '✦ <b>BIFTU BARI SECONDARY SCHOOL • OS</b>',
     welcomeIntro:
-      'Baga nagaan dhuftan! Tajaajila barnootaa fi galmee Mana Barumsaa Biftuu Barii Telegram irraa argachuuf filannoo armaan gadii tuqaa.',
-    btnStatus: '🔎 Haala Galmee',
-    btnFindId: '🪪 ID Barataa Barbaadi',
+      '<i>Mana Barumsaa Sadarkaa 2ffaa Biftu Bari · Oromia</i>\n' +
+      '<pre>[ SYSTEM ]  Online • Live Sync\n' +
+      '[ YEAR   ]  2019 E.C. / 2026–27\n' +
+      '[ PORTAL ]  OM • AM • EN Ready</pre>\n' +
+      '<blockquote>✦ Galmee, haala iyyannoo, qabxii fi poortaalii banuuf qabduu armaan gadii tuqaa.</blockquote>',
+    btnStatus: '⚡ Haala Galmee',
+    btnFindId: '🆔 ID Barbaadi',
     btnStudentPortal: '🎓 Poortaalii Barataa',
-    btnTeacherPortal: '👩‍🏫 Poortaalii Barsiisaa',
-    btnGuide: '📘 Qajeelfama Galmee',
-    btnAbout: 'ℹ️ Odeeffannoo Mana Barumsaa',
-    btnEnrollOnline: '📝 Galmee Online',
-    btnEnroll: '🌐 Galmee Marsariitii',
+    btnTeacherPortal: '👨‍🏫 Poortaalii Barsiisaa',
+    btnGuide: '📘 Qajeelfama',
+    btnAbout: '🏛 Mana Barumsaa',
+    btnEnrollOnline: '✦ Galmee Online',
+    btnEnroll: '🌐 Marsariitii',
     btnVerify: '✅ Mirkaneessa ID',
-    btnLang: '🌐 Jijjiiri Afaan',
-    btnPending: '⏳ Galmee Eeggachaa',
-    btnSummary: '📊 Gabaasa Gabaabaa',
-    btnMarks: '📊 Qabxii (/marks)',
-    btnTasks: '📚 Hojiilee (/tasks)',
-    btnNotices: '📢 Beeksisa (/notices)',
+    btnLang: '🌐 Afaan',
+    btnPending: '⏳ Eeggachaa',
+    btnSummary: '📊 Gabaasa',
+    btnMarks: '📊 Qabxii',
+    btnTasks: '📚 Hojiilee',
+    btnNotices: '📢 Beeksisa',
     btnMyClasses: '🏫 Kutaawwan Koo',
-    btnUnlink: '🔓 Addaan Kuti (/unlink)',
+    btnUnlink: '🔓 Addaan Kuti',
     btnClean: '🧹 Qulqulleessi (/clean)',
     btnCancel: '✖️ Haqi',
+    btnOpenMiniApp: '✦ OPEN BIFTU BARI PORTAL (MINI APP)',
     cleanedMsg:
-      '✅ Ergaawwan tarkaanfii yeroo qulqullaa’aniiru. Ragaaleen barbaachisoon hin tuqamne.',
-    langChoosePrompt: '🌐 Afaan ittiin tajaajilamtan filadhaa:',
+      '✦ <b>TEMPORARY PROMPTS CLEARED</b>\n<i>Nageenya ragaalee keessaniif nagaheen galmee fi qabxiin hin tuqamne.</i>',
+    langChoosePrompt: '🌐 <b>Afaan Filadhaa</b>\nAfaan ittiin tajaajilamtan filadhaa:',
     langSaved: '✅ Afaan keessan gara <b>Afaan Oromo</b>tti jijjiirameera.',
     askAppCode:
-      '🔎 <b>Haala Galmee Ilaaluu</b>\nKoodii iyyannoo keessanii (fakkeenyaaf: <code>APP-2019-0012</code>) ergaa:',
+      '⚡ <b>APPLICATION TELEMETRY</b>\nKoodii iyyannoo keessanii ergaa (<i>fakkeenya:</i> <code>APP-2019-0012</code>):',
     invalidAppCode:
-      '⚠️ Koodiin galmee sirrii miti. Fakkeenya: <code>APP-2019-0012</code>. Irra deebi’aa yaalaa ykn /cancel tuqaa.',
+      '⚠️ <b>Koodiin Sirrii Miti</b>\nFakkeenya sirrii: <code>APP-2019-0012</code>. Irra deebi’aa yaalaa ykn <code>/cancel</code> tuqaa.',
     appNotFound: '❌ Iyyannoon koodii kanaan galmaa’e hin argamne.',
-    statusPending: '⏳ Eeggachaa Jira (Admin Mirkaneeffannoo)',
-    statusApproved: '✅ Mirkanaa’eera (Approved)',
-    statusRejected: '❌ Kufameera (Rejected)',
+    statusPending: 'PENDING APPROVAL',
+    statusApproved: 'APPROVED',
+    statusRejected: 'REJECTED',
     findIdStart:
-      '🪪 <b>ID Barataa Deebi’aa Barbaaduu (ENR)</b>\nTarkaanfii 1/3: Maqaa guutuu barataa (akkuma galmeeffametti) barreessaa:',
+      '🆔 <b>RETURNING ENR ID FINDER</b>\n<pre>[ STEP   ]  1/3 • FULL NAME</pre>\nMaqaa guutuu barataa (akkuma galmeeffametti) barreessaa:',
     findIdAskDob:
-      'Tarkaanfii 2/3: Guyyaa dhalootaa Itoophiyaa (E.C.) bifa <code>YYYY-MM-DD</code> tiin barreessaa (fakkeenyaaf: <code>2002-05-14</code>):',
+      '🎂 <b>RETURNING ENR ID FINDER</b>\n<pre>[ STEP   ]  2/3 • BIRTH DATE (E.C.)</pre>\nBifa <code>YYYY-MM-DD</code> tiin barreessaa (<i>fakkeenya:</i> <code>2002-05-14</code>):',
     findIdInvalidDob:
-      '⚠️ Guyyaan dhalootaa bifa <code>YYYY-MM-DD</code> (lakkoofsa qofa) ta’uu qaba.',
+      '⚠️ <b>Bifa Sirrii Miti</b>\nGuyyaan dhalootaa bifa <code>YYYY-MM-DD</code> (<i>lakkoofsa qofa</i>) ta’uu qaba.',
     findIdAskPhone:
-      'Tarkaanfii 3/3: Lakkoofsa bilbilaa nama yeroo hatattamaa (Emergency Contact) barreessaa:',
+      '📱 <b>RETURNING ENR ID FINDER</b>\n<pre>[ STEP   ]  3/3 • EMERGENCY PHONE</pre>\nLakkoofsa bilbilaa nama yeroo hatattamaa barreessaa:',
     findIdRateLimited:
-      '⏳ Yaalii hedduu gootan. Daqiiqaa 15 booda irra deebi’aa yaalaa.',
+      '⏳ <b>Yaaliin Heddummaateera</b>\nMaaloo daqiiqaa <code>15</code> booda irra deebi’aa yaalaa.',
     findIdNotFound:
-      '❌ Ragaan barataa galmaa’e hin argamne. Maqaa guutuu, guyyaa dhalootaa E.C. fi bilbila hatattamaa sirriitti galchuu keessan mirkaneeffadhaa.',
-    findIdFound: '✅ <b>ID Barataa Keessan Argamameera</b>',
+      '❌ <b>Ragaan Barataa Hin Argamne</b>\nMaqaa guutuu, guyyaa dhalootaa E.C. fi bilbila hatattamaa sirriitti galchuu keessan mirkaneeffadhaa.',
+    findIdFound: '✦ <b>RETURNING STUDENT ID FOUND</b>',
     linkPromptId:
-      '🔐 <b>Herrega Walqabsiisuu</b>\nLakkoofsa ENR barataa (<code>ENR-...</code>) ykn maqaa fayyadamaa (username) barsiisaa/admin ergaa:',
+      '🔐 <b>PORTAL ACCOUNT LINK</b>\n<pre>[ STEP   ]  1/2 • ACCOUNT ID</pre>\nLakkoofsa ENR barataa (<code>ENR-...</code>) ykn maqaa fayyadamaa barsiisaa/admin ergaa:',
     linkPromptPassword:
-      '🔑 Jecha iccitii (Password) keessan ergaa.\n<i>(Nageenya keessaniif ergaan password keessanii battalumatti haqama.)</i>',
+      '🔑 <b>PORTAL ACCOUNT LINK</b>\n<pre>[ STEP   ]  2/2 • PASSWORD</pre>\nJecha iccitii keessan ergaa.\n\n<blockquote>🔒 <i>Nageenya keessaniif ergaan password keessanii battalumatti haqama.</i></blockquote>',
     linkFailed:
-      '❌ ID/Username ykn jechi iccitii sirrii miti, ykn herregni cufameera. Irra deebi’aa /link tuqaa.',
+      '❌ <b>Walqabsiisuun Hin Milkoofne</b>\nID/Username ykn jechi iccitii sirrii miti, ykn herregni cufameera. Irra deebi’uuf <code>/link</code> tuqaa.',
     linkSuccessStudent:
-      '✅ <b>Poortaalii Barataatti Walqabateera!</b>\nAmma /marks, /tasks fi /notices fayyadamuu dandeessu.',
+      '✦ <b>STUDENT PORTAL • CONNECTED</b>\n<pre>[ STATUS ]  Verified • Live Sync\n[ MARKS  ]  /marks\n[ TASKS  ]  /tasks\n[ NOTICE ]  /notices</pre>',
     linkSuccessTeacher:
-      '✅ <b>Poortaalii Barsiisaatti Walqabateera!</b>\nAmma /myclasses fi beeksisa hojjettootaa argachuu dandeessu.',
+      '✦ <b>TEACHER PORTAL • CONNECTED</b>\n<pre>[ STATUS ]  Verified • Live Sync\n[ CLASS  ]  /myclasses\n[ NOTICE ]  Live Staff Alerts</pre>',
     linkSuccessAdmin:
-      '✅ <b>Poortaalii Adminitti Walqabateera!</b>\nAmma /pending fi /summary fayyadamuu dandeessu.',
-    unlinked: '🔓 Herregni Telegram keessanii addaan citeera. Deebi’uuf /link fayyadamaa.',
+      '✦ <b>ADMIN PORTAL • CONNECTED</b>\n<pre>[ STATUS ]  Verified • Live Sync\n[ QUEUE  ]  /pending\n[ REPORT ]  /summary</pre>',
+    unlinked: '🔓 Herregni Telegram keessanii addaan citeera. Deebi’uuf <code>/link</code> fayyadamaa.',
     notLinkedStudent:
-      '🔒 Ajaja kana fayyadamuuf dura poortaalii barataa keessan /link tiin walqabsiisaa.',
+      '🔒 Ajaja kana fayyadamuuf dura poortaalii barataa keessan <code>/link</code> tiin walqabsiisaa.',
     notLinkedTeacher:
-      '🔒 Ajaja kana fayyadamuuf dura poortaalii barsiisaa keessan /link tiin walqabsiisaa.',
+      '🔒 Ajaja kana fayyadamuuf dura poortaalii barsiisaa keessan <code>/link</code> tiin walqabsiisaa.',
     adminOnly: '⛔ Ajajni kun Admin Mana Barumsaa qofaaf hayyamame.',
     cancelled: '✅ Adeemsi haqameera.',
     guideMsg:
-      '📘 <b>Qajeelfama Galmee Online Biftuu Barii</b>\n\n' +
-      '• <b>1/4 Gosoota:</b> Haaraa (Kutaa 9 / Jijjiirraa) ykn Barataa Deebi’aa (ENR-...)\n' +
-      '• <b>2/4 Kutaa &amp; Gosa Barnootaa:</b> Kutaa 9–12 fi Saayinsii Uumamaa / Hawaasaa\n' +
-      '• <b>3/4 Odeeffannoo Barataa:</b> Maqaa, E.C. dhaloota, teessoo fi bilbila hatattamaa\n' +
-      '• <b>4/4 Suuraa &amp; Kaffaltii:</b> Suuraa fuulaa qulqulluu (Selfie), Kaardii Ministeeraa / Tiraanskriiptii fi nagahee kaffaltii CBE\n\n' +
-      '<i>Yeroo xumurtan koodii <code>APP-...</code> ni argattu. Qabduu armaan gadii tuqaa:</i>',
+      '📘 <b>BIFTU BARI • REGISTRATION GUIDE</b>\n' +
+      '<pre>[ 1/4 ]  Category (New / Returning ENR)\n' +
+      '[ 2/4 ]  Grade 9–12 &amp; Stream\n' +
+      '[ 3/4 ]  Profile, E.C. DOB &amp; Contact\n' +
+      '[ 4/4 ]  Portrait, Card &amp; CBE Receipt</pre>\n' +
+      '<blockquote>✦ <i>Yeroo xumurtan koodii <code>APP-...</code> ni argattu.</i></blockquote>',
     noTasks: '📚 Ammaaf hojiin manaa ykn yaadannoon kutaaf ergame hin jiru.',
     noNotices: '📢 Ammaaf beeksisni haaraan hin jiru.',
     noMarks: '📊 Qabxiin bara kanaa ammaaf hin galmoofne.',
     detailedHiddenNote:
-      '<i>Ibsa: Bulchiinsi Mana Barumsaa qabxii bal’aa (Continuous/Midterm/Final) dhoksuu filateera; ida’ama qofa agarsiisa.</i>',
+      '<blockquote>ℹ️ <i>Bulchiinsi Mana Barumsaa qabxii bal’aa dhoksuu filateera; ida’ama qofa agarsiisa.</i></blockquote>',
   },
   AM: {
-    schoolTitle: '🏫 <b>ቢፍቱ ባሪ ሁለተኛ ደረጃ ትምህርት ቤት</b>',
+    schoolTitle: '✦ <b>BIFTU BARI SECONDARY SCHOOL • OS</b>',
     welcomeIntro:
-      'እንኳን ደህና መጡ! የቢፍቱ ባሪ ትምህርት ቤት አገልግሎቶችን በቴሌግራም ለማግኘት ከታች ያለውን አማራጭ ይምረጡ።',
-    btnStatus: '🔎 የምዝገባ ሁኔታ',
-    btnFindId: '🪪 ENR መለያ መፈለጊያ',
+      '<i>ቢፍቱ ባሪ ሁለተኛ ደረጃ ትምህርት ቤት · ኦሮሚያ</i>\n' +
+      '<pre>[ SYSTEM ]  Online • Live Sync\n' +
+      '[ YEAR   ]  2019 E.C. / 2026–27\n' +
+      '[ PORTAL ]  OM • AM • EN Ready</pre>\n' +
+      '<blockquote>✦ ምዝገባ፣ ውጤትና የትምህርት ቤት አገልግሎቶችን ለመጠቀም ከታች ያለውን ይንኩ።</blockquote>',
+    btnStatus: '⚡ የምዝገባ ሁኔታ',
+    btnFindId: '🆔 ENR መፈለጊያ',
     btnStudentPortal: '🎓 የተማሪ ፖርታል',
-    btnTeacherPortal: '👩‍🏫 የመምህር ፖርታል',
-    btnGuide: '📘 የምዝገባ መመሪያ',
-    btnAbout: 'ℹ️ ስለ ትምህርት ቤቱ',
-    btnEnrollOnline: '📝 በቴሌግራም ይመዝገቡ',
-    btnEnroll: '🌐 በድረ-ገጽ ይመዝገቡ',
-    btnVerify: '✅ መታወቂያ ማረጋገጫ',
-    btnLang: '🌐 ቋንቋ ቀይር',
-    btnPending: '⏳ በመጠባበቅ ላይ ያሉ',
-    btnSummary: '📊 አጭር ሪፖርት',
-    btnMarks: '📊 ውጤቴ (/marks)',
-    btnTasks: '📚 ስራዎች (/tasks)',
-    btnNotices: '📢 ማስታወቂያ (/notices)',
+    btnTeacherPortal: '👨‍🏫 የመምህር ፖርታል',
+    btnGuide: '📘 መመሪያ',
+    btnAbout: '🏛 ስለ ትምህርት ቤቱ',
+    btnEnrollOnline: '✦ ምዝገባ ጀምር',
+    btnEnroll: '🌐 ድረ-ገጽ',
+    btnVerify: '✅ መታወቂያ አረጋግጥ',
+    btnLang: '🌐 ቋንቋ',
+    btnPending: '⏳ በመጠባበቅ ላይ',
+    btnSummary: '📊 ሪፖርት',
+    btnMarks: '📊 ውጤቴ',
+    btnTasks: '📚 ስራዎች',
+    btnNotices: '📢 ማስታወቂያ',
     btnMyClasses: '🏫 ክፍሎቼ',
-    btnUnlink: '🔓 ማቋረጥ (/unlink)',
+    btnUnlink: '🔓 ማቋረጥ',
     btnClean: '🧹 አጽዳ (/clean)',
     btnCancel: '✖️ ሰርዝ',
+    btnOpenMiniApp: '✦ OPEN BIFTU BARI PORTAL (MINI APP)',
     cleanedMsg:
-      '✅ ጊዜያዊ የሂደት መልዕክቶች ተጽድተዋል። ዋና ማስረጃዎች እና ውጤቶች አልተነኩም።',
-    langChoosePrompt: '🌐 የሚጠቀሙበትን ቋንቋ ይምረጡ:',
+      '✦ <b>TEMPORARY PROMPTS CLEARED</b>\n<i>ዋና የምዝገባ ደረሰኞች እና ውጤቶች አልተነኩም።</i>',
+    langChoosePrompt: '🌐 <b>ቋንቋ ይምረጡ</b>\nየሚጠቀሙበትን ቋንቋ ይምረጡ:',
     langSaved: '✅ ቋንቋዎ ወደ <b>አማርኛ</b> ተቀይሯል።',
     askAppCode:
-      '🔎 <b>የምዝገባ ሁኔታ መከታተያ</b>\nየማመልከቻ ኮድዎን (ምሳሌ: <code>APP-2019-0012</code>) ይላኩ:',
+      '⚡ <b>APPLICATION TELEMETRY</b>\nየማመልከቻ ኮድዎን ይላኩ (<i>ምሳሌ:</i> <code>APP-2019-0012</code>):',
     invalidAppCode:
-      '⚠️ ትክክለኛ የማመልከቻ ኮድ አይደለም። ምሳሌ: <code>APP-2019-0012</code>። እንደገና ይሞክሩ ወይም /cancel ይንኩ።',
+      '⚠️ <b>ትክክለኛ የማመልከቻ ኮድ አይደለም</b>\nምሳሌ: <code>APP-2019-0012</code>። እንደገና ይሞክሩ ወይም <code>/cancel</code> ይንኩ።',
     appNotFound: '❌ በዚህ ኮድ የተመዘገበ ማመልከቻ አልተገኘም።',
-    statusPending: '⏳ በመጠባበቅ ላይ (የአስተዳደር ማረጋገጫ)',
-    statusApproved: '✅ ጸድቋል (Approved)',
-    statusRejected: '❌ ውድቅ ተደርጓል (Rejected)',
+    statusPending: 'PENDING APPROVAL',
+    statusApproved: 'APPROVED',
+    statusRejected: 'REJECTED',
     findIdStart:
-      '🪪 <b>የነባር ተማሪ ENR መለያ መፈለጊያ</b>\nደረጃ 1/3: የተማሪውን ሙሉ ስም (እንደተመዘገበው) ያስገቡ:',
+      '🆔 <b>RETURNING ENR ID FINDER</b>\n<pre>[ STEP   ]  1/3 • FULL NAME</pre>\nየተማሪውን ሙሉ ስም (እንደተመዘገበው) ያስገቡ:',
     findIdAskDob:
-      'ደረጃ 2/3: የኢትዮጵያ የልደት ቀን (E.C.) በ <code>YYYY-MM-DD</code> መልክ ያስገቡ (ምሳሌ: <code>2002-05-14</code>):',
+      '🎂 <b>RETURNING ENR ID FINDER</b>\n<pre>[ STEP   ]  2/3 • BIRTH DATE (E.C.)</pre>\nበ <code>YYYY-MM-DD</code> መልክ ያስገቡ (<i>ምሳሌ:</i> <code>2002-05-14</code>):',
     findIdInvalidDob:
-      '⚠️ የልደት ቀን በ <code>YYYY-MM-DD</code> መልክ መሆን አለበት።',
+      '⚠️ <b>ቅርጹ ትክክል አይደለም</b>\nየልደት ቀን በ <code>YYYY-MM-DD</code> መልክ መሆን አለበት።',
     findIdAskPhone:
-      'ደረጃ 3/3: የአደጋ ጊዜ ተጠሪ ስልክ ቁጥር ያስገቡ:',
+      '📱 <b>RETURNING ENR ID FINDER</b>\n<pre>[ STEP   ]  3/3 • EMERGENCY PHONE</pre>\nየአደጋ ጊዜ ተጠሪ ስልክ ቁጥር ያስገቡ:',
     findIdRateLimited:
-      '⏳ በጣም ብዙ ሙከራዎች አድርገዋል። እባክዎ ከ15 ደቂቃ በኋላ ይሞክሩ።',
+      '⏳ <b>ብዙ ሙከራዎች ተደርገዋል</b>\nእባክዎ ከ<code>15</code> ደቂቃ በኋላ ይሞክሩ።',
     findIdNotFound:
-      '❌ ተዛማጅ ንቁ የተማሪ መረጃ አልተገኘም። ሙሉ ስም፣ የልደት ቀን (E.C.) እና የአደጋ ጊዜ ስልክ በትክክል መግባታቸውን ያረጋግጡ።',
-    findIdFound: '✅ <b>የተማሪ ENR መለያዎ ተገኝቷል</b>',
+      '❌ <b>ተዛማጅ የተማሪ መረጃ አልተገኘም</b>\nሙሉ ስም፣ የልደት ቀን (E.C.) እና የአደጋ ጊዜ ስልክ በትክክል መግባታቸውን ያረጋግጡ።',
+    findIdFound: '✦ <b>RETURNING STUDENT ID FOUND</b>',
     linkPromptId:
-      '🔐 <b>መለያን ከቴሌግራም ጋር ማገናኘት</b>\nየተማሪ ENR መለያ (<code>ENR-...</code>) ወይም የመምህር/አድሚን የተጠቃሚ ስም (username) ይላኩ:',
+      '🔐 <b>PORTAL ACCOUNT LINK</b>\n<pre>[ STEP   ]  1/2 • ACCOUNT ID</pre>\nየተማሪ ENR መለያ (<code>ENR-...</code>) ወይም የመምህር/አድሚን የተጠቃሚ ስም ይላኩ:',
     linkPromptPassword:
-      '🔑 የይለፍ ቃልዎን (Password) ይላኩ።\n<i>(ለደህንነትዎ ሲባል የይለፍ ቃል መልዕክትዎ ወዲያውኑ ይሰረዛል።)</i>',
+      '🔑 <b>PORTAL ACCOUNT LINK</b>\n<pre>[ STEP   ]  2/2 • PASSWORD</pre>\nየይለፍ ቃልዎን ይላኩ።\n\n<blockquote>🔒 <i>ለደህንነትዎ ሲባል የይለፍ ቃል መልዕክትዎ ወዲያውኑ ይሰረዛል።</i></blockquote>',
     linkFailed:
-      '❌ መለያ ወይም የይለፍ ቃል ትክክል አይደለም ወይም መለያው ታግዷል። /link በመንካት እንደገና ይሞክሩ።',
+      '❌ <b>ማገናኘት አልተቻለም</b>\nመለያ ወይም የይለፍ ቃል ትክክል አይደለም ወይም መለያው ታግዷል። <code>/link</code> በመንካት እንደገና ይሞክሩ።',
     linkSuccessStudent:
-      '✅ <b>የተማሪ ፖርታልዎ ተገናኝቷል!</b>\nአሁን /marks፣ /tasks እና /notices መጠቀም ይችላሉ።',
+      '✦ <b>STUDENT PORTAL • CONNECTED</b>\n<pre>[ STATUS ]  Verified • Live Sync\n[ MARKS  ]  /marks\n[ TASKS  ]  /tasks\n[ NOTICE ]  /notices</pre>',
     linkSuccessTeacher:
-      '✅ <b>የመምህር ፖርታልዎ ተገናኝቷል!</b>\nአሁን /myclasses እና የሰራተኞች ማስታወቂያ መቀበል ይችላሉ።',
+      '✦ <b>TEACHER PORTAL • CONNECTED</b>\n<pre>[ STATUS ]  Verified • Live Sync\n[ CLASS  ]  /myclasses\n[ NOTICE ]  Live Staff Alerts</pre>',
     linkSuccessAdmin:
-      '✅ <b>የአድሚን ፖርታልዎ ተገናኝቷል!</b>\nአሁን /pending እና /summary መጠቀም ይችላሉ።',
-    unlinked: '🔓 መለያዎ ተቋርጧል። እንደገና ለማገናኘት /link ይጠቀሙ።',
+      '✦ <b>ADMIN PORTAL • CONNECTED</b>\n<pre>[ STATUS ]  Verified • Live Sync\n[ QUEUE  ]  /pending\n[ REPORT ]  /summary</pre>',
+    unlinked: '🔓 መለያዎ ተቋርጧል። እንደገና ለማገናኘት <code>/link</code> ይጠቀሙ።',
     notLinkedStudent:
-      '🔒 ይህን ትዕዛዝ ለመጠቀም በመጀመሪያ የተማሪ ፖርታልዎን በ /link ያገናኙ።',
+      '🔒 ይህን ትዕዛዝ ለመጠቀም በመጀመሪያ የተማሪ ፖርታልዎን በ <code>/link</code> ያገናኙ።',
     notLinkedTeacher:
-      '🔒 ይህን ትዕዛዝ ለመጠቀም በመጀመሪያ የመምህር ፖርታልዎን በ /link ያገናኙ።',
+      '🔒 ይህን ትዕዛዝ ለመጠቀም በመጀመሪያ የመምህር ፖርታልዎን በ <code>/link</code> ያገናኙ።',
     adminOnly: '⛔ ይህ ትዕዛዝ ለትምህርት ቤቱ አድሚን ብቻ የተፈቀደ ነው።',
     cancelled: '✅ ሂደቱ ተሰርዟል።',
     guideMsg:
-      '📘 <b>የቢፍቱ ባሪ የመስመር ላይ ምዝገባ መመሪያ</b>\n\n' +
-      '• <b>1/4 ምድብ:</b> አዲስ (9ኛ ክፍል / ዝውውር) ወይም ነባር ተማሪ (ENR-...)\n' +
-      '• <b>2/4 ክፍል እና ዘርፍ:</b> ከ9–12ኛ ክፍል እና የተፈጥሮ / የማህበራዊ ሳይንስ\n' +
-      '• <b>3/4 የግል መረጃ:</b> ሙሉ ስም፣ የልደት ቀን (E.C.)፣ አድራሻ እና የአደጋ ጊዜ ስልክ\n' +
-      '• <b>4/4 ፎቶ እና ክፍያ:</b> ግልጽ የፊት ፎቶ (Selfie)፣ የ8ኛ ክፍል ካርድ / ትራንስክሪፕት እና የCBE ደረሰኝ\n\n' +
-      '<i>ሲጨርሱ <code>APP-...</code> ኮድ ያገኛሉ። ከታች ያለውን ቁልፍ ይንኩ:</i>',
+      '📘 <b>BIFTU BARI • REGISTRATION GUIDE</b>\n' +
+      '<pre>[ 1/4 ]  Category (New / Returning ENR)\n' +
+      '[ 2/4 ]  Grade 9–12 &amp; Stream\n' +
+      '[ 3/4 ]  Profile, E.C. DOB &amp; Contact\n' +
+      '[ 4/4 ]  Portrait, Card &amp; CBE Receipt</pre>\n' +
+      '<blockquote>✦ <i>ሲጨርሱ <code>APP-...</code> ኮድ ያገኛሉ።</i></blockquote>',
     noTasks: '📚 ለአሁኑ ለክፍልዎ የተላከ የቤት ስራ ወይም ማስታወሻ የለም።',
     noNotices: '📢 ለአሁኑ አዲስ ማስታወቂያ የለም።',
     noMarks: '📊 ለዚህ የትምህርት ዘመን የተመዘገበ ውጤት ገና የለም።',
     detailedHiddenNote:
-      '<i>ማሳሰቢያ: ትምህርት ቤቱ ዝርዝር ነጥቦችን መደበቅን መርጧል፤ ጠቅላላ ውጤት ብቻ ይታያል።</i>',
+      '<blockquote>ℹ️ <i>ትምህርት ቤቱ ዝርዝር ነጥቦችን መደበቅን መርጧል፤ ጠቅላላ ውጤት ብቻ ይታያል።</i></blockquote>',
   },
   EN: {
-    schoolTitle: '🏫 <b>Biftu Bari Secondary School</b>',
+    schoolTitle: '✦ <b>BIFTU BARI SECONDARY SCHOOL • OS</b>',
     welcomeIntro:
-      'Welcome! Choose an action below to check enrollment, recover an ENR ID, or open your verified Student/Teacher companion.',
-    btnStatus: '🔎 Application Status',
-    btnFindId: '🪪 Find ENR ID',
+      '<i>Kore Woreda • West Arsi Zone • Oromia</i>\n' +
+      '<pre>[ SYSTEM ]  Online • Live Sync\n' +
+      '[ YEAR   ]  2019 E.C. / 2026–27\n' +
+      '[ PORTAL ]  OM • AM • EN Ready</pre>\n' +
+      '<blockquote>✦ Tap a module below to register, track applications, or launch your verified portal.</blockquote>',
+    btnStatus: '⚡ Status Tracker',
+    btnFindId: '🆔 Find ENR ID',
     btnStudentPortal: '🎓 Student Portal',
-    btnTeacherPortal: '👩‍🏫 Teacher Portal',
-    btnGuide: '📘 Registration Guide',
-    btnAbout: 'ℹ️ School Info',
-    btnEnrollOnline: '📝 Online Registration',
-    btnEnroll: '🌐 Web Registration',
-    btnVerify: '✅ Verify Student ID',
-    btnLang: '🌐 Change Language',
-    btnPending: '⏳ Pending Approvals',
-    btnSummary: '📊 School Summary',
-    btnMarks: '📊 Marks (/marks)',
-    btnTasks: '📚 Tasks (/tasks)',
-    btnNotices: '📢 Notices (/notices)',
+    btnTeacherPortal: '👨‍🏫 Teacher Portal',
+    btnGuide: '📘 Guide',
+    btnAbout: '🏛 School Info',
+    btnEnrollOnline: '✦ Register',
+    btnEnroll: '🌐 Web Form',
+    btnVerify: '✅ Verify ID',
+    btnLang: '🌐 Language',
+    btnPending: '⏳ Pending',
+    btnSummary: '📊 Summary',
+    btnMarks: '📊 Marks',
+    btnTasks: '📚 Tasks',
+    btnNotices: '📢 Notices',
     btnMyClasses: '🏫 My Classes',
-    btnUnlink: '🔓 Unlink (/unlink)',
+    btnUnlink: '🔓 Unlink',
     btnClean: '🧹 Clear Prompts (/clean)',
     btnCancel: '✖️ Cancel',
+    btnOpenMiniApp: '✦ OPEN BIFTU BARI PORTAL (MINI APP)',
     cleanedMsg:
-      '✅ Temporary step prompts cleared. Essential receipts, marks, and notices are untouched.',
-    langChoosePrompt: '🌐 Choose your preferred language:',
+      '✦ <b>TEMPORARY PROMPTS CLEARED</b>\n<i>Your permanent receipts, marks, and school notices remain untouched.</i>',
+    langChoosePrompt: '🌐 <b>Choose Language</b>\nSelect your preferred language:',
     langSaved: '✅ Your language has been switched to <b>English</b>.',
     askAppCode:
-      '🔎 <b>Public Application Tracker</b>\nSend your application code (example: <code>APP-2019-0012</code>):',
+      '⚡ <b>APPLICATION TELEMETRY</b>\nSend your application code (<i>example:</i> <code>APP-2019-0012</code>):',
     invalidAppCode:
-      '⚠️ Invalid application code format. Example: <code>APP-2019-0012</code>. Try again or tap /cancel.',
+      '⚠️ <b>Invalid Application Code</b>\nExample: <code>APP-2019-0012</code>. Try again or tap <code>/cancel</code>.',
     appNotFound: '❌ No application was found matching that code.',
-    statusPending: '⏳ Pending Admin Approval',
-    statusApproved: '✅ Approved',
-    statusRejected: '❌ Rejected',
+    statusPending: 'PENDING APPROVAL',
+    statusApproved: 'APPROVED',
+    statusRejected: 'REJECTED',
     findIdStart:
-      '🪪 <b>Returning Student ENR ID Finder</b>\nStep 1/3: Send the student’s exact <b>Full Name</b> as registered:',
+      '🆔 <b>RETURNING ENR ID FINDER</b>\n<pre>[ STEP   ]  1/3 • FULL NAME</pre>\nSend the student’s exact <b>Full Name</b> as registered:',
     findIdAskDob:
-      'Step 2/3: Send Ethiopian Date of Birth (E.C.) as <code>YYYY-MM-DD</code> (example: <code>2002-05-14</code>):',
+      '🎂 <b>RETURNING ENR ID FINDER</b>\n<pre>[ STEP   ]  2/3 • BIRTH DATE (E.C.)</pre>\nSend as <code>YYYY-MM-DD</code> (<i>example:</i> <code>2002-05-14</code>):',
     findIdInvalidDob:
-      '⚠️ Date of birth must use <code>YYYY-MM-DD</code> format.',
+      '⚠️ <b>Invalid Format</b>\nDate of birth must use <code>YYYY-MM-DD</code> format.',
     findIdAskPhone:
-      'Step 3/3: Send the registered <b>Emergency Contact Number</b>:',
+      '📱 <b>RETURNING ENR ID FINDER</b>\n<pre>[ STEP   ]  3/3 • EMERGENCY PHONE</pre>\nSend the registered <b>Emergency Contact Number</b>:',
     findIdRateLimited:
-      '⏳ Too many lookup attempts. Please wait 15 minutes and try again.',
+      '⏳ <b>Too Many Attempts</b>\nPlease wait <code>15</code> minutes and try again.',
     findIdNotFound:
-      '❌ No matching active student record was found. Double-check full name, E.C. date of birth, and emergency contact number.',
-    findIdFound: '✅ <b>Returning Student ID Found</b>',
+      '❌ <b>No Matching Student Record</b>\nDouble-check the full name, E.C. date of birth, and emergency contact number.',
+    findIdFound: '✦ <b>RETURNING STUDENT ID FOUND</b>',
     linkPromptId:
-      '🔐 <b>Link Your School Account</b>\nSend your Student ENR ID (<code>ENR-...</code>) or Staff/Admin username:',
+      '🔐 <b>PORTAL ACCOUNT LINK</b>\n<pre>[ STEP   ]  1/2 • ACCOUNT ID</pre>\nSend your Student ENR ID (<code>ENR-...</code>) or Staff/Admin username:',
     linkPromptPassword:
-      '🔑 Now send your portal <b>password</b>.\n<i>(For security, your password message is deleted immediately.)</i>',
+      '🔑 <b>PORTAL ACCOUNT LINK</b>\n<pre>[ STEP   ]  2/2 • PASSWORD</pre>\nNow send your portal <b>password</b>.\n\n<blockquote>🔒 <i>For security, your password message is deleted immediately.</i></blockquote>',
     linkFailed:
-      '❌ Invalid ID/username or password, or account is disabled. Tap /link to try again.',
+      '❌ <b>Sign-In Failed</b>\nInvalid ID/username or password, or account is disabled. Tap <code>/link</code> to try again.',
     linkSuccessStudent:
-      '✅ <b>Student Account Linked!</b>\nYou can now use /marks, /tasks, and /notices.',
+      '✦ <b>STUDENT PORTAL • CONNECTED</b>\n<pre>[ STATUS ]  Verified • Live Sync\n[ MARKS  ]  /marks\n[ TASKS  ]  /tasks\n[ NOTICE ]  /notices</pre>',
     linkSuccessTeacher:
-      '✅ <b>Teacher Account Linked!</b>\nYou can now use /myclasses and receive staff notices.',
+      '✦ <b>TEACHER PORTAL • CONNECTED</b>\n<pre>[ STATUS ]  Verified • Live Sync\n[ CLASS  ]  /myclasses\n[ NOTICE ]  Live Staff Alerts</pre>',
     linkSuccessAdmin:
-      '✅ <b>Admin Account Linked!</b>\nYou can now use /pending and /summary.',
-    unlinked: '🔓 Your Telegram chat has been unlinked. Use /link anytime to reconnect.',
+      '✦ <b>ADMIN PORTAL • CONNECTED</b>\n<pre>[ STATUS ]  Verified • Live Sync\n[ QUEUE  ]  /pending\n[ REPORT ]  /summary</pre>',
+    unlinked: '🔓 Your Telegram chat has been unlinked. Use <code>/link</code> anytime to reconnect.',
     notLinkedStudent:
-      '🔒 Link your student account first using /link before checking marks or tasks.',
+      '🔒 Link your student account first using <code>/link</code> before checking marks or tasks.',
     notLinkedTeacher:
-      '🔒 Link your teacher account first using /link before viewing classes.',
+      '🔒 Link your teacher account first using <code>/link</code> before viewing classes.',
     adminOnly: '⛔ This command is restricted to verified School Admin accounts.',
     cancelled: '✅ Cancelled.',
     guideMsg:
-      '📘 <b>Biftu Bari Online Registration Guide</b>\n\n' +
-      '• <b>1/4 Category:</b> New (Grade 9 / Transfer) or Returning Student (ENR-...)\n' +
-      '• <b>2/4 Grade &amp; Stream:</b> Grade 9–12 and Natural / Social Science stream\n' +
-      '• <b>3/4 Student Info:</b> Full name, E.C. birth date, address &amp; emergency contact\n' +
-      '• <b>4/4 Portrait &amp; Fee:</b> Clear front-facing portrait photo, Grade 8 card / transcript &amp; CBE receipt\n\n' +
-      '<i>Once confirmed, you will receive an <code>APP-...</code> tracking code:</i>',
+      '📘 <b>BIFTU BARI • REGISTRATION GUIDE</b>\n' +
+      '<pre>[ 1/4 ]  Category (New / Returning ENR)\n' +
+      '[ 2/4 ]  Grade 9–12 &amp; Stream\n' +
+      '[ 3/4 ]  Profile, E.C. DOB &amp; Contact\n' +
+      '[ 4/4 ]  Portrait, Card &amp; CBE Receipt</pre>\n' +
+      '<blockquote>✦ <i>Once confirmed, you receive an <code>APP-...</code> tracking code.</i></blockquote>',
     noTasks: '📚 No assignments, worksheets, or notes posted for your section yet.',
     noNotices: '📢 No active announcements right now.',
     noMarks: '📊 No marks have been recorded for the active academic year yet.',
     detailedHiddenNote:
-      '<i>Note: School Administration currently shows subject totals only (component scores hidden).</i>',
+      '<blockquote>ℹ️ <i>School Administration currently shows subject totals only (component scores hidden).</i></blockquote>',
   },
 } as const;
 
-const TRILINGUAL_START_PROMPT =
-  'Baga gara Mana Barumsaa Sadarkaa 2ffaa Biftu Bari nagaan dhuftan! / እንኳን ወደ ቢፍቱ ባሪ ሁለተኛ ደረጃ ትምህርት ቤት በደህና መጡ! / Welcome to Biftu Bari Secondary School! — Maaloo afaan keessan filadhaa / ቋንቋ ይምረጡ / Choose your language:';
+const TRILINGUAL_START_PROMPT = [
+  '✦ <b>MANA BARUMSAA SADARKAA 2FFAA BIFTU BARI</b>',
+  '<i>Kore Woreda • West Arsi Zone • Oromia</i>',
+  '<pre>[ SYSTEM ]  Online • Live Sync\n[ PORTAL ]  OM • AM • EN Ready</pre>',
+  '<blockquote>✦ <i>Afaan filadhaa · ቋንቋ ይምረጡ · Choose language</i></blockquote>',
+  '<b>ቢፍቱ ባሪ ሁለተኛ ደረጃ ትምህርት ቤት</b> · <b>BIFTU BARI OS</b>',
+].join('\n');
 
 const TRILINGUAL_LANG_BUTTONS: InlineButton[][] = [
-  [{text: 'Afaan Oromo', callback_data: 'lang:OM'}],
-  [{text: 'አማርኛ (Amharic)', callback_data: 'lang:AM'}],
-  [{text: 'English', callback_data: 'lang:EN'}],
+  [{text: '✦ Afaan Oromo', callback_data: 'lang:OM'}],
+  [{text: '✦ አማርኛ (Amharic)', callback_data: 'lang:AM'}],
+  [{text: '✦ English', callback_data: 'lang:EN'}],
 ];
 
 function isConfiguredAdminChat(env: TelegramBotEnv, chatId: string): boolean {
@@ -1655,6 +1834,31 @@ function buildWizardHandlers(
   return {wizardDeps, persistDraft, clearDraftAndLinkApp};
 }
 
+function buildPortalLaunchButton(label: string, publicOrigin: string): InlineButton | null {
+  const clean = publicOrigin.trim().replace(/\/+$/, '');
+  if (!clean) return null;
+  if (/^https:\/\//i.test(clean)) {
+    return {text: label, web_app: {url: clean}};
+  }
+  return {text: label, url: clean};
+}
+
+function resolveEnvPublicOrigin(env: TelegramBotEnv): string {
+  const explicitUrl = env.PUBLIC_SITE_URL?.trim();
+  if (explicitUrl && /^https?:\/\//i.test(explicitUrl)) {
+    return explicitUrl.replace(/\/+$/, '');
+  }
+  const explicitOrigin = env.PUBLIC_SITE_ORIGIN?.trim();
+  if (explicitOrigin && /^https?:\/\//i.test(explicitOrigin)) {
+    return explicitOrigin.replace(/\/+$/, '');
+  }
+  const origins = env.ALLOWED_ORIGINS?.split(',').map((o) => o.trim()).filter(Boolean) || [];
+  const httpsOrigin = origins.find((o) => o.startsWith('https://'));
+  if (httpsOrigin) return httpsOrigin.replace(/\/+$/, '');
+  if (origins[0]) return origins[0].replace(/\/+$/, '');
+  return '';
+}
+
 function buildMainMenuKeyboard(
   lang: TelegramLang,
   publicOrigin: string,
@@ -1662,19 +1866,31 @@ function buildMainMenuKeyboard(
   isAdminChat: boolean,
 ): InlineButton[][] {
   const t = LABELS[lang];
+  const cleanOrigin = publicOrigin.trim().replace(/\/+$/, '');
   const rows: InlineButton[][] = [
-    [{text: t.btnEnrollOnline, callback_data: 'reg:start'}],
-    [{text: t.btnStatus, callback_data: 'menu:status'}],
-    [{text: t.btnFindId, callback_data: 'menu:findid'}],
-    [{text: t.btnStudentPortal, callback_data: 'menu:student'}],
-    [{text: t.btnTeacherPortal, callback_data: 'menu:teacher'}],
+    [
+      {text: t.btnEnrollOnline, callback_data: 'reg:start'},
+      {text: t.btnStatus, callback_data: 'menu:status'},
+    ],
+    [
+      {text: t.btnFindId, callback_data: 'menu:findid'},
+      {text: t.btnStudentPortal, callback_data: 'menu:student'},
+    ],
+    [
+      {text: t.btnTeacherPortal, callback_data: 'menu:teacher'},
+      {text: t.btnLang, callback_data: 'menu:lang'},
+    ],
   ];
 
-  if (publicOrigin) {
-    rows.push([{text: t.btnGuide, url: `${publicOrigin}/?guide=1`}]);
-    rows.push([{text: t.btnAbout, url: `${publicOrigin}/?about=1`}]);
-    rows.push([{text: t.btnEnroll, url: `${publicOrigin}/?enroll=1`}]);
-    rows.push([{text: t.btnVerify, url: `${publicOrigin}/?verify=1`}]);
+  if (cleanOrigin) {
+    rows.push([
+      {text: t.btnGuide, url: `${cleanOrigin}/?guide=1`},
+      {text: t.btnAbout, url: `${cleanOrigin}/?about=1`},
+    ]);
+    rows.push([
+      {text: t.btnEnroll, url: `${cleanOrigin}/?enroll=1`},
+      {text: t.btnVerify, url: `${cleanOrigin}/?verify=1`},
+    ]);
   }
 
   if (isVerifiedStudentLink(link)) {
@@ -1700,8 +1916,12 @@ function buildMainMenuKeyboard(
     ]);
   }
 
-  rows.push([{text: t.btnLang, callback_data: 'menu:lang'}]);
   rows.push([{text: t.btnClean, callback_data: 'action:clean'}]);
+
+  const miniAppBtn = buildPortalLaunchButton(t.btnOpenMiniApp, cleanOrigin);
+  if (miniAppBtn) {
+    rows.push([miniAppBtn]);
+  }
   return rows;
 }
 
@@ -1761,7 +1981,7 @@ async function sendApplicationStatusResult(
   }
 
   const row = await env.DB.prepare(
-    `SELECT application_code, student_type, new_admission_subtype, decision_status,
+    `SELECT application_code, student_type, new_admission_subtype, expected_fee_etb, decision_status,
             admin_feedback, assigned_enrollment_id, assigned_grade, assigned_section, submitted_at
      FROM online_enrollments
      WHERE application_code = ?
@@ -1772,6 +1992,7 @@ async function sendApplicationStatusResult(
       application_code: string;
       student_type: string;
       new_admission_subtype: string | null;
+      expected_fee_etb: number | null;
       decision_status: 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED';
       admin_feedback: string;
       assigned_enrollment_id: string | null;
@@ -1792,24 +2013,43 @@ async function sendApplicationStatusResult(
       : row.decision_status === 'REJECTED'
         ? t.statusRejected
         : t.statusPending;
+  const feeValue = Number(row.expected_fee_etb ?? 0);
 
-  const lines: string[] = [
-    `🔎 <b>${escapeHtml(row.application_code)}</b>`,
-    `• Category / Gosa: ${escapeHtml(categoryLabel)}`,
-    `• Status / Haala: ${statusLabel}`,
+  const hudRows: string[] = [
+    `[ APP ID  ]  ${escapeHtml(row.application_code)}`,
+    `[ TYPE    ]  ${escapeHtml(categoryLabel)}`,
+    `[ FEE     ]  ${escapeHtml(feeValue.toLocaleString())} ETB`,
+    `[ STATUS  ]  ${escapeHtml(statusLabel)}`,
   ];
 
   if (row.decision_status === 'APPROVED') {
     if (row.assigned_enrollment_id) {
-      lines.push(`• ENR ID: <code>${escapeHtml(row.assigned_enrollment_id)}</code>`);
+      hudRows.push(`[ ENR ID  ]  ${escapeHtml(row.assigned_enrollment_id)}`);
     }
     if (row.assigned_grade || row.assigned_section) {
-      lines.push(
-        `• Placement: Grade ${escapeHtml(row.assigned_grade ?? '')}${escapeHtml(row.assigned_section ?? '')}`,
+      hudRows.push(
+        `[ CLASS   ]  Grade ${escapeHtml(row.assigned_grade ?? '')}${escapeHtml(row.assigned_section ?? '')}`,
       );
     }
+  }
+
+  const lines: string[] = [
+    `✦ <b>APPLICATION TELEMETRY</b>`,
+    `<pre>${hudRows.join('\n')}</pre>`,
+  ];
+
+  if (row.decision_status === 'APPROVED') {
+    lines.push(
+      `<blockquote>✅ <i>Use <code>/link</code> with your official ENR ID to unlock marks, tasks, and notices.</i></blockquote>`,
+    );
   } else if (row.decision_status === 'REJECTED' && row.admin_feedback?.trim()) {
-    lines.push(`• Note: ${escapeHtml(row.admin_feedback.trim().slice(0, 300))}`);
+    lines.push(
+      `<blockquote>📝 <i>${escapeHtml(row.admin_feedback.trim().slice(0, 300))}</i></blockquote>`,
+    );
+  } else {
+    lines.push(
+      `<blockquote>⏳ <i>Track anytime with <code>/status ${escapeHtml(row.application_code)}</code>.</i></blockquote>`,
+    );
   }
 
   await sendTelegramMessage(botToken, chatId, lines.join('\n'));
@@ -1824,7 +2064,7 @@ async function sendStudentMarks(
   studentId: string,
 ): Promise<void> {
   const t = LABELS[lang];
-  const [studentRes, marksRes, subjectsRes, settingsRes] = await Promise.all([
+  const [studentRes, marksRes, subjectsRes, settingsRes, foldersRes] = await Promise.all([
     env.DB.prepare(
       `SELECT payload_json, deleted_at FROM sync_records WHERE collection = 'students' AND record_id = ? LIMIT 1`,
     )
@@ -1841,6 +2081,9 @@ async function sendStudentMarks(
     env.DB.prepare(
       `SELECT payload_json FROM sync_records WHERE collection = 'settings' AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 1`,
     ).first<{payload_json: string}>(),
+    env.DB.prepare(
+      `SELECT record_id, payload_json FROM sync_records WHERE collection = 'classFolders' AND deleted_at IS NULL`,
+    ).all<{record_id: string; payload_json: string}>(),
   ]);
 
   if (!studentRes || studentRes.deleted_at) {
@@ -1855,13 +2098,27 @@ async function sendStudentMarks(
       ? settings.academicYear.trim()
       : typeof student.academicYear === 'string'
         ? student.academicYear
-        : '';
+        : '2019';
   const activeSemester: 'S1' | 'S2' = settings.activeSemester === 'S2' ? 'S2' : 'S1';
   const showDetailedMarks = settings.showDetailedStudentMarks === true;
   const defaultPassMark =
     typeof settings.passMark === 'number' && Number.isFinite(settings.passMark)
       ? settings.passMark
       : 50;
+
+  let classLabel = '—';
+  const folderId = typeof student.folderId === 'string' ? student.folderId : '';
+  if (folderId) {
+    for (const r of foldersRes.results || []) {
+      if (r.record_id === folderId) {
+        const f = safeParseJson<{label?: unknown}>(r.payload_json, {});
+        classLabel = typeof f.label === 'string' && f.label.trim() ? f.label.trim() : folderId;
+        break;
+      }
+    }
+  } else if (student.grade) {
+    classLabel = `Grade ${String(student.grade)}${typeof student.section === 'string' ? student.section : ''}`;
+  }
 
   const subjectMap = new Map<string, {name: string; passThreshold: number}>();
   for (const row of subjectsRes.results || []) {
@@ -1890,10 +2147,10 @@ async function sendStudentMarks(
     return;
   }
 
+  const studentName = String(student.fullName || studentId).slice(0, 40);
   const lines: string[] = [
-    `📊 <b>${escapeHtml(student.fullName || studentId)}</b> (<code>${escapeHtml(studentId)}</code>)`,
-    `Semester: <b>${activeSemester}</b>${academicYear ? ` · ${escapeHtml(academicYear)} E.C.` : ''}`,
-    '',
+    `✦ <b>STUDENT ACADEMIC LEDGER</b>`,
+    `<pre>[ STUDENT ]  ${escapeHtml(studentName)}\n[ ID      ]  ${escapeHtml(studentId)}\n[ CLASS   ]  ${escapeHtml(classLabel)}\n[ STATUS  ]  ${escapeHtml(activeSemester)} • ${escapeHtml(academicYear)} E.C.</pre>`,
   ];
 
   let sum = 0;
@@ -1904,6 +2161,7 @@ async function sendStudentMarks(
     return subA.localeCompare(subB);
   });
 
+  const subjectCards: string[] = [];
   for (const m of semMarks) {
     const subId = typeof m.subjectId === 'string' ? m.subjectId : '';
     const meta = subjectMap.get(subId);
@@ -1916,16 +2174,16 @@ async function sendStudentMarks(
     const total = Number(m.total ?? continuous + midterm + finalExam);
 
     if (absentSkip) {
-      lines.push(`• <b>${escapeHtml(name)}</b>: Absent / Skipped`);
+      subjectCards.push(`⚪ <b>${escapeHtml(name)}</b> · <i>Absent / Skipped</i>`);
       continue;
     }
 
     sum += total;
     graded += 1;
-    const statusIcon = total >= pass ? '✅' : '⚠️';
+    const statusIcon = total >= pass ? '✦' : '⚠️';
 
     if (!showDetailedMarks) {
-      lines.push(`${statusIcon} <b>${escapeHtml(name)}</b>: <b>${total.toFixed(1)}</b>/100`);
+      subjectCards.push(`${statusIcon} <b>${escapeHtml(name)}</b> — <code>${total.toFixed(1)}/100</code>`);
     } else {
       const comps = Array.isArray(m.components) && m.components.length > 0
         ? m.components
@@ -1933,17 +2191,20 @@ async function sendStudentMarks(
               const obj = c as {label?: unknown; score?: unknown};
               return `${escapeHtml(String(obj.label || 'Part').slice(0, 20))}: ${Number(obj.score ?? 0)}`;
             })
-            .join(', ')
+            .join(' · ')
         : `CA ${continuous} · Mid ${midterm} · Final ${finalExam}`;
-      lines.push(
-        `${statusIcon} <b>${escapeHtml(name)}</b>: <b>${total.toFixed(1)}</b>/100\n   <i>(${comps})</i>`,
+      subjectCards.push(
+        `${statusIcon} <b>${escapeHtml(name)}</b> — <code>${total.toFixed(1)}/100</code>\n   <i>${comps}</i>`,
       );
     }
   }
 
+  lines.push(subjectCards.join('\n'));
+
   if (graded > 0) {
-    lines.push('');
-    lines.push(`📈 <b>Average:</b> ${(sum / graded).toFixed(2)}% (${graded} subjects)`);
+    lines.push(
+      `<blockquote>📈 <b>Average:</b> <code>${(sum / graded).toFixed(2)}%</code> · <b>Subjects:</b> <code>${graded}</code></blockquote>`,
+    );
   }
   if (!showDetailedMarks) {
     lines.push(t.detailedHiddenNote);
@@ -1958,6 +2219,7 @@ async function sendStudentTasks(
   lang: TelegramLang,
   env: TelegramBotEnv,
   sectionId: string | null,
+  studentId?: string | null,
 ): Promise<void> {
   const t = LABELS[lang];
   if (!sectionId) {
@@ -1965,7 +2227,7 @@ async function sendStudentTasks(
     return;
   }
 
-  const [matsRes, subjectsRes] = await Promise.all([
+  const [matsRes, subjectsRes, studentRes, folderRes] = await Promise.all([
     env.DB.prepare(
       `SELECT title, category, subject_id, body_text, due_date_ec, due_date_gc, author_name
        FROM section_materials
@@ -1988,6 +2250,18 @@ async function sendStudentTasks(
     env.DB.prepare(
       `SELECT payload_json FROM sync_records WHERE collection = 'subjects' AND deleted_at IS NULL`,
     ).all<{payload_json: string}>(),
+    studentId
+      ? env.DB.prepare(
+          `SELECT payload_json FROM sync_records WHERE collection = 'students' AND record_id = ? AND deleted_at IS NULL LIMIT 1`,
+        )
+          .bind(studentId)
+          .first<{payload_json: string}>()
+      : Promise.resolve(null),
+    env.DB.prepare(
+      `SELECT payload_json FROM sync_records WHERE collection = 'classFolders' AND record_id = ? AND deleted_at IS NULL LIMIT 1`,
+    )
+      .bind(sectionId)
+      .first<{payload_json: string}>(),
   ]);
 
   const subjectNames = new Map<string, string>();
@@ -2004,22 +2278,28 @@ async function sendStudentTasks(
     return;
   }
 
-  const lines = rows.map((m, idx) => {
+  const stuObj = studentRes ? safeParseJson<Record<string, unknown>>(studentRes.payload_json, {}) : {};
+  const stuName = String(stuObj.fullName || studentId || 'Verified Student').slice(0, 40);
+  const fldObj = folderRes ? safeParseJson<{label?: unknown}>(folderRes.payload_json, {}) : {};
+  const classLabel = typeof fldObj.label === 'string' && fldObj.label.trim() ? fldObj.label.trim() : sectionId;
+
+  const cards = rows.map((m, idx) => {
     const subj = m.subject_id ? subjectNames.get(m.subject_id) || m.subject_id : '';
     const due = m.due_date_ec || m.due_date_gc || '';
     const cat = m.category.replace('_', ' ');
-    return `${idx + 1}. <b>${escapeHtml(m.title)}</b> [${escapeHtml(cat)}]\n   ${
-      subj ? `${escapeHtml(subj)} · ` : ''
-    }${due ? `Due: <code>${escapeHtml(due)}</code> · ` : ''}By ${escapeHtml(m.author_name)}\n   ${escapeHtml(
+    return `<blockquote>${idx + 1}. <b>${escapeHtml(m.title)}</b> [<code>${escapeHtml(cat)}</code>]\n${
+      subj ? `📘 ${escapeHtml(subj)} · ` : ''
+    }${due ? `Due: <code>${escapeHtml(due)}</code> · ` : ''}<i>${escapeHtml(m.author_name)}</i>\n${escapeHtml(
       m.body_text.slice(0, 140),
-    )}${m.body_text.length > 140 ? '…' : ''}`;
+    )}${m.body_text.length > 140 ? '…' : ''}</blockquote>`;
   });
 
-  await sendTelegramMessage(
-    botToken,
-    chatId,
-    `📚 <b>Section Tasks & Notes</b>\n\n${lines.join('\n\n')}`,
-  );
+  const header = [
+    `✦ <b>STUDENT TASK &amp; NOTE FEED</b>`,
+    `<pre>[ STUDENT ]  ${escapeHtml(stuName)}\n[ ID      ]  ${escapeHtml(studentId || '—')}\n[ CLASS   ]  ${escapeHtml(classLabel)}\n[ STATUS  ]  ${rows.length} Active Items</pre>`,
+  ].join('\n');
+
+  await sendTelegramMessage(botToken, chatId, `${header}\n${cards.join('\n')}`);
 }
 
 async function sendStudentNotices(
@@ -2102,7 +2382,7 @@ async function sendStudentNotices(
   await sendTelegramMessage(
     botToken,
     chatId,
-    `📢 <b>School & Class Notices</b>\n\n${combined.slice(0, 8).join('\n\n')}`,
+    `📢 <b>School &amp; Class Notices</b>\n────────────────────\n${combined.slice(0, 8).join('\n\n')}`,
   );
 }
 
@@ -2157,31 +2437,32 @@ async function sendTeacherClasses(
 
   const lines: string[] = [
     `👩‍🏫 <b>${escapeHtml(teacher.fullName || 'Teacher')}</b>`,
+    '────────────────────',
   ];
   if (homeroomId) {
-    lines.push(`• Homeroom Class: <b>${escapeHtml(folderMap.get(homeroomId) || homeroomId)}</b>`);
+    lines.push(`🏫 <b>Homeroom Class:</b> <b>${escapeHtml(folderMap.get(homeroomId) || homeroomId)}</b>`);
   }
   if (assignedFolderIds.length > 0) {
     lines.push(
-      `• Assigned Sections: ${assignedFolderIds
-        .map((id) => escapeHtml(folderMap.get(id) || id))
-        .join(', ')}`,
+      `📋 <b>Assigned Sections:</b> ${assignedFolderIds
+        .map((id) => `<code>${escapeHtml(folderMap.get(id) || id)}</code>`)
+        .join(' · ')}`,
     );
   }
   if (pairs.length > 0) {
     lines.push('');
-    lines.push('<b>Subject Assignments:</b>');
+    lines.push('📚 <b>Subject Assignments:</b>');
     for (const pair of pairs.slice(0, 18)) {
       const [subId, secId] = pair.split('::');
       lines.push(
-        `• ${escapeHtml(subjectMap.get(subId) || subId)} → ${escapeHtml(
+        `• ${escapeHtml(subjectMap.get(subId) || subId)} → <code>${escapeHtml(
           folderMap.get(secId) || secId,
-        )}`,
+        )}</code>`,
       );
     }
   } else if (subjects.length > 0) {
     lines.push(
-      `• Subjects: ${subjects.map((id) => escapeHtml(subjectMap.get(id) || id)).join(', ')}`,
+      `📚 <b>Subjects:</b> ${subjects.map((id) => escapeHtml(subjectMap.get(id) || id)).join(', ')}`,
     );
   }
 
@@ -2215,23 +2496,31 @@ async function sendAdminPendingApprovals(
 
   const count = Number(agg?.cnt || 0);
   if (count === 0) {
-    await sendTelegramMessage(botToken, chatId, '✅ No pending online enrollment applications.');
+    await sendTelegramMessage(
+      botToken,
+      chatId,
+      `✦ <b>PENDING APPROVAL QUEUE</b>\n<pre>[ PENDING ]  0 Awaiting Review\n[ SYNC    ]  Live • Zero PII Mode</pre>`,
+    );
     return;
   }
 
-  const lines: string[] = [`⏳ <b>Pending Online Approvals (${count})</b>`, ''];
+  const lines: string[] = [
+    `✦ <b>PENDING APPROVAL QUEUE</b>`,
+    `<pre>[ PENDING ]  ${count} Awaiting Review\n[ SYNC    ]  Live • Zero PII Mode</pre>`,
+  ];
+  const queueRows: string[] = [];
   for (const row of latestRows.results || []) {
     const app = safeParseJson<{grade?: unknown; stream?: unknown}>(row.applicant_json, {});
     const cat = formatCategoryBadge(row.student_type, row.new_admission_subtype);
-    const grade = app.grade ? `Grade ${app.grade}` : 'Grade —';
-    lines.push(
-      `• <code>${escapeHtml(row.application_code)}</code> · ${escapeHtml(cat)} · ${escapeHtml(grade)}`,
+    const grade = app.grade ? `Grade ${escapeHtml(app.grade)}` : 'Grade —';
+    queueRows.push(
+      `✦ <code>${escapeHtml(row.application_code)}</code> · ${escapeHtml(cat)} · ${grade}`,
     );
   }
+  lines.push(queueRows.join('\n'));
 
-  const buttons: InlineButton[][] = publicOrigin
-    ? [[{text: 'Open Admin Dashboard', url: `${publicOrigin}/`}]]
-    : [];
+  const dashBtn = buildPortalLaunchButton('✦ Open Admin Dashboard', publicOrigin);
+  const buttons: InlineButton[][] = dashBtn ? [[dashBtn]] : [];
   await sendTelegramMessage(botToken, chatId, lines.join('\n'), buttons);
 }
 
@@ -2271,19 +2560,13 @@ async function sendAdminSummary(
   }
 
   const lines = [
-    `📊 <b>Biftu Bari School Snapshot</b>`,
-    `• Active Students: <b>${counts.students || 0}</b>`,
-    `• Active Teachers: <b>${counts.teachers || 0}</b>`,
-    `• Class Sections: <b>${counts.classFolders || 0}</b>`,
-    `• Subjects: <b>${counts.subjects || 0}</b>`,
-    `• Pending Approvals: <b>${Number(pendingRes?.cnt || 0)}</b>`,
-    `• Verified CBE SMS Credits: <b>${Number(cbeRes?.cnt || 0)}</b>`,
-    `• Linked Telegram: Students ${tgCounts.STUDENT || 0} · Staff ${(tgCounts.TEACHER || 0) + (tgCounts.ADMIN || 0)}`,
+    `✦ <b>BIFTU BARI • EXECUTIVE TELEMETRY</b>`,
+    `<pre>[ PENDING ]  ${Number(pendingRes?.cnt || 0)} Applications\n[ STUDENTS]  ${counts.students || 0} Active\n[ STAFF   ]  ${counts.teachers || 0} Teachers\n[ SYNC    ]  Live • D1 Online</pre>`,
+    `<blockquote>📊 <b>Classes:</b> <code>${counts.classFolders || 0}</code> · <b>Subjects:</b> <code>${counts.subjects || 0}</code>\n🏦 <b>CBE SMS:</b> <code>${Number(cbeRes?.cnt || 0)}</code> · <b>TG Links:</b> <code>${tgCounts.STUDENT || 0}</code> Stu / <code>${(tgCounts.TEACHER || 0) + (tgCounts.ADMIN || 0)}</code> Staff</blockquote>`,
   ];
 
-  const buttons: InlineButton[][] = publicOrigin
-    ? [[{text: 'Open Admin Dashboard', url: `${publicOrigin}/`}]]
-    : [];
+  const dashBtn = buildPortalLaunchButton('✦ Open Admin Dashboard', publicOrigin);
+  const buttons: InlineButton[][] = dashBtn ? [[dashBtn]] : [];
   await sendTelegramMessage(botToken, chatId, lines.join('\n'), buttons);
 }
 
@@ -2433,7 +2716,8 @@ async function handleLinkPasswordAttempt(
       : tgRole === 'TEACHER'
         ? t.linkSuccessTeacher
         : t.linkSuccessAdmin;
-  // Permanent standalone Linked Account Confirmation
+  // Send celebration sticker (non-blocking) right alongside permanent Linked Account Confirmation
+  await sendCelebrationMedia(botToken, chatId, env).catch(() => {});
   await sendTelegramMessage(botToken, chatId, successMsg);
 }
 
@@ -2549,9 +2833,10 @@ async function handleFindIdFinalCheck(
 
       const msg = [
         t.findIdFound,
-        `• ENR ID: <code>${escapeHtml(row.record_id)}</code>`,
-        `• Grade / Section: Grade ${safeGrade}${escapeHtml(safeSection)}`,
-        `• Stream: ${escapeHtml(safeStream)}`,
+        '────────────────────',
+        `🆔 <b>ENR ID:</b> <code>${escapeHtml(row.record_id)}</code>`,
+        `🎓 <b>Grade / Section:</b> Grade ${escapeHtml(safeGrade)}${escapeHtml(safeSection)}`,
+        `📘 <b>Stream:</b> ${escapeHtml(safeStream)}`,
       ].join('\n');
       // Standalone permanent Found ENR-... ID Result
       await sendTelegramMessage(botToken, chatId, msg);
@@ -2790,7 +3075,14 @@ export async function handlePostTelegramWebhook(
         }
       } else if (data === 'action:tasks') {
         if (isVerifiedStudentLink(ctx.link)) {
-          await sendStudentTasks(botToken, chatId, ctx.lang, env, ctx.link!.section_id);
+          await sendStudentTasks(
+            botToken,
+            chatId,
+            ctx.lang,
+            env,
+            ctx.link!.section_id,
+            ctx.link!.linked_record_id,
+          );
         } else {
           await sendTelegramMessage(botToken, chatId, t.notLinkedStudent);
         }
@@ -3003,6 +3295,108 @@ export async function handlePostTelegramWebhook(
       });
     }
 
+    // Admin /setsticker: supports reply to sticker, .webp/.tgs document with caption /setsticker, /setsticker <file_id>, or bare /setsticker
+    if (captionCmd === '/setsticker' || textCmd === '/setsticker') {
+      if (!isAdminChat) {
+        await sendTelegramMessage(botToken, chatId, t.adminOnly);
+        return new Response(JSON.stringify({ok: true}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json; charset=utf-8'},
+        });
+      }
+
+      const stickerDoc = msg?.document || msg?.reply_to_message?.document;
+      const stickerDocMime = (stickerDoc?.mime_type || '').toLowerCase();
+      const stickerDocName = (stickerDoc?.file_name || '').toLowerCase();
+      const isStickerDoc =
+        Boolean(stickerDoc?.file_id) &&
+        (stickerDocMime === 'image/webp' ||
+          stickerDocMime === 'application/x-tgsticker' ||
+          /\.(webp|tgs)$/i.test(stickerDocName));
+
+      const stickerArg = text.startsWith('/')
+        ? text.split(/\s+/).slice(1).join('').trim()
+        : '';
+
+      const extractedStickerId =
+        msg?.sticker?.file_id ||
+        msg?.reply_to_message?.sticker?.file_id ||
+        (isStickerDoc ? stickerDoc?.file_id : undefined) ||
+        (stickerArg.length >= 16 && /^[A-Za-z0-9_-]+$/.test(stickerArg) ? stickerArg : undefined);
+
+      const extractedStickerSize =
+        msg?.sticker?.file_size ??
+        msg?.reply_to_message?.sticker?.file_size ??
+        (isStickerDoc ? stickerDoc?.file_size : undefined);
+
+      if (!extractedStickerId) {
+        await sendBotTransientPrompt(
+          botToken,
+          env,
+          chatId,
+          ctx.lang,
+          {
+            step: 'await_celebration_sticker',
+            findIdAttempts: ctx.state.findIdAttempts,
+          },
+          ctx.link,
+          '🎉 <b>Set Celebration Sticker</b>\n────────────────────\nSend any Telegram sticker (<code>.webp</code> or animated <code>.tgs</code>), reply <code>/setsticker</code> to a sticker, or paste a sticker <code>file_id</code> below.',
+          [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+          ctx.state,
+          undefined,
+          msg?.message_id,
+        );
+        return new Response(JSON.stringify({ok: true}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json; charset=utf-8'},
+        });
+      }
+
+      const MAX_STICKER_BYTES = 2 * 1024 * 1024;
+      if (typeof extractedStickerSize === 'number' && extractedStickerSize > MAX_STICKER_BYTES) {
+        await sendTelegramMessage(
+          botToken,
+          chatId,
+          '⚠️ Celebration sticker exceeds the <b>2 MB</b> limit. Please send a smaller <code>.webp</code> or <code>.tgs</code> sticker.',
+        );
+        return new Response(JSON.stringify({ok: true}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json; charset=utf-8'},
+        });
+      }
+
+      await saveLogoAnimationConfigToD1(env.DB, {
+        celebrationStickerId: extractedStickerId,
+      });
+      await saveChatState(
+        env.DB,
+        chatId,
+        ctx.lang,
+        {findIdAttempts: ctx.state.findIdAttempts},
+        ctx.link,
+      );
+
+      const previewRes = await sendTelegramSticker(botToken, chatId, extractedStickerId);
+      if (previewRes.ok && previewRes.fileId && previewRes.fileId !== extractedStickerId) {
+        await saveLogoAnimationConfigToD1(env.DB, {
+          celebrationStickerId: previewRes.fileId,
+        }).catch(() => {});
+      }
+
+      const finalStickerId = previewRes.fileId || extractedStickerId;
+      const stickerConfirmHtml =
+        `✅ <b>Celebration sticker saved!</b>\n` +
+        `Telegram <code>file_id</code> cached in D1:\n` +
+        `<code>${escapeHtml(finalStickerId)}</code>\n\n` +
+        `<blockquote>This sticker will play automatically alongside Online Registration receipts, portal link confirmations, and Approved status alerts.</blockquote>`;
+      await sendTelegramMessage(botToken, chatId, stickerConfirmHtml);
+
+      return new Response(JSON.stringify({ok: true}), {
+        status: 200,
+        headers: {'Content-Type': 'application/json; charset=utf-8'},
+      });
+    }
+
     // If single-message `/link ID PASSWORD`, delete previous transient prompt + password message immediately
     if (/^\/link(?:@\w+)?\s+\S+\s+\S+/i.test(text)) {
       await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, [msg?.message_id]);
@@ -3049,6 +3443,8 @@ export async function handlePostTelegramWebhook(
       '/myclasses',
       '/pending',
       '/summary',
+      '/setlogo',
+      '/setsticker',
     ]);
     const rawFirstToken = text.startsWith('/') ? text.split(/\s+/)[0].split('@')[0].toLowerCase() : '';
     const shouldHandleAsSlashCommand =
@@ -3336,7 +3732,14 @@ export async function handlePostTelegramWebhook(
         }
       } else if (cmd === '/tasks') {
         if (isVerifiedStudentLink(ctx.link)) {
-          await sendStudentTasks(botToken, chatId, ctx.lang, env, ctx.link!.section_id);
+          await sendStudentTasks(
+            botToken,
+            chatId,
+            ctx.lang,
+            env,
+            ctx.link!.section_id,
+            ctx.link!.linked_record_id,
+          );
         } else {
           await sendTelegramMessage(botToken, chatId, t.notLinkedStudent);
         }
@@ -3415,6 +3818,105 @@ export async function handlePostTelegramWebhook(
         env,
         wizardDeps,
         persistDraft,
+      );
+      return new Response(JSON.stringify({ok: true}), {
+        status: 200,
+        headers: {'Content-Type': 'application/json; charset=utf-8'},
+      });
+    }
+
+    if (ctx.state.step === 'await_celebration_sticker' && isAdminChat) {
+      const stickerDoc = msg?.document;
+      const stickerDocMime = (stickerDoc?.mime_type || '').toLowerCase();
+      const stickerDocName = (stickerDoc?.file_name || '').toLowerCase();
+      const isStickerDoc =
+        Boolean(stickerDoc?.file_id) &&
+        (stickerDocMime === 'image/webp' ||
+          stickerDocMime === 'application/x-tgsticker' ||
+          /\.(webp|tgs)$/i.test(stickerDocName));
+      const trimmedId = text.trim();
+      const extractedStickerId =
+        msg?.sticker?.file_id ||
+        (isStickerDoc ? stickerDoc?.file_id : undefined) ||
+        (trimmedId.length >= 16 && /^[A-Za-z0-9_-]+$/.test(trimmedId) ? trimmedId : undefined);
+      const extractedStickerSize =
+        msg?.sticker?.file_size ?? (isStickerDoc ? stickerDoc?.file_size : undefined);
+
+      if (!extractedStickerId) {
+        await sendBotTransientPrompt(
+          botToken,
+          env,
+          chatId,
+          ctx.lang,
+          {
+            step: 'await_celebration_sticker',
+            findIdAttempts: ctx.state.findIdAttempts,
+          },
+          ctx.link,
+          '⚠️ Please send a valid Telegram sticker (<code>.webp</code> or <code>.tgs</code>) or paste a sticker <code>file_id</code>.',
+          [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+          ctx.state,
+          undefined,
+          msg?.message_id,
+        );
+        return new Response(JSON.stringify({ok: true}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json; charset=utf-8'},
+        });
+      }
+
+      if (typeof extractedStickerSize === 'number' && extractedStickerSize > 2 * 1024 * 1024) {
+        await sendBotTransientPrompt(
+          botToken,
+          env,
+          chatId,
+          ctx.lang,
+          {
+            step: 'await_celebration_sticker',
+            findIdAttempts: ctx.state.findIdAttempts,
+          },
+          ctx.link,
+          '⚠️ Celebration sticker exceeds the <b>2 MB</b> limit. Please send a smaller <code>.webp</code> or <code>.tgs</code> sticker.',
+          [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+          ctx.state,
+          undefined,
+          msg?.message_id,
+        );
+        return new Response(JSON.stringify({ok: true}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json; charset=utf-8'},
+        });
+      }
+
+      await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, [
+        ...collectBotTransientIds(ctx.state),
+        msg?.message_id,
+      ]);
+      await saveLogoAnimationConfigToD1(env.DB, {
+        celebrationStickerId: extractedStickerId,
+      });
+      await saveChatState(
+        env.DB,
+        chatId,
+        ctx.lang,
+        {findIdAttempts: ctx.state.findIdAttempts},
+        ctx.link,
+      );
+
+      const previewRes = await sendTelegramSticker(botToken, chatId, extractedStickerId);
+      if (previewRes.ok && previewRes.fileId && previewRes.fileId !== extractedStickerId) {
+        await saveLogoAnimationConfigToD1(env.DB, {
+          celebrationStickerId: previewRes.fileId,
+        }).catch(() => {});
+      }
+
+      const finalStickerId = previewRes.fileId || extractedStickerId;
+      await sendTelegramMessage(
+        botToken,
+        chatId,
+        `✅ <b>Celebration sticker saved!</b>\nTelegram <code>file_id</code> cached in D1:\n<code>${escapeHtml(
+          finalStickerId,
+        )}</code>\n\n<blockquote>This sticker will play automatically alongside Online Registration receipts, portal link confirmations, and Approved status alerts.</blockquote>`,
       );
       return new Response(JSON.stringify({ok: true}), {
         status: 200,
@@ -3607,9 +4109,10 @@ export async function pushAdminNewEnrollmentAlert(
   const category = formatCategoryBadge(params.studentType, params.newAdmissionSubtype);
   const text = [
     `📝 <b>New Online Application</b>`,
-    `• Code: <code>${escapeHtml(params.applicationCode)}</code>`,
-    `• Category: ${escapeHtml(category)}`,
-    `• Requested Grade: Grade ${params.grade}`,
+    '────────────────────',
+    `🆔 <b>Code:</b> <code>${escapeHtml(params.applicationCode)}</code>`,
+    `🏷️ <b>Category:</b> ${escapeHtml(category)}`,
+    `🎓 <b>Requested Grade:</b> Grade ${escapeHtml(params.grade)}`,
   ].join('\n');
 
   const buttons: InlineButton[][] = publicOrigin
@@ -3632,11 +4135,12 @@ export async function pushAdminCbePaymentSmsAlert(
 
   const lines = [
     `🏦 <b>Verified CBE School Account Credit</b>`,
-    `• Ref: <code>${escapeHtml(params.txRef)}</code>`,
-    `• Amount: <b>${params.amountEtb.toFixed(2)} ETB</b>`,
+    '────────────────────',
+    `🧾 <b>Ref:</b> <code>${escapeHtml(params.txRef)}</code>`,
+    `💰 <b>Amount:</b> <b>${escapeHtml(params.amountEtb.toFixed(2))} ETB</b>`,
   ];
   if (params.matchedApplicationCode) {
-    lines.push(`• Matched App: <code>${escapeHtml(params.matchedApplicationCode)}</code>`);
+    lines.push(`🆔 <b>Matched App:</b> <code>${escapeHtml(params.matchedApplicationCode)}</code>`);
   }
   await sendTelegramMessage(botToken, adminChat, lines.join('\n'));
 }
@@ -3677,11 +4181,12 @@ export async function pushSectionMaterialTelegramAlerts(
     const lang = normalizeTelegramLang(row.preferred_lang);
     const lines = [
       `<b>${headerMap[lang]}</b>`,
-      `• ${escapeHtml(params.title)} [${escapeHtml(params.category.replace('_', ' '))}]`,
-      `• Teacher: ${escapeHtml(params.authorName)}`,
+      '────────────────────',
+      `📌 <b>${escapeHtml(params.title)}</b> [<code>${escapeHtml(params.category.replace('_', ' '))}</code>]`,
+      `👩‍🏫 <b>Teacher:</b> ${escapeHtml(params.authorName)}`,
     ];
     if (params.dueDateEc) {
-      lines.push(`• Due (E.C.): <code>${escapeHtml(params.dueDateEc)}</code>`);
+      lines.push(`📅 <b>Due (E.C.):</b> <code>${escapeHtml(params.dueDateEc)}</code>`);
     }
     await sendTelegramMessage(botToken, row.chat_id, lines.join('\n'));
   }
@@ -3752,9 +4257,9 @@ export async function pushLinkedAnnouncementTelegramAlerts(
 
   let sentCount = 0;
   const urgency = params.priority === 'URGENT' ? '🚨 [URGENT] ' : '📢 ';
-  const msgText = `${urgency}<b>${escapeHtml(params.title)}</b>\n\n${escapeHtml(
+  const msgText = `${urgency}<b>${escapeHtml(params.title)}</b>\n────────────────────\n${escapeHtml(
     params.bodyText.slice(0, 1200),
-  )}\n\n— Biftu Bari Secondary School`;
+  )}\n\n<i>— Biftu Bari Secondary School</i>`;
 
   for (const [chatId] of recipients) {
     const ok = await sendTelegramMessage(botToken, chatId, msgText);
@@ -3774,12 +4279,15 @@ export async function handleAdminTelegramSetup(
     action?: unknown;
     welcomeStickerId?: unknown;
     successAnimationId?: unknown;
+    celebrationStickerId?: unknown;
+    celebrationStickerR2Key?: unknown;
     guideVideoR2Key?: unknown;
     guideVideoFileId?: unknown;
     logoAnimationR2Key?: unknown;
     logoAnimationFileId?: unknown;
     clearGuideMedia?: unknown;
     clearLogoAnimation?: unknown;
+    clearCelebrationSticker?: unknown;
   } = {};
   if (request.method === 'POST') {
     body = (await request.json().catch(() => ({}))) as typeof body;
@@ -3801,6 +4309,26 @@ export async function handleAdminTelegramSetup(
       typeof body.successAnimationId === 'string'
         ? body.successAnimationId.trim().slice(0, 220)
         : existing.successAnimationId || '';
+    let celebrationStickerId =
+      body.clearCelebrationSticker === true
+        ? ''
+        : typeof body.celebrationStickerId === 'string'
+          ? body.celebrationStickerId.trim().slice(0, 220)
+          : existing.celebrationStickerId || '';
+    let celebrationStickerR2Key =
+      body.clearCelebrationSticker === true
+        ? ''
+        : typeof body.celebrationStickerR2Key === 'string'
+          ? body.celebrationStickerR2Key.trim().slice(0, 180)
+          : existing.celebrationStickerR2Key || '';
+
+    if (body.clearCelebrationSticker === true) {
+      await env.MEDIA.delete('branding/celebration-sticker').catch(() => {});
+      await env.MEDIA.delete('media/branding/celebration-sticker').catch(() => {});
+      celebrationStickerId = '';
+      celebrationStickerR2Key = '';
+    }
+
     const guideVideoFileId =
       typeof body.guideVideoFileId === 'string'
         ? body.guideVideoFileId.trim().slice(0, 220)
@@ -3861,12 +4389,29 @@ export async function handleAdminTelegramSetup(
 
     if (
       body.clearLogoAnimation === true ||
+      body.clearCelebrationSticker === true ||
       typeof body.logoAnimationFileId === 'string' ||
-      typeof body.logoAnimationR2Key === 'string'
+      typeof body.logoAnimationR2Key === 'string' ||
+      typeof body.celebrationStickerId === 'string' ||
+      typeof body.celebrationStickerR2Key === 'string'
     ) {
       await saveLogoAnimationConfigToD1(env.DB, {
-        logoAnimationR2Key: logoAnimationR2Key || null,
-        logoAnimationFileId: logoAnimationFileId || null,
+        ...(body.clearLogoAnimation === true ||
+        typeof body.logoAnimationR2Key === 'string'
+          ? {logoAnimationR2Key: logoAnimationR2Key || null}
+          : {}),
+        ...(body.clearLogoAnimation === true ||
+        typeof body.logoAnimationFileId === 'string'
+          ? {logoAnimationFileId: logoAnimationFileId || null}
+          : {}),
+        ...(body.clearCelebrationSticker === true ||
+        typeof body.celebrationStickerId === 'string'
+          ? {celebrationStickerId: celebrationStickerId || null}
+          : {}),
+        ...(body.clearCelebrationSticker === true ||
+        typeof body.celebrationStickerR2Key === 'string'
+          ? {celebrationStickerR2Key: celebrationStickerR2Key || null}
+          : {}),
       });
     }
 
@@ -3989,6 +4534,8 @@ export async function handleAdminTelegramSetup(
   }
 
   let setupWarning: string | undefined;
+  let menuButtonRegistered = false;
+  const miniAppOrigin = resolveEnvPublicOrigin(env);
   if (action === 'setup') {
     const setRes = await callTelegramApi(botToken, 'setWebhook', {
       url: expectedWebhookUrl,
@@ -4017,6 +4564,17 @@ export async function handleAdminTelegramSetup(
         {command: 'unlink', description: 'Unlink Telegram account'},
       ],
     });
+
+    if (miniAppOrigin && /^https:\/\//i.test(miniAppOrigin)) {
+      const menuRes = await callTelegramApi(botToken, 'setChatMenuButton', {
+        menu_button: {
+          type: 'web_app',
+          text: 'Open Portal',
+          web_app: {url: miniAppOrigin},
+        },
+      });
+      menuButtonRegistered = Boolean(menuRes.ok);
+    }
   }
 
   const [meRes, infoRes] = await Promise.all([
@@ -4045,6 +4603,7 @@ export async function handleAdminTelegramSetup(
       webhookUrl,
       expectedWebhookUrl,
       webhookSynced,
+      menuButtonRegistered,
       pendingUpdateCount: Number(infoRes.result?.pending_update_count || 0),
       lastErrorMessage: infoRes.result?.last_error_message || null,
       mediaConfig,

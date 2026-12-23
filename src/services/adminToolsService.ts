@@ -692,6 +692,10 @@ export async function deleteAssistantMemory(
 export interface TelegramBotRichMediaConfig {
   welcomeStickerId?: string;
   successAnimationId?: string;
+  celebrationStickerId?: string;
+  celebrationStickerR2Key?: string;
+  celebrationStickerSize?: number;
+  celebrationStickerContentType?: string;
   guideVideoR2Key?: string;
   guideVideoFileId?: string;
   guideMediaSize?: number;
@@ -735,6 +739,7 @@ export async function callAdminTelegramSetup(
   mediaPayload?: TelegramBotRichMediaConfig & {
     clearGuideMedia?: boolean;
     clearLogoAnimation?: boolean;
+    clearCelebrationSticker?: boolean;
   },
 ): Promise<TelegramBotStatusResult> {
   const emptyFail = (error: string): TelegramBotStatusResult => ({
@@ -952,6 +957,91 @@ export async function deleteTelegramLogoAnimation(
   }
 }
 
+export async function uploadTelegramCelebrationSticker(
+  cloudSync: CloudSyncConfig,
+  deviceId: string,
+  file: File,
+  role: 'Admin' | 'MASTER_ADMIN' = 'Admin',
+): Promise<{
+  ok: boolean;
+  contentType?: string;
+  size?: number;
+  fileId?: string | null;
+  primedOnTelegram?: boolean;
+  adminChatConfigured?: boolean;
+  error?: string;
+}> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {ok: false, error: 'Offline. Connect to internet before uploading sticker.'};
+  }
+  const baseUrl = resolveEnrollmentWorkerBaseUrl(cloudSync);
+  if (!baseUrl || !cloudSync.publicKey?.trim()) {
+    return {ok: false, error: 'Configure Cloudflare Worker URL and Sync Key first.'};
+  }
+  const form = new FormData();
+  form.set('file', file);
+  try {
+    const res = await fetch(`${baseUrl}/media/branding/celebration-sticker`, {
+      method: 'PUT',
+      headers: {
+        ...adminHeaders(cloudSync, deviceId, role),
+        'Cache-Control': 'no-store',
+      },
+      body: form,
+      cache: 'no-store',
+    });
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      contentType?: string;
+      size?: number;
+      fileId?: string | null;
+      primedOnTelegram?: boolean;
+      adminChatConfigured?: boolean;
+      error?: string;
+    } | null;
+    if (!res.ok || !data?.ok) {
+      return {ok: false, error: data?.error || `Upload failed (HTTP ${res.status}).`};
+    }
+    return {
+      ok: true,
+      contentType: data.contentType,
+      size: data.size,
+      fileId: data.fileId ?? null,
+      primedOnTelegram: Boolean(data.primedOnTelegram),
+      adminChatConfigured: Boolean(data.adminChatConfigured),
+    };
+  } catch {
+    return {ok: false, error: 'Could not upload celebration sticker to Worker R2 bucket.'};
+  }
+}
 
-
-
+export async function deleteTelegramCelebrationSticker(
+  cloudSync: CloudSyncConfig,
+  deviceId: string,
+  role: 'Admin' | 'MASTER_ADMIN' = 'Admin',
+): Promise<{ok: boolean; error?: string}> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {ok: false, error: 'Offline. Connect to internet first.'};
+  }
+  const baseUrl = resolveEnrollmentWorkerBaseUrl(cloudSync);
+  if (!baseUrl || !cloudSync.publicKey?.trim()) {
+    return {ok: false, error: 'Configure Cloudflare Worker URL and Sync Key first.'};
+  }
+  try {
+    const res = await fetch(`${baseUrl}/media/branding/celebration-sticker`, {
+      method: 'DELETE',
+      headers: {
+        ...adminHeaders(cloudSync, deviceId, role),
+        'Cache-Control': 'no-store',
+      },
+      cache: 'no-store',
+    });
+    const data = (await res.json().catch(() => null)) as {ok?: boolean; error?: string} | null;
+    if (!res.ok || !data?.ok) {
+      return {ok: false, error: data?.error || `Delete failed (HTTP ${res.status}).`};
+    }
+    return {ok: true};
+  } catch {
+    return {ok: false, error: 'Could not remove celebration sticker from Worker R2 bucket.'};
+  }
+}
