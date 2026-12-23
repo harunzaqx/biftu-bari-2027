@@ -1,6 +1,7 @@
 import React, {Suspense, lazy, useCallback, useEffect, useMemo, useState} from 'react';
 import {AppShell} from './components/AppShell';
 import {GlobalSearchModal} from './components/GlobalSearchModal';
+import {ModuleErrorBoundary} from './components/ModuleErrorBoundary';
 import {SignInPage} from './components/SignInPage';
 import {StudentTrackView} from './components/StudentTrackView';
 import {WelcomeBanner} from './components/WelcomeBanner';
@@ -8,30 +9,65 @@ import {SchoolProvider, useSchool} from './context/SchoolContext';
 import {getEffectiveSchoolLogo} from './utils/schoolLogo';
 import {DashboardView} from './views/DashboardView';
 
-// Lazy-load secondary workspace views for fast mobile initial load
-const AttendanceView = lazy(() =>
+function lazyWithRetry<T extends React.ComponentType<any>>(
+  importFn: () => Promise<{default: T}>,
+): React.LazyExoticComponent<T> {
+  return lazy(async () => {
+    const sessionStorageKey = 'bb_chunk_reload_guard';
+    try {
+      const component = await importFn();
+      if (typeof window !== 'undefined') {
+        window.sessionStorage.removeItem(sessionStorageKey);
+      }
+      return component;
+    } catch (error) {
+      if (typeof window !== 'undefined') {
+        const hasReloaded = window.sessionStorage.getItem(sessionStorageKey);
+        if (!hasReloaded) {
+          window.sessionStorage.setItem(sessionStorageKey, 'true');
+          if ('serviceWorker' in navigator) {
+            try {
+              const regs = await navigator.serviceWorker.getRegistrations();
+              for (const reg of regs) {
+                await reg.unregister();
+              }
+            } catch {
+              // ignore
+            }
+          }
+          window.location.reload();
+          return new Promise<{default: T}>(() => {});
+        }
+      }
+      throw error;
+    }
+  });
+}
+
+// Lazy-load secondary workspace views with automatic stale-chunk retry recovery
+const AttendanceView = lazyWithRetry(() =>
   import('./views/AttendanceView').then((m) => ({default: m.AttendanceView})),
 );
-const StudentsView = lazy(() =>
+const StudentsView = lazyWithRetry(() =>
   import('./views/StudentsView').then((m) => ({default: m.StudentsView})),
 );
-const MarksView = lazy(() =>
+const MarksView = lazyWithRetry(() =>
   import('./views/MarksView').then((m) => ({default: m.MarksView})),
 );
-const SettingsView = lazy(() =>
+const SettingsView = lazyWithRetry(() =>
   import('./views/SettingsView').then((m) => ({default: m.SettingsView})),
 );
-const SubjectsView = lazy(() => import('./views/SubjectsView'));
-const TeachersView = lazy(() =>
+const SubjectsView = lazyWithRetry(() => import('./views/SubjectsView'));
+const TeachersView = lazyWithRetry(() =>
   import('./views/TeachersView').then((m) => ({default: m.TeachersView})),
 );
-const DirectorOfficeView = lazy(() => import('./views/DirectorOfficeView'));
-const PrintCenterView = lazy(() => import('./views/PrintCenterView'));
-const DatabaseView = lazy(() => import('./views/DatabaseView'));
-const RecycleBinView = lazy(() => import('./views/RecycleBinView'));
-const AnalyticsView = lazy(() => import('./views/AnalyticsView'));
-const TimetableView = lazy(() => import('./views/TimetableView'));
-const SovereignCommandView = lazy(() => import('./views/SovereignCommandView'));
+const DirectorOfficeView = lazyWithRetry(() => import('./views/DirectorOfficeView'));
+const PrintCenterView = lazyWithRetry(() => import('./views/PrintCenterView'));
+const DatabaseView = lazyWithRetry(() => import('./views/DatabaseView'));
+const RecycleBinView = lazyWithRetry(() => import('./views/RecycleBinView'));
+const AnalyticsView = lazyWithRetry(() => import('./views/AnalyticsView'));
+const TimetableView = lazyWithRetry(() => import('./views/TimetableView'));
+const SovereignCommandView = lazyWithRetry(() => import('./views/SovereignCommandView'));
 
 const ViewFallback: React.FC = () => (
   <div className="bb-card rounded-2xl p-8 text-center text-sm" style={{color: 'var(--text-muted)'}}>
@@ -195,110 +231,127 @@ const WorkspaceRouter: React.FC = () => {
     }
 
     const renderView = () => {
+      let content = <DashboardView />;
       switch (activeRoute) {
         case 'dashboard':
-          return <DashboardView />;
+          content = <DashboardView />;
+          break;
         case 'students':
-          return isSubjectOnlyTeacher ? (
+          content = isSubjectOnlyTeacher ? (
             <DashboardView />
           ) : (
             <Suspense fallback={<ViewFallback />}>
               <StudentsView />
             </Suspense>
           );
+          break;
         case 'teachers':
-          return isAdmin ? (
+          content = isAdmin ? (
             <Suspense fallback={<ViewFallback />}>
               <TeachersView />
             </Suspense>
           ) : (
             <DashboardView />
           );
+          break;
         case 'subjects':
-          return isAdmin ? (
+          content = isAdmin ? (
             <Suspense fallback={<ViewFallback />}>
               <SubjectsView />
             </Suspense>
           ) : (
             <DashboardView />
           );
+          break;
         case 'attendance':
-          return (
+          content = (
             <Suspense fallback={<ViewFallback />}>
               <AttendanceView />
             </Suspense>
           );
+          break;
         case 'marks':
-          return (
+          content = (
             <Suspense fallback={<ViewFallback />}>
               <MarksView />
             </Suspense>
           );
+          break;
         case 'settings':
-          return isAdmin ? (
+          content = isAdmin ? (
             <Suspense fallback={<ViewFallback />}>
               <SettingsView />
             </Suspense>
           ) : (
             <DashboardView />
           );
+          break;
         case 'timetable':
-          return (
+          content = (
             <Suspense fallback={<ViewFallback />}>
               <TimetableView />
             </Suspense>
           );
+          break;
         case 'analytics':
-          return isAdmin ? (
+          content = isAdmin ? (
             <Suspense fallback={<ViewFallback />}>
               <AnalyticsView />
             </Suspense>
           ) : (
             <DashboardView />
           );
+          break;
         case 'director':
-          return isAdmin ? (
+          content = isAdmin ? (
             <Suspense fallback={<ViewFallback />}>
               <DirectorOfficeView />
             </Suspense>
           ) : (
             <DashboardView />
           );
+          break;
         case 'print':
-          return isAdmin || isHomeroomTeacher ? (
+          content = isAdmin || isHomeroomTeacher ? (
             <Suspense fallback={<ViewFallback />}>
               <PrintCenterView />
             </Suspense>
           ) : (
             <DashboardView />
           );
+          break;
         case 'database':
-          return isAdmin ? (
+          content = isAdmin ? (
             <Suspense fallback={<ViewFallback />}>
               <DatabaseView />
             </Suspense>
           ) : (
             <DashboardView />
           );
+          break;
         case 'recycle-bin':
-          return isAdmin ? (
+          content = isAdmin ? (
             <Suspense fallback={<ViewFallback />}>
               <RecycleBinView />
             </Suspense>
           ) : (
             <DashboardView />
           );
+          break;
         case 'sovereign':
-          return isMasterAdmin && !session.impersonatingRole ? (
+          content = isMasterAdmin && !session.impersonatingRole ? (
             <Suspense fallback={<ViewFallback />}>
               <SovereignCommandView />
             </Suspense>
           ) : (
             <DashboardView />
           );
+          break;
         default:
-          return <DashboardView />;
+          content = <DashboardView />;
+          break;
       }
+      return <ModuleErrorBoundary>{content}</ModuleErrorBoundary>;
     };
 
     return (
