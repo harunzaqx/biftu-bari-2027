@@ -45,6 +45,12 @@ export class ModuleErrorBoundary extends Component<Props, State> {
 
   public render() {
     if (this.state.hasError) {
+      const safeMsg = this.state.error?.message
+        ? this.state.error.message.length > 50
+          ? `${this.state.error.message.slice(0, 50)}...`
+          : this.state.error.message
+        : '';
+
       return (
         <div className="max-w-md mx-auto my-12 p-4 sm:p-6">
           <div
@@ -67,6 +73,14 @@ export class ModuleErrorBoundary extends Component<Props, State> {
               <p className="text-xs" style={{color: 'var(--text-muted)'}}>
                 A new version may have been deployed or the connection was interrupted.
               </p>
+              {safeMsg && (
+                <p
+                  className="text-[11px] font-mono opacity-80 px-2.5 py-1 rounded-lg bg-black/5 dark:bg-white/5 truncate max-w-xs mx-auto mt-2"
+                  title={safeMsg}
+                >
+                  Error: {safeMsg}
+                </p>
+              )}
             </div>
             <div className="flex flex-col sm:flex-row gap-2.5 pt-2">
               <button

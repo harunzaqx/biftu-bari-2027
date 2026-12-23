@@ -34,51 +34,61 @@ export const AnalyticsView: React.FC = () => {
   const [esslceStreamFilter, setEsslceStreamFilter] = useState<'all' | 'Natural Science' | 'Social Science'>('all');
 
   const data = useMemo(() => {
-    const active = visibleStudents.filter((s) => s.registrationStatus === 'Active');
+    const students = visibleStudents ?? [];
+    const active = students.filter((s) => s && s.registrationStatus === 'Active');
     const byGrade = [9, 10, 11, 12].map((g) => {
-      const list = active.filter((s) => s.grade === g);
+      const list = active.filter((s) => Number(s?.grade) === g);
       return {
         grade: `Grade ${g}`,
-        male: list.filter((s) => s.gender === 'Male').length,
-        female: list.filter((s) => s.gender === 'Female').length,
+        male: list.filter((s) => s?.gender === 'Male').length,
+        female: list.filter((s) => s?.gender === 'Female').length,
         total: list.length,
       };
     });
 
-    const marks = snapshot.marks.filter(
-      (m) => m.academicYear === settings.academicYear && m.semester === settings.activeSemester,
+    const marks = (snapshot?.marks ?? []).filter(
+      (m) =>
+        m &&
+        m.academicYear === settings?.academicYear &&
+        m.semester === settings?.activeSemester &&
+        !m.deletedAt,
     );
-    const subjectStats = snapshot.subjects
+    const subjects = snapshot?.subjects ?? [];
+    const subjectStats = subjects
+      .filter((sub) => sub && sub.status !== 'archived')
       .map((sub) => {
-        const subMarks = marks.filter((m) => m.subjectId === sub.id);
+        const subMarks = marks.filter((m) => m && m.subjectId === sub.id);
         if (subMarks.length === 0) return null;
-        const avg = subMarks.reduce((acc, m) => acc + m.total, 0) / subMarks.length;
-        const pass = (subMarks.filter((m) => m.total >= 50).length / subMarks.length) * 100;
+        const validTotals = subMarks.map((m) => Number(m?.total ?? 0)).filter(Number.isFinite);
+        if (validTotals.length === 0) return null;
+        const avg = validTotals.reduce((acc, t) => acc + t, 0) / validTotals.length;
+        const pass = (validTotals.filter((t) => t >= 50).length / validTotals.length) * 100;
         return {
           id: sub.id,
-          name: sub.name,
+          name: sub.name || sub.code,
           code: sub.code,
-          avg: Number(avg.toFixed(1)),
-          passRate: Math.round(pass),
+          avg: Number.isFinite(avg) ? Number(avg.toFixed(1)) : 0.0,
+          passRate: Number.isFinite(pass) ? Math.round(pass) : 0,
           count: subMarks.length,
         };
       })
       .filter((x): x is NonNullable<typeof x> => Boolean(x));
 
-    const maxGradeTotal = Math.max(1, ...byGrade.map((b) => b.total));
+    const maxGradeTotal = Math.max(1, ...byGrade.map((b) => b.total), 1);
+    const totalMarksValues = marks.map((m) => Number(m?.total ?? 0)).filter(Number.isFinite);
     const totalMarksAvg =
-      marks.length > 0
-        ? (marks.reduce((a, b) => a + b.total, 0) / marks.length).toFixed(1)
+      totalMarksValues.length > 0
+        ? (totalMarksValues.reduce((a, b) => a + b, 0) / totalMarksValues.length).toFixed(1)
         : '0.0';
     const overallPassRate =
-      marks.length > 0
-        ? Math.round((marks.filter((m) => m.total >= 50).length / marks.length) * 100)
+      totalMarksValues.length > 0
+        ? Math.round((totalMarksValues.filter((t) => t >= 50).length / totalMarksValues.length) * 100)
         : 0;
 
     return {
       totalActive: active.length,
       femalePct: active.length
-        ? Math.round((active.filter((s) => s.gender === 'Female').length / active.length) * 100)
+        ? Math.round((active.filter((s) => s?.gender === 'Female').length / active.length) * 100)
         : 0,
       byGrade,
       maxGradeTotal,
@@ -86,7 +96,7 @@ export const AnalyticsView: React.FC = () => {
       totalMarksAvg,
       overallPassRate,
     };
-  }, [visibleStudents, snapshot.marks, snapshot.subjects, settings.academicYear, settings.activeSemester]);
+  }, [visibleStudents, snapshot?.marks, snapshot?.subjects, settings?.academicYear, settings?.activeSemester]);
 
   // Grade 12 National Exam (ESSLCE) Readiness computation (Admin only)
   const esslceReadiness = useMemo(() => {
@@ -113,13 +123,14 @@ export const AnalyticsView: React.FC = () => {
       };
     }
 
-    const g12Students = visibleStudents
-      .filter((s) => s.registrationStatus === 'Active' && s.grade === 12)
+    const students = visibleStudents ?? [];
+    const g12Students = students
+      .filter((s) => s && s.registrationStatus === 'Active' && Number(s.grade) === 12)
       .sort(compareStudentsByRollThenName);
 
-    const activeSubjects = snapshot.subjects.filter((sub) => sub.status !== 'archived');
-    const yearMarks = snapshot.marks.filter(
-      (m) => m.academicYear === settings.academicYear && !m.deletedAt,
+    const activeSubjects = (snapshot?.subjects ?? []).filter((sub) => sub && sub.status !== 'archived');
+    const yearMarks = (snapshot?.marks ?? []).filter(
+      (m) => m && m.academicYear === settings?.academicYear && !m.deletedAt,
     );
 
     const rows = g12Students.map((s) => {
@@ -128,18 +139,20 @@ export const AnalyticsView: React.FC = () => {
       const applicableSubs = activeSubjects.filter((sub) =>
         subjectAppliesToFolder(sub, 12, s.stream, s.folderId),
       );
-      const studentMarks = yearMarks.filter((m) => m.studentId === s.id);
+      const studentMarks = yearMarks.filter((m) => m && m.studentId === s.id);
       const weakSubjects: Array<{code: string; name: string; avg: number}> = [];
       const subAverages: number[] = [];
 
       for (const sub of applicableSubs) {
-        const subMarks = studentMarks.filter((m) => m.subjectId === sub.id);
+        const subMarks = studentMarks.filter((m) => m && m.subjectId === sub.id);
         if (subMarks.length === 0) continue;
-        const avg = subMarks.reduce((acc, m) => acc + m.total, 0) / subMarks.length;
-        const rounded = Math.round(avg * 10) / 10;
+        const validTotals = subMarks.map((m) => Number(m?.total ?? 0)).filter(Number.isFinite);
+        if (validTotals.length === 0) continue;
+        const avg = validTotals.reduce((acc, t) => acc + t, 0) / validTotals.length;
+        const rounded = Number.isFinite(avg) ? Math.round(avg * 10) / 10 : 0;
         subAverages.push(rounded);
         if (rounded < 50) {
-          weakSubjects.push({code: sub.code, name: sub.name, avg: rounded});
+          weakSubjects.push({code: sub.code, name: sub.name || sub.code, avg: rounded});
         }
       }
 
@@ -151,9 +164,9 @@ export const AnalyticsView: React.FC = () => {
       const ready = !missingOeb && !missingPortrait && weakSubjects.length === 0;
       return {
         id: s.id,
-        fullName: s.fullName,
-        section: `Grade ${s.grade}-${s.section}`,
-        stream: s.stream,
+        fullName: s.fullName || s.id,
+        section: `Grade ${s.grade}-${s.section || 'A'}`,
+        stream: s.stream || 'Natural Science',
         oebStuCode: (s.oebStuCode || '').trim(),
         missingOeb,
         missingPortrait,
@@ -172,15 +185,16 @@ export const AnalyticsView: React.FC = () => {
       missingPortraitCount: rows.filter((r) => r.missingPortrait).length,
       weakSubjectStudentCount: rows.filter((r) => r.weakSubjects.length > 0).length,
     };
-  }, [isAdmin, visibleStudents, snapshot.subjects, snapshot.marks, settings.academicYear]);
+  }, [isAdmin, visibleStudents, snapshot?.subjects, snapshot?.marks, settings?.academicYear]);
 
   const filteredEsslceRows = useMemo(() => {
-    return esslceReadiness.rows.filter((r) => {
+    return (esslceReadiness?.rows ?? []).filter((r) => {
+      if (!r) return false;
       if (esslceFilter === 'flagged' && r.ready) return false;
       if (esslceStreamFilter !== 'all' && r.stream !== esslceStreamFilter) return false;
       return true;
     });
-  }, [esslceReadiness.rows, esslceFilter, esslceStreamFilter]);
+  }, [esslceReadiness?.rows, esslceFilter, esslceStreamFilter]);
 
   if (!isAdmin) {
     return (
@@ -200,14 +214,14 @@ export const AnalyticsView: React.FC = () => {
       mode: 'analytics_insight',
       language: insightLang,
       metrics: {
-        academicYear: settings.academicYear,
-        semester: settings.activeSemester,
+        academicYear: settings?.academicYear,
+        semester: settings?.activeSemester,
         activeStudents: data.totalActive,
         femaleSharePct: data.femalePct,
         meanScore: data.totalMarksAvg,
         passRatePct: data.overallPassRate,
         byGrade: data.byGrade,
-        subjects: data.subjectStats.map((s) => ({
+        subjects: (data?.subjectStats ?? []).map((s) => ({
           code: s.code,
           avg: s.avg,
           passRatePct: s.passRate,
@@ -246,7 +260,7 @@ export const AnalyticsView: React.FC = () => {
           r.oebStuCode,
           r.missingPortrait ? 'Missing' : 'Present',
           r.overallAvg !== null ? r.overallAvg.toFixed(1) : 'N/A',
-          r.weakSubjects.map((w) => `${w.code} (${w.avg}%)`).join('; ') || 'None',
+          (r.weakSubjects ?? []).map((w) => `${w.code} (${w.avg}%)`).join('; ') || 'None',
           r.ready ? 'Ready' : 'Action Needed',
         ]
           .map(escapeCsvCell)
@@ -259,7 +273,7 @@ export const AnalyticsView: React.FC = () => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `BiftuBari_Grade12_ESSLCE_Readiness_${settings.academicYear}.csv`;
+    a.download = `BiftuBari_Grade12_ESSLCE_Readiness_${settings?.academicYear ?? '2026'}.csv`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     showToast(`Exported ${filteredEsslceRows.length} Grade 12 record(s) to CSV`);
@@ -288,7 +302,7 @@ export const AnalyticsView: React.FC = () => {
         r.missingPortrait ? 'Missing' : 'Present',
         r.overallAvg !== null ? r.overallAvg.toFixed(1) : 'N/A',
         sanitizeSpreadsheetFormulaCell(
-          r.weakSubjects.map((w) => `${w.code} (${w.avg}%)`).join('; ') || 'None',
+          (r.weakSubjects ?? []).map((w) => `${w.code} (${w.avg}%)`).join('; ') || 'None',
         ),
         r.ready ? 'Ready' : 'Action Needed',
       ]),
@@ -309,7 +323,7 @@ export const AnalyticsView: React.FC = () => {
     }
     ws['!cols'] = headers.map((h) => ({wch: Math.max(15, h.length + 4)}));
     XLSX.utils.book_append_sheet(wb, ws, 'G12 ESSLCE Readiness');
-    XLSX.writeFile(wb, `BiftuBari_Grade12_ESSLCE_Readiness_${settings.academicYear}.xlsx`);
+    XLSX.writeFile(wb, `BiftuBari_Grade12_ESSLCE_Readiness_${settings?.academicYear ?? '2026'}.xlsx`);
     showToast(`Exported ${filteredEsslceRows.length} Grade 12 record(s) to XLSX`);
   };
 
@@ -317,10 +331,10 @@ export const AnalyticsView: React.FC = () => {
     <div className="space-y-6 max-w-7xl mx-auto">
       <TermReadinessBanner />
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <StatTile label="Active Enrollment" value={String(data.totalActive)} />
-        <StatTile label="Female Share" value={`${data.femalePct}%`} />
-        <StatTile label="Mean Score" value={data.totalMarksAvg} />
-        <StatTile label="Pass Rate (>=50)" value={`${data.overallPassRate}%`} />
+        <StatTile label="Active Enrollment" value={String(data?.totalActive ?? 0)} />
+        <StatTile label="Female Share" value={`${data?.femalePct ?? 0}%`} />
+        <StatTile label="Mean Score" value={String(data?.totalMarksAvg ?? '0.0')} />
+        <StatTile label="Pass Rate (>=50)" value={`${data?.overallPassRate ?? 0}%`} />
       </div>
 
       {/* Grade 12 National Exam (ESSLCE) Readiness Tracker (Admin only) */}
@@ -332,7 +346,7 @@ export const AnalyticsView: React.FC = () => {
               <span>Grade 12 National Exam (ESSLCE) Readiness</span>
             </h2>
             <p className="text-xs mt-0.5" style={{color: 'var(--text-muted)'}}>
-              Tracks missing OEB Student IDs (STU), missing portraits, and Grade 12 core subjects averaging below 50% across {settings.academicYear} E.C.
+              Tracks missing OEB Student IDs (STU), missing portraits, and Grade 12 core subjects averaging below 50% across {settings?.academicYear ?? '2026'} E.C.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -354,8 +368,8 @@ export const AnalyticsView: React.FC = () => {
               aria-label="Filter readiness status"
               className="bb-input text-xs min-h-[44px] w-auto"
             >
-              <option value="flagged">Action Needed ({esslceReadiness.flaggedCount})</option>
-              <option value="all">All Grade 12 ({esslceReadiness.totalG12})</option>
+              <option value="flagged">Action Needed ({esslceReadiness?.flaggedCount ?? 0})</option>
+              <option value="all">All Grade 12 ({esslceReadiness?.totalG12 ?? 0})</option>
             </select>
             <button
               type="button"
@@ -381,33 +395,33 @@ export const AnalyticsView: React.FC = () => {
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs">
           <div className="p-3 rounded-xl border" style={{borderColor: 'var(--border-subtle)', backgroundColor: 'var(--surface-elevated)'}}>
             <div style={{color: 'var(--text-muted)'}}>Grade 12 Active</div>
-            <div className="text-lg font-extrabold tabular-data mt-0.5">{esslceReadiness.totalG12}</div>
+            <div className="text-lg font-extrabold tabular-data mt-0.5">{esslceReadiness?.totalG12 ?? 0}</div>
           </div>
           <div className="p-3 rounded-xl border" style={{borderColor: 'var(--status-success-border)', backgroundColor: 'var(--status-success-bg)', color: 'var(--status-success-text)'}}>
             <div>Fully Ready</div>
-            <div className="text-lg font-extrabold tabular-data mt-0.5">{esslceReadiness.readyCount}</div>
+            <div className="text-lg font-extrabold tabular-data mt-0.5">{esslceReadiness?.readyCount ?? 0}</div>
           </div>
-          <div className="p-3 rounded-xl border" style={{borderColor: esslceReadiness.flaggedCount > 0 ? 'var(--status-warning-border)' : 'var(--border-subtle)', backgroundColor: esslceReadiness.flaggedCount > 0 ? 'var(--status-warning-bg)' : 'var(--surface-elevated)', color: esslceReadiness.flaggedCount > 0 ? 'var(--status-warning-text)' : 'var(--text-primary)'}}>
+          <div className="p-3 rounded-xl border" style={{borderColor: (esslceReadiness?.flaggedCount ?? 0) > 0 ? 'var(--status-warning-border)' : 'var(--border-subtle)', backgroundColor: (esslceReadiness?.flaggedCount ?? 0) > 0 ? 'var(--status-warning-bg)' : 'var(--surface-elevated)', color: (esslceReadiness?.flaggedCount ?? 0) > 0 ? 'var(--status-warning-text)' : 'var(--text-primary)'}}>
             <div>Action Needed</div>
-            <div className="text-lg font-extrabold tabular-data mt-0.5">{esslceReadiness.flaggedCount}</div>
+            <div className="text-lg font-extrabold tabular-data mt-0.5">{esslceReadiness?.flaggedCount ?? 0}</div>
           </div>
           <div className="p-3 rounded-xl border" style={{borderColor: 'var(--border-subtle)', backgroundColor: 'var(--surface-elevated)'}}>
             <div style={{color: 'var(--text-muted)'}}>Missing OEB ID</div>
-            <div className="text-lg font-extrabold tabular-data mt-0.5">{esslceReadiness.missingOebCount}</div>
+            <div className="text-lg font-extrabold tabular-data mt-0.5">{esslceReadiness?.missingOebCount ?? 0}</div>
           </div>
           <div className="p-3 rounded-xl border" style={{borderColor: 'var(--border-subtle)', backgroundColor: 'var(--surface-elevated)'}}>
             <div style={{color: 'var(--text-muted)'}}>Missing Portrait</div>
-            <div className="text-lg font-extrabold tabular-data mt-0.5">{esslceReadiness.missingPortraitCount}</div>
+            <div className="text-lg font-extrabold tabular-data mt-0.5">{esslceReadiness?.missingPortraitCount ?? 0}</div>
           </div>
           <div className="p-3 rounded-xl border" style={{borderColor: 'var(--border-subtle)', backgroundColor: 'var(--surface-elevated)'}}>
             <div style={{color: 'var(--text-muted)'}}>Sub-50% Subject</div>
-            <div className="text-lg font-extrabold tabular-data mt-0.5">{esslceReadiness.weakSubjectStudentCount}</div>
+            <div className="text-lg font-extrabold tabular-data mt-0.5">{esslceReadiness?.weakSubjectStudentCount ?? 0}</div>
           </div>
         </div>
 
-        {esslceReadiness.totalG12 === 0 ? (
+        {(esslceReadiness?.totalG12 ?? 0) === 0 ? (
           <p className="text-xs py-2" style={{color: 'var(--text-muted)'}}>
-            No active Grade 12 students enrolled in {settings.academicYear} E.C.
+            No active Grade 12 students enrolled in {settings?.academicYear ?? '2026'} E.C.
           </p>
         ) : filteredEsslceRows.length === 0 ? (
           <div
@@ -486,7 +500,7 @@ export const AnalyticsView: React.FC = () => {
                               No Portrait
                             </span>
                           )}
-                          {row.weakSubjects.map((w) => (
+                          {(row.weakSubjects ?? []).map((w) => (
                             <span
                               key={w.code}
                               className="px-2 py-0.5 rounded-md text-[11px] font-bold tabular-data"
@@ -566,7 +580,7 @@ export const AnalyticsView: React.FC = () => {
         <section className="bb-card rounded-2xl p-6 space-y-4">
           <h2 className="text-base font-bold">Enrollment by Grade & Gender</h2>
           <div className="space-y-4">
-            {data.byGrade.map((row) => (
+            {(data?.byGrade ?? []).map((row) => (
               <div key={row.grade} className="space-y-1.5">
                 <div className="flex justify-between text-xs font-medium">
                   <span>{row.grade}</span>
@@ -581,14 +595,14 @@ export const AnalyticsView: React.FC = () => {
                   <div
                     className="h-full transition-all duration-300"
                     style={{
-                      width: `${(row.male / data.maxGradeTotal) * 100}%`,
+                      width: `${(row.male / (data?.maxGradeTotal || 1)) * 100}%`,
                       backgroundColor: 'var(--brand-primary)',
                     }}
                   />
                   <div
                     className="h-full transition-all duration-300"
                     style={{
-                      width: `${(row.female / data.maxGradeTotal) * 100}%`,
+                      width: `${(row.female / (data?.maxGradeTotal || 1)) * 100}%`,
                       backgroundColor: '#3B82F6',
                     }}
                   />
@@ -604,8 +618,8 @@ export const AnalyticsView: React.FC = () => {
 
         {/* Subject performance table */}
         <section className="bb-card rounded-2xl p-6 space-y-4">
-          <h2 className="text-base font-bold">Subject Performance ({settings.activeSemester})</h2>
-          {data.subjectStats.length === 0 ? (
+          <h2 className="text-base font-bold">Subject Performance ({settings?.activeSemester ?? 'Semester 1'})</h2>
+          {(data?.subjectStats ?? []).length === 0 ? (
             <p className="text-sm" style={{color: 'var(--text-muted)'}}>
               Enter marks to see subject averages and pass rates.
             </p>
@@ -623,7 +637,7 @@ export const AnalyticsView: React.FC = () => {
                   </tr>
                 </thead>
                 <tbody className="divide-y" style={{borderColor: 'var(--border-subtle)'}}>
-                  {data.subjectStats.map((s) => (
+                  {(data?.subjectStats ?? []).map((s) => (
                     <tr key={s.id}>
                       <td className="py-2.5 font-medium">{s.name}</td>
                       <td className="py-2.5 text-right tabular-data font-semibold">
