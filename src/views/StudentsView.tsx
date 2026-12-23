@@ -2,6 +2,7 @@ import React, {useEffect, useMemo, useState} from 'react';
 import QRCode from 'qrcode';
 import * as XLSX from 'xlsx';
 import {
+  ArrowDownAZ,
   Camera,
   Copy,
   Download,
@@ -49,8 +50,10 @@ export const StudentsView: React.FC = () => {
     navigate,
     isAdmin,
     canEnrollStudents,
+    isHomeroomForFolder,
     settings,
     setStudentSortMode,
+    sortSectionRollNumbers,
     bulkUpsertStudents,
     deleteStudent,
     openDisclosures,
@@ -487,6 +490,16 @@ export const StudentsView: React.FC = () => {
                 <span>Enroll Student</span>
               </button>
             )}
+            {activeFolderId && (isAdmin || isHomeroomForFolder(activeFolderId)) && (
+              <button
+                type="button"
+                onClick={() => sortSectionRollNumbers(activeFolderId)}
+                className="bb-btn-secondary inline-flex items-center justify-center gap-1.5 text-xs whitespace-nowrap"
+              >
+                <ArrowDownAZ className="w-4 h-4 shrink-0" />
+                <span>Sort Roll Numbers (A–Z)</span>
+              </button>
+            )}
             {isAdmin && (
               <label className="bb-btn-secondary inline-flex items-center justify-center gap-1.5 text-xs cursor-pointer whitespace-nowrap">
                 <Upload className="w-4 h-4 shrink-0" />
@@ -578,6 +591,18 @@ export const StudentsView: React.FC = () => {
                 headerClassName="border-b rounded-none rounded-t-xl"
                 actions={
                   <div className="flex items-center gap-1">
+                    {(isAdmin || isHomeroomForFolder(folderId)) && (
+                      <button
+                        type="button"
+                        title="Sort Roll Numbers (A–Z)"
+                        aria-label={`Sort roll numbers A–Z for ${folder?.label || folderId}`}
+                        onClick={() => sortSectionRollNumbers(folderId)}
+                        className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-lg hover:bg-[var(--brand-soft)]"
+                        style={{color: 'var(--brand-primary)'}}
+                      >
+                        <ArrowDownAZ className="w-4 h-4" />
+                      </button>
+                    )}
                     {isAdmin && (
                       <label
                         title="Import Excel into this section"
@@ -645,7 +670,7 @@ export const StudentsView: React.FC = () => {
                             className="hover:bg-[var(--surface-elevated)] transition-colors"
                           >
                             <td className="py-2.5 px-3 tabular-data text-xs font-medium" style={{color: 'var(--text-muted)'}}>
-                              {idx + 1}
+                              {s.rollNumber ?? idx + 1}
                             </td>
                             <td className="py-2.5 px-3 min-w-0">
                               <button

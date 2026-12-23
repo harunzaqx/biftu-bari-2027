@@ -43,6 +43,7 @@ const COLLECTION_LABELS: Record<SyncCollectionName, string> = {
   marks: 'Marks & Grades',
   attendance: 'Attendance',
   timetable: 'Timetable',
+  examSchedules: 'Exam Schedules',
   academicArchives: 'Academic Archives',
   schoolYearHistory: 'Year History',
   previousTranscripts: 'Previous Transcripts',

@@ -1,5 +1,6 @@
-import React, {useEffect, useState} from 'react';
+import React, {useEffect, useMemo, useState} from 'react';
 import {
+  Award,
   Check,
   Copy,
   Edit3,
@@ -7,13 +8,18 @@ import {
   IdCard,
   MessageSquare,
   Phone,
+  Plus,
   QrCode,
   Shield,
   Trash2,
   X,
 } from 'lucide-react';
 import {useSchool} from '../context/SchoolContext';
-import type {StudentRecord, TeacherRecord} from '../types/school';
+import type {
+  StudentConductCategory,
+  StudentRecord,
+  TeacherRecord,
+} from '../types/school';
 import {computeAgeFromDob, formatDateByMode} from '../utils/ethiopianDate';
 import {formatAddressParts, getMissingProfileFields} from '../utils/identity';
 import {exportOfficialTranscriptPdf} from '../utils/transcriptPdf';
@@ -33,8 +39,23 @@ export const StudentProfileDrawer: React.FC<StudentDrawerProps> = ({
   onDelete,
   onShowQr,
 }) => {
-  const {isAdmin, canEnrollStudents, settings, setFolderMonitor, snapshot, navigateAndScrollTo, showToast} = useSchool();
+  const {
+    isAdmin,
+    canEnrollStudents,
+    isHomeroomForFolder,
+    settings,
+    setFolderMonitor,
+    addStudentConductLog,
+    deleteStudentConductLog,
+    snapshot,
+    navigateAndScrollTo,
+    showToast,
+  } = useSchool();
   const [copiedKey, setCopiedKey] = useState<'enr' | 'oeb' | 'g8' | null>(null);
+  const [conductCategory, setConductCategory] =
+    useState<StudentConductCategory>('Commendation');
+  const [conductNote, setConductNote] = useState('');
+  const [selectedHistoryYear, setSelectedHistoryYear] = useState<string>('');
   const copyIdValue = async (key: 'enr' | 'oeb' | 'g8', val: string, label: string) => {
     try {
       await navigator.clipboard.writeText(val);
@@ -48,8 +69,24 @@ export const StudentProfileDrawer: React.FC<StudentDrawerProps> = ({
   const missing = getMissingProfileFields(student, 'Student');
   const age = computeAgeFromDob(student.dateOfBirth);
   const fullAddr = student.address || formatAddressParts(student.addressParts);
-  const historyEntries = Object.values(student.schoolYearHistory || {}).sort(
-    (a, b) => Number(b.yearEc) - Number(a.yearEc),
+  const historyEntries = useMemo(
+    () =>
+      Object.values(student.schoolYearHistory || {}).sort(
+        (a, b) => Number(b.yearEc) - Number(a.yearEc),
+      ),
+    [student.schoolYearHistory],
+  );
+  const activeHistoryEntry = useMemo(
+    () =>
+      historyEntries.find((h) => h.yearEc === selectedHistoryYear) ||
+      historyEntries[0] ||
+      null,
+    [historyEntries, selectedHistoryYear],
+  );
+  const canEditConduct = isAdmin || isHomeroomForFolder(student.folderId);
+  const activeConductLogs = useMemo(
+    () => (student.conductLogs || []).filter((c) => !c.deletedAt),
+    [student.conductLogs],
   );
   const extGeneral = student.previousTranscripts?.general || [];
   const extNat = student.previousTranscripts?.naturalScience || [];
@@ -123,7 +160,8 @@ export const StudentProfileDrawer: React.FC<StudentDrawerProps> = ({
             <div className="min-w-0">
               <h2 className="text-base font-bold truncate">{student.fullName}</h2>
               <p className="text-xs tabular-data" style={{color: 'var(--text-muted)'}}>
-                {student.id} · {folderLabel}
+                {student.id}
+                {student.rollNumber ? ` · Roll #${student.rollNumber}` : ''} · {folderLabel}
               </p>
               <div className="flex flex-wrap gap-2 mt-1 text-[11px] font-semibold">
                 <span
@@ -275,30 +313,172 @@ export const StudentProfileDrawer: React.FC<StudentDrawerProps> = ({
             </section>
           )}
 
-          {/* Internal Biftu Bari Year History */}
+          {/* Conduct & Commendation Log (Admin & Section Homeroom Teacher only) */}
+          {canEditConduct && (
+            <section className="space-y-2.5 pt-3 border-t" style={{borderColor: 'var(--border-subtle)'}}>
+              <h3 className="text-xs font-bold flex items-center gap-1.5" style={{color: 'var(--brand-primary)'}}>
+                <Award className="w-3.5 h-3.5" />
+                <span>Conduct &amp; Commendation Log</span>
+              </h3>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const res = addStudentConductLog(student.id, {
+                    category: conductCategory,
+                    note: conductNote,
+                  });
+                  if (res.ok) setConductNote('');
+                }}
+                className="space-y-2 p-2.5 rounded-xl border"
+                style={{borderColor: 'var(--border-subtle)', backgroundColor: 'var(--surface-elevated)'}}
+              >
+                <div className="flex flex-wrap gap-2">
+                  <select
+                    value={conductCategory}
+                    onChange={(e) => setConductCategory(e.target.value as StudentConductCategory)}
+                    aria-label="Conduct Category"
+                    className="bb-input flex-1 text-xs"
+                  >
+                    <option value="Commendation">Commendation</option>
+                    <option value="Guidance Note">Guidance Note</option>
+                    <option value="Conduct Warning">Conduct Warning</option>
+                  </select>
+                  <button
+                    type="submit"
+                    disabled={!conductNote.trim()}
+                    className="bb-btn-primary inline-flex items-center gap-1 text-xs px-3"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add Note</span>
+                  </button>
+                </div>
+                <textarea
+                  value={conductNote}
+                  onChange={(e) => setConductNote(e.target.value)}
+                  rows={2}
+                  placeholder="Record positive commendation, guidance remark, or conduct note..."
+                  className="bb-input w-full text-xs py-2"
+                />
+              </form>
+
+              {activeConductLogs.length === 0 ? (
+                <p className="text-xs" style={{color: 'var(--text-muted)'}}>
+                  No conduct remarks recorded yet.
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {activeConductLogs.map((entry) => {
+                    const tone =
+                      entry.category === 'Commendation'
+                        ? {bg: 'var(--status-success-bg)', fg: 'var(--status-success-text)', border: 'var(--status-success-border)'}
+                        : entry.category === 'Conduct Warning'
+                          ? {bg: 'var(--status-danger-bg)', fg: 'var(--status-danger-text)', border: 'var(--status-danger-border)'}
+                          : {bg: 'var(--status-warning-bg)', fg: 'var(--status-warning-text)', border: 'var(--status-warning-border)'};
+                    return (
+                      <div
+                        key={entry.id}
+                        className="p-2.5 rounded-xl border text-xs space-y-1"
+                        style={{borderColor: 'var(--border-subtle)', backgroundColor: 'var(--surface-elevated)'}}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span
+                            className="px-2 py-0.5 rounded border text-[10px] font-bold"
+                            style={{backgroundColor: tone.bg, color: tone.fg, borderColor: tone.border}}
+                          >
+                            {entry.category}
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-[10px] tabular-data" style={{color: 'var(--text-muted)'}}>
+                              {entry.dateEc} · {entry.dateIso}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => deleteStudentConductLog(student.id, entry.id)}
+                              aria-label="Delete conduct note"
+                              className="p-1 rounded hover:bg-[var(--status-danger-bg)]"
+                              style={{color: 'var(--status-danger-text)'}}
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                        <p className="leading-snug" style={{color: 'var(--text-primary)'}}>{entry.note}</p>
+                        <div className="text-[10px]" style={{color: 'var(--text-muted)'}}>
+                          By {entry.authorName} ({entry.authorRole})
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* Internal Biftu Bari Multi-Year Academic History Viewer */}
           <section className="space-y-2 pt-3 border-t" style={{borderColor: 'var(--border-subtle)'}}>
-            <h3 className="text-xs font-bold" style={{color: 'var(--brand-primary)'}}>
-              Biftu Bari Academic History (Isolated from Active Ranks)
-            </h3>
-            {historyEntries.length === 0 ? (
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-bold" style={{color: 'var(--brand-primary)'}}>
+                Biftu Bari Academic History
+              </h3>
+              {historyEntries.length > 0 && (
+                <select
+                  value={activeHistoryEntry?.yearEc || ''}
+                  onChange={(e) => setSelectedHistoryYear(e.target.value)}
+                  aria-label="Inspect Historical Academic Year"
+                  className="bb-input text-xs py-1 px-2 min-h-[36px] tabular-data"
+                >
+                  {historyEntries.map((h) => (
+                    <option key={h.yearEc} value={h.yearEc}>
+                      {h.yearEc} E.C. · Grade {h.grade}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+            {!activeHistoryEntry ? (
               <p className="text-xs" style={{color: 'var(--text-muted)'}}>
                 No closed Biftu Bari academic years yet.
               </p>
             ) : (
-              <div className="space-y-2">
-                {historyEntries.map((h) => (
-                  <div
-                    key={h.yearEc}
-                    className="p-3 rounded-xl border text-xs flex justify-between gap-2"
-                    style={{borderColor: 'var(--border-subtle)', backgroundColor: 'var(--surface-elevated)'}}
-                  >
-                    <div>
-                      <div className="font-bold">{h.yearEc} E.C. · Grade {h.grade}{h.section} ({h.stream})</div>
-                      <div style={{color: 'var(--text-muted)'}}>{h.decision}</div>
+              <div
+                className="p-3 rounded-xl border text-xs space-y-2"
+                style={{borderColor: 'var(--border-subtle)', backgroundColor: 'var(--surface-elevated)'}}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="font-bold">
+                      {activeHistoryEntry.yearEc} E.C. · Grade {activeHistoryEntry.grade}
+                      {activeHistoryEntry.section} ({activeHistoryEntry.stream})
                     </div>
-                    <div className="font-bold tabular-data">{h.yearlyAverage.toFixed(1)}</div>
+                    <div style={{color: 'var(--text-muted)'}}>
+                      {activeHistoryEntry.decision}
+                      {activeHistoryEntry.rank > 0 ? ` · Rank #${activeHistoryEntry.rank}` : ''}
+                    </div>
                   </div>
-                ))}
+                  <div className="text-right tabular-data">
+                    <div className="text-sm font-extrabold" style={{color: 'var(--brand-primary)'}}>
+                      {activeHistoryEntry.yearlyAverage.toFixed(1)}%
+                    </div>
+                    <div className="text-[10px]" style={{color: 'var(--text-muted)'}}>
+                      S1 {activeHistoryEntry.s1Average.toFixed(1)} · S2 {activeHistoryEntry.s2Average.toFixed(1)}
+                    </div>
+                  </div>
+                </div>
+                {Object.keys(activeHistoryEntry.subjectTotals || {}).length > 0 && (
+                  <div className="pt-2 border-t grid grid-cols-2 gap-1.5" style={{borderColor: 'var(--border-subtle)'}}>
+                    {Object.entries(activeHistoryEntry.subjectTotals).map(([subKey, score]) => {
+                      const subObj = snapshot.subjects.find(
+                        (s) => s.id === subKey || s.name.toLowerCase() === subKey.toLowerCase(),
+                      );
+                      return (
+                        <div key={subKey} className="flex justify-between gap-1 px-2 py-1 rounded bg-white/50 dark:bg-black/20">
+                          <span className="truncate">{subObj?.name || subKey}</span>
+                          <span className="font-bold tabular-data shrink-0">{Number(score).toFixed(1)}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             )}
           </section>

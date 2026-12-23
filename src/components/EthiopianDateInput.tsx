@@ -1,10 +1,13 @@
 import React, {useEffect, useMemo, useState} from 'react';
 import {Calendar, Check, X} from 'lucide-react';
+import type {AcademicCalendarEvent} from '../types/school';
 import {
   ETHIOPIAN_MONTHS,
   ecToGc,
   formatEcDdMmYyyy,
   gcToEc,
+  getEthiopianHolidayForEc,
+  getEthiopianHolidayForIso,
   getEthiopianMonthDays,
   isEthiopianLeapYear,
   parseEcDdMmYyyy,
@@ -24,6 +27,7 @@ interface EthiopianDateInputProps {
   maxEcYear?: number;
   helperText?: string;
   placeholder?: string;
+  calendarEvents?: AcademicCalendarEvent[];
 }
 
 type PickerTab = 'year' | 'month' | 'day';
@@ -55,6 +59,7 @@ export const EthiopianDateInput: React.FC<EthiopianDateInputProps> = ({
   maxEcYear = 2035,
   helperText,
   placeholder = 'DD/MM/YYYY (E.C.)',
+  calendarEvents,
 }) => {
   const initialEc = useMemo(() => {
     const dt = isoToValidDate(value);
@@ -116,6 +121,15 @@ export const EthiopianDateInput: React.FC<EthiopianDateInputProps> = ({
     const dt = isoToValidDate(value);
     return dt ? formatGcReadable(dt) : null;
   }, [value]);
+
+  const valueHoliday = useMemo(
+    () => (value ? getEthiopianHolidayForIso(value, calendarEvents) : null),
+    [value, calendarEvents],
+  );
+  const previewHoliday = useMemo(
+    () => getEthiopianHolidayForEc(pickYear, pickMonth, clampedDay, calendarEvents),
+    [pickYear, pickMonth, clampedDay, calendarEvents],
+  );
 
   const handleRawChange = (nextRaw: string) => {
     setRaw(nextRaw);
@@ -198,6 +212,18 @@ export const EthiopianDateInput: React.FC<EthiopianDateInputProps> = ({
           <span className="tabular-data">
             {syncedGcLabel ? `Gregorian: ${syncedGcLabel}` : helperText || 'Ethiopian Calendar (E.C.) • DD/MM/YYYY'}
           </span>
+          {valueHoliday && (
+            <span
+              className="px-1.5 py-0.5 rounded border text-[10px] font-bold"
+              style={{
+                backgroundColor: 'var(--status-warning-bg)',
+                borderColor: 'var(--status-warning-border)',
+                color: 'var(--status-warning-text)',
+              }}
+            >
+              {valueHoliday.shortLabel}
+            </span>
+          )}
         </div>
       )}
 
@@ -225,6 +251,11 @@ export const EthiopianDateInput: React.FC<EthiopianDateInputProps> = ({
                 <div className="text-xs text-slate-200 tabular-data">
                   ⇄ {formatGcReadable(previewGc)}
                 </div>
+                {previewHoliday && (
+                  <div className="mt-1 inline-flex items-center px-2 py-0.5 rounded bg-amber-400/20 border border-amber-300/50 text-[11px] font-bold text-amber-200">
+                    Holiday: {previewHoliday.title}
+                  </div>
+                )}
               </div>
               <button
                 type="button"
@@ -330,23 +361,44 @@ export const EthiopianDateInput: React.FC<EthiopianDateInputProps> = ({
                   <div className="grid grid-cols-6 gap-2">
                     {Array.from({length: daysInSelectedMonth}, (_, i) => i + 1).map((d) => {
                       const selected = d === clampedDay;
+                      const dayHoliday = getEthiopianHolidayForEc(
+                        pickYear,
+                        pickMonth,
+                        d,
+                        calendarEvents,
+                      );
                       return (
                         <button
                           key={d}
                           type="button"
                           onClick={() => setPickDay(d)}
-                          className="min-h-[44px] rounded-xl text-sm font-bold tabular-data border transition-colors"
+                          title={dayHoliday ? `Holiday: ${dayHoliday.title}` : undefined}
+                          className="relative min-h-[44px] rounded-xl text-sm font-bold tabular-data border transition-colors flex flex-col items-center justify-center"
                           style={
                             selected
                               ? {backgroundColor: '#0B2545', color: '#D99B26', borderColor: '#0B2545'}
-                              : {backgroundColor: '#F8FAFC', color: '#0F172A', borderColor: '#E2E8F0'}
+                              : dayHoliday
+                                ? {backgroundColor: '#FFFBEB', color: '#92400E', borderColor: '#F59E0B'}
+                                : {backgroundColor: '#F8FAFC', color: '#0F172A', borderColor: '#E2E8F0'}
                           }
                         >
-                          {d}
+                          <span>{d}</span>
+                          {dayHoliday && (
+                            <span
+                              className="w-1.5 h-1.5 rounded-full mt-0.5"
+                              style={{backgroundColor: selected ? '#D99B26' : '#D97706'}}
+                              aria-hidden="true"
+                            />
+                          )}
                         </button>
                       );
                     })}
                   </div>
+                  {previewHoliday && (
+                    <div className="p-2 rounded-lg border text-xs font-semibold text-center bg-amber-50 border-amber-300 text-amber-900">
+                      {previewHoliday.title} — Non-School Holiday
+                    </div>
+                  )}
                 </div>
               )}
             </div>

@@ -120,10 +120,36 @@ export interface StudentTrackSubjectMark {
   passed: boolean;
 }
 
+export interface StudentTrackYearSubject {
+  subjectId: string;
+  subjectName: string;
+  subjectCode: string;
+  s1Total?: number | null;
+  s2Total?: number | null;
+  yearlyTotal: number;
+}
+
+export interface StudentTrackYearHistory {
+  yearEc: string;
+  grade: number;
+  section: string;
+  stream: string;
+  folderLabel?: string;
+  s1Average: number;
+  s2Average: number;
+  yearlyAverage: number;
+  decision: string;
+  subjects: StudentTrackYearSubject[];
+  attendancePresent?: number;
+  attendanceTotal?: number;
+  isLegacyArchive?: boolean;
+}
+
 export interface StudentTrackData {
   id: string;
   fullName: string;
   gender?: 'Male' | 'Female';
+  rollNumber?: number;
   grade: number;
   section: string;
   stream: string;
@@ -158,6 +184,7 @@ export interface StudentTrackData {
   semesterAverage: number;
   yearlyAverage: number;
   promotionStatus: 'Passing' | 'Needs Improvement' | 'Pending' | string;
+  yearHistory?: StudentTrackYearHistory[];
   sectionMaterials?: SectionMaterialItem[];
   adminNotices?: AdminAnnouncementItem[];
 }
@@ -292,11 +319,31 @@ export interface StudentYearSummary {
   isLegacyArchive?: boolean;
 }
 
+export type StudentConductCategory =
+  | 'Commendation'
+  | 'Guidance Note'
+  | 'Conduct Warning';
+
+export interface StudentConductEntry {
+  id: string;
+  category: StudentConductCategory;
+  note: string;
+  dateIso: string;
+  dateEc: string;
+  authorId: string;
+  authorName: string;
+  authorRole: string;
+  createdAt?: string;
+  updatedAt: string;
+  deletedAt?: string;
+}
+
 export interface StudentRecord {
   id: string; // ENR-2019-0001
   fullName: string;
   gender: 'Male' | 'Female';
   dateOfBirth: string;
+  rollNumber?: number;
   grade: number;
   section: string;
   stream: StreamType;
@@ -308,6 +355,7 @@ export interface StudentRecord {
   repeating?: boolean;
   isMonitor?: boolean;
   isLegacyArchive?: boolean;
+  conductLogs?: StudentConductEntry[];
   guardianName?: string;
   motherName?: string;
   emergencyContactName?: string;
@@ -441,6 +489,28 @@ export interface TimetableSlot {
   deviceId: string;
 }
 
+export type ExamType = 'Midterm' | 'Final';
+export type ExamSessionSlot = 'Morning' | 'Afternoon';
+
+export interface ExamScheduleSlot {
+  id: string;
+  academicYear: string;
+  examType: ExamType;
+  dateIso: string;
+  session: ExamSessionSlot;
+  startTime: string;
+  endTime: string;
+  grade: number;
+  folderId: string;
+  subjectId: string;
+  room: string;
+  invigilatorTeacherId: string;
+  notes?: string;
+  updatedAt: string;
+  deletedAt?: string;
+  deviceId: string;
+}
+
 export interface DirectorLog {
   id: string;
   date: string;
@@ -540,6 +610,7 @@ export type SyncCollectionName =
   | 'marks'
   | 'attendance'
   | 'timetable'
+  | 'examSchedules'
   | 'academicArchives'
   | 'schoolYearHistory'
   | 'previousTranscripts'
@@ -775,6 +846,7 @@ export interface SchoolDatabaseSnapshot {
   marks: MarkRecord[];
   attendance: AttendanceRecord[];
   timetable: TimetableSlot[];
+  examSchedules?: ExamScheduleSlot[];
   teacherAttendance?: TeacherAttendanceLog[];
   calendarEvents?: AcademicCalendarEvent[];
   auditLogs?: AuditLogEntry[];
@@ -802,6 +874,7 @@ export interface UndoEntry {
       | 'marks'
       | 'attendance'
       | 'timetable'
+      | 'examSchedules'
       | 'directorLogs'
       | 'classFolders'
       | 'subjects'

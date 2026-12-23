@@ -1,11 +1,21 @@
 import React, {useMemo, useState} from 'react';
-import {Save} from 'lucide-react';
+import {CalendarCheck2, Download, FileSpreadsheet, Save} from 'lucide-react';
 import {EthiopianDateInput} from '../components/EthiopianDateInput';
 import {HierarchicalSubjectPicker} from '../components/HierarchicalSubjectPicker';
 import {useSchool} from '../context/SchoolContext';
 import {subjectAppliesToFolder} from '../data/subjectPresets';
 import type {AttendanceRecord, AttendanceStatus} from '../types/school';
-import {todayISO} from '../utils/ethiopianDate';
+import {
+  buildMonthlyAttendanceRegister,
+  buildMonthlyAttendanceRegisterPdfBlob,
+  exportMonthlyAttendanceRegisterXlsx,
+} from '../utils/attendanceRegisterPdf';
+import {
+  compareStudentsByRollThenName,
+  getEthiopianHolidayForIso,
+  todayISO,
+} from '../utils/ethiopianDate';
+import {savePdfCrossPlatform} from '../utils/idCardPdf';
 
 export const AttendanceView: React.FC = () => {
   const {
@@ -24,6 +34,7 @@ export const AttendanceView: React.FC = () => {
 
   const [folderId, setFolderId] = useState(visibleFolders[0]?.id || '');
   const [date, setDate] = useState(todayISO());
+  const [registerMonth, setRegisterMonth] = useState(() => todayISO().slice(0, 7));
   const [subjectId, setSubjectId] = useState<string>('homeroom');
   const [draft, setDraft] = useState<Record<string, AttendanceStatus>>({});
 
@@ -55,11 +66,40 @@ export const AttendanceView: React.FC = () => {
 
   const students = useMemo(
     () =>
-      visibleStudents.filter(
-        (s) => s.folderId === (activeFolder?.id || folderId) && s.registrationStatus === 'Active',
-      ),
+      visibleStudents
+        .filter(
+          (s) =>
+            s.folderId === (activeFolder?.id || folderId) &&
+            s.registrationStatus === 'Active',
+        )
+        .sort(compareStudentsByRollThenName),
     [visibleStudents, activeFolder, folderId],
   );
+
+  const selectedHoliday = useMemo(
+    () => getEthiopianHolidayForIso(date, snapshot.calendarEvents),
+    [date, snapshot.calendarEvents],
+  );
+
+  const canExportMonthlyRegister =
+    isAdmin || (activeFolder ? isHomeroomForFolder(activeFolder.id) : false);
+
+  const handleExportRegisterPdf = async () => {
+    const targetFolderId = activeFolder?.id || folderId;
+    if (!targetFolderId || !canExportMonthlyRegister) return;
+    const reg = buildMonthlyAttendanceRegister(snapshot, targetFolderId, registerMonth);
+    const {blob, filename} = buildMonthlyAttendanceRegisterPdfBlob(reg, snapshot);
+    await savePdfCrossPlatform(blob, filename);
+    showToast(`Saved ${filename}`);
+  };
+
+  const handleExportRegisterXlsx = () => {
+    const targetFolderId = activeFolder?.id || folderId;
+    if (!targetFolderId || !canExportMonthlyRegister) return;
+    const reg = buildMonthlyAttendanceRegister(snapshot, targetFolderId, registerMonth);
+    const filename = exportMonthlyAttendanceRegisterXlsx(reg);
+    showToast(`Exported ${filename}`);
+  };
 
   const existingMap = useMemo(() => {
     const map = new Map<string, AttendanceStatus>();
@@ -131,6 +171,7 @@ export const AttendanceView: React.FC = () => {
           <EthiopianDateInput
             label="Date (E.C.)"
             value={date}
+            calendarEvents={snapshot.calendarEvents}
             onChange={(nextIso) => {
               if (nextIso) {
                 setDate(nextIso);
@@ -193,6 +234,66 @@ export const AttendanceView: React.FC = () => {
         </div>
       </div>
 
+      {selectedHoliday && (
+        <div
+          className="px-4 py-3 rounded-xl border flex flex-wrap items-center justify-between gap-2 text-xs font-semibold"
+          style={{
+            backgroundColor: 'var(--status-warning-bg)',
+            borderColor: 'var(--status-warning-border)',
+            color: 'var(--status-warning-text)',
+          }}
+        >
+          <div className="flex items-center gap-2">
+            <CalendarCheck2 className="w-4 h-4 shrink-0" />
+            <span>
+              Holiday / Non-School Day: <strong>{selectedHoliday.title}</strong>
+              {selectedHoliday.ecLabel ? ` (${selectedHoliday.ecLabel})` : ''}
+            </span>
+          </div>
+          <span className="px-2 py-0.5 rounded bg-white/60 border border-amber-300 text-[11px] font-bold">
+            Holiday Column Marked (H)
+          </span>
+        </div>
+      )}
+
+      {canExportMonthlyRegister && activeFolder && (
+        <div className="bb-card rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="text-xs">
+            <div className="font-bold">Monthly Class Attendance Register</div>
+            <div style={{color: 'var(--text-muted)'}}>
+              Export dual E.C./G.C. monthly sheet for {activeFolder.label}
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="month"
+              value={registerMonth}
+              onChange={(e) => setRegisterMonth(e.target.value || todayISO().slice(0, 7))}
+              aria-label="Register Month"
+              className="bb-input text-xs tabular-data"
+            />
+            <button
+              type="button"
+              onClick={() => void handleExportRegisterPdf()}
+              disabled={students.length === 0}
+              className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs"
+            >
+              <Download className="w-4 h-4" />
+              <span>Monthly PDF</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleExportRegisterXlsx}
+              disabled={students.length === 0}
+              className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs"
+            >
+              <FileSpreadsheet className="w-4 h-4" />
+              <span>Monthly XLSX</span>
+            </button>
+          </div>
+        </div>
+      )}
+
       {students.length === 0 ? (
         <div className="bb-card rounded-2xl p-8 text-center text-sm" style={{color: 'var(--text-muted)'}}>
           No active students in this class folder.
@@ -200,16 +301,25 @@ export const AttendanceView: React.FC = () => {
       ) : (
         <div className="bb-card rounded-2xl overflow-hidden">
           <div className="divide-y" style={{borderColor: 'var(--border-subtle)'}}>
-            {students.map((s) => {
+            {students.map((s, idx) => {
               const current = statusFor(s.id);
+              const rollDisplay = s.rollNumber ?? idx + 1;
               return (
                 <div
                   key={s.id}
                   className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
                 >
                   <div className="min-w-0">
-                    <div className="font-semibold text-sm">{s.fullName}</div>
-                    <div className="text-xs tabular-data" style={{color: 'var(--text-muted)'}}>
+                    <div className="font-semibold text-sm flex items-center gap-2">
+                      <span
+                        className="px-1.5 py-0.5 rounded bg-[var(--brand-soft)] text-[11px] font-bold tabular-data shrink-0"
+                        style={{color: 'var(--brand-primary)'}}
+                      >
+                        #{rollDisplay}
+                      </span>
+                      <span className="truncate">{s.fullName}</span>
+                    </div>
+                    <div className="text-xs tabular-data mt-0.5" style={{color: 'var(--text-muted)'}}>
                       {s.id} · {s.gender}
                     </div>
                   </div>

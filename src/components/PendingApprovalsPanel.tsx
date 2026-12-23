@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import {useSchool} from '../context/SchoolContext';
 import {
+  bulkAutoMatchAllCbeSms,
   checkCbePaymentSms,
   readReceiptWithAi,
   type CbeCheckResult,
@@ -39,6 +40,7 @@ function formatEtb(amount: number): string {
 export const PendingApprovalsPanel: React.FC = () => {
   const {
     settings,
+    session,
     visibleFolders,
     isAdmin,
     applyApprovedStudentFromCloud,
@@ -60,6 +62,8 @@ export const PendingApprovalsPanel: React.FC = () => {
   const [smsCheckMap, setSmsCheckMap] = useState<Record<string, CbeCheckResult>>({});
   const [manualRefMap, setManualRefMap] = useState<Record<string, string>>({});
   const [smsBusyCode, setSmsBusyCode] = useState<string | null>(null);
+  const [autoMatchAllBusy, setAutoMatchAllBusy] = useState(false);
+  const autoMatchAllRef = useRef(false);
   const [aiReadMap, setAiReadMap] = useState<Record<string, {ok: boolean; hint?: ReceiptAiHint; error?: string}>>({});
   const [aiBusyCode, setAiBusyCode] = useState<string | null>(null);
 
@@ -231,6 +235,45 @@ export const PendingApprovalsPanel: React.FC = () => {
     }
   };
 
+  const handleBulkAutoMatchCbeSms = async () => {
+    if (!isAdmin || autoMatchAllRef.current) return;
+    const queue = applications.filter((a) => a.decisionStatus === 'PENDING_APPROVAL');
+    if (queue.length === 0) return;
+    autoMatchAllRef.current = true;
+    setAutoMatchAllBusy(true);
+    try {
+      const payload = queue.map((app) => ({
+        applicationCode: app.applicationCode,
+        expectedFeeEtb: app.expectedFeeEtb,
+        paymentTxRef:
+          manualRefMap[app.applicationCode] ??
+          app.paymentTxRef ??
+          app.applicant.paymentReference ??
+          null,
+        applicantPaymentTxRef: app.applicant.paymentReference,
+      }));
+      const res = await bulkAutoMatchAllCbeSms(
+        settings.cloudSync,
+        settings.deviceId,
+        payload,
+        session?.sessionEpoch,
+      );
+      if (!res.ok) {
+        showToast(res.error || 'Could not auto-match CBE SMS alerts.');
+        return;
+      }
+      setSmsCheckMap((prev) => ({...prev, ...res.results}));
+      showToast(
+        `Matched ${res.matchedCount} of ${queue.length} pending application(s)${
+          res.mismatchCount > 0 ? ` • ${res.mismatchCount} conflict/mismatch` : ''
+        }`,
+      );
+    } finally {
+      autoMatchAllRef.current = false;
+      setAutoMatchAllBusy(false);
+    }
+  };
+
   const handleClosePreview = () => {
     revokePreviewUrl();
     setPreviewModal(null);
@@ -395,15 +438,32 @@ export const PendingApprovalsPanel: React.FC = () => {
             Verify payment receipts privately before promoting applicants into official student records.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => void loadApplications()}
-          disabled={loading}
-          className="bb-btn-secondary min-h-[44px] px-4 text-xs font-semibold inline-flex items-center justify-center gap-1.5 shrink-0"
-        >
-          <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-          <span>Refresh Queue</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {pendingApps.length > 0 && (
+            <button
+              type="button"
+              onClick={() => void handleBulkAutoMatchCbeSms()}
+              disabled={autoMatchAllBusy || loading}
+              className="bb-btn-primary min-h-[44px] px-4 text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-60"
+            >
+              {autoMatchAllBusy ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <ShieldCheck className="w-4 h-4" />
+              )}
+              <span>Auto-Match All CBE SMS</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => void loadApplications()}
+            disabled={loading}
+            className="bb-btn-secondary min-h-[44px] px-4 text-xs font-semibold inline-flex items-center justify-center gap-1.5 shrink-0"
+          >
+            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+            <span>Refresh Queue</span>
+          </button>
+        </div>
       </div>
 
       {error && (
@@ -439,11 +499,16 @@ export const PendingApprovalsPanel: React.FC = () => {
         <div className="space-y-3">
           {pendingApps.map((app) => {
             const busy = busyCode === app.applicationCode;
+            const smsMatched = smsCheckMap[app.applicationCode]?.status === 'CBE SMS MATCHED';
             return (
               <div
                 key={app.applicationCode}
-                className="bb-card rounded-2xl p-4 sm:p-5 border space-y-4"
-                style={{borderColor: 'var(--border-strong)'}}
+                className={`bb-card rounded-2xl p-4 sm:p-5 border space-y-4 ${
+                  smsMatched ? 'bg-emerald-50/40 dark:bg-emerald-950/20' : ''
+                }`}
+                style={{
+                  borderColor: smsMatched ? 'var(--status-success-border)' : 'var(--border-strong)',
+                }}
               >
                 {/* Header */}
                 <div className="flex flex-wrap items-start justify-between gap-2">
@@ -479,6 +544,18 @@ export const PendingApprovalsPanel: React.FC = () => {
                               : 'New'
                           : app.studentType}
                       </span>
+                      {smsMatched && (
+                        <span
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold"
+                          style={{
+                            backgroundColor: 'var(--status-success-bg)',
+                            color: 'var(--status-success-text)',
+                          }}
+                        >
+                          <CheckCircle2 className="w-3 h-3" />
+                          CBE SMS MATCHED
+                        </span>
+                      )}
                       {app.hasPortalCredential && (
                         <span
                           className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold"

@@ -1,4 +1,4 @@
-import type {CalendarDisplayMode} from '../types/school';
+import type {AcademicCalendarEvent, CalendarDisplayMode} from '../types/school';
 
 export const ETHIOPIAN_MONTHS = [
   'Meskerem',
@@ -281,3 +281,139 @@ export function computeAgeFromDob(dob?: string): number | null {
   if (mDiff < 0 || (mDiff === 0 && now.getDate() < d.getDate())) age--;
   return age >= 0 && age < 120 ? age : null;
 }
+
+export interface EthiopianFixedHoliday {
+  ecMonth: number;
+  ecDay: number;
+  title: string;
+  shortLabel: string;
+}
+
+export const ETHIOPIAN_NATIONAL_HOLIDAYS: ReadonlyArray<EthiopianFixedHoliday> = [
+  {ecMonth: 1, ecDay: 1, title: 'Enkutatash (Ethiopian New Year)', shortLabel: 'Enkutatash'},
+  {ecMonth: 1, ecDay: 17, title: 'Meskel (Finding of the True Cross)', shortLabel: 'Meskel'},
+  {ecMonth: 5, ecDay: 11, title: 'Timkat (Ethiopian Epiphany)', shortLabel: 'Timkat'},
+  {ecMonth: 6, ecDay: 23, title: 'Adwa Victory Day', shortLabel: 'Adwa Victory'},
+  {ecMonth: 8, ecDay: 27, title: "Patriots' Victory Day", shortLabel: "Patriots' Day"},
+  {ecMonth: 9, ecDay: 20, title: 'Downfall of Derg (Ginbot 20)', shortLabel: 'Ginbot 20'},
+];
+
+export interface ResolvedHolidayMarker {
+  isoDate: string;
+  ecMonth: number;
+  ecDay: number;
+  ecYear: number;
+  ecLabel: string;
+  title: string;
+  shortLabel: string;
+  kind: 'national' | 'school';
+}
+
+function isoDateLocal(dt: Date): string {
+  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+}
+
+export function getEthiopianHolidayForEc(
+  ecYear: number,
+  ecMonth: number,
+  ecDay: number,
+  calendarEvents?: AcademicCalendarEvent[],
+): ResolvedHolidayMarker | null {
+  const nat = ETHIOPIAN_NATIONAL_HOLIDAYS.find(
+    (h) => h.ecMonth === ecMonth && h.ecDay === ecDay,
+  );
+  const gc = ecToGc(ecYear, ecMonth, ecDay);
+  const isoDate = isoDateLocal(gc);
+  const ecLabel = `${ETHIOPIAN_MONTHS[Math.min(Math.max(ecMonth - 1, 0), 12)]} ${ecDay}, ${ecYear} E.C.`;
+  if (nat) {
+    return {
+      isoDate,
+      ecMonth,
+      ecDay,
+      ecYear,
+      ecLabel,
+      title: nat.title,
+      shortLabel: nat.shortLabel,
+      kind: 'national',
+    };
+  }
+  const schoolEv = (calendarEvents || []).find(
+    (ev) => ev.category === 'Holiday' && ev.date === isoDate,
+  );
+  if (schoolEv) {
+    return {
+      isoDate,
+      ecMonth,
+      ecDay,
+      ecYear,
+      ecLabel,
+      title: schoolEv.title,
+      shortLabel: schoolEv.title,
+      kind: 'school',
+    };
+  }
+  return null;
+}
+
+export function getEthiopianHolidayForIso(
+  isoDate?: string,
+  calendarEvents?: AcademicCalendarEvent[],
+): ResolvedHolidayMarker | null {
+  if (!isoDate || !/^\d{4}-\d{2}-\d{2}$/.test(isoDate.trim())) return null;
+  const [y, m, d] = isoDate.trim().split('-').map(Number);
+  const dt = new Date(y, m - 1, d);
+  if (Number.isNaN(dt.getTime())) return null;
+  const ec = gcToEc(dt);
+  return getEthiopianHolidayForEc(ec.year, ec.month, ec.day, calendarEvents);
+}
+
+export function getEthiopianHolidaysForEcYear(
+  ecYear: number,
+  calendarEvents?: AcademicCalendarEvent[],
+): ResolvedHolidayMarker[] {
+  const map = new Map<string, ResolvedHolidayMarker>();
+  for (const h of ETHIOPIAN_NATIONAL_HOLIDAYS) {
+    const gc = ecToGc(ecYear, h.ecMonth, h.ecDay);
+    const isoDate = isoDateLocal(gc);
+    map.set(isoDate, {
+      isoDate,
+      ecMonth: h.ecMonth,
+      ecDay: h.ecDay,
+      ecYear,
+      ecLabel: `${ETHIOPIAN_MONTHS[h.ecMonth - 1]} ${h.ecDay}, ${ecYear} E.C.`,
+      title: h.title,
+      shortLabel: h.shortLabel,
+      kind: 'national',
+    });
+  }
+  for (const ev of calendarEvents || []) {
+    if (ev.category !== 'Holiday' || !/^\d{4}-\d{2}-\d{2}$/.test(ev.date)) continue;
+    const [y, m, d] = ev.date.split('-').map(Number);
+    const ec = gcToEc(new Date(y, m - 1, d));
+    if (ec.year !== ecYear) continue;
+    if (!map.has(ev.date)) {
+      map.set(ev.date, {
+        isoDate: ev.date,
+        ecMonth: ec.month,
+        ecDay: ec.day,
+        ecYear: ec.year,
+        ecLabel: ec.formatted,
+        title: ev.title,
+        shortLabel: ev.title,
+        kind: 'school',
+      });
+    }
+  }
+  return Array.from(map.values()).sort((a, b) => a.isoDate.localeCompare(b.isoDate));
+}
+
+export function compareStudentsByRollThenName<
+  T extends {rollNumber?: number; fullName: string; id: string},
+>(a: T, b: T): number {
+  const ra = typeof a.rollNumber === 'number' && a.rollNumber > 0 ? a.rollNumber : Number.MAX_SAFE_INTEGER;
+  const rb = typeof b.rollNumber === 'number' && b.rollNumber > 0 ? b.rollNumber : Number.MAX_SAFE_INTEGER;
+  if (ra !== rb) return ra - rb;
+  const cmp = a.fullName.localeCompare(b.fullName, undefined, {sensitivity: 'base'});
+  return cmp !== 0 ? cmp : a.id.localeCompare(b.id);
+}
+

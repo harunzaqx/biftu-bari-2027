@@ -26,7 +26,13 @@ import {
   type AdminAiLanguage,
 } from '../services/adminToolsService';
 import type {AcademicCalendarEvent, DirectorLog, TeacherAttendanceLog} from '../types/school';
-import {formatDateByMode, formatEcDdMmYyyy, gcToEc, todayISO} from '../utils/ethiopianDate';
+import {
+  formatDateByMode,
+  formatEcDdMmYyyy,
+  gcToEc,
+  getEthiopianHolidaysForEcYear,
+  todayISO,
+} from '../utils/ethiopianDate';
 import {getEffectiveSchoolLogo} from '../utils/schoolLogo';
 import {compressImageForUpload} from '../utils/imageCompression';
 import {
@@ -1422,6 +1428,7 @@ export const DirectorOfficeView: React.FC = () => {
               label="Event Date (E.C.)"
               required
               value={evDate}
+              calendarEvents={snapshot.calendarEvents}
               onChange={(iso) => setEvDate(iso)}
             />
             <select
@@ -1437,28 +1444,55 @@ export const DirectorOfficeView: React.FC = () => {
             <button type="submit" className="bb-btn-primary w-full">Add Event</button>
           </form>
 
-          <section className="lg:col-span-7 bb-card rounded-2xl p-6 space-y-3">
-            <h3 className="text-base font-bold">Scheduled Events</h3>
-            <div className="divide-y" style={{borderColor: 'var(--border-subtle)'}}>
-              {(snapshot.calendarEvents || []).map((ev) => (
-                <div key={ev.id} className="py-3 flex items-center justify-between gap-2">
-                  <div>
-                    <div className="font-semibold text-sm">{ev.title}</div>
-                    <div className="text-xs tabular-data" style={{color: 'var(--text-muted)'}}>
-                      {formatDateByMode(ev.date, settings.calendarDisplayMode)} · {ev.category}
+          <section className="lg:col-span-7 bb-card rounded-2xl p-6 space-y-5">
+            <div className="space-y-3">
+              <h3 className="text-base font-bold">Scheduled Events</h3>
+              <div className="divide-y" style={{borderColor: 'var(--border-subtle)'}}>
+                {(snapshot.calendarEvents || []).map((ev) => (
+                  <div key={ev.id} className="py-3 flex items-center justify-between gap-2">
+                    <div>
+                      <div className="font-semibold text-sm">{ev.title}</div>
+                      <div className="text-xs tabular-data" style={{color: 'var(--text-muted)'}}>
+                        {formatDateByMode(ev.date, settings.calendarDisplayMode)} · {ev.category}
+                      </div>
                     </div>
+                    <button
+                      type="button"
+                      onClick={() => deleteCalendarEvent(ev.id)}
+                      aria-label="Delete event"
+                      className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg hover:bg-[var(--status-danger-bg)]"
+                      style={{color: 'var(--status-danger-text)'}}
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => deleteCalendarEvent(ev.id)}
-                    aria-label="Delete event"
-                    className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg hover:bg-[var(--status-danger-bg)]"
-                    style={{color: 'var(--status-danger-text)'}}
+                ))}
+              </div>
+            </div>
+
+            <div className="pt-4 border-t space-y-2.5" style={{borderColor: 'var(--border-subtle)'}}>
+              <h4 className="text-xs font-bold uppercase tracking-wide" style={{color: 'var(--text-muted)'}}>
+                Ethiopian National Public Holidays ({gcToEc(new Date()).year} E.C.)
+              </h4>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {getEthiopianHolidaysForEcYear(gcToEc(new Date()).year).map((h) => (
+                  <div
+                    key={`${h.ecMonth}-${h.ecDay}-${h.isoDate}`}
+                    className="p-2.5 rounded-xl border text-xs flex items-center justify-between gap-2"
+                    style={{
+                      backgroundColor: 'var(--status-warning-bg)',
+                      borderColor: 'var(--status-warning-border)',
+                      color: 'var(--status-warning-text)',
+                    }}
                   >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
-              ))}
+                    <div className="min-w-0">
+                      <div className="font-bold truncate">{h.title}</div>
+                      <div className="text-[11px] tabular-data opacity-90">{h.ecLabel}</div>
+                    </div>
+                    <span className="text-[10px] font-bold tabular-data shrink-0">{h.isoDate}</span>
+                  </div>
+                ))}
+              </div>
             </div>
           </section>
         </div>

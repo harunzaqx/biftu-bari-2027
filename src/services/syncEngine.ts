@@ -522,6 +522,19 @@ export function buildFullSyncOutbox(
     });
   }
 
+  for (const ex of snapshot.examSchedules || []) {
+    addItem({
+      id: `examSchedules:${ex.id}`,
+      collection: 'examSchedules',
+      recordId: ex.id,
+      op: ex.deletedAt ? 'delete' : 'upsert',
+      payload: ex,
+      updatedAt: ex.updatedAt || now,
+      deletedAt: ex.deletedAt,
+      deviceId: ex.deviceId || deviceId,
+    });
+  }
+
   for (const archive of snapshot.academicArchives || []) {
     addItem({
       id: `academicArchives:${archive.id}`,
@@ -1407,6 +1420,9 @@ function mergeRemoteCollections(
   const remoteTimetable = filterSincePurge(remote.timetable).filter(
     (r) => !isPending('timetable', r?.id),
   );
+  const remoteExamSchedules = filterSincePurge(remote.examSchedules).filter(
+    (r) => !isPending('examSchedules', r?.id),
+  );
   const remoteArchives = filterSincePurge(remote.academicArchives).filter(
     (r) => !isPending('academicArchives', r?.id),
   );
@@ -1493,6 +1509,14 @@ function mergeRemoteCollections(
       remoteTimetable,
     );
     if (merged.pulled > 0 || adoptRemoteCleanly) patch.timetable = merged.nextList;
+    pulledCount += merged.pulled;
+  }
+  if (Array.isArray(remote.examSchedules) && (remoteExamSchedules.length > 0 || adoptRemoteCleanly)) {
+    const merged = mergeGenericRecordsById(
+      adoptRemoteCleanly ? [] : snapshot.examSchedules || [],
+      remoteExamSchedules,
+    );
+    if (merged.pulled > 0 || adoptRemoteCleanly) patch.examSchedules = merged.nextList;
     pulledCount += merged.pulled;
   }
   if (remoteArchives.length > 0 || adoptRemoteCleanly) {
@@ -3125,10 +3149,118 @@ export function buildLocalStudentTrackData(
       ? 'Passing'
       : 'Needs Improvement';
 
+  // Build sanitized multi-year history from student.schoolYearHistory + historical local marks
+  const yearHistoryMap = new Map<
+    string,
+    NonNullable<StudentTrackData['yearHistory']>[number]
+  >();
+  if (student.schoolYearHistory) {
+    Object.values(student.schoolYearHistory).forEach((entry) => {
+      if (!entry || !entry.yearEc || entry.yearEc === academicYear) return;
+      const subjects = Object.entries(entry.subjectTotals || {})
+        .map(([subId, tot]) => {
+          const meta = subjectMap.get(subId);
+          return {
+            subjectId: subId,
+            subjectName: meta?.name || subId,
+            subjectCode: meta?.code || '',
+            s1Total: null,
+            s2Total: null,
+            yearlyTotal: Number(tot ?? 0),
+          };
+        })
+        .sort((a, b) => a.subjectName.localeCompare(b.subjectName));
+      yearHistoryMap.set(entry.yearEc, {
+        yearEc: entry.yearEc,
+        grade: entry.grade,
+        section: entry.section,
+        stream: entry.stream,
+        folderLabel: entry.section ? `Grade ${entry.grade}${entry.section}` : `Grade ${entry.grade}`,
+        s1Average: Number(entry.s1Average ?? 0),
+        s2Average: Number(entry.s2Average ?? 0),
+        yearlyAverage: Number(entry.yearlyAverage ?? 0),
+        decision: entry.decision || 'Promoted',
+        subjects,
+        isLegacyArchive: entry.isLegacyArchive,
+      });
+    });
+  }
+
+  const histByYear = new Map<string, typeof snapshot.marks>();
+  for (const m of snapshot.marks) {
+    if (m.deletedAt || m.studentId !== student.id) continue;
+    if (!m.academicYear || m.academicYear === academicYear) continue;
+    const list = histByYear.get(m.academicYear) || [];
+    list.push(m);
+    histByYear.set(m.academicYear, list);
+  }
+  histByYear.forEach((mList, mYear) => {
+    const bySub = new Map<string, {s1: number | null; s2: number | null}>();
+    mList.forEach((m) => {
+      if (m.absentSkip) return;
+      const total = Number(m.total ?? m.continuous + m.midterm + m.finalExam);
+      const cur = bySub.get(m.subjectId) || {s1: null, s2: null};
+      if (m.semester === 'S2') cur.s2 = total;
+      else cur.s1 = total;
+      bySub.set(m.subjectId, cur);
+    });
+    if (bySub.size > 0) {
+      const enriched = Array.from(bySub.entries())
+        .map(([subId, pair]) => {
+          const meta = subjectMap.get(subId);
+          const yearlyTotal =
+            pair.s1 !== null && pair.s2 !== null
+              ? Math.round(((pair.s1 + pair.s2) / 2) * 10) / 10
+              : pair.s1 !== null
+                ? pair.s1
+                : pair.s2 ?? 0;
+          return {
+            subjectId: subId,
+            subjectName: meta?.name || subId,
+            subjectCode: meta?.code || '',
+            s1Total: pair.s1,
+            s2Total: pair.s2,
+            yearlyTotal,
+          };
+        })
+        .sort((a, b) => a.subjectName.localeCompare(b.subjectName));
+      const s1Vals = enriched.map((s) => s.s1Total).filter((v): v is number => v !== null);
+      const s2Vals = enriched.map((s) => s.s2Total).filter((v): v is number => v !== null);
+      const yVals = enriched.map((s) => s.yearlyTotal);
+      const s1Avg = s1Vals.length ? Math.round((s1Vals.reduce((a, b) => a + b, 0) / s1Vals.length) * 10) / 10 : 0;
+      const s2Avg = s2Vals.length ? Math.round((s2Vals.reduce((a, b) => a + b, 0) / s2Vals.length) * 10) / 10 : 0;
+      const yAvg = yVals.length ? Math.round((yVals.reduce((a, b) => a + b, 0) / yVals.length) * 10) / 10 : 0;
+      const existing = yearHistoryMap.get(mYear);
+      if (existing) {
+        existing.subjects = enriched;
+        if (!existing.s1Average && s1Avg) existing.s1Average = s1Avg;
+        if (!existing.s2Average && s2Avg) existing.s2Average = s2Avg;
+        if (!existing.yearlyAverage && yAvg) existing.yearlyAverage = yAvg;
+      } else {
+        yearHistoryMap.set(mYear, {
+          yearEc: mYear,
+          grade: student.grade,
+          section: student.section,
+          stream: student.stream,
+          folderLabel: `${mYear} E.C.`,
+          s1Average: s1Avg,
+          s2Average: s2Avg,
+          yearlyAverage: yAvg,
+          decision: yAvg >= defaultPassMark ? 'Promoted' : 'Repeating',
+          subjects: enriched,
+        });
+      }
+    }
+  });
+  const yearHistory = Array.from(yearHistoryMap.values()).sort((a, b) =>
+    b.yearEc.localeCompare(a.yearEc),
+  );
+
   return {
     id: student.id,
     fullName: student.fullName,
     gender: student.gender,
+    rollNumber: student.rollNumber,
     grade: student.grade,
     section: student.section,
     stream: student.stream,
@@ -3163,6 +3295,7 @@ export function buildLocalStudentTrackData(
     semesterAverage: active.average,
     yearlyAverage,
     promotionStatus,
+    yearHistory,
     sectionMaterials: [],
     adminNotices: [],
   };

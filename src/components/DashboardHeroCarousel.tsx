@@ -17,7 +17,12 @@ import {
 import {useSchool} from '../context/SchoolContext';
 import {SCHOOL_CAMPUS_URL} from '../data/defaults';
 import type {WelcomeLang} from './WelcomeBanner';
-import {formatDualDateWithWeekday, todayISO} from '../utils/ethiopianDate';
+import {
+  formatDualDateWithWeekday,
+  gcToEc,
+  getEthiopianHolidaysForEcYear,
+  todayISO,
+} from '../utils/ethiopianDate';
 import {getEffectiveSchoolLogo} from '../utils/schoolLogo';
 
 const GREETING_LANG_LS_KEY = 'bb_greeting_lang';
@@ -399,6 +404,23 @@ const AdminHeroCarousel: React.FC = () => {
         )
       : null;
 
+    const todayEcYear = gcToEc(new Date()).year;
+    const yearHolidays = [
+      ...getEthiopianHolidaysForEcYear(todayEcYear, snapshot.calendarEvents),
+      ...getEthiopianHolidaysForEcYear(todayEcYear + 1, snapshot.calendarEvents),
+    ].sort((a, b) => a.isoDate.localeCompare(b.isoDate));
+    const nextHoliday = yearHolidays.find((h) => h.isoDate >= today) || null;
+    const nextHolidayDays = nextHoliday
+      ? Math.max(
+          0,
+          Math.round(
+            (new Date(`${nextHoliday.isoDate}T00:00:00`).getTime() -
+              new Date(`${today}T00:00:00`).getTime()) /
+              86400000,
+          ),
+        )
+      : null;
+
     return {
       studentCount: activeStudents.length,
       teacherCount: activeTeachers.length,
@@ -410,6 +432,8 @@ const AdminHeroCarousel: React.FC = () => {
       termAverage,
       nextEvent,
       nextEventDays,
+      nextHoliday,
+      nextHolidayDays,
     };
   }, [
     visibleStudents,
@@ -588,19 +612,37 @@ const AdminHeroCarousel: React.FC = () => {
                 Gregorian: {dualDate.gcDate} · {greeting.timeLabel}
               </p>
             </div>
-            {telemetry.nextEvent && (
-              <div className="rounded-xl bg-white/10 border border-white/20 p-3 shrink-0 min-w-[180px]">
-                <div className="text-[10px] uppercase tracking-wider text-[#FDE68A] font-semibold">
-                  Next Scheduled Event
+            <div className="flex flex-wrap gap-2.5 shrink-0">
+              {telemetry.nextHoliday && (
+                <div className="rounded-xl bg-[#D99B26]/20 border border-[#D99B26]/50 p-3 min-w-[170px]">
+                  <div className="text-[10px] uppercase tracking-wider text-[#FDE68A] font-semibold">
+                    Public / School Holiday
+                  </div>
+                  <div className="text-sm font-bold truncate max-w-[200px]">
+                    {telemetry.nextHoliday.title}
+                  </div>
+                  <div className="text-xs text-blue-100 tabular-data mt-0.5">
+                    {telemetry.nextHoliday.ecLabel} ·{' '}
+                    {telemetry.nextHolidayDays === 0
+                      ? 'Today'
+                      : `${telemetry.nextHolidayDays}d away`}
+                  </div>
                 </div>
-                <div className="text-sm font-bold truncate max-w-[220px]">
-                  {telemetry.nextEvent.title}
+              )}
+              {telemetry.nextEvent && (
+                <div className="rounded-xl bg-white/10 border border-white/20 p-3 min-w-[170px]">
+                  <div className="text-[10px] uppercase tracking-wider text-[#FDE68A] font-semibold">
+                    Next Scheduled Event
+                  </div>
+                  <div className="text-sm font-bold truncate max-w-[200px]">
+                    {telemetry.nextEvent.title}
+                  </div>
+                  <div className="text-xs text-blue-100 tabular-data mt-0.5">
+                    {telemetry.nextEventDays === 0 ? 'Today' : `${telemetry.nextEventDays} day(s) remaining`}
+                  </div>
                 </div>
-                <div className="text-xs text-blue-100 tabular-data mt-0.5">
-                  {telemetry.nextEventDays === 0 ? 'Today' : `${telemetry.nextEventDays} day(s) remaining`}
-                </div>
-              </div>
-            )}
+              )}
+            </div>
           </div>
         )}
 

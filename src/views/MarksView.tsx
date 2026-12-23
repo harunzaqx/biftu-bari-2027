@@ -6,7 +6,7 @@ import {HierarchicalSubjectPicker} from '../components/HierarchicalSubjectPicker
 import {NumericInput, clampNumericValue, sanitizeNumericDraft} from '../components/NumericInput';
 import {subjectAppliesToFolder} from '../data/subjectPresets';
 import type {AttendanceRecord, MarkRecord, SemesterId} from '../types/school';
-import {todayISO} from '../utils/ethiopianDate';
+import {compareStudentsByRollThenName, todayISO} from '../utils/ethiopianDate';
 import {formatOrdinalRank} from '../utils/transcriptPdf';
 
 interface DraftEntry {
@@ -83,9 +83,9 @@ export const MarksView: React.FC = () => {
   // Exclude Transferred / Withdrawn / Graduated from active rank tables
   const activeStudents = useMemo(
     () =>
-      visibleStudents.filter(
-        (s) => s.folderId === effectiveFolderId && s.registrationStatus === 'Active',
-      ),
+      visibleStudents
+        .filter((s) => s.folderId === effectiveFolderId && s.registrationStatus === 'Active')
+        .sort(compareStudentsByRollThenName),
     [visibleStudents, effectiveFolderId],
   );
 
@@ -616,7 +616,17 @@ export const MarksView: React.FC = () => {
             {rowsWithRank.map((r, rowIdx) => (
               <tr key={r.student.id} className={r.absentSkip ? 'opacity-70' : ''}>
                 <td className="py-2.5 px-4">
-                  <div className="font-semibold truncate max-w-[200px]">{r.student.fullName}</div>
+                  <div className="font-semibold truncate max-w-[210px] flex items-center gap-1.5">
+                    {r.student.rollNumber ? (
+                      <span
+                        className="px-1.5 py-0.5 rounded bg-[var(--brand-soft)] text-[10px] font-bold tabular-data shrink-0"
+                        style={{color: 'var(--brand-primary)'}}
+                      >
+                        #{r.student.rollNumber}
+                      </span>
+                    ) : null}
+                    <span className="truncate">{r.student.fullName}</span>
+                  </div>
                   <div className="flex items-center gap-2 text-[11px] tabular-data mt-0.5">
                     <span style={{color: 'var(--text-muted)'}}>{r.student.id}</span>
                     <span

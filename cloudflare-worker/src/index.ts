@@ -41,6 +41,7 @@ const ALLOWED_COLLECTIONS = new Set([
   'marks',
   'attendance',
   'timetable',
+  'examSchedules',
   'academicArchives',
   'schoolYearHistory',
   'previousTranscripts',
@@ -2428,6 +2429,154 @@ async function handlePostStudentTrack(
         ? 'Passing'
         : 'Needs Improvement';
 
+  // Multi-year academic history for this single student (strictly zero classmates, zero rankings, zero private PII)
+  const yearHistoryMap = new Map<
+    string,
+    {
+      yearEc: string;
+      grade: number;
+      section: string;
+      stream: string;
+      folderLabel?: string;
+      s1Average: number;
+      s2Average: number;
+      yearlyAverage: number;
+      decision: string;
+      subjects: Array<{
+        subjectId: string;
+        subjectName: string;
+        subjectCode: string;
+        s1Total?: number | null;
+        s2Total?: number | null;
+        yearlyTotal: number;
+      }>;
+      isLegacyArchive?: boolean;
+    }
+  >();
+
+  if (student.schoolYearHistory && typeof student.schoolYearHistory === 'object') {
+    for (const [yrKey, val] of Object.entries(student.schoolYearHistory as Record<string, unknown>)) {
+      if (!val || typeof val !== 'object') continue;
+      const entry = val as Record<string, unknown>;
+      const yearEc =
+        typeof entry.yearEc === 'string' && entry.yearEc.trim() ? entry.yearEc.trim() : yrKey;
+      if (!yearEc || yearEc === academicYear) continue;
+      const subjTotals =
+        entry.subjectTotals && typeof entry.subjectTotals === 'object'
+          ? (entry.subjectTotals as Record<string, unknown>)
+          : {};
+      const subjects = Object.entries(subjTotals)
+        .map(([subId, tot]) => {
+          const meta = subjectMap.get(subId);
+          return {
+            subjectId: subId,
+            subjectName: meta?.name || subId,
+            subjectCode: meta?.code || '',
+            s1Total: null,
+            s2Total: null,
+            yearlyTotal: Number(tot ?? 0),
+          };
+        })
+        .sort((a, b) => a.subjectName.localeCompare(b.subjectName));
+      const gNum = Number(entry.grade ?? student.grade ?? 9);
+      const secStr = typeof entry.section === 'string' ? entry.section : '';
+      yearHistoryMap.set(yearEc, {
+        yearEc,
+        grade: gNum,
+        section: secStr,
+        stream: typeof entry.stream === 'string' ? entry.stream : 'General',
+        folderLabel: secStr ? `Grade ${gNum}${secStr}` : `Grade ${gNum}`,
+        s1Average: Number(entry.s1Average ?? 0),
+        s2Average: Number(entry.s2Average ?? 0),
+        yearlyAverage: Number(entry.yearlyAverage ?? 0),
+        decision: typeof entry.decision === 'string' ? entry.decision : 'Promoted',
+        subjects,
+        isLegacyArchive: Boolean(entry.isLegacyArchive),
+      });
+    }
+  }
+
+  // Enrich from historical marks rows in D1 if any exist for prior years
+  const histMarksByYear = new Map<string, Array<Record<string, unknown>>>();
+  for (const row of marksRes.results || []) {
+    try {
+      const m = JSON.parse(row.payload_json) as Record<string, unknown>;
+      if (!m || m.deletedAt || m.studentId !== studentId) continue;
+      const mYear = typeof m.academicYear === 'string' ? m.academicYear.trim() : '';
+      if (!mYear || mYear === academicYear) continue;
+      const bucket = histMarksByYear.get(mYear) || [];
+      bucket.push(m);
+      histMarksByYear.set(mYear, bucket);
+    } catch {
+      // skip malformed mark
+    }
+  }
+  for (const [mYear, mList] of histMarksByYear.entries()) {
+    const bySub = new Map<string, {s1: number | null; s2: number | null}>();
+    for (const m of mList) {
+      if (m.absentSkip) continue;
+      const subId = typeof m.subjectId === 'string' ? m.subjectId : '';
+      if (!subId) continue;
+      const total = Number(
+        m.total ?? Number(m.continuous ?? 0) + Number(m.midterm ?? 0) + Number(m.finalExam ?? 0),
+      );
+      const cur = bySub.get(subId) || {s1: null, s2: null};
+      if (m.semester === 'S2') cur.s2 = total;
+      else cur.s1 = total;
+      bySub.set(subId, cur);
+    }
+    const existing = yearHistoryMap.get(mYear);
+    if (bySub.size > 0) {
+      const enrichedSubjects = Array.from(bySub.entries())
+        .map(([subId, pair]) => {
+          const meta = subjectMap.get(subId);
+          const yearlyTotal =
+            pair.s1 !== null && pair.s2 !== null
+              ? Math.round(((pair.s1 + pair.s2) / 2) * 10) / 10
+              : pair.s1 !== null
+                ? pair.s1
+                : pair.s2 ?? 0;
+          return {
+            subjectId: subId,
+            subjectName: meta?.name || subId,
+            subjectCode: meta?.code || '',
+            s1Total: pair.s1,
+            s2Total: pair.s2,
+            yearlyTotal,
+          };
+        })
+        .sort((a, b) => a.subjectName.localeCompare(b.subjectName));
+      const s1Vals = enrichedSubjects.map((s) => s.s1Total).filter((v): v is number => v !== null);
+      const s2Vals = enrichedSubjects.map((s) => s.s2Total).filter((v): v is number => v !== null);
+      const yVals = enrichedSubjects.map((s) => s.yearlyTotal);
+      const s1Avg = s1Vals.length ? Math.round((s1Vals.reduce((a, b) => a + b, 0) / s1Vals.length) * 10) / 10 : 0;
+      const s2Avg = s2Vals.length ? Math.round((s2Vals.reduce((a, b) => a + b, 0) / s2Vals.length) * 10) / 10 : 0;
+      const yAvg = yVals.length ? Math.round((yVals.reduce((a, b) => a + b, 0) / yVals.length) * 10) / 10 : 0;
+      if (existing) {
+        existing.subjects = enrichedSubjects;
+        if (!existing.s1Average && s1Avg) existing.s1Average = s1Avg;
+        if (!existing.s2Average && s2Avg) existing.s2Average = s2Avg;
+        if (!existing.yearlyAverage && yAvg) existing.yearlyAverage = yAvg;
+      } else {
+        yearHistoryMap.set(mYear, {
+          yearEc: mYear,
+          grade: Number(student.grade ?? 9),
+          section: typeof student.section === 'string' ? student.section : '',
+          stream: typeof student.stream === 'string' ? student.stream : 'General',
+          folderLabel: `${mYear} E.C.`,
+          s1Average: s1Avg,
+          s2Average: s2Avg,
+          yearlyAverage: yAvg,
+          decision: yAvg >= defaultPassMark ? 'Promoted' : 'Repeating',
+          subjects: enrichedSubjects,
+        });
+      }
+    }
+  }
+  const yearHistory = Array.from(yearHistoryMap.values()).sort((a, b) =>
+    b.yearEc.localeCompare(a.yearEc),
+  );
+
   // Fetch non-deleted section learning materials & scoped admin notices safely
   await ensurePart3Tables(env);
   let sectionMaterials: Array<Record<string, unknown>> = [];
@@ -2550,6 +2699,10 @@ async function handlePostStudentTrack(
             ? student.fullName.trim()
             : studentId,
         gender: student.gender === 'Female' ? 'Female' : 'Male',
+        rollNumber:
+          typeof student.rollNumber === 'number' && Number.isFinite(student.rollNumber)
+            ? student.rollNumber
+            : undefined,
         grade: Number(student.grade ?? 9),
         section: typeof student.section === 'string' ? student.section : '',
         stream: typeof student.stream === 'string' ? student.stream : 'General',
@@ -2603,6 +2756,7 @@ async function handlePostStudentTrack(
         semesterAverage: activeData.average,
         yearlyAverage,
         promotionStatus,
+        yearHistory,
         sectionMaterials,
         adminNotices,
       },
@@ -5805,6 +5959,167 @@ async function handleGetAdminCbeSms(
   }));
 
   return jsonResponse({ok: true, items}, 200, corsHeaders);
+}
+
+async function handlePostAutoMatchAllCbeSms(
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  await ensureSchemaUpgrades(env.DB);
+  const cfg = await readPublicEnrollmentConfigFromDb(env.DB);
+
+  const [pendingRes, smsRes] = await Promise.all([
+    env.DB.prepare(
+      `SELECT application_code, student_type, new_admission_subtype, expected_fee_etb, payment_tx_ref, applicant_json
+       FROM online_enrollments
+       WHERE decision_status = 'PENDING_APPROVAL'
+       ORDER BY submitted_at DESC
+       LIMIT 300`,
+    ).all<{
+      application_code: string;
+      student_type: AdmissionStudentType;
+      new_admission_subtype?: NewAdmissionSubtype | null;
+      expected_fee_etb: number;
+      payment_tx_ref?: string | null;
+      applicant_json: string;
+    }>(),
+    env.DB.prepare(
+      `SELECT tx_ref, amount_etb, paid_at, matched_application_code
+       FROM cbe_payment_sms
+       ORDER BY received_at DESC
+       LIMIT 500`,
+    ).all<{
+      tx_ref: string;
+      amount_etb: number;
+      paid_at: string | null;
+      matched_application_code: string | null;
+    }>(),
+  ]);
+
+  const smsByRef = new Map<
+    string,
+    {txRef: string; amountEtb: number; paidAt: string | null; matchedApplicationCode: string | null}
+  >();
+  for (const s of smsRes.results || []) {
+    const key = normalizePaymentTxRef(s.tx_ref);
+    if (key) {
+      smsByRef.set(key, {
+        txRef: s.tx_ref,
+        amountEtb: Number(s.amount_etb || 0),
+        paidAt: s.paid_at ?? null,
+        matchedApplicationCode: s.matched_application_code ?? null,
+      });
+    }
+  }
+
+  const results: Record<
+    string,
+    {
+      ok: boolean;
+      status: 'CBE SMS MATCHED' | 'AMOUNT MISMATCH' | 'ALREADY USED' | 'NOT FOUND IN SMS YET';
+      txRef: string;
+      amountEtb?: number;
+      expectedAmount?: number;
+      paidAt?: string | null;
+      matchedApplicationCode?: string | null;
+    }
+  > = {};
+
+  let matchedCount = 0;
+  let mismatchCount = 0;
+  let notFoundCount = 0;
+
+  for (const row of pendingRes.results || []) {
+    const appCode = String(row.application_code || '').toUpperCase();
+    let applicantTx = '';
+    try {
+      const parsed = JSON.parse(row.applicant_json || '{}') as Record<string, unknown>;
+      applicantTx =
+        (typeof parsed.paymentTxRef === 'string' && parsed.paymentTxRef) ||
+        (typeof parsed.paymentReference === 'string' && parsed.paymentReference) ||
+        '';
+    } catch {
+      applicantTx = '';
+    }
+    const txRef = normalizePaymentTxRef(row.payment_tx_ref || applicantTx);
+    let expectedAmount = toNonNegativeFee(row.expected_fee_etb);
+    if (expectedAmount <= 0) {
+      expectedAmount = resolveExpectedFeeEtb(cfg, row.student_type, row.new_admission_subtype);
+    }
+
+    if (!txRef || !PAYMENT_TX_REF_RE.test(txRef)) {
+      results[appCode] = {
+        ok: true,
+        status: 'NOT FOUND IN SMS YET',
+        txRef: txRef || '',
+        expectedAmount,
+      };
+      notFoundCount += 1;
+      continue;
+    }
+
+    const sms = smsByRef.get(txRef);
+    if (!sms) {
+      results[appCode] = {
+        ok: true,
+        status: 'NOT FOUND IN SMS YET',
+        txRef,
+        expectedAmount,
+      };
+      notFoundCount += 1;
+      continue;
+    }
+
+    if (sms.matchedApplicationCode && sms.matchedApplicationCode !== appCode) {
+      results[appCode] = {
+        ok: true,
+        status: 'ALREADY USED',
+        txRef: sms.txRef,
+        amountEtb: sms.amountEtb,
+        expectedAmount,
+        paidAt: sms.paidAt,
+        matchedApplicationCode: sms.matchedApplicationCode,
+      };
+      mismatchCount += 1;
+      continue;
+    }
+
+    if (expectedAmount > 0 && Math.abs(sms.amountEtb - expectedAmount) > 0.01) {
+      results[appCode] = {
+        ok: true,
+        status: 'AMOUNT MISMATCH',
+        txRef: sms.txRef,
+        amountEtb: sms.amountEtb,
+        expectedAmount,
+        paidAt: sms.paidAt,
+      };
+      mismatchCount += 1;
+      continue;
+    }
+
+    results[appCode] = {
+      ok: true,
+      status: 'CBE SMS MATCHED',
+      txRef: sms.txRef,
+      amountEtb: sms.amountEtb,
+      expectedAmount,
+      paidAt: sms.paidAt,
+      matchedApplicationCode: sms.matchedApplicationCode,
+    };
+    matchedCount += 1;
+  }
+
+  return jsonResponse(
+    {
+      ok: true,
+      results,
+      matchedCount,
+      mismatchCount,
+      notFoundCount,
+    },
+    200,
+    corsHeaders,
+  );
 }
 
 async function handleGetCheckPayment(
@@ -9057,6 +9372,15 @@ export default {
       if (pathname === '/admin/payments/check') {
         if (request.method === 'GET') {
           return await handleGetCheckPayment(request, env, corsHeaders);
+        }
+        return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
+      }
+
+      if (pathname === '/admin/payments/auto-match-all') {
+        const denied = await enforceAdminOnlyRequest(request, env, corsHeaders);
+        if (denied) return denied;
+        if (request.method === 'POST') {
+          return await handlePostAutoMatchAllCbeSms(env, corsHeaders);
         }
         return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
       }

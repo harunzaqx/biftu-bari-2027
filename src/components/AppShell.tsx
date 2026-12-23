@@ -96,6 +96,7 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
     toggleMasterStealth,
     setImpersonatingRole,
     canEnrollStudents,
+    isHomeroomTeacher,
     isSubjectOnlyTeacher,
     isOnline,
     activeRoute,
@@ -357,9 +358,15 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
     {id: 'analytics', label: 'Analytics', icon: <BarChart3 className="w-4 h-4" />, adminOnly: true},
   ];
 
-  const officeNav: Array<{id: RouteId; label: string; icon: React.ReactNode; adminOnly?: boolean}> = [
+  const officeNav: Array<{
+    id: RouteId;
+    label: string;
+    icon: React.ReactNode;
+    adminOnly?: boolean;
+    homeroomAllowed?: boolean;
+  }> = [
     {id: 'director', label: 'Director Office', icon: <Building2 className="w-4 h-4" />, adminOnly: true},
-    {id: 'print', label: 'Print Center', icon: <Printer className="w-4 h-4" />, adminOnly: true},
+    {id: 'print', label: 'Print Center', icon: <Printer className="w-4 h-4" />, adminOnly: true, homeroomAllowed: true},
     {id: 'database', label: 'Database', icon: <Database className="w-4 h-4" />, adminOnly: true},
     {id: 'recycle-bin', label: 'Recycle Bin', icon: <Trash2 className="w-4 h-4" />, adminOnly: true},
     {id: 'settings', label: 'Settings', icon: <Settings className="w-4 h-4" />, adminOnly: true},
@@ -381,7 +388,9 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
           },
         ]
       : []),
-    ...officeNav.filter((item) => !item.adminOnly || isAdmin),
+    ...officeNav.filter(
+      (item) => !item.adminOnly || isAdmin || (Boolean(item.homeroomAllowed) && isHomeroomTeacher),
+    ),
   ];
 
   const isEnrollGroupActive =

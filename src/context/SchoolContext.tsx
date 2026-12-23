@@ -64,6 +64,7 @@ import type {
   DeviceSessionRecord,
   DirectorLog,
   DrawerRestoreTarget,
+  ExamScheduleSlot,
   ExternalTranscriptEntry,
   HistoryEntry,
   IdCardTarget,
@@ -80,6 +81,8 @@ import type {
   SessionState,
   SortMode,
   StreamType,
+  StudentConductCategory,
+  StudentConductEntry,
   StudentRecord,
   StudentTrackData,
   StudentYearSummary,
@@ -113,7 +116,8 @@ import {
   saveCloudSyncMirror,
   stripTrailingSlash,
 } from '../utils/cloudSyncConfig';
-import {formatShortTime} from '../utils/ethiopianDate';
+import {formatShortTime, gcToEc} from '../utils/ethiopianDate';
+import {clearCachedMediaThumbnails} from '../utils/offlineStorage';
 import {
   collectAllPersonIds,
   deduplicatingUpsertStudent,
@@ -370,6 +374,7 @@ function reconcileAndPruneOutboxWithRemote(
   indexArray('marks', remoteSnapshot.marks);
   indexArray('attendance', remoteSnapshot.attendance);
   indexArray('timetable', remoteSnapshot.timetable);
+  indexArray('examSchedules', remoteSnapshot.examSchedules);
   indexArray('academicArchives', remoteSnapshot.academicArchives, 'closedAt');
   indexArray('schoolYearHistory', remoteSnapshot.schoolYearHistory, 'date');
   indexArray('previousTranscripts', remoteSnapshot.previousTranscripts);
@@ -670,6 +675,22 @@ interface SchoolContextValue {
   deleteTimetableSlot: (slotId: string) => void;
   autoGenerateTimetableSection: (folderId: string) => TimetableSolveOutput;
   autoGenerateWholeYearTimetable: () => TimetableSolveOutput;
+  saveExamScheduleSlot: (
+    slot: Omit<ExamScheduleSlot, 'id' | 'updatedAt' | 'deviceId'> & {id?: string},
+  ) => {ok: boolean; message: string; slot?: ExamScheduleSlot};
+  deleteExamScheduleSlot: (slotId: string) => void;
+  addStudentConductLog: (
+    studentId: string,
+    input: {category: StudentConductCategory; note: string; dateIso?: string},
+  ) => {ok: boolean; message: string; entry?: StudentConductEntry};
+  deleteStudentConductLog: (studentId: string, logId: string) => void;
+  sortSectionRollNumbers: (
+    folderId: string,
+  ) => {ok: boolean; count: number; message: string};
+  compactCachedThumbnails: () => Promise<{
+    cacheEntriesRemoved: number;
+    idCardCacheCleared: number;
+  }>;
   saveTeacherAttendance: (log: TeacherAttendanceLog) => void;
   addCalendarEvent: (ev: Omit<AcademicCalendarEvent, 'id'>) => void;
   deleteCalendarEvent: (id: string) => void;
@@ -833,6 +854,7 @@ function buildInitialEmptySnapshot(deviceId: string): SchoolDatabaseSnapshot {
     marks: [],
     attendance: [],
     timetable: [],
+    examSchedules: [],
     teacherAttendance: [],
     calendarEvents: [
       {
@@ -4008,6 +4030,288 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     return res;
   }, [pushUndo, logAudit, showToast]);
 
+  const saveExamScheduleSlot = useCallback(
+    (
+      input: Omit<ExamScheduleSlot, 'id' | 'updatedAt' | 'deviceId'> & {id?: string},
+    ): {ok: boolean; message: string; slot?: ExamScheduleSlot} => {
+      if (!isAdmin) {
+        const msg = 'Only Admin accounts can manage exam & invigilator schedules.';
+        showToast(msg);
+        return {ok: false, message: msg};
+      }
+      const curr = snapshotRef.current;
+      const existingList = curr.examSchedules || [];
+      const finalId = input.id || `EXM-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+      const invigilatorId = (input.invigilatorTeacherId || '').trim();
+      if (invigilatorId) {
+        const conflict = existingList.find(
+          (e) =>
+            !e.deletedAt &&
+            e.id !== finalId &&
+            e.academicYear === input.academicYear &&
+            e.dateIso === input.dateIso &&
+            e.session === input.session &&
+            e.invigilatorTeacherId === invigilatorId,
+        );
+        if (conflict) {
+          const teacherName =
+            curr.teachers.find((t) => t.id === invigilatorId)?.fullName || invigilatorId;
+          const roomLabel = conflict.room || conflict.folderId;
+          const msg = `Invigilator conflict: ${teacherName} is already assigned to ${roomLabel} during ${conflict.session} on ${conflict.dateIso}.`;
+          showToast(msg);
+          return {ok: false, message: msg};
+        }
+      }
+      const now = new Date().toISOString();
+      const saved: ExamScheduleSlot = {
+        ...input,
+        id: finalId,
+        invigilatorTeacherId: invigilatorId,
+        updatedAt: now,
+        deviceId: deviceIdRef.current,
+      };
+      const subjectLabel =
+        curr.subjects.find((s) => s.id === saved.subjectId)?.name || saved.subjectId;
+      pushUndo(`Save exam slot ${subjectLabel}`, {
+        examSchedules: existingList,
+      });
+      setSnapshot((prev) => {
+        const list = prev.examSchedules || [];
+        const exists = list.some((e) => e.id === saved.id);
+        const nextList = exists
+          ? list.map((e) => (e.id === saved.id ? saved : e))
+          : [...list, saved];
+        return {
+          ...prev,
+          examSchedules: nextList,
+          syncOutbox: enqueueOutbox(prev.syncOutbox, 'examSchedules', saved.id, 'upsert', saved),
+        };
+      });
+      logAudit('Exam Schedule Saved', `${saved.examType} • ${saved.dateIso} (${saved.session})`);
+      showToast('Exam & invigilator slot saved');
+      return {ok: true, message: 'Exam & invigilator slot saved', slot: saved};
+    },
+    [isAdmin, logAudit, pushUndo, showToast],
+  );
+
+  const deleteExamScheduleSlot = useCallback(
+    (slotId: string) => {
+      if (!isAdmin) return;
+      const existingList = snapshotRef.current.examSchedules || [];
+      const target = existingList.find((e) => e.id === slotId);
+      if (!target) return;
+      const now = new Date().toISOString();
+      const tombstoned: ExamScheduleSlot = {
+        ...target,
+        deletedAt: now,
+        updatedAt: now,
+        deviceId: deviceIdRef.current,
+      };
+      pushUndo('Remove exam slot', {examSchedules: existingList});
+      setSnapshot((prev) => ({
+        ...prev,
+        examSchedules: (prev.examSchedules || []).map((e) =>
+          e.id === slotId ? tombstoned : e,
+        ),
+        syncOutbox: enqueueOutbox(
+          prev.syncOutbox,
+          'examSchedules',
+          slotId,
+          'delete',
+          tombstoned,
+        ),
+      }));
+      showToast('Removed exam schedule slot');
+    },
+    [isAdmin, pushUndo, showToast],
+  );
+
+  const addStudentConductLog = useCallback(
+    (
+      studentId: string,
+      input: {category: StudentConductCategory; note: string; dateIso?: string},
+    ): {ok: boolean; message: string; entry?: StudentConductEntry} => {
+      const curr = snapshotRef.current;
+      const student = curr.students.find((s) => s.id === studentId && !s.deletedAt);
+      if (!student) {
+        return {ok: false, message: 'Student record not found.'};
+      }
+      if (!isAdmin && !isHomeroomForFolder(student.folderId)) {
+        const msg = 'Only Admin or this section Homeroom Teacher can record conduct notes.';
+        showToast(msg);
+        return {ok: false, message: msg};
+      }
+      const cleanNote = input.note.trim();
+      if (!cleanNote) {
+        return {ok: false, message: 'Enter a conduct remark before saving.'};
+      }
+      const now = new Date().toISOString();
+      const dateIso = (input.dateIso || now.slice(0, 10)).slice(0, 10);
+      const entry: StudentConductEntry = {
+        id: `CND-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
+        dateIso,
+        dateEc: gcToEc(dateIso).formatted,
+        category: input.category,
+        note: cleanNote,
+        authorId: sessionRef.current.accountId || 'system',
+        authorName: sessionRef.current.displayName || 'Staff',
+        authorRole:
+          sessionRef.current.role === 'MASTER_ADMIN'
+            ? 'Admin'
+            : sessionRef.current.role === 'Admin'
+              ? 'Admin'
+              : 'Homeroom Teacher',
+        createdAt: now,
+        updatedAt: now,
+      };
+      const updatedStudent: StudentRecord = {
+        ...student,
+        conductLogs: [entry, ...(student.conductLogs || [])],
+        updatedAt: now,
+        deviceId: deviceIdRef.current,
+      };
+      setSnapshot((prev) => ({
+        ...prev,
+        students: prev.students.map((s) => (s.id === studentId ? updatedStudent : s)),
+        syncOutbox: enqueueOutbox(
+          prev.syncOutbox,
+          'students',
+          studentId,
+          'upsert',
+          updatedStudent,
+        ),
+      }));
+      logAudit(
+        'Conduct Note Added',
+        `${student.fullName} (${student.id}): ${input.category}`,
+      );
+      showToast(`${input.category} saved`);
+      return {ok: true, message: `${input.category} saved`, entry};
+    },
+    [isAdmin, isHomeroomForFolder, logAudit, showToast],
+  );
+
+  const deleteStudentConductLog = useCallback(
+    (studentId: string, logId: string) => {
+      const curr = snapshotRef.current;
+      const student = curr.students.find((s) => s.id === studentId && !s.deletedAt);
+      if (!student) return;
+      if (!isAdmin && !isHomeroomForFolder(student.folderId)) {
+        showToast('Only Admin or this section Homeroom Teacher can edit conduct notes.');
+        return;
+      }
+      const now = new Date().toISOString();
+      const updatedStudent: StudentRecord = {
+        ...student,
+        conductLogs: (student.conductLogs || []).map((entry) =>
+          entry.id === logId ? {...entry, deletedAt: now, updatedAt: now} : entry,
+        ),
+        updatedAt: now,
+        deviceId: deviceIdRef.current,
+      };
+      setSnapshot((prev) => ({
+        ...prev,
+        students: prev.students.map((s) => (s.id === studentId ? updatedStudent : s)),
+        syncOutbox: enqueueOutbox(
+          prev.syncOutbox,
+          'students',
+          studentId,
+          'upsert',
+          updatedStudent,
+        ),
+      }));
+      showToast('Conduct note removed');
+    },
+    [isAdmin, isHomeroomForFolder, showToast],
+  );
+
+  const sortSectionRollNumbers = useCallback(
+    (folderId: string): {ok: boolean; count: number; message: string} => {
+      if (!folderId) {
+        return {ok: false, count: 0, message: 'Select a specific section first.'};
+      }
+      if (!isAdmin && !isHomeroomForFolder(folderId)) {
+        const msg = 'Only Admin or the section Homeroom Teacher can assign roll numbers.';
+        showToast(msg);
+        return {ok: false, count: 0, message: msg};
+      }
+      const curr = snapshotRef.current;
+      const activeInSection = curr.students
+        .filter(
+          (s) =>
+            !s.deletedAt &&
+            s.folderId === folderId &&
+            (s.registrationStatus === 'Active' || !s.registrationStatus),
+        )
+        .sort((a, b) =>
+          a.fullName.trim().localeCompare(b.fullName.trim(), undefined, {sensitivity: 'base'}),
+        );
+      if (activeInSection.length === 0) {
+        const msg = 'No active students found in this section.';
+        showToast(msg);
+        return {ok: false, count: 0, message: msg};
+      }
+      const now = new Date().toISOString();
+      const rollById = new Map<string, number>();
+      activeInSection.forEach((st, idx) => {
+        rollById.set(st.id, idx + 1);
+      });
+      pushUndo(`Sort roll numbers (${activeInSection.length} students)`, {
+        students: curr.students,
+      });
+      setSnapshot((prev) => {
+        let nextOutbox = prev.syncOutbox || [];
+        const nextStudents = prev.students.map((st) => {
+          const nextRoll = rollById.get(st.id);
+          if (nextRoll === undefined) return st;
+          const updated: StudentRecord = {
+            ...st,
+            rollNumber: nextRoll,
+            updatedAt: now,
+            deviceId: deviceIdRef.current,
+          };
+          nextOutbox = enqueueOutbox(nextOutbox, 'students', updated.id, 'upsert', updated);
+          return updated;
+        });
+        return {
+          ...prev,
+          students: nextStudents,
+          syncOutbox: nextOutbox,
+        };
+      });
+      const folderLabel =
+        curr.classFolders.find((f) => f.id === folderId)?.label || folderId;
+      logAudit('Roll Numbers Sorted', `${folderLabel}: assigned 1–${activeInSection.length}`);
+      const msg = `Assigned alphabetical roll numbers #1–#${activeInSection.length} for ${folderLabel}`;
+      showToast(msg);
+      return {ok: true, count: activeInSection.length, message: msg};
+    },
+    [isAdmin, isHomeroomForFolder, logAudit, pushUndo, showToast],
+  );
+
+  const compactCachedThumbnails = useCallback(async (): Promise<{
+    cacheEntriesRemoved: number;
+    idCardCacheCleared: number;
+  }> => {
+    const cleaned = await clearCachedMediaThumbnails();
+    const cacheEntriesRemoved = cleaned.clearedCacheEntries + cleaned.clearedSnapshotBlobs;
+    const curr = snapshotRef.current;
+    const idCardCacheCleared =
+      Object.keys(curr.idCardSnaps || {}).length + Object.keys(curr.idCardPdfs || {}).length;
+    if (idCardCacheCleared > 0) {
+      setSnapshot((prev) => ({
+        ...prev,
+        idCardSnaps: {},
+        idCardPdfs: {},
+      }));
+    }
+    await flushSaveNow();
+    showToast(
+      `Cleared ${cacheEntriesRemoved} cached thumbnail(s) & ${idCardCacheCleared} rendered card cache item(s). Database & sync queue preserved.`,
+    );
+    return {cacheEntriesRemoved, idCardCacheCleared};
+  }, [flushSaveNow, showToast]);
+
   const saveTeacherAttendance = useCallback((log: TeacherAttendanceLog) => {
     setSnapshot((curr) => {
       const existing = curr.teacherAttendance || [];
@@ -7023,6 +7327,12 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     deleteTimetableSlot,
     autoGenerateTimetableSection,
     autoGenerateWholeYearTimetable,
+    saveExamScheduleSlot,
+    deleteExamScheduleSlot,
+    addStudentConductLog,
+    deleteStudentConductLog,
+    sortSectionRollNumbers,
+    compactCachedThumbnails,
     saveTeacherAttendance,
     addCalendarEvent,
     deleteCalendarEvent,

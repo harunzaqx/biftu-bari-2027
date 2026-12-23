@@ -65,6 +65,7 @@ export const StudentTrackView: React.FC<StudentTrackViewProps> = ({
   isModal = false,
 }) => {
   const [activeTab, setActiveTab] = useState<'marks' | 'id' | 'hub'>('marks');
+  const [selectedYearEc, setSelectedYearEc] = useState<string>(data.academicYear);
   const [semester, setSemester] = useState<SemesterId>(
     data.activeSemester === 'S2' ? 'S2' : 'S1',
   );
@@ -94,7 +95,23 @@ export const StudentTrackView: React.FC<StudentTrackViewProps> = ({
   useEffect(() => {
     setDoneIds(readCompletedTaskIds(data.id));
     setReadNoticeIds(readAcknowledgedNoticeIds(data.id));
-  }, [data.id]);
+    setSelectedYearEc(data.academicYear);
+  }, [data.id, data.academicYear]);
+
+  const historicalYears = useMemo(
+    () =>
+      [...(data.yearHistory || [])].sort(
+        (a, b) => Number(b.yearEc) - Number(a.yearEc),
+      ),
+    [data.yearHistory],
+  );
+  const selectedHistoricalYear = useMemo(
+    () =>
+      selectedYearEc !== data.academicYear
+        ? historicalYears.find((y) => y.yearEc === selectedYearEc) || null
+        : null,
+    [selectedYearEc, data.academicYear, historicalYears],
+  );
 
   // Render exact official ISO ID front/back when opening My ID tab
   useEffect(() => {
@@ -384,6 +401,7 @@ export const StudentTrackView: React.FC<StudentTrackViewProps> = ({
 
                 <p className="text-xs sm:text-sm text-blue-100/95 font-medium break-words">
                   Grade {data.grade} • {data.stream} • Section {data.section}
+                  {data.rollNumber ? ` • Roll #${data.rollNumber}` : ''}
                 </p>
 
                 <p className="inline-flex items-center gap-1.5 text-xs text-[#FDE68A]/95 tabular-data break-words">
@@ -484,181 +502,299 @@ export const StudentTrackView: React.FC<StudentTrackViewProps> = ({
         {/* Tab 1: My Marks & Status */}
         {activeTab === 'marks' && (
           <section className="space-y-4" role="tabpanel" aria-label="My Marks and Status">
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-3">
-              <div className="bb-card rounded-2xl p-3 flex flex-col justify-between gap-2 col-span-2 sm:col-span-1">
-                <span
-                  className="text-[11px] font-semibold uppercase tracking-wide"
-                  style={{color: 'var(--text-muted)'}}
+            {historicalYears.length > 0 && (
+              <div className="bb-card rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs">
+                  <div className="font-bold">Academic Year Record</div>
+                  <div style={{color: 'var(--text-muted)'}}>
+                    Switch between active {data.academicYear} E.C. and promoted historical years
+                  </div>
+                </div>
+                <select
+                  value={selectedYearEc}
+                  onChange={(e) => setSelectedYearEc(e.target.value)}
+                  aria-label="Select Academic Year"
+                  className="bb-input text-xs tabular-data min-w-[170px]"
                 >
-                  Semester
-                </span>
-                <div className="grid grid-cols-2 gap-1.5">
-                  {(['S1', 'S2'] as SemesterId[]).map((sem) => (
-                    <button
-                      key={sem}
-                      type="button"
-                      onClick={() => setSemester(sem)}
-                      className="min-h-[40px] rounded-xl text-xs font-bold border transition-colors"
-                      style={
-                        semester === sem
-                          ? {
-                              backgroundColor: 'var(--brand-soft)',
-                              color: 'var(--brand-primary)',
-                              borderColor: 'var(--brand-primary)',
-                            }
-                          : {
-                              backgroundColor: 'var(--surface-elevated)',
-                              color: 'var(--text-secondary)',
-                              borderColor: 'var(--border-subtle)',
-                            }
-                      }
-                    >
-                      {sem === 'S1' ? 'Sem 1' : 'Sem 2'}
-                    </button>
+                  <option value={data.academicYear}>
+                    {data.academicYear} E.C. · Grade {data.grade} (Active)
+                  </option>
+                  {historicalYears.map((yh) => (
+                    <option key={yh.yearEc} value={yh.yearEc}>
+                      {yh.yearEc} E.C. · Grade {yh.grade} ({yh.decision})
+                    </option>
                   ))}
-                </div>
+                </select>
               </div>
+            )}
 
-              <div className="bb-card rounded-2xl p-3.5">
-                <span
-                  className="text-[11px] font-semibold uppercase tracking-wide"
-                  style={{color: 'var(--text-muted)'}}
-                >
-                  {semester === 'S1' ? 'Sem 1 Avg' : 'Sem 2 Avg'}
-                </span>
-                <div
-                  className="text-xl sm:text-2xl font-bold tabular-data mt-1"
-                  style={{color: 'var(--brand-primary)'}}
-                >
-                  {displayedSubjects.length > 0 ? `${semesterAvg.toFixed(1)}%` : '—'}
+            {selectedHistoricalYear ? (
+              <div className="space-y-4">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-3">
+                  <div className="bb-card rounded-2xl p-3.5">
+                    <span className="text-[11px] font-semibold uppercase tracking-wide" style={{color: 'var(--text-muted)'}}>
+                      Grade &amp; Section
+                    </span>
+                    <div className="text-sm font-bold mt-1">
+                      Grade {selectedHistoricalYear.grade} · {selectedHistoricalYear.section}
+                    </div>
+                    <div className="text-[11px]" style={{color: 'var(--text-muted)'}}>
+                      {selectedHistoricalYear.stream}
+                    </div>
+                  </div>
+                  <div className="bb-card rounded-2xl p-3.5">
+                    <span className="text-[11px] font-semibold uppercase tracking-wide" style={{color: 'var(--text-muted)'}}>
+                      Sem 1 / Sem 2
+                    </span>
+                    <div className="text-sm font-bold tabular-data mt-1" style={{color: 'var(--brand-primary)'}}>
+                      {selectedHistoricalYear.s1Average.toFixed(1)}% / {selectedHistoricalYear.s2Average.toFixed(1)}%
+                    </div>
+                  </div>
+                  <div className="bb-card rounded-2xl p-3.5">
+                    <span className="text-[11px] font-semibold uppercase tracking-wide" style={{color: 'var(--text-muted)'}}>
+                      Yearly Avg
+                    </span>
+                    <div className="text-xl font-bold tabular-data mt-1">
+                      {selectedHistoricalYear.yearlyAverage.toFixed(1)}%
+                    </div>
+                  </div>
+                  <div className="bb-card rounded-2xl p-3.5">
+                    <span className="text-[11px] font-semibold uppercase tracking-wide" style={{color: 'var(--text-muted)'}}>
+                      Final Decision
+                    </span>
+                    <div
+                      className="text-sm font-bold mt-1"
+                      style={{
+                        color:
+                          selectedHistoricalYear.decision === 'Repeating'
+                            ? 'var(--status-danger-text)'
+                            : 'var(--status-success-text)',
+                      }}
+                    >
+                      {selectedHistoricalYear.decision}
+                    </div>
+                  </div>
                 </div>
-              </div>
 
-              <div className="bb-card rounded-2xl p-3.5">
-                <span
-                  className="text-[11px] font-semibold uppercase tracking-wide"
-                  style={{color: 'var(--text-muted)'}}
-                >
-                  Yearly Avg
-                </span>
-                <div className="text-xl sm:text-2xl font-bold tabular-data mt-1">
-                  {data.s1Subjects.length > 0 || data.s2Subjects.length > 0
-                    ? `${data.yearlyAverage.toFixed(1)}%`
-                    : '—'}
-                </div>
-              </div>
-
-              <div className="bb-card rounded-2xl p-3.5 col-span-2 sm:col-span-1">
-                <span
-                  className="text-[11px] font-semibold uppercase tracking-wide"
-                  style={{color: 'var(--text-muted)'}}
-                >
-                  Status
-                </span>
-                <div
-                  className="text-sm font-bold mt-2"
-                  style={{
-                    color:
-                      data.promotionStatus === 'Passing'
-                        ? 'var(--status-success-text)'
-                        : data.promotionStatus === 'Needs Improvement'
-                          ? 'var(--status-danger-text)'
-                          : 'var(--text-secondary)',
-                  }}
-                >
-                  {data.promotionStatus || 'Pending'}
-                </div>
-              </div>
-            </div>
-
-            <div className="bb-card rounded-2xl overflow-hidden">
-              <div
-                className="px-4 py-3 border-b flex items-center justify-between gap-2"
-                style={{borderColor: 'var(--border-subtle)'}}
-              >
-                <h3 className="text-sm font-bold">
-                  Subject Results ({semester === 'S1' ? 'Semester 1' : 'Semester 2'})
-                </h3>
-                <span className="text-xs tabular-data" style={{color: 'var(--text-muted)'}}>
-                  Pass: {data.passMark}%
-                </span>
-              </div>
-
-              {displayedSubjects.length === 0 ? (
-                <div className="p-8 text-center text-sm" style={{color: 'var(--text-muted)'}}>
-                  No marks have been recorded for {semester === 'S1' ? 'Semester 1' : 'Semester 2'} yet.
-                </div>
-              ) : (
-                <div className="divide-y" style={{borderColor: 'var(--border-subtle)'}}>
-                  {displayedSubjects.map((sub) => {
-                    const details = showDetailedMarks ? getDetailedRows(sub) : [];
-                    const isExpanded = showDetailedMarks && (expandedSubjectId === sub.subjectId || details.length > 0);
-                    return (
-                      <div key={sub.subjectId} className="p-4 space-y-2.5">
-                        <div className="flex items-center justify-between gap-3">
-                          <div className="min-w-0 flex-1">
-                            <div className="font-bold text-sm break-words">{sub.subjectName}</div>
-                            <div className="text-[11px] tabular-data" style={{color: 'var(--text-muted)'}}>
-                              {sub.subjectCode} · Pass {sub.passThreshold}%
-                            </div>
+                <div className="bb-card rounded-2xl overflow-hidden">
+                  <div
+                    className="px-4 py-3 border-b flex items-center justify-between gap-2"
+                    style={{borderColor: 'var(--border-subtle)'}}
+                  >
+                    <h3 className="text-sm font-bold">
+                      Locked Historical Subjects ({selectedHistoricalYear.yearEc} E.C.)
+                    </h3>
+                    {selectedHistoricalYear.attendanceTotal !== undefined && (
+                      <span className="text-xs tabular-data" style={{color: 'var(--text-muted)'}}>
+                        Attendance: {selectedHistoricalYear.attendancePresent ?? 0} / {selectedHistoricalYear.attendanceTotal}
+                      </span>
+                    )}
+                  </div>
+                  {selectedHistoricalYear.subjects.length === 0 ? (
+                    <div className="p-6 text-center text-xs" style={{color: 'var(--text-muted)'}}>
+                      Summary average recorded ({selectedHistoricalYear.yearlyAverage.toFixed(1)}%); per-subject archive breakdown unavailable.
+                    </div>
+                  ) : (
+                    <div className="divide-y" style={{borderColor: 'var(--border-subtle)'}}>
+                      {selectedHistoricalYear.subjects.map((sub) => (
+                        <div key={sub.subjectId} className="p-4 flex items-center justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className="font-bold text-sm">{sub.subjectName}</div>
+                            {(sub.s1Total !== undefined && sub.s1Total !== null) ||
+                            (sub.s2Total !== undefined && sub.s2Total !== null) ? (
+                              <div className="text-[11px] tabular-data" style={{color: 'var(--text-muted)'}}>
+                                S1: {typeof sub.s1Total === 'number' ? sub.s1Total.toFixed(1) : '—'} · S2: {typeof sub.s2Total === 'number' ? sub.s2Total.toFixed(1) : '—'}
+                              </div>
+                            ) : null}
                           </div>
-                          <div className="flex items-center gap-2.5 shrink-0">
-                            <div className="text-right">
-                              <div className="text-[10px] uppercase tracking-wide" style={{color: 'var(--text-muted)'}}>
-                                Total
-                              </div>
-                              <div
-                                className="text-base font-bold tabular-data leading-tight"
-                                style={{color: 'var(--brand-primary)'}}
-                              >
-                                {sub.absentSkip ? '—' : sub.total}
-                              </div>
-                            </div>
-                            {renderStatusPill(sub)}
+                          <div className="text-base font-bold tabular-data" style={{color: 'var(--brand-primary)'}}>
+                            {sub.yearlyTotal.toFixed(1)}
                           </div>
                         </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-3">
+                  <div className="bb-card rounded-2xl p-3 flex flex-col justify-between gap-2 col-span-2 sm:col-span-1">
+                    <span
+                      className="text-[11px] font-semibold uppercase tracking-wide"
+                      style={{color: 'var(--text-muted)'}}
+                    >
+                      Semester
+                    </span>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {(['S1', 'S2'] as SemesterId[]).map((sem) => (
+                        <button
+                          key={sem}
+                          type="button"
+                          onClick={() => setSemester(sem)}
+                          className="min-h-[40px] rounded-xl text-xs font-bold border transition-colors"
+                          style={
+                            semester === sem
+                              ? {
+                                  backgroundColor: 'var(--brand-soft)',
+                                  color: 'var(--brand-primary)',
+                                  borderColor: 'var(--brand-primary)',
+                                }
+                              : {
+                                  backgroundColor: 'var(--surface-elevated)',
+                                  color: 'var(--text-secondary)',
+                                  borderColor: 'var(--border-subtle)',
+                                }
+                          }
+                        >
+                          {sem === 'S1' ? 'Sem 1' : 'Sem 2'}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
 
-                        {/* Strictly gated on Admin toggle: never render component scores when OFF */}
-                        {showDetailedMarks && !sub.absentSkip && details.length > 0 && (
-                          <div className="space-y-1.5 pt-1">
-                            {isExpanded ? (
-                              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                                {details.map((comp, idx) => (
-                                  <div
-                                    key={`${comp.label}-${idx}`}
-                                    className="rounded-xl px-3 py-2 border flex items-center justify-between gap-2 text-xs"
-                                    style={{
-                                      backgroundColor: 'var(--surface-elevated)',
-                                      borderColor: 'var(--border-subtle)',
-                                    }}
-                                  >
-                                    <span className="truncate" style={{color: 'var(--text-secondary)'}}>
-                                      {comp.label}
-                                    </span>
-                                    <span className="font-bold tabular-data shrink-0">
-                                      {comp.score} / {comp.maxWeight}
-                                    </span>
-                                  </div>
-                                ))}
+                  <div className="bb-card rounded-2xl p-3.5">
+                    <span
+                      className="text-[11px] font-semibold uppercase tracking-wide"
+                      style={{color: 'var(--text-muted)'}}
+                    >
+                      {semester === 'S1' ? 'Sem 1 Avg' : 'Sem 2 Avg'}
+                    </span>
+                    <div
+                      className="text-xl sm:text-2xl font-bold tabular-data mt-1"
+                      style={{color: 'var(--brand-primary)'}}
+                    >
+                      {displayedSubjects.length > 0 ? `${semesterAvg.toFixed(1)}%` : '—'}
+                    </div>
+                  </div>
+
+                  <div className="bb-card rounded-2xl p-3.5">
+                    <span
+                      className="text-[11px] font-semibold uppercase tracking-wide"
+                      style={{color: 'var(--text-muted)'}}
+                    >
+                      Yearly Avg
+                    </span>
+                    <div className="text-xl sm:text-2xl font-bold tabular-data mt-1">
+                      {data.s1Subjects.length > 0 || data.s2Subjects.length > 0
+                        ? `${data.yearlyAverage.toFixed(1)}%`
+                        : '—'}
+                    </div>
+                  </div>
+
+                  <div className="bb-card rounded-2xl p-3.5 col-span-2 sm:col-span-1">
+                    <span
+                      className="text-[11px] font-semibold uppercase tracking-wide"
+                      style={{color: 'var(--text-muted)'}}
+                    >
+                      Status
+                    </span>
+                    <div
+                      className="text-sm font-bold mt-2"
+                      style={{
+                        color:
+                          data.promotionStatus === 'Passing'
+                            ? 'var(--status-success-text)'
+                            : data.promotionStatus === 'Needs Improvement'
+                              ? 'var(--status-danger-text)'
+                              : 'var(--text-secondary)',
+                      }}
+                    >
+                      {data.promotionStatus || 'Pending'}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="bb-card rounded-2xl overflow-hidden">
+                  <div
+                    className="px-4 py-3 border-b flex items-center justify-between gap-2"
+                    style={{borderColor: 'var(--border-subtle)'}}
+                  >
+                    <h3 className="text-sm font-bold">
+                      Subject Results ({semester === 'S1' ? 'Semester 1' : 'Semester 2'})
+                    </h3>
+                    <span className="text-xs tabular-data" style={{color: 'var(--text-muted)'}}>
+                      Pass: {data.passMark}%
+                    </span>
+                  </div>
+
+                  {displayedSubjects.length === 0 ? (
+                    <div className="p-8 text-center text-sm" style={{color: 'var(--text-muted)'}}>
+                      No marks have been recorded for {semester === 'S1' ? 'Semester 1' : 'Semester 2'} yet.
+                    </div>
+                  ) : (
+                    <div className="divide-y" style={{borderColor: 'var(--border-subtle)'}}>
+                      {displayedSubjects.map((sub) => {
+                        const details = showDetailedMarks ? getDetailedRows(sub) : [];
+                        const isExpanded = showDetailedMarks && (expandedSubjectId === sub.subjectId || details.length > 0);
+                        return (
+                          <div key={sub.subjectId} className="p-4 space-y-2.5">
+                            <div className="flex items-center justify-between gap-3">
+                              <div className="min-w-0 flex-1">
+                                <div className="font-bold text-sm break-words">{sub.subjectName}</div>
+                                <div className="text-[11px] tabular-data" style={{color: 'var(--text-muted)'}}>
+                                  {sub.subjectCode} · Pass {sub.passThreshold}%
+                                </div>
                               </div>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => setExpandedSubjectId(sub.subjectId)}
-                                className="text-xs font-semibold underline"
-                                style={{color: 'var(--brand-primary)'}}
-                              >
-                                Show assessment breakdown
-                              </button>
+                              <div className="flex items-center gap-2.5 shrink-0">
+                                <div className="text-right">
+                                  <div className="text-[10px] uppercase tracking-wide" style={{color: 'var(--text-muted)'}}>
+                                    Total
+                                  </div>
+                                  <div
+                                    className="text-base font-bold tabular-data leading-tight"
+                                    style={{color: 'var(--brand-primary)'}}
+                                  >
+                                    {sub.absentSkip ? '—' : sub.total}
+                                  </div>
+                                </div>
+                                {renderStatusPill(sub)}
+                              </div>
+                            </div>
+
+                            {/* Strictly gated on Admin toggle: never render component scores when OFF */}
+                            {showDetailedMarks && !sub.absentSkip && details.length > 0 && (
+                              <div className="space-y-1.5 pt-1">
+                                {isExpanded ? (
+                                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                                    {details.map((comp, idx) => (
+                                      <div
+                                        key={`${comp.label}-${idx}`}
+                                        className="rounded-xl px-3 py-2 border flex items-center justify-between gap-2 text-xs"
+                                        style={{
+                                          backgroundColor: 'var(--surface-elevated)',
+                                          borderColor: 'var(--border-subtle)',
+                                        }}
+                                      >
+                                        <span className="truncate" style={{color: 'var(--text-secondary)'}}>
+                                          {comp.label}
+                                        </span>
+                                        <span className="font-bold tabular-data shrink-0">
+                                          {comp.score} / {comp.maxWeight}
+                                        </span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setExpandedSubjectId(sub.subjectId)}
+                                    className="text-xs font-semibold underline"
+                                    style={{color: 'var(--brand-primary)'}}
+                                  >
+                                    Show assessment breakdown
+                                  </button>
+                                )}
+                              </div>
                             )}
                           </div>
-                        )}
-                      </div>
-                    );
-                  })}
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
+              </>
+            )}
           </section>
         )}
 

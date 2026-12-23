@@ -111,6 +111,177 @@ export async function fetchForwardedCbeSmsAlerts(
   });
 }
 
+export interface BulkAutoMatchCbeSmsResponse {
+  ok: boolean;
+  results: Record<string, CbeCheckResult>;
+  matchedCount: number;
+  mismatchCount: number;
+  notFoundCount: number;
+  error?: string;
+}
+
+export async function bulkAutoMatchAllCbeSms(
+  cloudSync: CloudSyncConfig,
+  deviceId: string,
+  pendingApplications: Array<{
+    applicationCode: string;
+    expectedFeeEtb: number;
+    paymentTxRef?: string | null;
+    applicantPaymentTxRef?: string;
+  }>,
+  sessionEpoch?: number,
+): Promise<BulkAutoMatchCbeSmsResponse> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {
+      ok: false,
+      results: {},
+      matchedCount: 0,
+      mismatchCount: 0,
+      notFoundCount: 0,
+      error: 'Offline. Connect to internet to auto-match CBE SMS alerts.',
+    };
+  }
+  const baseUrl = resolveEnrollmentWorkerBaseUrl(cloudSync);
+  if (!baseUrl || !cloudSync.publicKey?.trim()) {
+    return {
+      ok: false,
+      results: {},
+      matchedCount: 0,
+      mismatchCount: 0,
+      notFoundCount: 0,
+      error: 'Cloud sync is not configured.',
+    };
+  }
+
+  // Primary: single-pass server endpoint POST /admin/payments/auto-match-all
+  try {
+    const res = await fetch(`${baseUrl}/admin/payments/auto-match-all`, {
+      method: 'POST',
+      headers: {
+        ...adminHeaders(cloudSync, deviceId),
+        ...(typeof sessionEpoch === 'number' && sessionEpoch > 0
+          ? {'X-Session-Epoch': String(sessionEpoch)}
+          : {}),
+      },
+      cache: 'no-store',
+    });
+    if (res.status !== 404) {
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        results?: Record<string, CbeCheckResult>;
+        matchedCount?: number;
+        mismatchCount?: number;
+        notFoundCount?: number;
+        error?: string;
+      } | null;
+      if (res.ok && data?.ok && data.results) {
+        return {
+          ok: true,
+          results: data.results,
+          matchedCount: Number(data.matchedCount || 0),
+          mismatchCount: Number(data.mismatchCount || 0),
+          notFoundCount: Number(data.notFoundCount || 0),
+        };
+      }
+      return {
+        ok: false,
+        results: {},
+        matchedCount: 0,
+        mismatchCount: 0,
+        notFoundCount: 0,
+        error: data?.error || `HTTP ${res.status}`,
+      };
+    }
+  } catch {
+    // Fall through to client-side matching against GET /admin/payments/cbe-sms
+  }
+
+  // Fallback when Worker route is not redeployed yet: match against latest 50 CBE SMS logs + per-ref fallback
+  const smsLog = await fetchAdminCbeSmsLog(cloudSync, deviceId, {sessionEpoch});
+  if (!smsLog.ok) {
+    return {
+      ok: false,
+      results: {},
+      matchedCount: 0,
+      mismatchCount: 0,
+      notFoundCount: 0,
+      error: smsLog.error || 'Could not load forwarded CBE SMS alerts.',
+    };
+  }
+
+  const smsByRef = new Map<string, ForwardedCbeSmsItem>();
+  for (const item of smsLog.items) {
+    const key = (item.txRef || '').trim().toUpperCase();
+    if (key) smsByRef.set(key, item);
+  }
+
+  const results: Record<string, CbeCheckResult> = {};
+  let matchedCount = 0;
+  let mismatchCount = 0;
+  let notFoundCount = 0;
+
+  for (const app of pendingApplications) {
+    const appCode = app.applicationCode.trim().toUpperCase();
+    const txRef = (app.paymentTxRef || app.applicantPaymentTxRef || '').trim().toUpperCase();
+    if (!txRef) {
+      results[appCode] = {ok: true, status: 'NOT FOUND IN SMS YET', txRef: ''};
+      notFoundCount += 1;
+      continue;
+    }
+    const sms = smsByRef.get(txRef);
+    if (!sms) {
+      // Check individual record in case it sits outside top 50
+      const single = await checkCbePaymentSms(cloudSync, deviceId, {
+        ref: txRef,
+        expected: app.expectedFeeEtb,
+        appCode,
+      });
+      results[appCode] = single;
+      if (single.status === 'CBE SMS MATCHED') matchedCount += 1;
+      else if (single.status === 'AMOUNT MISMATCH' || single.status === 'ALREADY USED') mismatchCount += 1;
+      else notFoundCount += 1;
+      continue;
+    }
+    if (sms.matchedApplicationCode && sms.matchedApplicationCode !== appCode) {
+      results[appCode] = {
+        ok: true,
+        status: 'ALREADY USED',
+        txRef: sms.txRef,
+        amountEtb: sms.amountEtb,
+        expectedAmount: app.expectedFeeEtb,
+        paidAt: sms.paidAt,
+        matchedApplicationCode: sms.matchedApplicationCode,
+      };
+      mismatchCount += 1;
+      continue;
+    }
+    if (app.expectedFeeEtb > 0 && Math.abs(sms.amountEtb - app.expectedFeeEtb) > 0.01) {
+      results[appCode] = {
+        ok: true,
+        status: 'AMOUNT MISMATCH',
+        txRef: sms.txRef,
+        amountEtb: sms.amountEtb,
+        expectedAmount: app.expectedFeeEtb,
+        paidAt: sms.paidAt,
+      };
+      mismatchCount += 1;
+      continue;
+    }
+    results[appCode] = {
+      ok: true,
+      status: 'CBE SMS MATCHED',
+      txRef: sms.txRef,
+      amountEtb: sms.amountEtb,
+      expectedAmount: app.expectedFeeEtb,
+      paidAt: sms.paidAt,
+      matchedApplicationCode: sms.matchedApplicationCode,
+    };
+    matchedCount += 1;
+  }
+
+  return {ok: true, results, matchedCount, mismatchCount, notFoundCount};
+}
+
 export interface ReceiptAiHint {
   txRef: string | null;
   amountEtb: number | null;

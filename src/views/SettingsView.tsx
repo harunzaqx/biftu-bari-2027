@@ -37,6 +37,11 @@ import {stripTrailingSlash} from '../utils/cloudSyncConfig';
 import {getEffectiveSchoolLogo} from '../utils/schoolLogo';
 import {getMissingProfileFields, resolveDirectorSignatory} from '../utils/identity';
 import {compressImageForUpload} from '../utils/imageCompression';
+import {
+  estimateOfflineStorageUsage,
+  formatBytesReadable,
+  type OfflineStorageEstimate,
+} from '../utils/offlineStorage';
 import {matchesUniversalQuery} from '../utils/universalSearch';
 
 const SETTINGS_GROUP_IDS = [
@@ -62,6 +67,7 @@ export const SettingsView: React.FC = () => {
     pullCredentialsNow,
     uploadAllLocalDataToCloud,
     checkForUpdateAndSync,
+    compactCachedThumbnails,
     isSyncing,
     isUploading,
     syncProgress,
@@ -124,6 +130,25 @@ export const SettingsView: React.FC = () => {
   const [campusPreviewOpen, setCampusPreviewOpen] = useState(false);
   const [campusPreviewMode, setCampusPreviewMode] = useState<'desktop' | 'phone'>('desktop');
   const [scrimError, setScrimError] = useState<string | null>(null);
+  const [storageEstimate, setStorageEstimate] = useState<OfflineStorageEstimate | null>(null);
+  const [storageLoading, setStorageLoading] = useState(false);
+  const [compactingCache, setCompactingCache] = useState(false);
+
+  const refreshStorageEstimate = async () => {
+    setStorageLoading(true);
+    try {
+      const est = await estimateOfflineStorageUsage();
+      setStorageEstimate(est);
+    } finally {
+      setStorageLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (isAdmin) {
+      void refreshStorageEstimate();
+    }
+  }, [isAdmin]);
 
   // Reset search overrides and collapsed-by-default preview when leaving Settings
   useEffect(() => {
@@ -1506,6 +1531,90 @@ export const SettingsView: React.FC = () => {
               ))
             )}
           </div>
+
+          {isAdmin && (
+            <div className="pt-4 border-t space-y-3" style={{borderColor: 'var(--border-subtle)'}}>
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h4 className="text-sm font-bold">Browser Offline Storage</h4>
+                  <p className="text-xs" style={{color: 'var(--text-muted)'}}>
+                    Safe cache compactor removes only cached portrait/receipt thumbnails and rendered card caches — IndexedDB records and pending sync outbox items stay intact.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={storageLoading}
+                    onClick={() => void refreshStorageEstimate()}
+                    className="bb-btn-secondary min-h-[44px] px-3 text-xs font-semibold inline-flex items-center gap-1.5"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${storageLoading ? 'animate-spin' : ''}`} />
+                    <span>Refresh</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={compactingCache}
+                    onClick={async () => {
+                      setCompactingCache(true);
+                      try {
+                        await compactCachedThumbnails();
+                        await refreshStorageEstimate();
+                      } finally {
+                        setCompactingCache(false);
+                      }
+                    }}
+                    className="bb-btn-secondary min-h-[44px] px-3 text-xs font-semibold inline-flex items-center gap-1.5"
+                  >
+                    {compactingCache ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Trash2 className="w-3.5 h-3.5" />
+                    )}
+                    <span>Clear Cached Thumbnails</span>
+                  </button>
+                </div>
+              </div>
+
+              {storageEstimate && (
+                <div
+                  className="p-3.5 rounded-xl border space-y-2 text-xs"
+                  style={{
+                    backgroundColor: 'var(--surface-elevated)',
+                    borderColor: 'var(--border-subtle)',
+                  }}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 tabular-data">
+                    <span className="font-semibold">
+                      {storageEstimate.supported
+                        ? `${formatBytesReadable(storageEstimate.usageBytes)} used of ${formatBytesReadable(storageEstimate.quotaBytes)} (${storageEstimate.percentUsed}%)`
+                        : 'Storage quota estimator unavailable in this browser'}
+                    </span>
+                    <span style={{color: 'var(--text-muted)'}}>
+                      Cached thumbnails: {storageEstimate.cachedEntryCount} · Rendered ID caches:{' '}
+                      {Object.keys(snapshot.idCardSnaps || {}).length + Object.keys(snapshot.idCardPdfs || {}).length}
+                    </span>
+                  </div>
+                  {storageEstimate.supported && (
+                    <div
+                      className="w-full h-2 rounded-full overflow-hidden"
+                      style={{backgroundColor: 'var(--border-subtle)'}}
+                    >
+                      <div
+                        className="h-full transition-all"
+                        style={{
+                          width: `${Math.max(2, Math.min(100, storageEstimate.percentUsed))}%`,
+                          backgroundColor:
+                            storageEstimate.percentUsed >= 85
+                              ? 'var(--status-danger-text)'
+                              : 'var(--brand-primary)',
+                        }}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </TreeDisclosure>
         </div>

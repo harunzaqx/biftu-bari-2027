@@ -265,7 +265,7 @@ const WorkspaceRouter: React.FC = () => {
             <DashboardView />
           );
         case 'print':
-          return isAdmin ? (
+          return isAdmin || isHomeroomTeacher ? (
             <Suspense fallback={<ViewFallback />}>
               <PrintCenterView />
             </Suspense>

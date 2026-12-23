@@ -1,19 +1,37 @@
 import React, {useMemo, useState} from 'react';
-import {Loader2, Sparkles} from 'lucide-react';
+import {AlertTriangle, CheckCircle2, Download, FileSpreadsheet, GraduationCap, Loader2, Sparkles} from 'lucide-react';
+import * as XLSX from 'xlsx';
 import {AdminAiStrategyChat} from '../components/AdminAiStrategyChat';
 import {TermReadinessBanner} from '../components/TermReadinessBanner';
 import {useSchool} from '../context/SchoolContext';
+import {subjectAppliesToFolder} from '../data/subjectPresets';
 import {
   requestAdminAiAssist,
   type AdminAiLanguage,
 } from '../services/adminToolsService';
+import {compareStudentsByRollThenName} from '../utils/ethiopianDate';
+
+function sanitizeSpreadsheetFormulaCell(raw: string): string {
+  const s = String(raw ?? '');
+  return /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+}
+
+function escapeCsvCell(raw: string): string {
+  const safe = sanitizeSpreadsheetFormulaCell(raw);
+  if (/[",\n\r]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
+  }
+  return safe;
+}
 
 export const AnalyticsView: React.FC = () => {
-  const {snapshot, visibleStudents, settings, isAdmin} = useSchool();
+  const {snapshot, visibleStudents, settings, isAdmin, showToast} = useSchool();
   const [insightLang, setInsightLang] = useState<AdminAiLanguage>('om');
   const [insightText, setInsightText] = useState('');
   const [insightLoading, setInsightLoading] = useState(false);
   const [insightError, setInsightError] = useState('');
+  const [esslceFilter, setEsslceFilter] = useState<'flagged' | 'all'>('flagged');
+  const [esslceStreamFilter, setEsslceStreamFilter] = useState<'all' | 'Natural Science' | 'Social Science'>('all');
 
   const data = useMemo(() => {
     const active = visibleStudents.filter((s) => s.registrationStatus === 'Active');
@@ -70,6 +88,100 @@ export const AnalyticsView: React.FC = () => {
     };
   }, [visibleStudents, snapshot.marks, snapshot.subjects, settings.academicYear, settings.activeSemester]);
 
+  // Grade 12 National Exam (ESSLCE) Readiness computation (Admin only)
+  const esslceReadiness = useMemo(() => {
+    if (!isAdmin) {
+      return {
+        rows: [] as Array<{
+          id: string;
+          fullName: string;
+          section: string;
+          stream: string;
+          oebStuCode: string;
+          missingOeb: boolean;
+          missingPortrait: boolean;
+          weakSubjects: Array<{code: string; name: string; avg: number}>;
+          overallAvg: number | null;
+          ready: boolean;
+        }>,
+        totalG12: 0,
+        readyCount: 0,
+        flaggedCount: 0,
+        missingOebCount: 0,
+        missingPortraitCount: 0,
+        weakSubjectStudentCount: 0,
+      };
+    }
+
+    const g12Students = visibleStudents
+      .filter((s) => s.registrationStatus === 'Active' && s.grade === 12)
+      .sort(compareStudentsByRollThenName);
+
+    const activeSubjects = snapshot.subjects.filter((sub) => sub.status !== 'archived');
+    const yearMarks = snapshot.marks.filter(
+      (m) => m.academicYear === settings.academicYear && !m.deletedAt,
+    );
+
+    const rows = g12Students.map((s) => {
+      const missingOeb = !(s.oebStuCode || '').trim();
+      const missingPortrait = !(s.identityPhotoRaw || s.portraitR2Key);
+      const applicableSubs = activeSubjects.filter((sub) =>
+        subjectAppliesToFolder(sub, 12, s.stream, s.folderId),
+      );
+      const studentMarks = yearMarks.filter((m) => m.studentId === s.id);
+      const weakSubjects: Array<{code: string; name: string; avg: number}> = [];
+      const subAverages: number[] = [];
+
+      for (const sub of applicableSubs) {
+        const subMarks = studentMarks.filter((m) => m.subjectId === sub.id);
+        if (subMarks.length === 0) continue;
+        const avg = subMarks.reduce((acc, m) => acc + m.total, 0) / subMarks.length;
+        const rounded = Math.round(avg * 10) / 10;
+        subAverages.push(rounded);
+        if (rounded < 50) {
+          weakSubjects.push({code: sub.code, name: sub.name, avg: rounded});
+        }
+      }
+
+      const overallAvg =
+        subAverages.length > 0
+          ? Math.round((subAverages.reduce((a, b) => a + b, 0) / subAverages.length) * 10) / 10
+          : null;
+
+      const ready = !missingOeb && !missingPortrait && weakSubjects.length === 0;
+      return {
+        id: s.id,
+        fullName: s.fullName,
+        section: `Grade ${s.grade}-${s.section}`,
+        stream: s.stream,
+        oebStuCode: (s.oebStuCode || '').trim(),
+        missingOeb,
+        missingPortrait,
+        weakSubjects,
+        overallAvg,
+        ready,
+      };
+    });
+
+    return {
+      rows,
+      totalG12: rows.length,
+      readyCount: rows.filter((r) => r.ready).length,
+      flaggedCount: rows.filter((r) => !r.ready).length,
+      missingOebCount: rows.filter((r) => r.missingOeb).length,
+      missingPortraitCount: rows.filter((r) => r.missingPortrait).length,
+      weakSubjectStudentCount: rows.filter((r) => r.weakSubjects.length > 0).length,
+    };
+  }, [isAdmin, visibleStudents, snapshot.subjects, snapshot.marks, settings.academicYear]);
+
+  const filteredEsslceRows = useMemo(() => {
+    return esslceReadiness.rows.filter((r) => {
+      if (esslceFilter === 'flagged' && r.ready) return false;
+      if (esslceStreamFilter !== 'all' && r.stream !== esslceStreamFilter) return false;
+      return true;
+    });
+  }, [esslceReadiness.rows, esslceFilter, esslceStreamFilter]);
+
   if (!isAdmin) {
     return (
       <div className="bb-card rounded-2xl p-8 text-center max-w-lg mx-auto">
@@ -111,6 +223,96 @@ export const AnalyticsView: React.FC = () => {
     setInsightText(res.text);
   };
 
+  const handleExportEsslceCsv = () => {
+    const headers = [
+      'Student ID',
+      'Full Name',
+      'Class',
+      'Stream',
+      'OEB STU ID',
+      'Portrait Ready',
+      'Overall Avg (%)',
+      'Sub-50% Core Subjects',
+      'ESSLCE Readiness',
+    ];
+    const lines = [
+      headers.map(escapeCsvCell).join(','),
+      ...filteredEsslceRows.map((r) =>
+        [
+          r.id,
+          r.fullName,
+          r.section,
+          r.stream,
+          r.oebStuCode,
+          r.missingPortrait ? 'Missing' : 'Present',
+          r.overallAvg !== null ? r.overallAvg.toFixed(1) : 'N/A',
+          r.weakSubjects.map((w) => `${w.code} (${w.avg}%)`).join('; ') || 'None',
+          r.ready ? 'Ready' : 'Action Needed',
+        ]
+          .map(escapeCsvCell)
+          .join(','),
+      ),
+    ];
+    const blob = new Blob([`\uFEFF${lines.join('\r\n')}`], {
+      type: 'text/csv;charset=utf-8;',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `BiftuBari_Grade12_ESSLCE_Readiness_${settings.academicYear}.csv`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast(`Exported ${filteredEsslceRows.length} Grade 12 record(s) to CSV`);
+  };
+
+  const handleExportEsslceXlsx = () => {
+    const headers = [
+      'Student ID',
+      'Full Name',
+      'Class',
+      'Stream',
+      'OEB STU ID',
+      'Portrait Ready',
+      'Overall Avg (%)',
+      'Sub-50% Core Subjects',
+      'ESSLCE Readiness',
+    ];
+    const aoa: string[][] = [
+      headers,
+      ...filteredEsslceRows.map((r) => [
+        sanitizeSpreadsheetFormulaCell(r.id),
+        sanitizeSpreadsheetFormulaCell(r.fullName),
+        sanitizeSpreadsheetFormulaCell(r.section),
+        sanitizeSpreadsheetFormulaCell(r.stream),
+        sanitizeSpreadsheetFormulaCell(r.oebStuCode),
+        r.missingPortrait ? 'Missing' : 'Present',
+        r.overallAvg !== null ? r.overallAvg.toFixed(1) : 'N/A',
+        sanitizeSpreadsheetFormulaCell(
+          r.weakSubjects.map((w) => `${w.code} (${w.avg}%)`).join('; ') || 'None',
+        ),
+        r.ready ? 'Ready' : 'Action Needed',
+      ]),
+    ];
+    const wb = XLSX.utils.book_new();
+    const ws = XLSX.utils.aoa_to_sheet(aoa);
+    const range = XLSX.utils.decode_range(ws['!ref'] || 'A1');
+    for (let R = range.s.r; R <= range.e.r; R++) {
+      for (let C = range.s.c; C <= range.e.c; C++) {
+        const addr = XLSX.utils.encode_cell({r: R, c: C});
+        const cell = ws[addr];
+        if (cell) {
+          cell.t = 's';
+          cell.v = String(cell.v ?? '');
+          cell.z = '@';
+        }
+      }
+    }
+    ws['!cols'] = headers.map((h) => ({wch: Math.max(15, h.length + 4)}));
+    XLSX.utils.book_append_sheet(wb, ws, 'G12 ESSLCE Readiness');
+    XLSX.writeFile(wb, `BiftuBari_Grade12_ESSLCE_Readiness_${settings.academicYear}.xlsx`);
+    showToast(`Exported ${filteredEsslceRows.length} Grade 12 record(s) to XLSX`);
+  };
+
   return (
     <div className="space-y-6 max-w-7xl mx-auto">
       <TermReadinessBanner />
@@ -120,6 +322,189 @@ export const AnalyticsView: React.FC = () => {
         <StatTile label="Mean Score" value={data.totalMarksAvg} />
         <StatTile label="Pass Rate (>=50)" value={`${data.overallPassRate}%`} />
       </div>
+
+      {/* Grade 12 National Exam (ESSLCE) Readiness Tracker (Admin only) */}
+      <section className="bb-card rounded-2xl p-5 sm:p-6 space-y-4">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-bold inline-flex items-center gap-2" style={{color: 'var(--brand-primary)'}}>
+              <GraduationCap className="w-5 h-5" />
+              <span>Grade 12 National Exam (ESSLCE) Readiness</span>
+            </h2>
+            <p className="text-xs mt-0.5" style={{color: 'var(--text-muted)'}}>
+              Tracks missing OEB Student IDs (STU), missing portraits, and Grade 12 core subjects averaging below 50% across {settings.academicYear} E.C.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={esslceStreamFilter}
+              onChange={(e) =>
+                setEsslceStreamFilter(e.target.value as 'all' | 'Natural Science' | 'Social Science')
+              }
+              aria-label="Filter Grade 12 stream"
+              className="bb-input text-xs min-h-[44px] w-auto"
+            >
+              <option value="all">All Streams</option>
+              <option value="Natural Science">Natural Science</option>
+              <option value="Social Science">Social Science</option>
+            </select>
+            <select
+              value={esslceFilter}
+              onChange={(e) => setEsslceFilter(e.target.value as 'flagged' | 'all')}
+              aria-label="Filter readiness status"
+              className="bb-input text-xs min-h-[44px] w-auto"
+            >
+              <option value="flagged">Action Needed ({esslceReadiness.flaggedCount})</option>
+              <option value="all">All Grade 12 ({esslceReadiness.totalG12})</option>
+            </select>
+            <button
+              type="button"
+              disabled={filteredEsslceRows.length === 0}
+              onClick={handleExportEsslceCsv}
+              className="bb-btn-secondary min-h-[44px] px-3 text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+            >
+              <Download className="w-4 h-4" />
+              <span>Export CSV</span>
+            </button>
+            <button
+              type="button"
+              disabled={filteredEsslceRows.length === 0}
+              onClick={handleExportEsslceXlsx}
+              className="bb-btn-primary min-h-[44px] px-3 text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+            >
+              <FileSpreadsheet className="w-4 h-4" />
+              <span>Export XLSX</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs">
+          <div className="p-3 rounded-xl border" style={{borderColor: 'var(--border-subtle)', backgroundColor: 'var(--surface-elevated)'}}>
+            <div style={{color: 'var(--text-muted)'}}>Grade 12 Active</div>
+            <div className="text-lg font-extrabold tabular-data mt-0.5">{esslceReadiness.totalG12}</div>
+          </div>
+          <div className="p-3 rounded-xl border" style={{borderColor: 'var(--status-success-border)', backgroundColor: 'var(--status-success-bg)', color: 'var(--status-success-text)'}}>
+            <div>Fully Ready</div>
+            <div className="text-lg font-extrabold tabular-data mt-0.5">{esslceReadiness.readyCount}</div>
+          </div>
+          <div className="p-3 rounded-xl border" style={{borderColor: esslceReadiness.flaggedCount > 0 ? 'var(--status-warning-border)' : 'var(--border-subtle)', backgroundColor: esslceReadiness.flaggedCount > 0 ? 'var(--status-warning-bg)' : 'var(--surface-elevated)', color: esslceReadiness.flaggedCount > 0 ? 'var(--status-warning-text)' : 'var(--text-primary)'}}>
+            <div>Action Needed</div>
+            <div className="text-lg font-extrabold tabular-data mt-0.5">{esslceReadiness.flaggedCount}</div>
+          </div>
+          <div className="p-3 rounded-xl border" style={{borderColor: 'var(--border-subtle)', backgroundColor: 'var(--surface-elevated)'}}>
+            <div style={{color: 'var(--text-muted)'}}>Missing OEB ID</div>
+            <div className="text-lg font-extrabold tabular-data mt-0.5">{esslceReadiness.missingOebCount}</div>
+          </div>
+          <div className="p-3 rounded-xl border" style={{borderColor: 'var(--border-subtle)', backgroundColor: 'var(--surface-elevated)'}}>
+            <div style={{color: 'var(--text-muted)'}}>Missing Portrait</div>
+            <div className="text-lg font-extrabold tabular-data mt-0.5">{esslceReadiness.missingPortraitCount}</div>
+          </div>
+          <div className="p-3 rounded-xl border" style={{borderColor: 'var(--border-subtle)', backgroundColor: 'var(--surface-elevated)'}}>
+            <div style={{color: 'var(--text-muted)'}}>Sub-50% Subject</div>
+            <div className="text-lg font-extrabold tabular-data mt-0.5">{esslceReadiness.weakSubjectStudentCount}</div>
+          </div>
+        </div>
+
+        {esslceReadiness.totalG12 === 0 ? (
+          <p className="text-xs py-2" style={{color: 'var(--text-muted)'}}>
+            No active Grade 12 students enrolled in {settings.academicYear} E.C.
+          </p>
+        ) : filteredEsslceRows.length === 0 ? (
+          <div
+            className="rounded-xl p-4 border text-xs font-semibold flex items-center gap-2"
+            style={{
+              backgroundColor: 'var(--status-success-bg)',
+              borderColor: 'var(--status-success-border)',
+              color: 'var(--status-success-text)',
+            }}
+          >
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>All active Grade 12 candidates in this filter have OEB IDs, portraits, and passing core subject averages.</span>
+          </div>
+        ) : (
+          <div className="overflow-x-auto border rounded-xl" style={{borderColor: 'var(--border-subtle)'}}>
+            <table className="w-full text-xs sm:text-sm min-w-[740px]">
+              <thead>
+                <tr className="border-b text-xs" style={{borderColor: 'var(--border-subtle)', color: 'var(--text-muted)', backgroundColor: 'var(--surface-elevated)'}}>
+                  <th className="py-2.5 px-3 text-left font-semibold">Student</th>
+                  <th className="py-2.5 px-3 text-left font-semibold">Class &amp; Stream</th>
+                  <th className="py-2.5 px-3 text-left font-semibold">OEB STU ID</th>
+                  <th className="py-2.5 px-3 text-right font-semibold">Core Avg</th>
+                  <th className="py-2.5 px-3 text-left font-semibold">Readiness Gaps</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y" style={{borderColor: 'var(--border-subtle)'}}>
+                {filteredEsslceRows.map((row) => (
+                  <tr key={row.id}>
+                    <td className="py-2.5 px-3">
+                      <div className="font-semibold">{row.fullName}</div>
+                      <div className="text-[11px] font-mono tabular-data" style={{color: 'var(--text-muted)'}}>
+                        {row.id}
+                      </div>
+                    </td>
+                    <td className="py-2.5 px-3">
+                      <div className="font-medium">{row.section}</div>
+                      <div className="text-[11px]" style={{color: 'var(--text-muted)'}}>{row.stream}</div>
+                    </td>
+                    <td className="py-2.5 px-3 font-mono tabular-data">
+                      {row.oebStuCode ? (
+                        <span className="font-semibold">{row.oebStuCode}</span>
+                      ) : (
+                        <span className="font-semibold" style={{color: 'var(--status-danger-text)'}}>
+                          Missing
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-3 text-right tabular-data font-semibold">
+                      {row.overallAvg !== null ? `${row.overallAvg.toFixed(1)}%` : '—'}
+                    </td>
+                    <td className="py-2.5 px-3">
+                      {row.ready ? (
+                        <span
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold"
+                          style={{backgroundColor: 'var(--status-success-bg)', color: 'var(--status-success-text)'}}
+                        >
+                          <CheckCircle2 className="w-3 h-3" />
+                          Ready
+                        </span>
+                      ) : (
+                        <div className="flex flex-wrap gap-1.5">
+                          {row.missingOeb && (
+                            <span
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold"
+                              style={{backgroundColor: 'var(--status-danger-bg)', color: 'var(--status-danger-text)'}}
+                            >
+                              <AlertTriangle className="w-3 h-3" />
+                              No OEB STU ID
+                            </span>
+                          )}
+                          {row.missingPortrait && (
+                            <span
+                              className="px-2 py-0.5 rounded-md text-[11px] font-bold"
+                              style={{backgroundColor: 'var(--status-warning-bg)', color: 'var(--status-warning-text)'}}
+                            >
+                              No Portrait
+                            </span>
+                          )}
+                          {row.weakSubjects.map((w) => (
+                            <span
+                              key={w.code}
+                              className="px-2 py-0.5 rounded-md text-[11px] font-bold tabular-data"
+                              style={{backgroundColor: 'var(--status-warning-bg)', color: 'var(--status-warning-text)'}}
+                            >
+                              {w.code} {w.avg}%
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
 
       <section className="bb-card rounded-2xl p-5 sm:p-6 space-y-3">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
