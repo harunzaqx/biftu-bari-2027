@@ -240,3 +240,30 @@ CREATE TABLE IF NOT EXISTS sovereign_state (
   updated_at TEXT NOT NULL
 );
 
+-- Verified Telegram Companion Bot links (Student, Teacher, Admin).
+CREATE TABLE IF NOT EXISTS telegram_links (
+  chat_id TEXT PRIMARY KEY,
+  role TEXT NOT NULL CHECK (role IN ('STUDENT', 'TEACHER', 'ADMIN')),
+  linked_record_id TEXT NOT NULL,
+  section_id TEXT,
+  preferred_lang TEXT NOT NULL DEFAULT 'OM',
+  state_json TEXT,
+  linked_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_telegram_links_section
+  ON telegram_links (role, section_id);
+
+CREATE INDEX IF NOT EXISTS idx_telegram_links_record
+  ON telegram_links (role, linked_record_id);
+
+-- Pre-link conversational state, language preference, and /findid rate-limit counters for Telegram chats.
+CREATE TABLE IF NOT EXISTS telegram_chat_states (
+  chat_id TEXT PRIMARY KEY,
+  preferred_lang TEXT NOT NULL DEFAULT 'OM',
+  state_json TEXT,
+  updated_at TEXT NOT NULL
+);
+
+

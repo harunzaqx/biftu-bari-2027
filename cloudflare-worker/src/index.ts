@@ -5,6 +5,16 @@ import type {
   R2Bucket,
   ScheduledEvent,
 } from './worker-types';
+import {
+  ensureTelegramTables,
+  handleAdminTelegramSetup,
+  handlePostTelegramWebhook,
+  pushAdminCbePaymentSmsAlert,
+  pushAdminNewEnrollmentAlert,
+  pushLinkedAnnouncementTelegramAlerts,
+  pushSectionMaterialTelegramAlerts,
+  type TelegramBotDeps,
+} from './telegramBot';
 
 export interface Env {
   DB: D1Database;
@@ -14,8 +24,11 @@ export interface Env {
   PAYMENT_WEBHOOK_SECRET?: string;
   GEMINI_API_KEY?: string;
   GEMINI_MODEL?: string;
+  PUBLIC_SITE_URL?: string;
   PUBLIC_SITE_ORIGIN?: string;
   TELEGRAM_BOT_TOKEN?: string;
+  TELEGRAM_WEBHOOK_SECRET?: string;
+  TELEGRAM_ADMIN_CHAT_ID?: string;
   TELEGRAM_STAFF_CHAT_ID?: string;
   TELEGRAM_STUDENT_CHAT_ID?: string;
   SMS_GATEWAY_URL?: string;
@@ -420,6 +433,7 @@ async function ensureSchemaUpgrades(db: D1Database): Promise<void> {
       )
       .run()
       .catch(() => {});
+    await ensureTelegramTables(db);
     schemaUpgradesApplied = true;
   } catch {
     // Allow retry on next request
@@ -437,10 +451,17 @@ function normalizePaymentTxRef(value: unknown): string {
   return value.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 64);
 }
 
-function resolvePublicSiteOrigin(env: Env, request?: Request): string {
-  const explicit = env.PUBLIC_SITE_ORIGIN?.trim();
-  if (explicit && /^https?:\/\//i.test(explicit)) {
-    return explicit.replace(/\/+$/, '');
+function resolvePublicSiteOrigin(
+  env: {PUBLIC_SITE_URL?: string; PUBLIC_SITE_ORIGIN?: string; ALLOWED_ORIGINS?: string},
+  request?: Request,
+): string {
+  const explicitUrl = env.PUBLIC_SITE_URL?.trim();
+  if (explicitUrl && /^https?:\/\//i.test(explicitUrl)) {
+    return explicitUrl.replace(/\/+$/, '');
+  }
+  const explicitOrigin = env.PUBLIC_SITE_ORIGIN?.trim();
+  if (explicitOrigin && /^https?:\/\//i.test(explicitOrigin)) {
+    return explicitOrigin.replace(/\/+$/, '');
   }
   const origins = env.ALLOWED_ORIGINS?.split(',').map((o) => o.trim()).filter(Boolean) || [];
   const httpsOrigin = origins.find((o) => o.startsWith('https://'));
@@ -454,6 +475,17 @@ function resolvePublicSiteOrigin(env: Env, request?: Request): string {
     }
   }
   return '';
+}
+
+function getTelegramBotDeps(): TelegramBotDeps {
+  return {
+    constantTimeEqual,
+    verifyPbkdf2Password,
+    resolvePublicSiteOrigin,
+    normalizeNameExact,
+    normalizePhoneComparable,
+    extractEmergencyNumber,
+  };
 }
 
 function extractEmergencyName(obj: Record<string, unknown>): string {
@@ -3065,6 +3097,7 @@ async function handlePostAdminMaterial(
   request: Request,
   env: Env,
   corsHeaders: Record<string, string>,
+  ctx?: ExecutionContext,
 ): Promise<Response> {
   await ensurePart3Tables(env);
   const contentType = (request.headers.get('Content-Type') || '').toLowerCase();
@@ -3268,6 +3301,15 @@ async function handlePostAdminMaterial(
   }
 
   await runBatchChunked(env.DB, stmts);
+  const pushMatTask = pushSectionMaterialTelegramAlerts(env, {
+    sectionIds,
+    category,
+    title,
+    authorName,
+    dueDateEc,
+  }).catch(() => {});
+  if (ctx) ctx.waitUntil(pushMatTask);
+
   return jsonResponse(
     {ok: true, batchId, materialIds: createdIds, attachmentR2Key},
     200,
@@ -3329,6 +3371,7 @@ async function handlePostAdminAnnouncement(
   request: Request,
   env: Env,
   corsHeaders: Record<string, string>,
+  ctx?: ExecutionContext,
 ): Promise<Response> {
   await ensurePart3Tables(env);
   let body: Record<string, unknown>;
@@ -3455,6 +3498,19 @@ async function handlePostAdminAnnouncement(
       now,
     )
     .run();
+
+  const linkedAnnTask = pushLinkedAnnouncementTelegramAlerts(env, {
+    audienceGroup,
+    staffScope,
+    targetTeacherIds,
+    studentScope,
+    targetSectionIds,
+    targetStudentIds,
+    priority,
+    title,
+    bodyText,
+  }).catch(() => 0);
+  if (ctx) ctx.waitUntil(linkedAnnTask);
 
   return jsonResponse(
     {
@@ -4262,6 +4318,7 @@ function parsePublicTranscriptUpload(
 async function handlePostPublicEnroll(
   request: Request,
   env: Env,
+  ctx?: ExecutionContext,
 ): Promise<Response> {
   await ensureSchemaUpgrades(env.DB);
   const publicCors = buildPublicVerifyCorsHeaders();
@@ -4831,6 +4888,15 @@ async function handlePostPublicEnroll(
     if (portraitKey) await env.MEDIA.delete(`media/${portraitKey}`).catch(() => {});
     throw err;
   }
+
+  const enrollAlertTask = pushAdminNewEnrollmentAlert(env, getTelegramBotDeps(), {
+    applicationCode,
+    studentType,
+    newAdmissionSubtype,
+    grade: Number(applicantProfile.grade) || 9,
+    request,
+  }).catch(() => {});
+  if (ctx) ctx.waitUntil(enrollAlertTask);
 
   return jsonResponse(
     {
@@ -5870,6 +5936,7 @@ function parseCbeSmsBody(rawText: string): {
 async function handlePostCbeSmsWebhook(
   request: Request,
   env: Env,
+  ctx?: ExecutionContext,
 ): Promise<Response> {
   const corsHeaders: Record<string, string> = {'Cache-Control': 'no-store'};
   const expected = typeof env.PAYMENT_WEBHOOK_SECRET === 'string' ? env.PAYMENT_WEBHOOK_SECRET.trim() : '';
@@ -5926,6 +5993,24 @@ async function handlePostCbeSmsWebhook(
   )
     .bind(txRef, amountEtb, paidAt, rawSender, now)
     .run();
+
+  const matchedPending = await env.DB.prepare(
+    `SELECT application_code
+     FROM online_enrollments
+     WHERE decision_status = 'PENDING_APPROVAL'
+       AND UPPER(COALESCE(payment_tx_ref, '')) = ?
+     LIMIT 1`,
+  )
+    .bind(txRef)
+    .first<{application_code: string}>()
+    .catch(() => null);
+
+  const smsPushTask = pushAdminCbePaymentSmsAlert(env, {
+    txRef,
+    amountEtb,
+    matchedApplicationCode: matchedPending?.application_code ?? null,
+  }).catch(() => {});
+  if (ctx) ctx.waitUntil(smsPushTask);
 
   return jsonResponse({ok: true, txRef, amountEtb}, 200, corsHeaders);
 }
@@ -8958,10 +9043,20 @@ export default {
   async fetch(
     request: Request,
     env: Env,
-    _ctx: ExecutionContext,
+    ctx: ExecutionContext,
   ): Promise<Response> {
     const url = new URL(request.url);
     const pathname = url.pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/';
+
+    if (pathname === '/telegram/webhook') {
+      if (request.method === 'POST') {
+        return await handlePostTelegramWebhook(request, env, getTelegramBotDeps());
+      }
+      return new Response(JSON.stringify({ok: false, error: 'Method not allowed'}), {
+        status: 405,
+        headers: {'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store'},
+      });
+    }
 
     if (pathname === '/public/verify') {
       const publicCors = buildPublicVerifyCorsHeaders();
@@ -9145,7 +9240,7 @@ export default {
               publicCors,
             );
           }
-          return await handlePostPublicEnroll(request, env);
+          return await handlePostPublicEnroll(request, env, ctx);
         } catch {
           return jsonResponse(
             {ok: false, error: 'Could not submit application right now.'},
@@ -9224,7 +9319,7 @@ export default {
 
     if (pathname === '/admin/payments/cbe-sms' && request.method === 'POST') {
       try {
-        return await handlePostCbeSmsWebhook(request, env);
+        return await handlePostCbeSmsWebhook(request, env, ctx);
       } catch {
         return jsonResponse({ok: false, error: 'Internal server error'}, 500, {'Cache-Control': 'no-store'});
       }
@@ -9458,12 +9553,37 @@ export default {
         return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
       }
 
+      if (pathname === '/admin/telegram/setup') {
+        const rawOrigin = request.headers.get('Origin');
+        if (rawOrigin && !parseAllowedOrigins(env).has(normalizeOrigin(rawOrigin))) {
+          return jsonResponse({ok: false, error: 'Origin not allowed.'}, 403, corsHeaders);
+        }
+        const headerRole = request.headers.get('X-School-Role')?.trim();
+        if (headerRole && headerRole !== 'Admin' && headerRole !== 'MASTER_ADMIN') {
+          return jsonResponse(
+            {ok: false, error: 'Admin access required for Telegram Companion Bot setup.'},
+            403,
+            corsHeaders,
+          );
+        }
+        const bannedResp = await getBannedDeviceResponse(
+          env.DB,
+          resolveRequestDeviceId(request),
+          corsHeaders,
+        );
+        if (bannedResp) return bannedResp;
+        if (request.method === 'GET' || request.method === 'POST') {
+          return await handleAdminTelegramSetup(request, env, corsHeaders);
+        }
+        return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
+      }
+
       if (pathname === '/admin/materials') {
         if (request.method === 'GET') {
           return await handleGetAdminMaterials(request, env, corsHeaders);
         }
         if (request.method === 'POST') {
-          return await handlePostAdminMaterial(request, env, corsHeaders);
+          return await handlePostAdminMaterial(request, env, corsHeaders, ctx);
         }
         return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
       }
@@ -9481,7 +9601,7 @@ export default {
           return await handleGetAdminAnnouncements(env, corsHeaders);
         }
         if (request.method === 'POST') {
-          return await handlePostAdminAnnouncement(request, env, corsHeaders);
+          return await handlePostAdminAnnouncement(request, env, corsHeaders, ctx);
         }
         return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
       }

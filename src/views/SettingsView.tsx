@@ -26,6 +26,7 @@ import {OnlineEnrollmentSettingsPanel} from '../components/OnlineEnrollmentSetti
 import {RolloverWizardModal} from '../components/RolloverWizardModal';
 import {HighlightText, SearchBox} from '../components/SearchBox';
 import {StampStudio} from '../components/StampStudio';
+import {TelegramBotControlCard} from '../components/TelegramBotControlCard';
 import {TreeDisclosure} from '../components/TreeDisclosure';
 import {useSchool} from '../context/SchoolContext';
 import {SCHOOL_CAMPUS_URL, SCHOOL_CREST_URL} from '../data/defaults';
@@ -1613,6 +1614,11 @@ export const SettingsView: React.FC = () => {
                   )}
                 </div>
               )}
+            </div>
+          )}
+          {isAdmin && (
+            <div className="pt-4 border-t" style={{borderColor: 'var(--border-subtle)'}}>
+              <TelegramBotControlCard />
             </div>
           )}
         </div>

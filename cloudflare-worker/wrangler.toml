@@ -28,12 +28,16 @@ bucket_name = "biftu-bari-media"
 #   npx wrangler secret put MASTER_ADMIN_BOOTSTRAP_PASSWORD
 #   npx wrangler secret put MASTER_ADMIN_BOOTSTRAP_HASH
 #   npx wrangler secret put MASTER_ADMIN_BOOTSTRAP_SALT
-# Optional notification secrets:
+# Optional notification & Telegram Companion Bot secrets:
 #   npx wrangler secret put TELEGRAM_BOT_TOKEN
+#   npx wrangler secret put TELEGRAM_WEBHOOK_SECRET
+#   npx wrangler secret put TELEGRAM_ADMIN_CHAT_ID
 #   npx wrangler secret put TELEGRAM_STAFF_CHAT_ID
 #   npx wrangler secret put TELEGRAM_STUDENT_CHAT_ID
+#   npx wrangler secret put PUBLIC_SITE_URL
 #   npx wrangler secret put SMS_GATEWAY_URL
 #   npx wrangler secret put SMS_GATEWAY_TOKEN
+
 
 [triggers]
 crons = ["0 2 * * *"]

@@ -689,3 +689,85 @@ export async function deleteAssistantMemory(
   }
 }
 
+export interface TelegramBotStatusResult {
+  ok: boolean;
+  configured: boolean;
+  botTokenConfigured: boolean;
+  webhookSecretConfigured: boolean;
+  adminChatConfigured: boolean;
+  botUsername?: string | null;
+  botFirstName?: string | null;
+  webhookUrl?: string;
+  expectedWebhookUrl?: string;
+  webhookSynced?: boolean;
+  pendingUpdateCount?: number;
+  lastErrorMessage?: string | null;
+  linkedCounts?: {
+    students: number;
+    teachers: number;
+    admins: number;
+  };
+  testAlertSent?: boolean;
+  message?: string;
+  error?: string;
+}
+
+export async function callAdminTelegramSetup(
+  cloudSync: CloudSyncConfig,
+  deviceId: string,
+  action: 'status' | 'setup' | 'test_alert',
+  role: 'Admin' | 'MASTER_ADMIN' = 'Admin',
+): Promise<TelegramBotStatusResult> {
+  const emptyFail = (error: string): TelegramBotStatusResult => ({
+    ok: false,
+    configured: false,
+    botTokenConfigured: false,
+    webhookSecretConfigured: false,
+    adminChatConfigured: false,
+    error,
+  });
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return emptyFail('Offline. Connect to internet to manage Telegram Companion Bot.');
+  }
+  const baseUrl = resolveEnrollmentWorkerBaseUrl(cloudSync);
+  if (!baseUrl || !cloudSync.publicKey?.trim()) {
+    return emptyFail('Configure Cloudflare Worker URL and Sync Key first.');
+  }
+
+  try {
+    const res = await fetch(`${baseUrl}/admin/telegram/setup`, {
+      method: action === 'status' ? 'GET' : 'POST',
+      headers: {
+        ...adminHeaders(cloudSync, deviceId, role),
+        ...(action === 'status' ? {} : {'Content-Type': 'application/json'}),
+        'Cache-Control': 'no-store',
+      },
+      ...(action === 'status' ? {} : {body: JSON.stringify({action})}),
+      cache: 'no-store',
+    });
+    const data = (await res.json().catch(() => null)) as TelegramBotStatusResult | null;
+    if (!res.ok || !data) {
+      return {
+        ...emptyFail(
+          data?.error ||
+            data?.message ||
+            (res.status === 404
+              ? 'Telegram setup route not deployed on Worker yet. Redeploy cloudflare-worker.'
+              : `HTTP ${res.status}`),
+        ),
+        botTokenConfigured: Boolean(data?.botTokenConfigured),
+        webhookSecretConfigured: Boolean(data?.webhookSecretConfigured),
+        adminChatConfigured: Boolean(data?.adminChatConfigured),
+        configured: Boolean(data?.configured),
+        botUsername: data?.botUsername ?? null,
+        linkedCounts: data?.linkedCounts,
+      };
+    }
+    return data;
+  } catch {
+    return emptyFail('Could not reach Worker /admin/telegram/setup endpoint.');
+  }
+}
+
+
