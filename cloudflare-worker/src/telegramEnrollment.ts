@@ -1,4 +1,5 @@
 import type {D1Database, R2Bucket} from './worker-types';
+import type {TelegramCardSlot} from './telegramCardRenderer';
 
 export type TelegramLang = 'OM' | 'AM' | 'EN';
 
@@ -153,6 +154,20 @@ export interface EnrollmentWizardDeps {
     htmlText: string,
     inlineKeyboard?: InlineBtn[][],
   ) => Promise<{ok: boolean; notModified?: boolean; description?: string; errorCode?: number}>;
+  renderBotCard?: (
+    botToken: string,
+    chatId: string,
+    slotKey: TelegramCardSlot,
+    htmlCaption: string,
+    inlineKeyboard?: InlineBtn[][],
+    targetMessageId?: number,
+    opts?: {allowLongSplit?: boolean; isCaptionMessage?: boolean; headerCaption?: string},
+  ) => Promise<{
+    ok: boolean;
+    messageId?: number;
+    mediaType?: 'photo' | 'animation';
+    isCaptionMessage?: boolean;
+  }>;
   deleteTelegramMessage: (botToken: string, chatId: string, messageId?: number) => Promise<void>;
   readPublicEnrollmentConfig: (db: D1Database) => Promise<PublicEnrollmentConfigLite>;
   resolvePublicSiteOrigin: (env: TelegramEnrollmentEnv, request?: Request) => string;
@@ -355,6 +370,45 @@ async function cleanupWizardPrompts(
   await cleanTrackedMessages(botToken, chatId, deps.deleteTelegramMessage, toDelete);
 }
 
+function mapRegStepToCardSlot(draft: TelegramRegDraft): TelegramCardSlot {
+  switch (draft.step) {
+    case 'choose_category':
+      return 'register_home';
+    case 'choose_new_subtype':
+    case 'enr_id':
+      return 'register_step1_category';
+    case 'g8_code':
+    case 'oeb_id_opt':
+    case 'oeb_id_req':
+    case 'prev_school':
+    case 'last_grade':
+    case 'target_grade':
+    case 'target_stream':
+      return 'register_step2_codes';
+    case 'full_name':
+    case 'gender':
+    case 'dob_ec':
+    case 'address':
+    case 'emergency_name':
+    case 'emergency_phone':
+    case 'portal_password':
+      return 'register_step3_personal';
+    case 'STEP_4_PORTRAIT':
+    case 'upload_portrait':
+      return 'register_step4_selfie';
+    case 'upload_ministry_card':
+    case 'upload_transcript':
+      return 'register_step4_documents';
+    case 'tx_ref':
+    case 'upload_receipt':
+      return 'register_step4_payment';
+    case 'confirm_preview':
+      return 'register_preview';
+    default:
+      return 'register_home';
+  }
+}
+
 async function sendWizardPrompt(
   botToken: string,
   chatId: string,
@@ -373,6 +427,28 @@ async function sendWizardPrompt(
   }
   // Persist draft.step and activeWizardMessageId in D1 before calling Telegram API
   await persistDraft(draft);
+
+  if (deps.renderBotCard) {
+    const slotKey = mapRegStepToCardSlot(draft);
+    const rendered = await deps.renderBotCard(
+      botToken,
+      chatId,
+      slotKey,
+      htmlText,
+      inlineKeyboard,
+      targetMessageId,
+      {allowLongSplit: true},
+    );
+    if (rendered.ok) {
+      if (rendered.messageId && rendered.messageId !== draft.activeWizardMessageId) {
+        draft.activeWizardMessageId = rendered.messageId;
+        draft.lastPromptMessageId = rendered.messageId;
+        draft.transientPromptIds = [rendered.messageId];
+        await persistDraft(draft);
+      }
+      return;
+    }
+  }
 
   if (targetMessageId) {
     const edited = await deps.editTelegramMessage(

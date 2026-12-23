@@ -4,8 +4,10 @@ import {
   Bot,
   CheckCircle2,
   Film,
+  Image as ImageIcon,
   Loader2,
   RefreshCw,
+  RotateCcw,
   Save,
   Send,
   Sparkles,
@@ -20,12 +22,53 @@ import {
   deleteTelegramCelebrationSticker,
   deleteTelegramGuideMedia,
   deleteTelegramLogoAnimation,
+  resetTelegramSectionCard,
   uploadTelegramCelebrationSticker,
   uploadTelegramGuideMedia,
   uploadTelegramLogoAnimation,
+  uploadTelegramSectionCard,
   type TelegramBotStatusResult,
+  type TelegramSectionCardEntry,
 } from '../services/adminToolsService';
 import {resolveEffectiveCloudSyncConfig} from '../utils/cloudSyncConfig';
+
+interface CardSlotDef {
+  slot: string;
+  label: string;
+  description: string;
+  group: 'core' | 'registration' | 'portals' | 'guides';
+}
+
+const CARD_SLOT_GROUPS: Array<{
+  key: 'core' | 'registration' | 'portals' | 'guides';
+  title: string;
+}> = [
+  {key: 'core', title: 'Core Menus'},
+  {key: 'registration', title: 'Registration Steps 1–4'},
+  {key: 'portals', title: 'Student & Teacher Portals'},
+  {key: 'guides', title: 'Public Guides & Lookups'},
+];
+
+const CARD_SLOTS: CardSlotDef[] = [
+  {slot: 'welcome', label: '/start Welcome', description: 'Trilingual greeting (uses animated logo when set)', group: 'core'},
+  {slot: 'menu', label: 'Main Menu HUD', description: 'Biftu Bari Digital Campus OS dashboard', group: 'core'},
+  {slot: 'register_home', label: 'Step 0/4 • Start', description: 'New vs Returning student gate', group: 'registration'},
+  {slot: 'register_step1_category', label: 'Step 1/4 • Category', description: 'Grade 9 / Transferred / ENR ID', group: 'registration'},
+  {slot: 'register_step2_codes', label: 'Step 2/4 • Codes', description: 'G8 code, OEB ID, grade & stream', group: 'registration'},
+  {slot: 'register_step3_personal', label: 'Step 3/4 • Profile', description: 'Name, E.C. DOB, address & password', group: 'registration'},
+  {slot: 'register_step4_selfie', label: 'Step 4.1/4 • Selfie', description: 'Front-facing portrait quality guide', group: 'registration'},
+  {slot: 'register_step4_documents', label: 'Step 4.2/4 • Docs', description: 'Ministry card & school transcript', group: 'registration'},
+  {slot: 'register_step4_payment', label: 'Step 4.3/4 • Payment', description: 'Bank fee receipt & FT reference', group: 'registration'},
+  {slot: 'register_preview', label: 'Final Preview', description: 'Confirm & submit summary card', group: 'registration'},
+  {slot: 'student_login', label: 'Student Login', description: 'Portal ID & password link step', group: 'portals'},
+  {slot: 'student_marks', label: 'Student Marks', description: 'Semester academic ledger header', group: 'portals'},
+  {slot: 'student_tasks', label: 'Student Tasks', description: 'Section notes & assignments header', group: 'portals'},
+  {slot: 'teacher_portal', label: 'Teacher Portal', description: 'Staff link & assigned classes card', group: 'portals'},
+  {slot: 'status_tracker', label: 'Status Tracker', description: 'APP-... application telemetry', group: 'guides'},
+  {slot: 'find_enr_id', label: 'Find ENR ID', description: 'Returning student ID lookup', group: 'guides'},
+  {slot: 'guide', label: 'Registration Guide', description: '/guide step-by-step banner', group: 'guides'},
+  {slot: 'about', label: 'About School', description: '/about & /verify public banner', group: 'guides'},
+];
 
 export const TelegramBotControlCard: React.FC = () => {
   const {isAdmin, session, settings, updateSettings, isOnline, showToast} = useSchool();
@@ -40,6 +83,10 @@ export const TelegramBotControlCard: React.FC = () => {
   const [removingLogoAnim, setRemovingLogoAnim] = useState(false);
   const [uploadingCelebrationSticker, setUploadingCelebrationSticker] = useState(false);
   const [removingCelebrationSticker, setRemovingCelebrationSticker] = useState(false);
+  const [busyCardSlot, setBusyCardSlot] = useState<string | null>(null);
+  const [sectionMedia, setSectionMedia] = useState<Record<string, TelegramSectionCardEntry>>(
+    settings.telegramSectionMedia || {},
+  );
   const [feedback, setFeedback] = useState<{ok: boolean; text: string} | null>(null);
 
   const [welcomeStickerId, setWelcomeStickerId] = useState(
@@ -60,6 +107,7 @@ export const TelegramBotControlCard: React.FC = () => {
   const guideFileInputRef = useRef<HTMLInputElement | null>(null);
   const logoAnimInputRef = useRef<HTMLInputElement | null>(null);
   const celebrationStickerInputRef = useRef<HTMLInputElement | null>(null);
+  const cardInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
   const effectiveSync = resolveEffectiveCloudSyncConfig(settings.cloudSync);
   const syncReady =
@@ -71,12 +119,16 @@ export const TelegramBotControlCard: React.FC = () => {
 
   const applyServerMediaConfig = useCallback(
     (res: TelegramBotStatusResult) => {
-      if (!res.mediaConfig) return;
-      setWelcomeStickerId(res.mediaConfig.welcomeStickerId || '');
-      setSuccessAnimationId(res.mediaConfig.successAnimationId || '');
-      setCelebrationStickerId(res.mediaConfig.celebrationStickerId || '');
-      setGuideVideoFileId(res.mediaConfig.guideVideoFileId || '');
-      setLogoAnimationFileId(res.mediaConfig.logoAnimationFileId || '');
+      if (res.mediaConfig) {
+        setWelcomeStickerId(res.mediaConfig.welcomeStickerId || '');
+        setSuccessAnimationId(res.mediaConfig.successAnimationId || '');
+        setCelebrationStickerId(res.mediaConfig.celebrationStickerId || '');
+        setGuideVideoFileId(res.mediaConfig.guideVideoFileId || '');
+        setLogoAnimationFileId(res.mediaConfig.logoAnimationFileId || '');
+      }
+      if (res.sectionMedia) {
+        setSectionMedia(res.sectionMedia);
+      }
     },
     [],
   );
@@ -459,6 +511,75 @@ export const TelegramBotControlCard: React.FC = () => {
       }
     } finally {
       setRemovingCelebrationSticker(false);
+    }
+  };
+
+  const handleCardFileSelected = async (
+    slot: string,
+    e: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > 5 * 1024 * 1024) {
+      const msg = 'Card banner must be 5 MB or smaller (.png, .jpg, .webp, .gif, or .mp4).';
+      setFeedback({ok: false, text: msg});
+      showToast(msg);
+      return;
+    }
+    setBusyCardSlot(slot);
+    setFeedback(null);
+    try {
+      const res = await uploadTelegramSectionCard(
+        effectiveSync,
+        settings.deviceId,
+        slot,
+        file,
+        roleHeader,
+      );
+      if (res.ok) {
+        if (res.sectionMedia) {
+          setSectionMedia(res.sectionMedia);
+          updateSettings({telegramSectionMedia: res.sectionMedia});
+        }
+        const msg = `Custom banner saved for ${slot}${res.primedOnTelegram ? ' & cached on Telegram CDN.' : '.'}`;
+        setFeedback({ok: true, text: msg});
+        showToast(msg);
+      } else {
+        const msg = res.error || `Could not upload custom banner for ${slot}.`;
+        setFeedback({ok: false, text: msg});
+        showToast(msg);
+      }
+    } finally {
+      setBusyCardSlot(null);
+    }
+  };
+
+  const handleResetCardSlot = async (slot: string) => {
+    setBusyCardSlot(slot);
+    setFeedback(null);
+    try {
+      const res = await resetTelegramSectionCard(
+        effectiveSync,
+        settings.deviceId,
+        slot,
+        roleHeader,
+      );
+      if (res.ok) {
+        if (res.sectionMedia) {
+          setSectionMedia(res.sectionMedia);
+          updateSettings({telegramSectionMedia: res.sectionMedia});
+        }
+        const msg = `Restored automatic navy-and-gold banner for ${slot}.`;
+        setFeedback({ok: true, text: msg});
+        showToast(msg);
+      } else {
+        const msg = res.error || `Could not reset banner for ${slot}.`;
+        setFeedback({ok: false, text: msg});
+        showToast(msg);
+      }
+    } finally {
+      setBusyCardSlot(null);
     }
   };
 
@@ -923,6 +1044,131 @@ export const TelegramBotControlCard: React.FC = () => {
           )}
           <span>Save Media Settings</span>
         </button>
+      </div>
+
+      {/* All 18 Visual Card Banners (Auto-Generated + Custom Override) */}
+      <div
+        className="rounded-xl border p-3.5 space-y-3"
+        style={{
+          backgroundColor: 'var(--surface-card)',
+          borderColor: 'var(--border-subtle)',
+        }}
+      >
+        <div className="flex items-start gap-2 min-w-0">
+          <ImageIcon
+            className="w-4 h-4 shrink-0 mt-0.5"
+            style={{color: 'var(--brand-accent)'}}
+          />
+          <div className="min-w-0">
+            <h5 className="text-xs font-bold leading-tight">
+              Visual Card Banners (All 18 Bot Screens)
+            </h5>
+            <p className="text-[11px] mt-0.5 break-words" style={{color: 'var(--text-muted)'}}>
+              Every bot screen automatically displays its navy-and-gold banner with zero setup. Upload a custom photo, GIF, or MP4 (≤ 5 MB) to override any slot, or use <code>/cards</code> and <code>/setcard &lt;slot&gt;</code> in Admin Telegram chat.
+            </p>
+          </div>
+        </div>
+
+        <div className="space-y-3">
+          {CARD_SLOT_GROUPS.map((group) => {
+            const items = CARD_SLOTS.filter((c) => c.group === group.key);
+            return (
+              <div key={group.key} className="space-y-1.5">
+                <div
+                  className="text-[11px] font-bold uppercase tracking-wide"
+                  style={{color: 'var(--text-muted)'}}
+                >
+                  {group.title}
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                  {items.map((item) => {
+                    const entry = sectionMedia[item.slot];
+                    const isCustom = entry?.source === 'custom';
+                    const isBusy = busyCardSlot === item.slot;
+                    const badgeLabel = isCustom
+                      ? entry?.mediaType === 'animation'
+                        ? 'Custom Animation ✓'
+                        : 'Custom Photo ✓'
+                      : 'Auto Banner Active';
+                    return (
+                      <div
+                        key={item.slot}
+                        className="rounded-lg border p-2.5 flex flex-col gap-2 min-w-0"
+                        style={{
+                          borderColor: isCustom
+                            ? 'var(--status-success-border)'
+                            : 'var(--border-subtle)',
+                          backgroundColor: 'var(--surface-elevated)',
+                        }}
+                      >
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <span className="text-xs font-semibold break-words">
+                              {item.label}
+                            </span>
+                            <span
+                              className="text-[10px] font-semibold"
+                              style={{
+                                color: isCustom
+                                  ? 'var(--status-success-text)'
+                                  : 'var(--brand-accent)',
+                              }}
+                            >
+                              {badgeLabel}
+                            </span>
+                          </div>
+                          <div
+                            className="text-[11px] mt-0.5 break-words"
+                            style={{color: 'var(--text-muted)'}}
+                          >
+                            {item.description} · <code>{item.slot}</code>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap gap-2">
+                          <input
+                            ref={(el) => {
+                              cardInputRefs.current[item.slot] = el;
+                            }}
+                            type="file"
+                            accept="image/png,image/jpeg,image/webp,image/gif,video/mp4"
+                            className="hidden"
+                            onChange={(e) => void handleCardFileSelected(item.slot, e)}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => cardInputRefs.current[item.slot]?.click()}
+                            disabled={isBusy || !syncReady || !isOnline}
+                            className="bb-btn-secondary min-h-[44px] flex-1 px-2.5 text-[11px] font-semibold inline-flex items-center justify-center gap-1.5"
+                          >
+                            {isBusy ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                            ) : (
+                              <Upload className="w-3.5 h-3.5 shrink-0" />
+                            )}
+                            <span>{isCustom ? 'Replace' : 'Upload'}</span>
+                          </button>
+                          {isCustom && (
+                            <button
+                              type="button"
+                              onClick={() => void handleResetCardSlot(item.slot)}
+                              disabled={isBusy || !syncReady || !isOnline}
+                              className="bb-btn-secondary min-h-[44px] px-2.5 text-[11px] font-semibold inline-flex items-center justify-center gap-1.5"
+                              style={{color: 'var(--status-warning-text)'}}
+                            >
+                              <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                              <span>Reset to Auto</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })}
+        </div>
       </div>
     </div>
   );

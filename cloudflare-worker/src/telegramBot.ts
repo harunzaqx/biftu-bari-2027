@@ -9,6 +9,13 @@ import {
   type PublicEnrollmentConfigLite,
   type TelegramRegDraft,
 } from './telegramEnrollment';
+import {
+  TELEGRAM_CARD_META,
+  TELEGRAM_CARD_SLOTS,
+  isValidTelegramCardSlot,
+  renderTelegramCardPng,
+  type TelegramCardSlot,
+} from './telegramCardRenderer';
 
 export type TelegramLang = 'OM' | 'AM' | 'EN';
 export type TelegramLinkRole = 'STUDENT' | 'TEACHER' | 'ADMIN';
@@ -66,6 +73,7 @@ interface TelegramConversationState {
     | 'await_status_code'
     | 'await_lang_pick'
     | 'await_celebration_sticker'
+    | 'await_section_card'
     | 'findid_name'
     | 'findid_dob'
     | 'findid_phone'
@@ -75,6 +83,7 @@ interface TelegramConversationState {
   pendingDob?: string;
   pendingLinkRoleHint?: TelegramLinkRole;
   pendingLinkIdentifier?: string;
+  pendingCardSlot?: TelegramCardSlot;
   findIdAttempts?: number[];
   activeWizardMessageId?: number;
   lastPromptMessageId?: number;
@@ -105,6 +114,9 @@ interface TelegramUpdate {
     animation?: {file_id?: string; mime_type?: string; file_size?: number};
     reply_to_message?: {
       message_id?: number;
+      photo?: Array<{file_id?: string; width?: number; height?: number; file_size?: number}>;
+      animation?: {file_id?: string; mime_type?: string; file_size?: number};
+      video?: {file_id?: string; mime_type?: string; file_size?: number};
       sticker?: {file_id?: string; is_animated?: boolean; is_video?: boolean; file_size?: number};
       document?: {file_id?: string; mime_type?: string; file_name?: string; file_size?: number};
     };
@@ -141,7 +153,18 @@ export interface TelegramRichMediaConfig {
   logoAnimationContentType?: string;
 }
 
+export interface TelegramSectionMediaEntry {
+  source: 'auto' | 'custom';
+  mediaType: 'photo' | 'animation';
+  fileId?: string;
+  r2Key?: string;
+  contentType?: string;
+  size?: number;
+  updatedAt?: string;
+}
+
 const BOT_LOGO_MEDIA_STATE_KEY = '__BOT_LOGO_MEDIA__';
+const BOT_SECTION_MEDIA_STATE_KEY = '__BOT_SECTION_MEDIA__';
 
 let telegramTablesReady = false;
 
@@ -1100,6 +1123,581 @@ async function sendAnimatedStartCard(
   }
 }
 
+export async function readTelegramSectionMediaMap(
+  db: D1Database,
+): Promise<Partial<Record<TelegramCardSlot, TelegramSectionMediaEntry>>> {
+  await ensureTelegramTables(db);
+  try {
+    const row = await db
+      .prepare(`SELECT state_json FROM telegram_chat_states WHERE chat_id = ? LIMIT 1`)
+      .bind(BOT_SECTION_MEDIA_STATE_KEY)
+      .first<{state_json: string | null}>();
+    if (!row?.state_json) return {};
+    const parsed = safeParseJson<Record<string, unknown>>(row.state_json, {});
+    const out: Partial<Record<TelegramCardSlot, TelegramSectionMediaEntry>> = {};
+    for (const slot of TELEGRAM_CARD_SLOTS) {
+      const raw = parsed[slot];
+      if (!raw || typeof raw !== 'object') continue;
+      const obj = raw as Record<string, unknown>;
+      out[slot] = {
+        source: obj.source === 'custom' ? 'custom' : 'auto',
+        mediaType: obj.mediaType === 'animation' ? 'animation' : 'photo',
+        ...(typeof obj.fileId === 'string' && obj.fileId.trim() ? {fileId: obj.fileId.trim()} : {}),
+        ...(typeof obj.r2Key === 'string' && obj.r2Key.trim() ? {r2Key: obj.r2Key.trim()} : {}),
+        ...(typeof obj.contentType === 'string' && obj.contentType.trim()
+          ? {contentType: obj.contentType.trim()}
+          : {}),
+        ...(typeof obj.size === 'number' && Number.isFinite(obj.size) ? {size: obj.size} : {}),
+        ...(typeof obj.updatedAt === 'string' && obj.updatedAt.trim()
+          ? {updatedAt: obj.updatedAt.trim()}
+          : {}),
+      };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export async function buildFullTelegramSectionMediaStatus(
+  db: D1Database,
+): Promise<Record<TelegramCardSlot, TelegramSectionMediaEntry>> {
+  const existing = await readTelegramSectionMediaMap(db);
+  const full = {} as Record<TelegramCardSlot, TelegramSectionMediaEntry>;
+  for (const slot of TELEGRAM_CARD_SLOTS) {
+    full[slot] = existing[slot] ?? {
+      source: 'auto',
+      mediaType: 'photo',
+      r2Key: `branding/telegram-auto/${slot}.png`,
+    };
+  }
+  return full;
+}
+
+async function persistTelegramSectionMediaMap(
+  db: D1Database,
+  map: Partial<Record<TelegramCardSlot, TelegramSectionMediaEntry>>,
+): Promise<void> {
+  const now = new Date().toISOString();
+  const json = JSON.stringify(map);
+  await db
+    .prepare(
+      `INSERT INTO telegram_chat_states (chat_id, preferred_lang, state_json, updated_at)
+       VALUES (?, 'OM', ?, ?)
+       ON CONFLICT (chat_id) DO UPDATE SET
+         state_json = excluded.state_json,
+         updated_at = excluded.updated_at`,
+    )
+    .bind(BOT_SECTION_MEDIA_STATE_KEY, json, now)
+    .run();
+
+  try {
+    const settingsRow = await db
+      .prepare(
+        `SELECT record_id, payload_json
+         FROM sync_records
+         WHERE collection = 'settings' AND deleted_at IS NULL
+         ORDER BY updated_at DESC
+         LIMIT 1`,
+      )
+      .first<{record_id: string; payload_json: string}>();
+    if (settingsRow?.record_id && settingsRow.payload_json) {
+      const parsed = safeParseJson<Record<string, unknown>>(settingsRow.payload_json, {});
+      parsed.telegramSectionMedia = map;
+      await db
+        .prepare(
+          `UPDATE sync_records SET payload_json = ?, updated_at = ? WHERE collection = 'settings' AND record_id = ?`,
+        )
+        .bind(JSON.stringify(parsed), now, settingsRow.record_id)
+        .run();
+    }
+  } catch {
+    // Settings row optional until first full sync
+  }
+}
+
+export async function saveTelegramSectionMediaEntry(
+  db: D1Database,
+  slot: TelegramCardSlot,
+  entry: TelegramSectionMediaEntry,
+): Promise<void> {
+  await ensureTelegramTables(db);
+  const current = await readTelegramSectionMediaMap(db);
+  current[slot] = {
+    source: entry.source,
+    mediaType: entry.mediaType,
+    ...(entry.fileId ? {fileId: entry.fileId.trim()} : {}),
+    ...(entry.r2Key ? {r2Key: entry.r2Key.trim()} : {}),
+    ...(entry.contentType ? {contentType: entry.contentType.trim()} : {}),
+    ...(typeof entry.size === 'number' ? {size: entry.size} : {}),
+    updatedAt: entry.updatedAt || new Date().toISOString(),
+  };
+  await persistTelegramSectionMediaMap(db, current);
+}
+
+export async function resetTelegramSectionMediaSlot(
+  db: D1Database,
+  r2: R2Bucket,
+  slot: TelegramCardSlot,
+): Promise<void> {
+  await ensureTelegramTables(db);
+  const customKey = `branding/telegram-custom/${slot}`;
+  await r2.delete(customKey).catch(() => {});
+  await r2.delete(`media/${customKey}`).catch(() => {});
+  const current = await readTelegramSectionMediaMap(db);
+  delete current[slot];
+  await persistTelegramSectionMediaMap(db, current);
+}
+
+export async function getOrGenerateAutoCardBytes(
+  env: Pick<TelegramBotEnv, 'MEDIA'>,
+  slot: TelegramCardSlot,
+): Promise<Uint8Array> {
+  const autoKey = `branding/telegram-auto/${slot}.png`;
+  try {
+    const cached = await env.MEDIA.get(autoKey);
+    if (cached) {
+      const ab = await cached.arrayBuffer();
+      if (ab.byteLength > 0) return new Uint8Array(ab);
+    }
+  } catch {
+    // Fall through to fresh render
+  }
+  const png = await renderTelegramCardPng(slot);
+  try {
+    await env.MEDIA.put(autoKey, png, {
+      httpMetadata: {
+        contentType: 'image/png',
+        cacheControl: 'public, max-age=86400',
+      },
+      customMetadata: {
+        slot,
+        source: 'auto',
+      },
+    });
+  } catch {
+    // R2 cache optional; still return rendered bytes
+  }
+  return png;
+}
+
+export async function primeTelegramSectionCardFileId(
+  env: TelegramBotEnv,
+  slot: TelegramCardSlot,
+  bytes: ArrayBuffer | Uint8Array,
+  contentType: string,
+  mediaType: 'photo' | 'animation',
+  filename?: string,
+): Promise<{fileId?: string; attempted: boolean}> {
+  const botToken = env.TELEGRAM_BOT_TOKEN?.trim() || '';
+  const adminChat = env.TELEGRAM_ADMIN_CHAT_ID?.trim() || '';
+  if (!botToken || !adminChat) return {attempted: false};
+  try {
+    const meta = TELEGRAM_CARD_META[slot];
+    const caption = `✅ <b>Card updated:</b> <code>${escapeHtml(slot)}</code> — ${escapeHtml(meta.title)}`;
+    let fileId: string | undefined;
+    if (mediaType === 'animation') {
+      const res = await sendTelegramAnimation(
+        botToken,
+        adminChat,
+        {bytes, contentType, filename: filename || `${slot}.mp4`},
+        caption,
+        undefined,
+        true,
+      );
+      if (res.ok && res.fileId) fileId = res.fileId;
+    } else {
+      const ext = contentType.includes('webp')
+        ? 'webp'
+        : contentType.includes('jpeg') || contentType.includes('jpg')
+          ? 'jpg'
+          : 'png';
+      const form = new FormData();
+      form.set('chat_id', adminChat);
+      form.set(
+        'photo',
+        new Blob([toBlobPart(bytes)], {type: contentType || 'image/png'}),
+        filename || `${slot}.${ext}`,
+      );
+      form.set('caption', caption);
+      form.set('parse_mode', 'HTML');
+      form.set('disable_notification', 'true');
+      const res = await callTelegramFormApi<{
+        message_id?: number;
+        photo?: Array<{file_id?: string}>;
+      }>(botToken, 'sendPhoto', form, 6000);
+      if (res.ok && Array.isArray(res.result?.photo) && res.result!.photo.length > 0) {
+        fileId = res.result!.photo[res.result!.photo.length - 1]?.file_id;
+      }
+    }
+    if (fileId) {
+      await saveTelegramSectionMediaEntry(env.DB, slot, {
+        source: 'custom',
+        mediaType,
+        fileId,
+        r2Key: `branding/telegram-custom/${slot}`,
+        contentType,
+        size: bytes.byteLength,
+        updatedAt: new Date().toISOString(),
+      });
+      return {attempted: true, fileId};
+    }
+    return {attempted: true};
+  } catch {
+    return {attempted: true};
+  }
+}
+
+type TelegramMediaApiResult = {
+  message_id?: number;
+  photo?: Array<{file_id?: string}>;
+  animation?: {file_id?: string};
+  video?: {file_id?: string};
+  document?: {file_id?: string};
+};
+
+function extractReturnedMediaFileId(
+  r: TelegramMediaApiResult | undefined,
+  mediaType: 'photo' | 'animation',
+): string | undefined {
+  if (!r) return undefined;
+  if (mediaType === 'animation') {
+    return r.animation?.file_id || r.video?.file_id || r.document?.file_id || undefined;
+  }
+  if (Array.isArray(r.photo) && r.photo.length > 0) {
+    return r.photo[r.photo.length - 1]?.file_id || undefined;
+  }
+  return r.document?.file_id || undefined;
+}
+
+function buildCompactCardHeader(slot: TelegramCardSlot): string {
+  const m = TELEGRAM_CARD_META[slot];
+  return `✦ <b>${escapeHtml(m.title)}</b> • <i>${escapeHtml(m.badge)}</i>\n<code>${escapeHtml(m.subtitle)}</code>`;
+}
+
+export async function renderBotCard(
+  botToken: string,
+  chatId: string,
+  env: Pick<TelegramBotEnv, 'DB' | 'MEDIA'>,
+  slotKey: TelegramCardSlot,
+  htmlCaption: string,
+  inlineKeyboard?: InlineButton[][],
+  targetMessageId?: number,
+  opts?: {allowLongSplit?: boolean; isCaptionMessage?: boolean; headerCaption?: string},
+): Promise<{
+  ok: boolean;
+  messageId?: number;
+  mediaType?: 'photo' | 'animation';
+  isCaptionMessage?: boolean;
+}> {
+  if (!botToken.trim() || !chatId.trim()) return {ok: false};
+
+  const shouldSplitLong = htmlCaption.length > 1020 && Boolean(opts?.allowLongSplit);
+  const cardCaption =
+    htmlCaption.length > 1020
+      ? (opts?.headerCaption || buildCompactCardHeader(slotKey)).slice(0, 1020)
+      : htmlCaption;
+  const cardKeyboard = shouldSplitLong ? undefined : inlineKeyboard;
+
+  // Resolve media source: welcome prefers configured animated logo first
+  let mediaSource: 'auto' | 'custom' | 'logo' = 'auto';
+  let mediaType: 'photo' | 'animation' = 'photo';
+  let cachedFileId = '';
+  let customR2Key = '';
+  let customContentType = 'image/png';
+  let customSize: number | undefined;
+
+  if (slotKey === 'welcome') {
+    const rich = await readTelegramRichMediaSettings(env);
+    if (rich.logoAnimationFileId || rich.logoAnimationR2Key) {
+      mediaSource = 'logo';
+      mediaType = 'animation';
+      cachedFileId = rich.logoAnimationFileId || '';
+      customR2Key = rich.logoAnimationR2Key || 'branding/biftu-bari-logo.mp4';
+      customContentType = rich.logoAnimationContentType || 'video/mp4';
+      customSize = rich.logoAnimationSize;
+    }
+  }
+
+  if (mediaSource !== 'logo') {
+    const map = await readTelegramSectionMediaMap(env.DB);
+    const entry = map[slotKey];
+    if (entry && entry.source === 'custom' && (entry.fileId || entry.r2Key)) {
+      mediaSource = 'custom';
+      mediaType = entry.mediaType === 'animation' ? 'animation' : 'photo';
+      cachedFileId = entry.fileId || '';
+      customR2Key = entry.r2Key || `branding/telegram-custom/${slotKey}`;
+      customContentType =
+        entry.contentType || (mediaType === 'animation' ? 'video/mp4' : 'image/png');
+      customSize = entry.size;
+    } else if (entry && entry.source === 'auto') {
+      mediaSource = 'auto';
+      mediaType = 'photo';
+      cachedFileId = entry.fileId || '';
+    }
+  }
+
+  const cacheFileId = async (newFileId?: string, size?: number, contentType?: string) => {
+    if (!newFileId) return;
+    if (mediaSource === 'logo') {
+      await saveLogoAnimationConfigToD1(env.DB, {
+        logoAnimationR2Key: customR2Key || 'branding/biftu-bari-logo.mp4',
+        logoAnimationFileId: newFileId,
+      }).catch(() => {});
+      return;
+    }
+    await saveTelegramSectionMediaEntry(env.DB, slotKey, {
+      source: mediaSource === 'custom' ? 'custom' : 'auto',
+      mediaType,
+      fileId: newFileId,
+      r2Key:
+        mediaSource === 'custom'
+          ? customR2Key || `branding/telegram-custom/${slotKey}`
+          : `branding/telegram-auto/${slotKey}.png`,
+      contentType: contentType || (mediaType === 'animation' ? customContentType : 'image/png'),
+      ...(typeof size === 'number' ? {size} : typeof customSize === 'number' ? {size: customSize} : {}),
+      updatedAt: new Date().toISOString(),
+    }).catch(() => {});
+  };
+
+  const loadBytes = async (): Promise<{
+    bytes: Uint8Array;
+    contentType: string;
+    filename: string;
+  } | null> => {
+    try {
+      if (mediaSource === 'logo' || mediaSource === 'custom') {
+        const key =
+          customR2Key ||
+          (mediaSource === 'logo'
+            ? 'branding/biftu-bari-logo.mp4'
+            : `branding/telegram-custom/${slotKey}`);
+        const obj =
+          (await env.MEDIA.get(key)) ??
+          (key.startsWith('media/') ? null : await env.MEDIA.get(`media/${key}`));
+        if (obj) {
+          const ab = await obj.arrayBuffer();
+          if (ab.byteLength > 0) {
+            const ct = obj.httpMetadata?.contentType || customContentType;
+            const ext = ct.includes('mp4')
+              ? 'mp4'
+              : ct.includes('gif')
+                ? 'gif'
+                : ct.includes('webp')
+                  ? 'webp'
+                  : ct.includes('jpeg') || ct.includes('jpg')
+                    ? 'jpg'
+                    : 'png';
+            return {bytes: new Uint8Array(ab), contentType: ct, filename: `${slotKey}.${ext}`};
+          }
+        }
+        // Custom R2 missing: fall back to auto banner
+        if (mediaSource === 'custom') {
+          mediaSource = 'auto';
+          mediaType = 'photo';
+        } else {
+          return null;
+        }
+      }
+      const autoPng = await getOrGenerateAutoCardBytes(env, slotKey);
+      return {bytes: autoPng, contentType: 'image/png', filename: `${slotKey}.png`};
+    } catch {
+      return null;
+    }
+  };
+
+  const maybeSendSplitBody = async () => {
+    if (shouldSplitLong) {
+      await sendTelegramMessageWithId(botToken, chatId, htmlCaption, inlineKeyboard);
+    }
+  };
+
+  // Attempt 1: In-place editMessageMedia when targetMessageId is provided
+  if (targetMessageId) {
+    const replyMarkup = {
+      inline_keyboard: cardKeyboard && cardKeyboard.length > 0 ? cardKeyboard : [],
+    };
+    if (cachedFileId) {
+      const editJson = await callTelegramApi<TelegramMediaApiResult>(
+        botToken,
+        'editMessageMedia',
+        {
+          chat_id: chatId.trim(),
+          message_id: targetMessageId,
+          media: {
+            type: mediaType,
+            media: cachedFileId,
+            caption: cardCaption,
+            parse_mode: 'HTML',
+          },
+          reply_markup: replyMarkup,
+        },
+      );
+      if (editJson.ok) {
+        const returnedId = extractReturnedMediaFileId(editJson.result, mediaType);
+        if (returnedId && returnedId !== cachedFileId) {
+          await cacheFileId(returnedId);
+        }
+        await maybeSendSplitBody();
+        return {ok: true, messageId: targetMessageId, mediaType, isCaptionMessage: true};
+      }
+      const desc = (editJson.description || '').toLowerCase();
+      if (desc.includes('message is not modified')) {
+        await maybeSendSplitBody();
+        return {ok: true, messageId: targetMessageId, mediaType, isCaptionMessage: true};
+      }
+    }
+
+    // Retry editMessageMedia with multipart upload from R2 or auto renderer
+    const loaded = await loadBytes();
+    if (loaded) {
+      const form = new FormData();
+      form.set('chat_id', chatId.trim());
+      form.set('message_id', String(targetMessageId));
+      form.set(
+        'media',
+        JSON.stringify({
+          type: mediaType,
+          media: 'attach://banner',
+          caption: cardCaption,
+          parse_mode: 'HTML',
+        }),
+      );
+      form.set(
+        'banner',
+        new Blob([toBlobPart(loaded.bytes)], {type: loaded.contentType}),
+        loaded.filename,
+      );
+      form.set('reply_markup', JSON.stringify(replyMarkup));
+      const editMultipart = await callTelegramFormApi<TelegramMediaApiResult>(
+        botToken,
+        'editMessageMedia',
+        form,
+        7500,
+      );
+      if (editMultipart.ok) {
+        const returnedId = extractReturnedMediaFileId(editMultipart.result, mediaType);
+        await cacheFileId(returnedId, loaded.bytes.byteLength, loaded.contentType);
+        await maybeSendSplitBody();
+        return {ok: true, messageId: targetMessageId, mediaType, isCaptionMessage: true};
+      }
+      const desc = (editMultipart.description || '').toLowerCase();
+      if (desc.includes('message is not modified')) {
+        await maybeSendSplitBody();
+        return {ok: true, messageId: targetMessageId, mediaType, isCaptionMessage: true};
+      }
+    }
+  }
+
+  // Attempt 2: Send fresh card via sendPhoto / sendAnimation (cached file_id first, then multipart)
+  const sendFreshWithFileId = async (): Promise<{
+    ok: boolean;
+    messageId?: number;
+    fileId?: string;
+  }> => {
+    if (!cachedFileId) return {ok: false};
+    if (mediaType === 'animation') {
+      return await sendTelegramAnimation(
+        botToken,
+        chatId,
+        cachedFileId,
+        cardCaption,
+        cardKeyboard,
+      );
+    }
+    const payload: Record<string, unknown> = {
+      chat_id: chatId.trim(),
+      photo: cachedFileId,
+      caption: cardCaption,
+      parse_mode: 'HTML',
+    };
+    if (cardKeyboard && cardKeyboard.length > 0) {
+      payload.reply_markup = {inline_keyboard: cardKeyboard};
+    }
+    const res = await callTelegramApi<TelegramMediaApiResult>(botToken, 'sendPhoto', payload);
+    return {
+      ok: res.ok,
+      messageId: typeof res.result?.message_id === 'number' ? res.result.message_id : undefined,
+      fileId: extractReturnedMediaFileId(res.result, 'photo'),
+    };
+  };
+
+  let fresh = await sendFreshWithFileId();
+  if (!fresh.ok) {
+    const loaded = await loadBytes();
+    if (loaded) {
+      if (mediaType === 'animation') {
+        fresh = await sendTelegramAnimation(
+          botToken,
+          chatId,
+          {bytes: loaded.bytes, contentType: loaded.contentType, filename: loaded.filename},
+          cardCaption,
+          cardKeyboard,
+        );
+      } else {
+        const form = new FormData();
+        form.set('chat_id', chatId.trim());
+        form.set(
+          'photo',
+          new Blob([toBlobPart(loaded.bytes)], {type: loaded.contentType}),
+          loaded.filename,
+        );
+        form.set('caption', cardCaption);
+        form.set('parse_mode', 'HTML');
+        if (cardKeyboard && cardKeyboard.length > 0) {
+          form.set('reply_markup', JSON.stringify({inline_keyboard: cardKeyboard}));
+        }
+        const res = await callTelegramFormApi<TelegramMediaApiResult>(
+          botToken,
+          'sendPhoto',
+          form,
+          7500,
+        );
+        fresh = {
+          ok: res.ok,
+          messageId:
+            typeof res.result?.message_id === 'number' ? res.result.message_id : undefined,
+          fileId: extractReturnedMediaFileId(res.result, 'photo'),
+        };
+      }
+      if (fresh.ok && fresh.fileId) {
+        await cacheFileId(fresh.fileId, loaded.bytes.byteLength, loaded.contentType);
+      }
+    }
+  } else if (fresh.fileId && fresh.fileId !== cachedFileId) {
+    await cacheFileId(fresh.fileId);
+  }
+
+  if (fresh.ok && fresh.messageId) {
+    if (targetMessageId && targetMessageId !== fresh.messageId) {
+      await deleteTelegramMessage(botToken, chatId, targetMessageId);
+    }
+    await maybeSendSplitBody();
+    return {ok: true, messageId: fresh.messageId, mediaType, isCaptionMessage: true};
+  }
+
+  // Attempt 3: Graceful text/caption fallback so users are never blocked
+  if (targetMessageId && htmlCaption.length <= 4090) {
+    const editedFallback = await editTelegramMessage(
+      botToken,
+      chatId,
+      targetMessageId,
+      htmlCaption,
+      inlineKeyboard,
+      opts?.isCaptionMessage,
+    );
+    if (editedFallback.ok) {
+      return {ok: true, messageId: targetMessageId, isCaptionMessage: opts?.isCaptionMessage};
+    }
+  }
+  const sentText = await sendTelegramMessageWithId(botToken, chatId, htmlCaption, inlineKeyboard);
+  return {
+    ok: sentText.ok,
+    messageId: sentText.messageId,
+    isCaptionMessage: false,
+  };
+}
+
 export async function sendCelebrationMedia(
   botToken: string,
   chatId: string,
@@ -1641,11 +2239,77 @@ async function sendBotTransientPrompt(
     await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, extraDeleteIds);
   }
 
+  const slotForState = (st: TelegramConversationState): TelegramCardSlot | undefined => {
+    switch (st.step) {
+      case 'await_status_code':
+        return 'status_tracker';
+      case 'findid_name':
+      case 'findid_dob':
+      case 'findid_phone':
+        return 'find_enr_id';
+      case 'link_id':
+      case 'link_password':
+        return st.pendingLinkRoleHint === 'TEACHER' ? 'teacher_portal' : 'student_login';
+      case 'await_lang_pick':
+        return 'menu';
+      default:
+        return undefined;
+    }
+  };
+
   const existingWizardId =
     preferredMessageId ??
     priorState?.activeWizardMessageId ??
     priorState?.lastPromptMessageId ??
     priorState?.reg?.activeWizardMessageId;
+  const targetSlot = slotForState(nextState);
+
+  if (targetSlot) {
+    if (!existingWizardId && priorState) {
+      await cleanTrackedMessages(
+        botToken,
+        chatId,
+        deleteTelegramMessage,
+        collectBotTransientIds(priorState),
+      );
+    }
+    const pendingState: TelegramConversationState = {
+      ...nextState,
+      ...(existingWizardId
+        ? {
+            activeWizardMessageId: existingWizardId,
+            lastPromptMessageId: existingWizardId,
+            transientPromptIds: [existingWizardId],
+          }
+        : {}),
+    };
+    let updatedLink = await saveChatState(env.DB, chatId, lang, pendingState, linkRow);
+    const rendered = await renderBotCard(
+      botToken,
+      chatId,
+      env,
+      targetSlot,
+      htmlText,
+      inlineKeyboard,
+      existingWizardId,
+      {allowLongSplit: true},
+    );
+    if (rendered.ok && rendered.messageId) {
+      updatedLink = await saveChatState(
+        env.DB,
+        chatId,
+        lang,
+        {
+          ...nextState,
+          activeWizardMessageId: rendered.messageId,
+          lastPromptMessageId: rendered.messageId,
+          transientPromptIds: [rendered.messageId],
+        },
+        updatedLink,
+      );
+    }
+    return updatedLink;
+  }
 
   if (existingWizardId) {
     const editedState: TelegramConversationState = {
@@ -1724,6 +2388,7 @@ async function editOrSendWithKeyboard(
 
 async function restoreMainMenuInPlace(
   botToken: string,
+  env: TelegramBotEnv,
   chatId: string,
   lang: TelegramLang,
   publicOrigin: string,
@@ -1737,13 +2402,15 @@ async function restoreMainMenuInPlace(
   const body = prefixBanner
     ? `${prefixBanner}\n\n${t.schoolTitle}\n${t.welcomeIntro}`
     : `${t.schoolTitle}\n${t.welcomeIntro}`;
-  await editOrSendWithKeyboard(
+  await renderBotCard(
     botToken,
     chatId,
+    env,
+    'menu',
     body,
     buildMainMenuKeyboard(lang, publicOrigin, link, isAdminChat),
     targetMessageId,
-    isCaptionMessage,
+    {allowLongSplit: true, isCaptionMessage},
   );
 }
 
@@ -1768,6 +2435,15 @@ function buildWizardHandlers(
     sendCelebrationMedia: async (bToken, cId, wEnv) =>
       sendCelebrationMedia(bToken, cId, wEnv as unknown as TelegramBotEnv),
     editTelegramMessage,
+    renderBotCard: async (
+      bToken,
+      cId,
+      slotKey,
+      htmlCaption,
+      inlineKeyboard,
+      targetMessageId,
+      opts,
+    ) => renderBotCard(bToken, cId, env, slotKey, htmlCaption, inlineKeyboard, targetMessageId, opts),
     deleteTelegramMessage,
     readPublicEnrollmentConfig: deps.readPublicEnrollmentConfig,
     resolvePublicSiteOrigin: (wEnv, req) =>
@@ -2052,7 +2728,9 @@ async function sendApplicationStatusResult(
     );
   }
 
-  await sendTelegramMessage(botToken, chatId, lines.join('\n'));
+  await renderBotCard(botToken, chatId, env, 'status_tracker', lines.join('\n'), undefined, undefined, {
+    allowLongSplit: true,
+  });
   return true;
 }
 
@@ -2210,7 +2888,10 @@ async function sendStudentMarks(
     lines.push(t.detailedHiddenNote);
   }
 
-  await sendTelegramMessage(botToken, chatId, lines.join('\n'));
+  await renderBotCard(botToken, chatId, env, 'student_marks', lines.join('\n'), undefined, undefined, {
+    allowLongSplit: true,
+    headerCaption: `✦ <b>STUDENT ACADEMIC LEDGER</b>\n<pre>[ STUDENT ]  ${escapeHtml(studentName)}\n[ ID      ]  ${escapeHtml(studentId)}\n[ CLASS   ]  ${escapeHtml(classLabel)}\n[ TERM    ]  ${escapeHtml(activeSemester)} • ${escapeHtml(academicYear)} E.C.</pre>`,
+  });
 }
 
 async function sendStudentTasks(
@@ -2299,7 +2980,10 @@ async function sendStudentTasks(
     `<pre>[ STUDENT ]  ${escapeHtml(stuName)}\n[ ID      ]  ${escapeHtml(studentId || '—')}\n[ CLASS   ]  ${escapeHtml(classLabel)}\n[ STATUS  ]  ${rows.length} Active Items</pre>`,
   ].join('\n');
 
-  await sendTelegramMessage(botToken, chatId, `${header}\n${cards.join('\n')}`);
+  await renderBotCard(botToken, chatId, env, 'student_tasks', `${header}\n${cards.join('\n')}`, undefined, undefined, {
+    allowLongSplit: true,
+    headerCaption: header,
+  });
 }
 
 async function sendStudentNotices(
@@ -2466,7 +3150,10 @@ async function sendTeacherClasses(
     );
   }
 
-  await sendTelegramMessage(botToken, chatId, lines.join('\n'));
+  await renderBotCard(botToken, chatId, env, 'teacher_portal', lines.join('\n'), undefined, undefined, {
+    allowLongSplit: true,
+    headerCaption: `✦ <b>TEACHER PORTAL</b>\n<pre>[ NAME    ]  ${escapeHtml(String(teacher.fullName || 'Teacher').slice(0, 32))}\n[ CLASSES ]  ${assignedFolderIds.length}</pre>`,
+  });
 }
 
 async function sendAdminPendingApprovals(
@@ -2839,7 +3526,9 @@ async function handleFindIdFinalCheck(
         `📘 <b>Stream:</b> ${escapeHtml(safeStream)}`,
       ].join('\n');
       // Standalone permanent Found ENR-... ID Result
-      await sendTelegramMessage(botToken, chatId, msg);
+      await renderBotCard(botToken, chatId, env, 'find_enr_id', msg, undefined, undefined, {
+        allowLongSplit: true,
+      });
       return;
     }
   }
@@ -2934,6 +3623,7 @@ export async function handlePostTelegramWebhook(
             );
             await restoreMainMenuInPlace(
               botToken,
+              env,
               chatId,
               ctx.lang,
               publicOrigin,
@@ -2959,6 +3649,7 @@ export async function handlePostTelegramWebhook(
         const nt = LABELS[nextLang];
         await restoreMainMenuInPlace(
           botToken,
+          env,
           chatId,
           nextLang,
           publicOrigin,
@@ -3018,13 +3709,15 @@ export async function handlePostTelegramWebhook(
         );
       } else if (data === 'menu:student') {
         if (isVerifiedStudentLink(ctx.link)) {
-          await editOrSendWithKeyboard(
+          await renderBotCard(
             botToken,
             chatId,
+            env,
+            'student_login',
             `${t.schoolTitle}\n`,
             buildMainMenuKeyboard(ctx.lang, publicOrigin, ctx.link, isAdminChat),
             cq.message?.message_id,
-            cq.message?.caption !== undefined,
+            {isCaptionMessage: cq.message?.caption !== undefined},
           );
         } else {
           await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
@@ -3163,6 +3856,7 @@ export async function handlePostTelegramWebhook(
         );
         await restoreMainMenuInPlace(
           botToken,
+          env,
           chatId,
           ctx.lang,
           publicOrigin,
@@ -3420,6 +4114,220 @@ export async function handlePostTelegramWebhook(
       });
     }
 
+    // Admin /cards: list all 18 visual card slots with Auto/Custom status
+    if (textCmd === '/cards' && isAdminChat) {
+      const cardMap = await buildFullTelegramSectionMediaStatus(env.DB);
+      const groupOrder: Array<{
+        key: 'core' | 'registration' | 'portals' | 'guides';
+        label: string;
+      }> = [
+        {key: 'core', label: 'CORE MENUS'},
+        {key: 'registration', label: 'REGISTRATION STEPS 0–4'},
+        {key: 'portals', label: 'STUDENT & TEACHER PORTALS'},
+        {key: 'guides', label: 'PUBLIC GUIDES & LOOKUPS'},
+      ];
+      const out: string[] = [
+        '✦ <b>TELEGRAM CARD BANNER SLOTS (18)</b>',
+        '<i>Auto banners generate on demand. Override any slot with a custom photo/GIF/MP4:</i>',
+      ];
+      for (const g of groupOrder) {
+        out.push(`\n<b>${g.label}</b>`);
+        for (const slot of TELEGRAM_CARD_SLOTS) {
+          if (TELEGRAM_CARD_META[slot].group !== g.key) continue;
+          const entry = cardMap[slot];
+          const badge =
+            entry?.source === 'custom'
+              ? `Custom (${entry.mediaType === 'animation' ? 'Anim' : 'Photo'} ✓)`
+              : 'Auto';
+          out.push(`• <code>/setcard ${slot}</code> — ${badge}`);
+        }
+      }
+      out.push(
+        '\n<blockquote><b>Tips:</b>\n• Send photo/GIF/MP4 with caption <code>/setcard slot</code>\n• Reply <code>/setcard slot</code> to any media\n• Reset to auto: <code>/setcard slot reset</code></blockquote>',
+      );
+      await sendTelegramMessage(botToken, chatId, out.join('\n'));
+      return new Response(JSON.stringify({ok: true}), {
+        status: 200,
+        headers: {'Content-Type': 'application/json; charset=utf-8'},
+      });
+    }
+
+    // Admin /setcard <slot>: override or reset any of the 18 visual card banner slots
+    if (captionCmd === '/setcard' || textCmd === '/setcard') {
+      if (!isAdminChat) {
+        await sendTelegramMessage(botToken, chatId, t.adminOnly);
+        return new Response(JSON.stringify({ok: true}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json; charset=utf-8'},
+        });
+      }
+      const rawLine = (captionCmd === '/setcard' ? captionText : text).trim();
+      const parts = rawLine.split(/\s+/);
+      const rawSlot = (parts[1] || '').trim();
+      const rawArg2 = (parts[2] || '').trim();
+
+      if (!rawSlot || !isValidTelegramCardSlot(rawSlot)) {
+        await sendTelegramMessage(
+          botToken,
+          chatId,
+          `⚠️ Unknown card slot. Send <code>/cards</code> to list all 18 valid slot keys, then use:\n<code>/setcard &lt;slot&gt;</code> (attach media, reply to media, or send next)\n<code>/setcard &lt;slot&gt; reset</code> (restore auto banner)`,
+        );
+        return new Response(JSON.stringify({ok: true}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json; charset=utf-8'},
+        });
+      }
+
+      const slot: TelegramCardSlot = rawSlot;
+      if (rawArg2.toLowerCase() === 'reset' || rawArg2.toLowerCase() === 'auto') {
+        await resetTelegramSectionMediaSlot(env.DB, env.MEDIA, slot);
+        await saveChatState(
+          env.DB,
+          chatId,
+          ctx.lang,
+          {findIdAttempts: ctx.state.findIdAttempts},
+          ctx.link,
+        );
+        await renderBotCard(
+          botToken,
+          chatId,
+          env,
+          slot,
+          `✅ <b>Card reset to Auto Banner:</b> <code>${escapeHtml(slot)}</code>\n<i>${escapeHtml(TELEGRAM_CARD_META[slot].title)}</i>`,
+        );
+        return new Response(JSON.stringify({ok: true}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json; charset=utf-8'},
+        });
+      }
+
+      const pickCardMedia = (
+        srcMsg:
+          | TelegramUpdate['message']
+          | NonNullable<TelegramUpdate['message']>['reply_to_message'],
+      ): {fileId: string; mediaType: 'photo' | 'animation'; size?: number; contentType?: string} | null => {
+        if (!srcMsg) return null;
+        if (srcMsg.animation?.file_id) {
+          return {
+            fileId: srcMsg.animation.file_id,
+            mediaType: 'animation',
+            size: srcMsg.animation.file_size,
+            contentType: srcMsg.animation.mime_type || 'video/mp4',
+          };
+        }
+        if (srcMsg.video?.file_id) {
+          return {
+            fileId: srcMsg.video.file_id,
+            mediaType: 'animation',
+            size: srcMsg.video.file_size,
+            contentType: srcMsg.video.mime_type || 'video/mp4',
+          };
+        }
+        if (Array.isArray(srcMsg.photo) && srcMsg.photo.length > 0) {
+          const largest = srcMsg.photo[srcMsg.photo.length - 1];
+          if (largest?.file_id) {
+            return {
+              fileId: largest.file_id,
+              mediaType: 'photo',
+              size: largest.file_size,
+              contentType: 'image/jpeg',
+            };
+          }
+        }
+        if (srcMsg.document?.file_id) {
+          const mime = (srcMsg.document.mime_type || '').toLowerCase();
+          const fname = (srcMsg.document.file_name || '').toLowerCase();
+          if (mime.startsWith('video/') || mime === 'image/gif' || /\.(mp4|gif)$/i.test(fname)) {
+            return {
+              fileId: srcMsg.document.file_id,
+              mediaType: 'animation',
+              size: srcMsg.document.file_size,
+              contentType: mime || 'video/mp4',
+            };
+          }
+          if (mime.startsWith('image/') || /\.(png|jpe?g|webp)$/i.test(fname)) {
+            return {
+              fileId: srcMsg.document.file_id,
+              mediaType: 'photo',
+              size: srcMsg.document.file_size,
+              contentType: mime || 'image/png',
+            };
+          }
+        }
+        return null;
+      };
+
+      const extracted =
+        pickCardMedia(msg) ||
+        pickCardMedia(msg?.reply_to_message) ||
+        (rawArg2.length >= 16 && /^[A-Za-z0-9_-]+$/.test(rawArg2)
+          ? {fileId: rawArg2, mediaType: 'photo' as const}
+          : null);
+
+      if (!extracted) {
+        await sendBotTransientPrompt(
+          botToken,
+          env,
+          chatId,
+          ctx.lang,
+          {
+            step: 'await_section_card',
+            pendingCardSlot: slot,
+            findIdAttempts: ctx.state.findIdAttempts,
+          },
+          ctx.link,
+          `🎨 <b>Set Custom Banner:</b> <code>${escapeHtml(slot)}</code>\n<i>${escapeHtml(TELEGRAM_CARD_META[slot].title)}</i>\n\nSend a photo (<code>.png/.jpg/.webp</code>), looping <code>.gif/.mp4</code> animation, or paste a Telegram <code>file_id</code> below.\nTo restore the auto banner, send <code>/setcard ${escapeHtml(slot)} reset</code>.`,
+          [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+          ctx.state,
+          undefined,
+          msg?.message_id,
+        );
+        return new Response(JSON.stringify({ok: true}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json; charset=utf-8'},
+        });
+      }
+
+      if (typeof extracted.size === 'number' && extracted.size > 5 * 1024 * 1024) {
+        await sendTelegramMessage(
+          botToken,
+          chatId,
+          '⚠️ Custom card media exceeds the <b>5 MB</b> limit. Please send a smaller photo, GIF, or MP4.',
+        );
+        return new Response(JSON.stringify({ok: true}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json; charset=utf-8'},
+        });
+      }
+
+      await saveTelegramSectionMediaEntry(env.DB, slot, {
+        source: 'custom',
+        mediaType: extracted.mediaType,
+        fileId: extracted.fileId,
+        contentType: extracted.contentType,
+        size: extracted.size,
+        updatedAt: new Date().toISOString(),
+      });
+      await saveChatState(
+        env.DB,
+        chatId,
+        ctx.lang,
+        {findIdAttempts: ctx.state.findIdAttempts},
+        ctx.link,
+      );
+      await renderBotCard(
+        botToken,
+        chatId,
+        env,
+        slot,
+        `✅ <b>Custom banner saved:</b> <code>${escapeHtml(slot)}</code>\nType: <code>${extracted.mediaType}</code> · <i>${escapeHtml(TELEGRAM_CARD_META[slot].title)}</i>`,
+      );
+      return new Response(JSON.stringify({ok: true}), {
+        status: 200,
+        headers: {'Content-Type': 'application/json; charset=utf-8'},
+      });
+    }
+
     // Slash commands override active conversational step (unless entering a password that isn't a known bot command)
     const KNOWN_BOT_COMMANDS = new Set([
       '/start',
@@ -3445,6 +4353,8 @@ export async function handlePostTelegramWebhook(
       '/summary',
       '/setlogo',
       '/setsticker',
+      '/setcard',
+      '/cards',
     ]);
     const rawFirstToken = text.startsWith('/') ? text.split(/\s+/)[0].split('@')[0].toLowerCase() : '';
     const shouldHandleAsSlashCommand =
@@ -3459,14 +4369,15 @@ export async function handlePostTelegramWebhook(
       if (cmd === '/start') {
         await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, collectBotTransientIds(ctx.state));
         await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
-        const animStart = await sendAnimatedStartCard(
+        const startCard = await renderBotCard(
           botToken,
           chatId,
           env,
+          'welcome',
           TRILINGUAL_START_PROMPT,
           TRILINGUAL_LANG_BUTTONS,
         );
-        if (animStart.ok && animStart.messageId) {
+        if (startCard.ok && startCard.messageId) {
           await saveChatState(
             env.DB,
             chatId,
@@ -3474,9 +4385,9 @@ export async function handlePostTelegramWebhook(
             {
               step: 'await_lang_pick',
               findIdAttempts: ctx.state.findIdAttempts,
-              activeWizardMessageId: animStart.messageId,
-              lastPromptMessageId: animStart.messageId,
-              transientPromptIds: [animStart.messageId],
+              activeWizardMessageId: startCard.messageId,
+              lastPromptMessageId: startCard.messageId,
+              transientPromptIds: [startCard.messageId],
             },
             ctx.link,
           );
@@ -3503,11 +4414,15 @@ export async function handlePostTelegramWebhook(
           {findIdAttempts: ctx.state.findIdAttempts},
           ctx.link,
         );
-        await sendTelegramMessage(
+        await renderBotCard(
           botToken,
           chatId,
+          env,
+          'menu',
           `${t.schoolTitle}\n${t.welcomeIntro}`,
           buildMainMenuKeyboard(ctx.lang, publicOrigin, ctx.link, isAdminChat),
+          undefined,
+          {allowLongSplit: true},
         );
       } else if (cmd === '/clean') {
         await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, [
@@ -3544,6 +4459,7 @@ export async function handlePostTelegramWebhook(
         );
         await restoreMainMenuInPlace(
           botToken,
+          env,
           chatId,
           ctx.lang,
           publicOrigin,
@@ -3676,7 +4592,16 @@ export async function handlePostTelegramWebhook(
           if (cmd === '/verify') buttons.push([{text: t.btnVerify, url: `${publicOrigin}/?verify=1`}]);
           if (cmd === '/about') buttons.push([{text: t.btnAbout, url: `${publicOrigin}/?about=1`}]);
         }
-        await sendTelegramMessage(botToken, chatId, t.guideMsg, buttons);
+        await renderBotCard(
+          botToken,
+          chatId,
+          env,
+          cmd === '/guide' ? 'guide' : 'about',
+          t.guideMsg,
+          buttons,
+          undefined,
+          {allowLongSplit: true},
+        );
       } else if (cmd === '/link') {
         await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
         if (argText) {
@@ -3775,11 +4700,15 @@ export async function handlePostTelegramWebhook(
           await sendTelegramMessage(botToken, chatId, t.adminOnly);
         }
       } else {
-        await sendTelegramMessage(
+        await renderBotCard(
           botToken,
           chatId,
+          env,
+          'menu',
           `${t.schoolTitle}\n${t.welcomeIntro}`,
           buildMainMenuKeyboard(ctx.lang, publicOrigin, ctx.link, isAdminChat),
+          undefined,
+          {allowLongSplit: true},
         );
       }
 
@@ -3917,6 +4846,142 @@ export async function handlePostTelegramWebhook(
         `✅ <b>Celebration sticker saved!</b>\nTelegram <code>file_id</code> cached in D1:\n<code>${escapeHtml(
           finalStickerId,
         )}</code>\n\n<blockquote>This sticker will play automatically alongside Online Registration receipts, portal link confirmations, and Approved status alerts.</blockquote>`,
+      );
+      return new Response(JSON.stringify({ok: true}), {
+        status: 200,
+        headers: {'Content-Type': 'application/json; charset=utf-8'},
+      });
+    }
+
+    if (ctx.state.step === 'await_section_card' && isAdminChat && ctx.state.pendingCardSlot) {
+      const slot = ctx.state.pendingCardSlot;
+      const trimmedId = text.trim();
+      let extracted: {
+        fileId: string;
+        mediaType: 'photo' | 'animation';
+        size?: number;
+        contentType?: string;
+      } | null = null;
+
+      if (msg?.animation?.file_id) {
+        extracted = {
+          fileId: msg.animation.file_id,
+          mediaType: 'animation',
+          size: msg.animation.file_size,
+          contentType: msg.animation.mime_type || 'video/mp4',
+        };
+      } else if (msg?.video?.file_id) {
+        extracted = {
+          fileId: msg.video.file_id,
+          mediaType: 'animation',
+          size: msg.video.file_size,
+          contentType: msg.video.mime_type || 'video/mp4',
+        };
+      } else if (Array.isArray(msg?.photo) && msg.photo.length > 0) {
+        const largest = msg.photo[msg.photo.length - 1];
+        if (largest?.file_id) {
+          extracted = {
+            fileId: largest.file_id,
+            mediaType: 'photo',
+            size: largest.file_size,
+            contentType: 'image/jpeg',
+          };
+        }
+      } else if (msg?.document?.file_id) {
+        const mime = (msg.document.mime_type || '').toLowerCase();
+        const fname = (msg.document.file_name || '').toLowerCase();
+        if (mime.startsWith('video/') || mime === 'image/gif' || /\.(mp4|gif)$/i.test(fname)) {
+          extracted = {
+            fileId: msg.document.file_id,
+            mediaType: 'animation',
+            size: msg.document.file_size,
+            contentType: mime || 'video/mp4',
+          };
+        } else if (mime.startsWith('image/') || /\.(png|jpe?g|webp)$/i.test(fname)) {
+          extracted = {
+            fileId: msg.document.file_id,
+            mediaType: 'photo',
+            size: msg.document.file_size,
+            contentType: mime || 'image/png',
+          };
+        }
+      } else if (trimmedId.length >= 16 && /^[A-Za-z0-9_-]+$/.test(trimmedId)) {
+        extracted = {fileId: trimmedId, mediaType: 'photo'};
+      }
+
+      if (!extracted) {
+        await sendBotTransientPrompt(
+          botToken,
+          env,
+          chatId,
+          ctx.lang,
+          {
+            step: 'await_section_card',
+            pendingCardSlot: slot,
+            findIdAttempts: ctx.state.findIdAttempts,
+          },
+          ctx.link,
+          `⚠️ Please send a photo (<code>.png/.jpg/.webp</code>), looping <code>.gif/.mp4</code>, or a Telegram <code>file_id</code> for <code>${escapeHtml(slot)}</code>.`,
+          [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+          ctx.state,
+          undefined,
+          msg?.message_id,
+        );
+        return new Response(JSON.stringify({ok: true}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json; charset=utf-8'},
+        });
+      }
+
+      if (typeof extracted.size === 'number' && extracted.size > 5 * 1024 * 1024) {
+        await sendBotTransientPrompt(
+          botToken,
+          env,
+          chatId,
+          ctx.lang,
+          {
+            step: 'await_section_card',
+            pendingCardSlot: slot,
+            findIdAttempts: ctx.state.findIdAttempts,
+          },
+          ctx.link,
+          `⚠️ Media exceeds the <b>5 MB</b> limit. Please send a smaller photo, GIF, or MP4 for <code>${escapeHtml(slot)}</code>.`,
+          [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+          ctx.state,
+          undefined,
+          msg?.message_id,
+        );
+        return new Response(JSON.stringify({ok: true}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json; charset=utf-8'},
+        });
+      }
+
+      await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, [
+        ...collectBotTransientIds(ctx.state),
+        msg?.message_id,
+      ]);
+      await saveTelegramSectionMediaEntry(env.DB, slot, {
+        source: 'custom',
+        mediaType: extracted.mediaType,
+        fileId: extracted.fileId,
+        contentType: extracted.contentType,
+        size: extracted.size,
+        updatedAt: new Date().toISOString(),
+      });
+      await saveChatState(
+        env.DB,
+        chatId,
+        ctx.lang,
+        {findIdAttempts: ctx.state.findIdAttempts},
+        ctx.link,
+      );
+      await renderBotCard(
+        botToken,
+        chatId,
+        env,
+        slot,
+        `✅ <b>Custom banner saved:</b> <code>${escapeHtml(slot)}</code>\nType: <code>${extracted.mediaType}</code> · <i>${escapeHtml(TELEGRAM_CARD_META[slot].title)}</i>`,
       );
       return new Response(JSON.stringify({ok: true}), {
         status: 200,
@@ -4073,11 +5138,15 @@ export async function handlePostTelegramWebhook(
         msg?.message_id,
       );
     } else {
-      await sendTelegramMessage(
+      await renderBotCard(
         botToken,
         chatId,
+        env,
+        'menu',
         `${t.schoolTitle}\n${t.welcomeIntro}`,
         buildMainMenuKeyboard(ctx.lang, publicOrigin, ctx.link, isAdminChat),
+        undefined,
+        {allowLongSplit: true},
       );
     }
   } catch {
@@ -4415,12 +5484,16 @@ export async function handleAdminTelegramSetup(
       });
     }
 
-    const updatedMedia = await readTelegramRichMediaSettings(env);
+    const [updatedMedia, sectionMedia] = await Promise.all([
+      readTelegramRichMediaSettings(env),
+      buildFullTelegramSectionMediaStatus(env.DB),
+    ]);
     return new Response(
       JSON.stringify({
         ok: true,
         mediaSaved: true,
         mediaConfig: updatedMedia,
+        sectionMedia,
       }),
       {
         status: 200,
@@ -4437,7 +5510,7 @@ export async function handleAdminTelegramSetup(
   const webhookSecret = env.TELEGRAM_WEBHOOK_SECRET?.trim() || '';
   const adminChatConfigured = Boolean(env.TELEGRAM_ADMIN_CHAT_ID?.trim());
 
-  const [linkCountsRes, mediaConfig] = await Promise.all([
+  const [linkCountsRes, mediaConfig, sectionMedia] = await Promise.all([
     env.DB.prepare(
       `SELECT role, COUNT(*) AS cnt
        FROM telegram_links
@@ -4445,6 +5518,7 @@ export async function handleAdminTelegramSetup(
        GROUP BY role`,
     ).all<{role: string; cnt: number}>(),
     readTelegramRichMediaSettings(env),
+    buildFullTelegramSectionMediaStatus(env.DB),
   ]);
   let linkedStudents = 0;
   let linkedTeachers = 0;
@@ -4468,6 +5542,7 @@ export async function handleAdminTelegramSetup(
         adminChatConfigured,
         expectedWebhookUrl,
         mediaConfig,
+        sectionMedia,
         linkedCounts: {
           students: linkedStudents,
           teachers: linkedTeachers,
@@ -4520,6 +5595,7 @@ export async function handleAdminTelegramSetup(
         ok: sent,
         testAlertSent: sent,
         mediaConfig,
+        sectionMedia,
         ...(sent ? {} : {error: 'Telegram rejected the message for TELEGRAM_ADMIN_CHAT_ID.'}),
       }),
       {
@@ -4607,6 +5683,7 @@ export async function handleAdminTelegramSetup(
       pendingUpdateCount: Number(infoRes.result?.pending_update_count || 0),
       lastErrorMessage: infoRes.result?.last_error_message || null,
       mediaConfig,
+      sectionMedia,
       linkedCounts: {
         students: linkedStudents,
         teachers: linkedTeachers,

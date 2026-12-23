@@ -6,20 +6,26 @@ import type {
   ScheduledEvent,
 } from './worker-types';
 import {
+  buildFullTelegramSectionMediaStatus,
   ensureTelegramTables,
+  getOrGenerateAutoCardBytes,
   handleAdminTelegramSetup,
   handlePostTelegramWebhook,
   primeTelegramCelebrationStickerFileId,
   primeTelegramLogoAnimationFileId,
+  primeTelegramSectionCardFileId,
   pushAdminCbePaymentSmsAlert,
   pushAdminNewEnrollmentAlert,
   pushLinkedAnnouncementTelegramAlerts,
   pushSectionMaterialTelegramAlerts,
+  resetTelegramSectionMediaSlot,
   saveLogoAnimationConfigToD1,
+  saveTelegramSectionMediaEntry,
   sendCelebrationMedia,
   sendTelegramMessage,
   type TelegramBotDeps,
 } from './telegramBot';
+import {isValidTelegramCardSlot, type TelegramCardSlot} from './telegramCardRenderer';
 import {pushApplicantDecisionTelegramAlert} from './telegramEnrollment';
 
 export interface Env {
@@ -2301,6 +2307,275 @@ async function handleTelegramCelebrationStickerMedia(
       fileId: primeRes.fileId || null,
       primedOnTelegram: Boolean(primeRes.fileId),
       adminChatConfigured: Boolean(env.TELEGRAM_ADMIN_CHAT_ID?.trim()),
+    },
+    200,
+    corsHeaders,
+  );
+}
+
+const MAX_TELEGRAM_SECTION_CARD_BYTES = 5 * 1024 * 1024;
+const ALLOWED_TELEGRAM_SECTION_CARD_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'video/mp4',
+]);
+
+function detectTelegramSectionCardType(
+  u8: Uint8Array,
+  declaredType: string,
+  filename: string,
+): {contentType: string; mediaType: 'photo' | 'animation'; ext: string} | null {
+  if (u8.byteLength >= 8) {
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    if (
+      u8[0] === 0x89 &&
+      u8[1] === 0x50 &&
+      u8[2] === 0x4e &&
+      u8[3] === 0x47 &&
+      u8[4] === 0x0d &&
+      u8[5] === 0x0a &&
+      u8[6] === 0x1a &&
+      u8[7] === 0x0a
+    ) {
+      return {contentType: 'image/png', mediaType: 'photo', ext: 'png'};
+    }
+    // JPEG: FF D8 FF
+    if (u8[0] === 0xff && u8[1] === 0xd8 && u8[2] === 0xff) {
+      return {contentType: 'image/jpeg', mediaType: 'photo', ext: 'jpg'};
+    }
+    // GIF: GIF87a / GIF89a
+    if (u8[0] === 0x47 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x38) {
+      return {contentType: 'image/gif', mediaType: 'animation', ext: 'gif'};
+    }
+    // WEBP: RIFF....WEBP
+    if (
+      u8.byteLength >= 12 &&
+      u8[0] === 0x52 &&
+      u8[1] === 0x49 &&
+      u8[2] === 0x46 &&
+      u8[3] === 0x46 &&
+      u8[8] === 0x57 &&
+      u8[9] === 0x45 &&
+      u8[10] === 0x42 &&
+      u8[11] === 0x50
+    ) {
+      return {contentType: 'image/webp', mediaType: 'photo', ext: 'webp'};
+    }
+    // MP4 / ISO BMFF: ....ftyp
+    if (u8[4] === 0x66 && u8[5] === 0x74 && u8[6] === 0x79 && u8[7] === 0x70) {
+      return {contentType: 'video/mp4', mediaType: 'animation', ext: 'mp4'};
+    }
+  }
+  const clean = declaredType.split(';')[0].trim().toLowerCase();
+  if (clean === 'image/png' || /\.png$/i.test(filename)) {
+    return {contentType: 'image/png', mediaType: 'photo', ext: 'png'};
+  }
+  if (clean === 'image/jpeg' || /\.(jpe?g)$/i.test(filename)) {
+    return {contentType: 'image/jpeg', mediaType: 'photo', ext: 'jpg'};
+  }
+  if (clean === 'image/webp' || /\.webp$/i.test(filename)) {
+    return {contentType: 'image/webp', mediaType: 'photo', ext: 'webp'};
+  }
+  if (clean === 'image/gif' || /\.gif$/i.test(filename)) {
+    return {contentType: 'image/gif', mediaType: 'animation', ext: 'gif'};
+  }
+  if (clean === 'video/mp4' || /\.mp4$/i.test(filename)) {
+    return {contentType: 'video/mp4', mediaType: 'animation', ext: 'mp4'};
+  }
+  return null;
+}
+
+async function handleTelegramSectionCardMedia(
+  request: Request,
+  env: Env,
+  rawSlot: string,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  const cleanSlot = rawSlot.trim();
+  if (!isValidTelegramCardSlot(cleanSlot)) {
+    return jsonResponse({ok: false, error: 'Invalid Telegram card slot key.'}, 400, corsHeaders);
+  }
+  const slot: TelegramCardSlot = cleanSlot;
+  const customKey = `branding/telegram-custom/${slot}`;
+
+  if (request.method === 'GET') {
+    const customObj =
+      (await env.MEDIA.get(customKey)) ?? (await env.MEDIA.get(`media/${customKey}`));
+    if (customObj) {
+      return new Response(customObj.body, {
+        status: 200,
+        headers: {
+          ...corsHeaders,
+          'Content-Type': customObj.httpMetadata?.contentType || 'image/png',
+          ETag: customObj.httpEtag,
+          'Cache-Control': 'private, max-age=1800',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      });
+    }
+    const autoBytes = await getOrGenerateAutoCardBytes(env, slot);
+    return new Response(autoBytes.slice().buffer, {
+      status: 200,
+      headers: {
+        ...corsHeaders,
+        'Content-Type': 'image/png',
+        'Cache-Control': 'public, max-age=3600',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  }
+
+  const headerRole = request.headers.get('X-School-Role')?.trim();
+  if (headerRole && headerRole !== 'Admin' && headerRole !== 'MASTER_ADMIN') {
+    return jsonResponse(
+      {ok: false, error: 'Admin access required to update Telegram card banners.'},
+      403,
+      corsHeaders,
+    );
+  }
+  const bannedResp = await getBannedDeviceResponse(
+    env.DB,
+    resolveRequestDeviceId(request),
+    corsHeaders,
+  );
+  if (bannedResp) return bannedResp;
+
+  await ensureTelegramTables(env.DB);
+  const now = new Date().toISOString();
+
+  if (request.method === 'DELETE') {
+    await resetTelegramSectionMediaSlot(env.DB, env.MEDIA, slot);
+    const sectionMedia = await buildFullTelegramSectionMediaStatus(env.DB);
+    return jsonResponse({ok: true, reset: true, slot, sectionMedia}, 200, corsHeaders);
+  }
+
+  if (request.method !== 'PUT' && request.method !== 'POST') {
+    return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
+  }
+
+  const rawType = (request.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+  let binaryBytes: ArrayBuffer;
+  let declaredType = rawType;
+  let filename = `${slot}.png`;
+
+  if (rawType === 'multipart/form-data') {
+    let formData: FormData;
+    try {
+      formData = await request.formData();
+    } catch {
+      return jsonResponse({error: 'Invalid multipart payload'}, 400, corsHeaders);
+    }
+    const entry = formData.get('file') ?? formData.get('card') ?? formData.get('media');
+    if (!entry || typeof entry === 'string') {
+      return jsonResponse({error: 'Missing card media file'}, 400, corsHeaders);
+    }
+    const fileLike = entry as unknown as {
+      name?: string;
+      type?: string;
+      arrayBuffer?: () => Promise<ArrayBuffer>;
+    };
+    if (typeof fileLike.arrayBuffer !== 'function') {
+      return jsonResponse({error: 'Invalid file payload'}, 400, corsHeaders);
+    }
+    binaryBytes = await fileLike.arrayBuffer();
+    declaredType = (fileLike.type || '').split(';')[0].trim().toLowerCase();
+    filename = fileLike.name || filename;
+  } else {
+    if (
+      !ALLOWED_TELEGRAM_SECTION_CARD_TYPES.has(rawType) &&
+      rawType !== 'application/octet-stream'
+    ) {
+      return jsonResponse(
+        {error: 'Only .png, .jpg, .webp, .gif, or .mp4 files up to 5 MB are supported.'},
+        415,
+        corsHeaders,
+      );
+    }
+    binaryBytes = await request.arrayBuffer();
+  }
+
+  if (binaryBytes.byteLength === 0) {
+    return jsonResponse({error: 'Empty card media file'}, 400, corsHeaders);
+  }
+  if (binaryBytes.byteLength > MAX_TELEGRAM_SECTION_CARD_BYTES) {
+    return jsonResponse({error: 'Card media exceeds 5 MB limit'}, 413, corsHeaders);
+  }
+
+  const u8 = new Uint8Array(binaryBytes);
+  const detected = detectTelegramSectionCardType(u8, declaredType, filename);
+  if (!detected) {
+    return jsonResponse(
+      {error: 'Invalid file format. Upload a valid .png, .jpg, .webp, .gif, or .mp4 file.'},
+      415,
+      corsHeaders,
+    );
+  }
+
+  await env.MEDIA.put(customKey, binaryBytes, {
+    httpMetadata: {
+      contentType: detected.contentType,
+      cacheControl: 'private, max-age=1800',
+    },
+    customMetadata: {
+      assetKey: customKey,
+      slot,
+      updatedAt: now,
+    },
+  });
+
+  await saveTelegramSectionMediaEntry(env.DB, slot, {
+    source: 'custom',
+    mediaType: detected.mediaType,
+    r2Key: customKey,
+    contentType: detected.contentType,
+    size: binaryBytes.byteLength,
+    updatedAt: now,
+  });
+
+  const primeRes = await primeTelegramSectionCardFileId(
+    env,
+    slot,
+    binaryBytes,
+    detected.contentType,
+    detected.mediaType,
+    `${slot}.${detected.ext}`,
+  );
+
+  const actor = await resolveAuditActor(request, env, null);
+  await recordAuditEvent(env, {
+    actionType: 'STORED_MEDIA',
+    collection: 'media',
+    recordId: customKey,
+    summary: `Updated Telegram card banner ${slot} (${detected.contentType}, ${binaryBytes.byteLength} bytes)`,
+    actorId: actor.actorId,
+    actorName: actor.actorName,
+    actorRole: actor.actorRole,
+    beforeJson: null,
+    afterJson: JSON.stringify({
+      slot,
+      customKey,
+      contentType: detected.contentType,
+      mediaType: detected.mediaType,
+      size: binaryBytes.byteLength,
+      primedOnTelegram: Boolean(primeRes.fileId),
+    }),
+  });
+
+  const sectionMedia = await buildFullTelegramSectionMediaStatus(env.DB);
+  return jsonResponse(
+    {
+      ok: true,
+      slot,
+      assetKey: customKey,
+      contentType: detected.contentType,
+      mediaType: detected.mediaType,
+      size: binaryBytes.byteLength,
+      updatedAt: now,
+      fileId: primeRes.fileId || null,
+      primedOnTelegram: Boolean(primeRes.fileId),
+      sectionMedia,
     },
     200,
     corsHeaders,
@@ -10268,6 +10543,10 @@ export default {
         }
         if (decodedRawKey === 'branding/celebration-sticker') {
           return await handleTelegramCelebrationStickerMedia(request, env, corsHeaders);
+        }
+        if (decodedRawKey.startsWith('branding/telegram-cards/')) {
+          const slotKey = decodedRawKey.slice('branding/telegram-cards/'.length).trim();
+          return await handleTelegramSectionCardMedia(request, env, slotKey, corsHeaders);
         }
         const privateEnrollKey = sanitizePrivateEnrollmentMediaKey(rawKey);
         if (privateEnrollKey) {

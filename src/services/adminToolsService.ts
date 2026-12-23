@@ -706,6 +706,16 @@ export interface TelegramBotRichMediaConfig {
   logoAnimationContentType?: string;
 }
 
+export interface TelegramSectionCardEntry {
+  source: 'auto' | 'custom';
+  mediaType: 'photo' | 'animation';
+  fileId?: string;
+  r2Key?: string;
+  contentType?: string;
+  size?: number;
+  updatedAt?: string;
+}
+
 export interface TelegramBotStatusResult {
   ok: boolean;
   configured: boolean;
@@ -727,6 +737,7 @@ export interface TelegramBotStatusResult {
   testAlertSent?: boolean;
   mediaSaved?: boolean;
   mediaConfig?: TelegramBotRichMediaConfig;
+  sectionMedia?: Record<string, TelegramSectionCardEntry>;
   message?: string;
   error?: string;
 }
@@ -1043,5 +1054,113 @@ export async function deleteTelegramCelebrationSticker(
     return {ok: true};
   } catch {
     return {ok: false, error: 'Could not remove celebration sticker from Worker R2 bucket.'};
+  }
+}
+
+export async function uploadTelegramSectionCard(
+  cloudSync: CloudSyncConfig,
+  deviceId: string,
+  slot: string,
+  file: File,
+  role: 'Admin' | 'MASTER_ADMIN' = 'Admin',
+): Promise<{
+  ok: boolean;
+  slot?: string;
+  mediaType?: 'photo' | 'animation';
+  size?: number;
+  fileId?: string | null;
+  primedOnTelegram?: boolean;
+  sectionMedia?: Record<string, TelegramSectionCardEntry>;
+  error?: string;
+}> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {ok: false, error: 'Offline. Connect to internet before uploading card banner.'};
+  }
+  const baseUrl = resolveEnrollmentWorkerBaseUrl(cloudSync);
+  if (!baseUrl || !cloudSync.publicKey?.trim()) {
+    return {ok: false, error: 'Configure Cloudflare Worker URL and Sync Key first.'};
+  }
+  const form = new FormData();
+  form.set('file', file);
+  try {
+    const res = await fetch(
+      `${baseUrl}/media/branding/telegram-cards/${encodeURIComponent(slot.trim())}`,
+      {
+        method: 'PUT',
+        headers: {
+          ...adminHeaders(cloudSync, deviceId, role),
+          'Cache-Control': 'no-store',
+        },
+        body: form,
+        cache: 'no-store',
+      },
+    );
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      slot?: string;
+      mediaType?: 'photo' | 'animation';
+      size?: number;
+      fileId?: string | null;
+      primedOnTelegram?: boolean;
+      sectionMedia?: Record<string, TelegramSectionCardEntry>;
+      error?: string;
+    } | null;
+    if (!res.ok || !data?.ok) {
+      return {ok: false, error: data?.error || `Upload failed (HTTP ${res.status}).`};
+    }
+    return {
+      ok: true,
+      slot: data.slot,
+      mediaType: data.mediaType,
+      size: data.size,
+      fileId: data.fileId ?? null,
+      primedOnTelegram: Boolean(data.primedOnTelegram),
+      sectionMedia: data.sectionMedia,
+    };
+  } catch {
+    return {ok: false, error: 'Could not upload card banner to Worker R2 bucket.'};
+  }
+}
+
+export async function resetTelegramSectionCard(
+  cloudSync: CloudSyncConfig,
+  deviceId: string,
+  slot: string,
+  role: 'Admin' | 'MASTER_ADMIN' = 'Admin',
+): Promise<{
+  ok: boolean;
+  sectionMedia?: Record<string, TelegramSectionCardEntry>;
+  error?: string;
+}> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {ok: false, error: 'Offline. Connect to internet first.'};
+  }
+  const baseUrl = resolveEnrollmentWorkerBaseUrl(cloudSync);
+  if (!baseUrl || !cloudSync.publicKey?.trim()) {
+    return {ok: false, error: 'Configure Cloudflare Worker URL and Sync Key first.'};
+  }
+  try {
+    const res = await fetch(
+      `${baseUrl}/media/branding/telegram-cards/${encodeURIComponent(slot.trim())}`,
+      {
+        method: 'DELETE',
+        headers: {
+          ...adminHeaders(cloudSync, deviceId, role),
+          'Cache-Control': 'no-store',
+        },
+        cache: 'no-store',
+      },
+    );
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      sectionMedia?: Record<string, TelegramSectionCardEntry>;
+      error?: string;
+    } | null;
+    if (!res.ok || !data?.ok) {
+      return {ok: false, error: data?.error || `Reset failed (HTTP ${res.status}).`};
+    }
+    return {ok: true, sectionMedia: data.sectionMedia};
+  } catch {
+    return {ok: false, error: 'Could not reset card banner to automatic mode.'};
   }
 }

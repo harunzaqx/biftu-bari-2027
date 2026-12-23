@@ -842,6 +842,18 @@ export interface SchoolSettings {
   telegramGuideVideoFileId?: string;
   telegramLogoAnimationR2Key?: string;
   telegramLogoAnimationFileId?: string;
+  telegramSectionMedia?: Record<
+    string,
+    {
+      source: 'auto' | 'custom';
+      mediaType: 'photo' | 'animation';
+      fileId?: string;
+      r2Key?: string;
+      contentType?: string;
+      size?: number;
+      updatedAt?: string;
+    }
+  >;
   lastSavedAt?: string;
 }
 
