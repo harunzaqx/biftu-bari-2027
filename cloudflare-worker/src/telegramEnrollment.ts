@@ -39,6 +39,7 @@ export interface TelegramRegDraft {
     | 'emergency_name'
     | 'emergency_phone'
     | 'portal_password'
+    | 'STEP_4_PORTRAIT'
     | 'upload_portrait'
     | 'upload_ministry_card'
     | 'upload_transcript'
@@ -76,6 +77,8 @@ export interface TelegramRegDraft {
   ministryCardFile?: TelegramRegFileMeta;
   transcriptFile?: TelegramRegFileMeta;
   receiptFile?: TelegramRegFileMeta;
+  lastPromptMessageId?: number;
+  transientPromptIds?: number[];
   startedAt: string;
 }
 
@@ -115,6 +118,12 @@ export interface EnrollmentWizardDeps {
     htmlText: string,
     inlineKeyboard?: InlineBtn[][],
   ) => Promise<boolean>;
+  sendTelegramMessageWithId: (
+    botToken: string,
+    chatId: string,
+    htmlText: string,
+    inlineKeyboard?: InlineBtn[][],
+  ) => Promise<{ok: boolean; messageId?: number}>;
   deleteTelegramMessage: (botToken: string, chatId: string, messageId?: number) => Promise<void>;
   readPublicEnrollmentConfig: (db: D1Database) => Promise<PublicEnrollmentConfigLite>;
   resolvePublicSiteOrigin: (env: TelegramEnrollmentEnv, request?: Request) => string;
@@ -219,6 +228,67 @@ function sanitizeDraftChatKey(chatId: string): string {
   return chatId.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64);
 }
 
+export async function cleanTrackedMessages(
+  botToken: string,
+  chatId: string,
+  deleteFn: (botToken: string, chatId: string, messageId?: number) => Promise<void>,
+  ids: Array<number | undefined | null>,
+): Promise<void> {
+  const unique = Array.from(
+    new Set(
+      ids.filter((id): id is number => typeof id === 'number' && Number.isInteger(id) && id > 0),
+    ),
+  );
+  if (unique.length === 0) return;
+  await Promise.all(
+    unique.map(async (id) => {
+      try {
+        await deleteFn(botToken, chatId, id);
+      } catch {
+        // Ignore Telegram delete permission quirks / 48h limits so flow never aborts
+      }
+    }),
+  );
+}
+
+async function cleanupWizardPrompts(
+  botToken: string,
+  chatId: string,
+  draft: TelegramRegDraft | undefined,
+  deps: Pick<EnrollmentWizardDeps, 'deleteTelegramMessage'>,
+  ...extraIds: Array<number | undefined | null>
+): Promise<void> {
+  const toDelete: Array<number | undefined | null> = [
+    draft?.lastPromptMessageId,
+    ...(draft?.transientPromptIds ?? []),
+    ...extraIds,
+  ];
+  if (draft) {
+    draft.lastPromptMessageId = undefined;
+    draft.transientPromptIds = undefined;
+  }
+  await cleanTrackedMessages(botToken, chatId, deps.deleteTelegramMessage, toDelete);
+}
+
+async function sendWizardPrompt(
+  botToken: string,
+  chatId: string,
+  draft: TelegramRegDraft,
+  deps: EnrollmentWizardDeps,
+  persistDraft: (draft?: TelegramRegDraft) => Promise<void>,
+  htmlText: string,
+  inlineKeyboard?: InlineBtn[][],
+): Promise<void> {
+  await cleanupWizardPrompts(botToken, chatId, draft, deps);
+  await persistDraft(draft);
+  const sent = await deps.sendTelegramMessageWithId(botToken, chatId, htmlText, inlineKeyboard);
+  if (sent.messageId) {
+    draft.lastPromptMessageId = sent.messageId;
+    draft.transientPromptIds = [sent.messageId];
+    await persistDraft(draft);
+  }
+}
+
 export async function cleanupDraftR2Files(
   r2: R2Bucket,
   draft?: TelegramRegDraft,
@@ -304,6 +374,7 @@ function parseAddressPartsInput(raw: string): {
 
 const REG_COPY = {
   OM: {
+    stepPrefix: 'Tarkaanfii',
     step0Title: '📝 <b>Galmee Online — Mana Barumsaa Biftuu Barii</b>',
     step0Guard:
       '⚠️ <b>Barataa Mana Barumsaa Biftuu Barii keessa jirtaa?</b>\nKanaan dura Biftuu Bariitti barachaa yoo turte <b>Promoted</b> ykn <b>Repeated</b> filadhuuti ID <code>ENR-...</code> kee galchi — gonkumaa <b>New</b> hin filatin.',
@@ -316,67 +387,67 @@ const REG_COPY = {
     btnRestart: '✏️ Fooyyessi (Jalqabaa)',
     btnConfirmSubmit: '✅ Mirkaneessi & Ergi',
     chooseSubtypePrompt:
-      'Tarkaanfii 1/4: Gosa Barataa Haaraa filadhaa:',
+      'Tarkaanfii 1.1/4: Gosa Barataa Haaraa filadhaa:',
     btnSubGrade9: '🎓 Galmee Kutaa 9ffaa',
     btnSubTransferred: '🔄 Jijjiirraa (Transferred)',
     askEnrId:
-      'Tarkaanfii 1/4: Lakkoofsa galmee keessanii (fakkeenya: <code>ENR-2019-0001</code>) ergaa:',
+      'Tarkaanfii 1.1/4: Lakkoofsa galmee keessanii (fakkeenya: <code>ENR-2019-0001</code>) ergaa:',
     enrNotFound:
       '❌ Barataan ID <code>ENR-...</code> kanaan galmaa’e hin argamne. Sirriitti galchaa ykn "ID ENR Koo Dagadheera" tuqaa.',
     askG8Code:
-      'Tarkaanfii 2/4: Koodii Qormaata Kutaa 8ffaa (<b>lakkoofsa 7 qofa</b>, fakkeenya: <code>0054391</code>) barreessaa:',
+      'Tarkaanfii 2.1/4: Koodii Qormaata Kutaa 8ffaa (<b>lakkoofsa 7 qofa</b>, fakkeenya: <code>0054391</code>) barreessaa:',
     invalidG8Code:
       '⚠️ Koodiin Kutaa 8ffaa lakkoofsa 7 qofa ta’uu qaba (fakkeenya: <code>0054391</code>). Qubee ykn dheerina dogoggoraa hin fayyadaminaa.',
     askOebOpt:
-      'Tarkaanfii 2/4: Yoo qabaattan ID Barataa OEB / STU (lakkoofsa 4–20 qofa, fakkeenyaaf <code>2018001234</code>) ergaa, ykn Irra Darbi tuqaa:',
+      'Tarkaanfii 2.2/4: Yoo qabaattan ID Barataa OEB / STU (lakkoofsa 4–20 qofa, fakkeenyaaf <code>2018001234</code>) ergaa, ykn Irra Darbi tuqaa:',
     askOebReq:
-      'Tarkaanfii 2/4: ID Barataa OEB / STU (<b>lakkoofsa 4–20 qofa</b>, qubee fi <code>STU-</code> malee) galchaa:',
+      'Tarkaanfii 2.1/4: ID Barataa OEB / STU (<b>lakkoofsa 4–20 qofa</b>, qubee fi <code>STU-</code> malee) galchaa:',
     invalidOeb:
       '⚠️ ID OEB / STU lakkoofsa qofa (dijitii 4–20) ta’uu qaba; qubee ykn STU- hin barreessinaa.',
     askPrevSchool:
-      'Tarkaanfii 2/4: Maqaa Mana Barumsaa duraanii guutuu barreessaa:',
+      'Tarkaanfii 2.2/4: Maqaa Mana Barumsaa duraanii guutuu barreessaa:',
     askLastGrade:
-      'Tarkaanfii 2/4: Kutaa xumurtanii fi Stream yoo jiraate (fakkeenya: <code>Grade 10</code> ykn <code>Grade 11 Natural Science</code>) barreessaa:',
+      'Tarkaanfii 2.3/4: Kutaa xumurtanii fi Stream yoo jiraate (fakkeenya: <code>Grade 10</code> ykn <code>Grade 11 Natural Science</code>) barreessaa:',
     askTargetGrade: 'Kutaa galmaa’uu barbaaddan filadhaa:',
     askTargetStream: 'Stream (Kutaa 11–12) filadhaa:',
     askFullName:
-      'Tarkaanfii 3/4: Maqaa guutuu barataa (Maqaa 3 — Maqaa, Abbaa, Akaakayyuu) barreessaa:',
+      'Tarkaanfii 3/4 (1/3): Maqaa guutuu barataa (Maqaa 3 — Maqaa, Abbaa, Akaakayyuu) barreessaa:',
     invalidFullName:
       '⚠️ Maqaa guutuu barataa sirrii (yoo xiqqaate maqaa 2–3) barreessaa.',
-    askGender: 'Tarkaanfii 3/4: Saala (Gender) filadhaa:',
+    askGender: 'Tarkaanfii 3/4 (2/3): Saala (Gender) filadhaa:',
     btnMale: '👨 Dhiira (Male)',
     btnFemale: '👩 Dubara (Female)',
     askDob:
-      'Tarkaanfii 3/4: Guyyaa dhalootaa Itoophiyaa (E.C.) bifa <code>DD/MM/YYYY</code> tiin ergaa (fakkeenya: <code>14/05/2002</code>):',
+      'Tarkaanfii 3/4 (3/3): Guyyaa dhalootaa Itoophiyaa (E.C.) bifa <code>DD/MM/YYYY</code> tiin ergaa (fakkeenya: <code>14/05/2002</code>):',
     invalidDob:
       '⚠️ Guyyaan dhalootaa E.C. bifa <code>DD/MM/YYYY</code> (fakkeenya: <code>14/05/2002</code>) sirrii ta’uu qaba.',
     askAddress:
-      'Tarkaanfii 3/4: Teessoo keessan bifa <code>Naannoo / Godina / Aanaa / Ganda</code> (Region / Zone / Woreda / Kebele) barreessaa:',
+      'Tarkaanfii 3.1/4: Teessoo keessan bifa <code>Naannoo / Godina / Aanaa / Ganda</code> (Region / Zone / Woreda / Kebele) barreessaa:',
     askEmName:
-      'Tarkaanfii 3/4: Maqaa guutuu nama yeroo hatattamaa (Emergency Contact) barreessaa:',
+      'Tarkaanfii 3.2/4: Maqaa guutuu nama yeroo hatattamaa (Emergency Contact) barreessaa:',
     askEmPhone:
-      'Tarkaanfii 3/4: Lakkoofsa bilbilaa nama hatattamaa (fakkeenya: <code>0912345678</code> ykn <code>+251912345678</code>) ergaa:',
+      'Tarkaanfii 3.3/4: Lakkoofsa bilbilaa nama hatattamaa (fakkeenya: <code>0912345678</code> ykn <code>+251912345678</code>) ergaa:',
     invalidPhone:
       '⚠️ Lakkoofsa bilbilaa sirrii Itoophiyaa (dijitii 9+) galchaa.',
     askPortalPwd:
-      'Tarkaanfii 3/4: Jecha iccitii Poortaalii Barataa (xinnate qubee/lakkoofsa 6) galchaa ykn Irra Darbi tuqaa.\n<i>(Nageenya keessaniif ergaan password battalumatti haqama.)</i>',
+      'Tarkaanfii 3.4/4: Jecha iccitii Poortaalii Barataa (xinnate qubee/lakkoofsa 6) galchaa ykn Irra Darbi (Skip) tuqaa.\n<i>(Nageenya keessaniif ergaan password battalumatti haqama.)</i>',
     invalidPwd:
-      '⚠️ Jechi iccitii yoo xiqqaate arfii/lakkoofsa 6 ta’uu qaba. Irra deebi’aa yaalaa ykn Irra Darbi tuqaa:',
+      '⚠️ Jechi iccitii yoo xiqqaate arfii/lakkoofsa 6 ta’uu qaba. Irra deebi’aa yaalaa ykn Irra Darbi (Skip) tuqaa:',
     askPortrait:
-      'Tarkaanfii 4/4: 📸 <b>Suuraa Barataa (Portrait Photo - Dirqama)</b>\nSuuraa fuula barataa qulqulluu (camera/gallery Photo qofa, <= 2.5 MB) ergaa. Nagahee ykn PDF hin erginaa:',
+      'Tarkaanfii 4.1/4: 📸 <b>Suuraa Barataa (Portrait Photo - Dirqama)</b>\nSuuraa fuula barataa qulqulluu (camera/gallery Photo qofa, <= 2.5 MB) ergaa. Nagahee ykn PDF hin erginaa:',
     invalidPortrait:
       '⚠️ Suuraan kun fudhatama hin arganne. Maaloo suuraa fuula barataa qulqulluu (Photo, PDF miti, guddina sirrii fi <= 2.5 MB) ergaa.',
     askMinistryCard:
-      'Tarkaanfii 4/4: 🪪 <b>Kaardii Miinistirii Kutaa 8ffaa (Dirqama)</b>\nSuuraa ykn PDF Kaardii Miinistirii Kutaa 8ffaa (<= 3 MB) ergaa:',
+      'Tarkaanfii 4.2/4: 🪪 <b>Kaardii Miinistirii Kutaa 8ffaa (Dirqama)</b>\nSuuraa ykn PDF Kaardii Miinistirii Kutaa 8ffaa (<= 3 MB) ergaa:',
     askTranscript:
-      'Tarkaanfii 4/4: 📄 <b>Tiraansikriiptii Mana Barumsaa Duraanii (Dirqama)</b>\nSuuraa ykn PDF Tiraansikriiptii (<= 3 MB) ergaa:',
+      'Tarkaanfii 4.2/4: 📄 <b>Tiraansikriiptii Mana Barumsaa Duraanii (Dirqama)</b>\nSuuraa ykn PDF Tiraansikriiptii (<= 3 MB) ergaa:',
     invalidDoc:
       '⚠️ Faayiliin kun hin fudhatamne. Suuraa (PNG/JPEG/WebP) ykn PDF <= 3 MB ergaa.',
-    askTxRefPrefix: 'Tarkaanfii 4/4: 💳 <b>Kaffaltii & Nagahee (Receipt - Dirqama)</b>',
+    askTxRefPrefix: 'Tarkaanfii 4.3/4: 💳 <b>Kaffaltii & Nagahee CBE (Receipt - Dirqama)</b>',
     askTxRefPrompt:
       'Yoo qabaattan koodii daldalaa baankii (fakkeenya: <code>FT260...</code>) ergaa, ykn Irra Darbi tuqaa:',
     askReceipt:
-      '📸 Amma <b>Suuraa ykn PDF Nagahee Kaffaltii (Payment Receipt <= 3 MB)</b> ergaa:',
+      'Tarkaanfii 4.3/4: 📸 Amma <b>Suuraa ykn PDF Nagahee Kaffaltii CBE (Payment Receipt <= 3 MB)</b> ergaa:',
     mediaAlbumCaption: '📎 Faayiloota Galmee Keessanii (Mirkaneessaa)',
     previewHeader: '📋 <b>Xumura & Ilaalcha Galmee (Preview)</b>',
     previewFooter:
@@ -387,6 +458,7 @@ const REG_COPY = {
     cancelled: '✅ Adeemsi galmee haqameera.',
   },
   AM: {
+    stepPrefix: 'ደረጃ',
     step0Title: '📝 <b>የመስመር ላይ ምዝገባ — ቢፍቱ ባሪ ሁለተኛ ደረጃ ትምህርት ቤት</b>',
     step0Guard:
       '⚠️ <b>ቀደም ሲል በቢፍቱ ባሪ ትምህርት ቤት እየተማሩ ነው?</b>\nነባር ተማሪ ከሆኑ <b>Promoted</b> ወይም <b>Repeated</b> የሚለውን ይምረጡና <code>ENR-...</code> መለያዎን ያስገቡ — በፍጹም <b>New</b> አይምረጡ።',
@@ -398,66 +470,66 @@ const REG_COPY = {
     btnSkip: '⏭ እለፍ (Skip)',
     btnRestart: '✏️ አስተካክል (ከመጀመሪያ)',
     btnConfirmSubmit: '✅ አረጋግጥ እና ላክ',
-    chooseSubtypePrompt: 'ደረጃ 1/4: የአዲስ ተማሪ ምድብ ይምረጡ:',
+    chooseSubtypePrompt: 'ደረጃ 1.1/4: የአዲስ ተማሪ ምድብ ይምረጡ:',
     btnSubGrade9: '🎓 የ9ኛ ክፍል መግቢያ',
     btnSubTransferred: '🔄 ከሌላ ትምህርት ቤት የመጣ',
     askEnrId:
-      'ደረጃ 1/4: የነባር ተማሪ መለያዎን (ምሳሌ: <code>ENR-2019-0001</code>) ይላኩ:',
+      'ደረጃ 1.1/4: የነባር ተማሪ መለያዎን (ምሳሌ: <code>ENR-2019-0001</code>) ይላኩ:',
     enrNotFound:
       '❌ በዚህ <code>ENR-...</code> መለያ ንቁ ተማሪ አልተገኘም። እንደገና ይሞክሩ ወይም "የENR መለያዬን ረስቻለሁ" ይንኩ።',
     askG8Code:
-      'ደረጃ 2/4: የ8ኛ ክፍል መግቢያ ኮድ (<b>7 አሃዞች ብቻ</b>፣ ምሳሌ: <code>0054391</code>) ያስገቡ:',
+      'ደረጃ 2.1/4: የ8ኛ ክፍል መግቢያ ኮድ (<b>7 አሃዞች ብቻ</b>፣ ምሳሌ: <code>0054391</code>) ያስገቡ:',
     invalidG8Code:
       '⚠️ የ8ኛ ክፍል ኮድ ትክክለኛ 7 አሃዞች ብቻ መሆን አለበት (ምሳሌ: <code>0054391</code>)።',
     askOebOpt:
-      'ደረጃ 2/4: ካለዎት የOEB / STU መለያ (4–20 አሃዞች ብቻ) ያስገቡ፣ ወይም እለፍ ይንኩ:',
+      'ደረጃ 2.2/4: ካለዎት የOEB / STU መለያ (4–20 አሃዞች ብቻ) ያስገቡ፣ ወይም እለፍ ይንኩ:',
     askOebReq:
-      'ደረጃ 2/4: የOEB የተማሪ መለያ (STU ቁጥር፣ <b>4–20 አሃዞች ብቻ</b> ያለ ፊደል/STU-) ያስገቡ:',
+      'ደረጃ 2.1/4: የOEB የተማሪ መለያ (STU ቁጥር፣ <b>4–20 አሃዞች ብቻ</b> ያለ ፊደል/STU-) ያስገቡ:',
     invalidOeb:
       '⚠️ የOEB STU መለያ ቁጥር ብቻ (4–20 አሃዞች) መሆን አለበት፤ ፊደል ወይም STU- አይጠቀሙ።',
     askPrevSchool:
-      'ደረጃ 2/4: የቀድሞ ትምህርት ቤትዎን ሙሉ ስም ያስገቡ:',
+      'ደረጃ 2.2/4: የቀድሞ ትምህርት ቤትዎን ሙሉ ስም ያስገቡ:',
     askLastGrade:
-      'ደረጃ 2/4: ያጠናቀቁትን ክፍል / Stream (ምሳሌ: <code>Grade 10</code>) ያስገቡ:',
+      'ደረጃ 2.3/4: ያጠናቀቁትን ክፍል / Stream (ምሳሌ: <code>Grade 10</code>) ያስገቡ:',
     askTargetGrade: 'የሚመዘገቡበትን ክፍል ይምረጡ:',
     askTargetStream: 'Stream (ለ11–12ኛ ክፍል) ይምረጡ:',
     askFullName:
-      'ደረጃ 3/4: የተማሪውን ሙሉ ስም (3 ስም — ስም፣ የአባት፣ የአያት) ያስገቡ:',
+      'ደረጃ 3/4 (1/3): የተማሪውን ሙሉ ስም (3 ስም — ስም፣ የአባት፣ የአያት) ያስገቡ:',
     invalidFullName:
       '⚠️ እባክዎ ሙሉ ስም (ቢያንስ 2–3 ስሞች) በትክክል ያስገቡ።',
-    askGender: 'ደረጃ 3/4: ጾታ (Gender) ይምረጡ:',
+    askGender: 'ደረጃ 3/4 (2/3): ጾታ (Gender) ይምረጡ:',
     btnMale: '👨 ወንድ (Male)',
     btnFemale: '👩 ሴት (Female)',
     askDob:
-      'ደረጃ 3/4: የኢትዮጵያ የልደት ቀን (E.C.) በ <code>DD/MM/YYYY</code> መልክ ይላኩ (ምሳሌ: <code>14/05/2002</code>):',
+      'ደረጃ 3/4 (3/3): የኢትዮጵያ የልደት ቀን (E.C.) በ <code>DD/MM/YYYY</code> መልክ ይላኩ (ምሳሌ: <code>14/05/2002</code>):',
     invalidDob:
       '⚠️ የልደት ቀን በ <code>DD/MM/YYYY</code> መልክ (ምሳሌ: <code>14/05/2002</code>) መሆን አለበት።',
     askAddress:
-      'ደረጃ 3/4: አድራሻዎን በ <code>ክልል / ዞን / ወረዳ / ቀበሌ</code> መልክ ያስገቡ:',
+      'ደረጃ 3.1/4: አድራሻዎን በ <code>ክልል / ዞን / ወረዳ / ቀበሌ</code> (Region / Zone / Woreda / Kebele) መልክ ያስገቡ:',
     askEmName:
-      'ደረጃ 3/4: የአደጋ ጊዜ ተጠሪ ሙሉ ስም ያስገቡ:',
+      'ደረጃ 3.2/4: የአደጋ ጊዜ ተጠሪ ሙሉ ስም (Emergency Contact Full Name) ያስገቡ:',
     askEmPhone:
-      'ደረጃ 3/4: የአደጋ ጊዜ ተጠሪ ስልክ ቁጥር (ምሳሌ: <code>0912345678</code> ወይም <code>+251912345678</code>) ይላኩ:',
+      'ደረጃ 3.3/4: የአደጋ ጊዜ ተጠሪ ስልክ ቁጥር (ምሳሌ: <code>0912345678</code> ወይም <code>+251912345678</code>) ይላኩ:',
     invalidPhone: '⚠️ ትክክለኛ የስልክ ቁጥር (9+ አሃዞች) ያስገቡ።',
     askPortalPwd:
-      'ደረጃ 3/4: ለተማሪ ፖርታል የይለፍ ቃል (ቢያንስ 6 ፊደል/ቁጥር) ይላኩ ወይም እለፍ ይንኩ።\n<i>(ለደህንነት የይለፍ ቃሉ ወዲያውኑ ይሰረዛል።)</i>',
+      'ደረጃ 3.4/4: ለተማሪ ፖርታል የይለፍ ቃል (ቢያንስ 6 ፊደል/ቁጥር) ይላኩ ወይም እለፍ (Skip) ይንኩ።\n<i>(ለደህንነት የይለፍ ቃሉ ወዲያውኑ ይሰረዛል።)</i>',
     invalidPwd:
-      '⚠️ የይለፍ ቃል ቢያንስ 6 ቁምፊ መሆን አለበት። እንደገና ይሞክሩ ወይም እለፍ ይንኩ:',
+      '⚠️ የይለፍ ቃል ቢያንስ 6 ቁምፊ መሆን አለበት። እንደገና ይሞክሩ ወይም እለፍ (Skip) ይንኩ:',
     askPortrait:
-      'ደረጃ 4/4: 📸 <b>የተማሪ ፎቶ (Portrait Photo - ግዴታ)</b>\nየተማሪውን ግልጽ የፊት ፎቶ (Photo ብቻ <= 2.5 MB) ይላኩ። ደረሰኝ ወይም PDF አይላኩ:',
+      'ደረጃ 4.1/4: 📸 <b>የተማሪ ፎቶ (Portrait Photo - ግዴታ)</b>\nየተማሪውን ግልጽ የፊት ፎቶ (Photo ብቻ <= 2.5 MB) ይላኩ። ደረሰኝ ወይም PDF አይላኩ:',
     invalidPortrait:
       '⚠️ ፎቶው ተቀባይነት አላገኘም። እባክዎ የተማሪ ግልጽ የፊት ፎቶ (Photo <= 2.5 MB፣ PDF ያልሆነ) ይላኩ።',
     askMinistryCard:
-      'ደረጃ 4/4: 🪪 <b>የ8ኛ ክፍል ሚኒስትሪ ካርድ (ግዴታ)</b>\nየ8ኛ ክፍል ሚኒስትሪ ካርድ ፎቶ ወይም PDF (<= 3 MB) ይላኩ:',
+      'ደረጃ 4.2/4: 🪪 <b>የ8ኛ ክፍል ሚኒስትሪ ካርድ (ግዴታ)</b>\nየ8ኛ ክፍል ሚኒስትሪ ካርድ ፎቶ ወይም PDF (<= 3 MB) ይላኩ:',
     askTranscript:
-      'ደረጃ 4/4: 📄 <b>የቀድሞ ትምህርት ቤት ትራንስክሪፕት (ግዴታ)</b>\nየትራንስክሪፕት ፎቶ ወይም PDF (<= 3 MB) ይላኩ:',
+      'ደረጃ 4.2/4: 📄 <b>የቀድሞ ትምህርት ቤት ትራንስክሪፕት (ግዴታ)</b>\nየትራንስክሪፕት ፎቶ ወይም PDF (<= 3 MB) ይላኩ:',
     invalidDoc:
       '⚠️ ፋይሉ ተቀባይነት የለውም። ፎቶ (PNG/JPEG/WebP) ወይም PDF <= 3 MB ይላኩ።',
-    askTxRefPrefix: 'ደረጃ 4/4: 💳 <b>ክፍያ እና ደረሰኝ (Receipt - ግዴታ)</b>',
+    askTxRefPrefix: 'ደረጃ 4.3/4: 💳 <b>የCBE ክፍያ እና ደረሰኝ (Receipt - ግዴታ)</b>',
     askTxRefPrompt:
       'የባንክ ግብይት መለያ (ምሳሌ: <code>FT260...</code>) ካለዎት ይላኩ፣ ወይም እለፍ ይንኩ:',
     askReceipt:
-      '📸 አሁን <b>የክፍያ ደረሰኝ ፎቶ ወይም PDF (<= 3 MB)</b> ይላኩ:',
+      'ደረጃ 4.3/4: 📸 አሁን <b>የCBE ክፍያ ደረሰኝ ፎቶ ወይም PDF (<= 3 MB)</b> ይላኩ:',
     mediaAlbumCaption: '📎 የምዝገባ ፋይሎችዎ ማረጋገጫ',
     previewHeader: '📋 <b>የማመልከቻ ቅድመ እይታ (Summary & Preview)</b>',
     previewFooter:
@@ -468,6 +540,7 @@ const REG_COPY = {
     cancelled: '✅ ምዝገባው ተሰርዟል።',
   },
   EN: {
+    stepPrefix: 'Step',
     step0Title: '📝 <b>Online Self-Registration — Biftu Bari Secondary School</b>',
     step0Guard:
       '⚠️ <b>Already studying at Biftu Bari Secondary School?</b>\nChoose <b>Promoted</b> or <b>Repeated</b> and enter your <code>ENR-...</code> ID — never choose <b>New</b>.',
@@ -479,65 +552,65 @@ const REG_COPY = {
     btnSkip: '⏭ Skip',
     btnRestart: '✏️ Edit Details (Restart)',
     btnConfirmSubmit: '✅ Confirm & Submit Application',
-    chooseSubtypePrompt: 'Step 1/4: Select New Student admission type:',
+    chooseSubtypePrompt: 'Step 1.1/4: Select New Student admission type:',
     btnSubGrade9: '🎓 Grade 9 Admission',
     btnSubTransferred: '🔄 Transferred Student',
     askEnrId:
-      'Step 1/4: Send your existing Student ID (example: <code>ENR-2019-0001</code>):',
+      'Step 1.1/4: Send your existing Student ID (example: <code>ENR-2019-0001</code>):',
     enrNotFound:
       '❌ No active student record matched that <code>ENR-...</code> ID. Try again or tap "Forgot my ENR ID".',
     askG8Code:
-      'Step 2/4: Send your <b>7-digit Grade 8 Admission Code</b> (preserving leading zeros, e.g., <code>0054391</code>):',
+      'Step 2.1/4: Send your <b>7-digit Grade 8 Admission Code</b> (preserving leading zeros, e.g., <code>0054391</code>):',
     invalidG8Code:
       '⚠️ Grade 8 Admission Code must be exactly 7 digits (e.g., <code>0054391</code>). No letters or extra spaces.',
     askOebOpt:
-      'Step 2/4: Optional — send your OEB STU ID (digits only, 4–20 digits) or tap Skip:',
+      'Step 2.2/4: Optional — send your OEB STU ID (digits only, 4–20 digits) or tap Skip:',
     askOebReq:
-      'Step 2/4: Send your <b>OEB Student ID (STU Number)</b> (digits only, 4–20 digits, no letters or <code>STU-</code> prefix):',
+      'Step 2.1/4: Send your <b>OEB Student ID (STU Number)</b> (digits only, 4–20 digits, no letters or <code>STU-</code> prefix):',
     invalidOeb:
       '⚠️ OEB STU ID must contain digits only (4–20 digits, no letters or STU- prefix).',
-    askPrevSchool: 'Step 2/4: Send your full <b>Previous School Name</b>:',
+    askPrevSchool: 'Step 2.2/4: Send your full <b>Previous School Name</b>:',
     askLastGrade:
-      'Step 2/4: Send your <b>Last Completed Grade / Stream</b> (e.g., <code>Grade 10</code> or <code>Grade 11 Natural Science</code>):',
+      'Step 2.3/4: Send your <b>Last Completed Grade / Stream</b> (e.g., <code>Grade 10</code> or <code>Grade 11 Natural Science</code>):',
     askTargetGrade: 'Select your target Grade:',
     askTargetStream: 'Select your target Stream (Grades 11–12):',
     askFullName:
-      'Step 3/4: Send the student’s <b>Full Name</b> (3 names: First, Father, Grandfather):',
+      'Step 3/4 (1/3): Send the student’s <b>Full Name</b> (3 names: First, Father, Grandfather):',
     invalidFullName:
       '⚠️ Please enter the full name properly (at least 2–3 words).',
-    askGender: 'Step 3/4: Select Gender:',
+    askGender: 'Step 3/4 (2/3): Select Gender:',
     btnMale: '👨 Male',
     btnFemale: '👩 Female',
     askDob:
-      'Step 3/4: Send Ethiopian Date of Birth in <code>DD/MM/YYYY</code> E.C. format (e.g., <code>14/05/2002</code>):',
+      'Step 3/4 (3/3): Send Ethiopian Date of Birth in <code>DD/MM/YYYY</code> E.C. format (e.g., <code>14/05/2002</code>):',
     invalidDob:
       '⚠️ Please send a valid Ethiopian Date of Birth in <code>DD/MM/YYYY</code> format (e.g., <code>14/05/2002</code>).',
     askAddress:
-      'Step 3/4: Send Address as <code>Region / Zone / Woreda / Kebele</code>:',
-    askEmName: 'Step 3/4: Send <b>Emergency Contact Full Name</b>:',
+      'Step 3.1/4: Send Address as <code>Region / Zone / Woreda / Kebele</code>:',
+    askEmName: 'Step 3.2/4: Send <b>Emergency Contact Full Name</b>:',
     askEmPhone:
-      'Step 3/4: Send <b>Emergency Contact Number</b> (e.g., <code>0912345678</code> or <code>+251912345678</code>):',
+      'Step 3.3/4: Send <b>Emergency Contact Phone Number</b> (e.g., <code>0912345678</code> or <code>+251912345678</code>):',
     invalidPhone:
       '⚠️ Please send a valid Ethiopian phone number (9+ digits).',
     askPortalPwd:
-      'Step 3/4: Optional — send a <b>Student Portal Password</b> (min 6 characters) or tap Skip.\n<i>(Your password message is deleted immediately for security.)</i>',
+      'Step 3.4/4: Optional — send a <b>Student Portal Password</b> (min 6 characters) or tap Skip.\n<i>(Your password message is deleted immediately for security.)</i>',
     invalidPwd:
       '⚠️ Password must be at least 6 characters. Try again or tap Skip:',
     askPortrait:
-      'Step 4/4: 📸 <b>Student Portrait Photo (Mandatory)</b>\nSend a clear student portrait photo (Photo message, max 2.5 MB — do not send PDF or wide receipt):',
+      'Step 4.1/4: 📸 <b>Student Portrait Photo (Mandatory)</b>\nSend a clear student portrait photo (Photo message, max 2.5 MB — do not send PDF or wide receipt):',
     invalidPortrait:
       '⚠️ Invalid portrait photo. Please send a standard Telegram Photo of the student (no documents/PDFs, no extreme aspect ratios, <= 2.5 MB).',
     askMinistryCard:
-      'Step 4/4: 🪪 <b>Grade 8 Ministry Card / Certificate (Mandatory)</b>\nSend a photo or PDF of your Grade 8 Ministry Card (<= 3 MB):',
+      'Step 4.2/4: 🪪 <b>Grade 8 Ministry Card / Certificate (Mandatory)</b>\nSend a photo or PDF of your Grade 8 Ministry Card (<= 3 MB):',
     askTranscript:
-      'Step 4/4: 📄 <b>Previous School Transcript (Mandatory)</b>\nSend a photo or PDF of your Previous School Transcript (<= 3 MB):',
+      'Step 4.2/4: 📄 <b>Previous School Transcript (Mandatory)</b>\nSend a photo or PDF of your Previous School Transcript (<= 3 MB):',
     invalidDoc:
       '⚠️ Unsupported or oversized file. Send a PNG/JPEG/WebP photo or PDF up to 3 MB.',
-    askTxRefPrefix: 'Step 4/4: 💳 <b>Payment Instructions & Receipt (Mandatory)</b>',
+    askTxRefPrefix: 'Step 4.3/4: 💳 <b>CBE Payment Instructions & Receipt (Mandatory)</b>',
     askTxRefPrompt:
       'Send your optional <code>FT...</code> bank transaction reference, or tap Skip:',
     askReceipt:
-      '📸 Now upload your <b>Payment Receipt Screenshot</b> (photo or PDF <= 3 MB):',
+      'Step 4.3/4: 📸 Now upload your <b>CBE Payment Receipt Screenshot</b> (photo or PDF <= 3 MB):',
     mediaAlbumCaption: '📎 Uploaded Enrollment Files Preview',
     previewHeader: '📋 <b>Application Summary & Live Preview</b>',
     previewFooter:
@@ -578,12 +651,14 @@ export async function startRegistrationWizard(
     step: 'choose_category',
     startedAt: new Date().toISOString(),
   };
-  await persistDraft(draft);
 
   const c = REG_COPY[lang];
-  await deps.sendTelegramMessage(
+  await sendWizardPrompt(
     botToken,
     chatId,
+    draft,
+    deps,
+    persistDraft,
     `${c.step0Title}\n\n${c.step0Guard}`,
     [
       [{text: c.btnForgotEnr, callback_data: 'menu:findid'}],
@@ -610,7 +685,6 @@ async function promptForReceiptOrTxRef(
   const cfg = await deps.readPublicEnrollmentConfig(env.DB);
   const fee = resolveDraftFee(draft, cfg);
   draft.step = 'tx_ref';
-  await persistDraft(draft);
 
   const bankLines = [
     c.askTxRefPrefix,
@@ -627,7 +701,7 @@ async function promptForReceiptOrTxRef(
     c.askTxRefPrompt,
   ].filter(Boolean);
 
-  await deps.sendTelegramMessage(botToken, chatId, bankLines.join('\n'), [
+  await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, bankLines.join('\n'), [
     [{text: c.btnSkip, callback_data: 'reg:skip_txref'}],
     cancelButtonRow(lang),
   ]);
@@ -753,6 +827,7 @@ async function sendLivePreviewAndConfirm(
   const cfg = await deps.readPublicEnrollmentConfig(env.DB);
   const fee = resolveDraftFee(draft, cfg);
 
+  await cleanupWizardPrompts(botToken, chatId, draft, deps);
   draft.step = 'confirm_preview';
   await persistDraft(draft);
 
@@ -766,28 +841,44 @@ async function sendLivePreviewAndConfirm(
 
   const photoFiles = files.filter((f) => f.kind === 'photo');
   const docFiles = files.filter((f) => f.kind === 'document');
+  const previewMessageIds: number[] = [];
 
   if (photoFiles.length >= 2) {
-    await deps.callTelegramApi(botToken, 'sendMediaGroup', {
-      chat_id: chatId,
-      media: photoFiles.map((p, idx) => ({
-        type: 'photo',
-        media: p.telegramFileId,
-        ...(idx === 0 ? {caption: c.mediaAlbumCaption} : {}),
-      })),
-    });
+    const grp = await deps.callTelegramApi<Array<{message_id?: number}>>(
+      botToken,
+      'sendMediaGroup',
+      {
+        chat_id: chatId,
+        media: photoFiles.map((p, idx) => ({
+          type: 'photo',
+          media: p.telegramFileId,
+          ...(idx === 0 ? {caption: c.mediaAlbumCaption} : {}),
+        })),
+      },
+    );
+    if (grp.ok && Array.isArray(grp.result)) {
+      for (const item of grp.result) {
+        if (typeof item?.message_id === 'number') previewMessageIds.push(item.message_id);
+      }
+    }
   } else if (photoFiles.length === 1) {
-    await deps.callTelegramApi(botToken, 'sendPhoto', {
+    const ph = await deps.callTelegramApi<{message_id?: number}>(botToken, 'sendPhoto', {
       chat_id: chatId,
       photo: photoFiles[0].telegramFileId,
       caption: c.mediaAlbumCaption,
     });
+    if (ph.ok && typeof ph.result?.message_id === 'number') {
+      previewMessageIds.push(ph.result.message_id);
+    }
   }
   for (const doc of docFiles) {
-    await deps.callTelegramApi(botToken, 'sendDocument', {
+    const dm = await deps.callTelegramApi<{message_id?: number}>(botToken, 'sendDocument', {
       chat_id: chatId,
       document: doc.telegramFileId,
     });
+    if (dm.ok && typeof dm.result?.message_id === 'number') {
+      previewMessageIds.push(dm.result.message_id);
+    }
   }
 
   const catLabel =
@@ -846,13 +937,21 @@ async function sendLivePreviewAndConfirm(
     c.previewFooter,
   ].filter(Boolean);
 
-  await deps.sendTelegramMessage(botToken, chatId, lines.join('\n'), [
+  const previewCard = await deps.sendTelegramMessageWithId(botToken, chatId, lines.join('\n'), [
     [{text: c.btnConfirmSubmit, callback_data: 'reg:confirm'}],
     [
       {text: c.btnRestart, callback_data: 'reg:restart'},
       {text: c.btnCancelReg, callback_data: 'reg:cancel'},
     ],
   ]);
+  if (previewCard.messageId) {
+    draft.lastPromptMessageId = previewCard.messageId;
+    previewMessageIds.push(previewCard.messageId);
+  }
+  if (previewMessageIds.length > 0) {
+    draft.transientPromptIds = previewMessageIds;
+    await persistDraft(draft);
+  }
 }
 
 async function generateEcApplicationCode(
@@ -1071,6 +1170,7 @@ async function finalizeAndSubmitTelegramEnrollment(
   }
 
   await cleanupDraftR2Files(env.MEDIA, draft);
+  await cleanupWizardPrompts(botToken, chatId, draft, deps);
   await clearDraftAndLinkApp(applicationCode);
 
   const adminChat = env.TELEGRAM_ADMIN_CHAT_ID?.trim() || '';
@@ -1102,6 +1202,7 @@ async function finalizeAndSubmitTelegramEnrollment(
     '',
     c.submittedNote,
   ].join('\n');
+  // Permanent Application Submitted Receipt — never tracked in lastPromptMessageId
   await deps.sendTelegramMessage(botToken, chatId, doneMsg);
 }
 
@@ -1115,17 +1216,20 @@ export async function handleRegistrationCallback(
   deps: EnrollmentWizardDeps,
   persistDraft: (next?: TelegramRegDraft) => Promise<void>,
   clearDraftAndLinkApp: (applicationCode: string) => Promise<void>,
+  callbackMessageId?: number,
 ): Promise<boolean> {
   if (!data.startsWith('reg:')) return false;
   const c = REG_COPY[lang];
 
   if (data === 'reg:start') {
+    await cleanupWizardPrompts(botToken, chatId, draft, deps);
     await cleanupDraftR2Files(env.MEDIA, draft);
     await startRegistrationWizard(botToken, chatId, lang, env, deps, persistDraft);
     return true;
   }
 
   if (data === 'reg:cancel') {
+    await cleanupWizardPrompts(botToken, chatId, draft, deps, callbackMessageId);
     await cleanupDraftR2Files(env.MEDIA, draft);
     await persistDraft(undefined);
     await deps.sendTelegramMessage(botToken, chatId, c.cancelled);
@@ -1133,10 +1237,13 @@ export async function handleRegistrationCallback(
   }
 
   if (data === 'reg:restart') {
+    await cleanupWizardPrompts(botToken, chatId, draft, deps, callbackMessageId);
     await cleanupDraftR2Files(env.MEDIA, draft);
     await startRegistrationWizard(botToken, chatId, lang, env, deps, persistDraft);
     return true;
   }
+
+  await cleanupWizardPrompts(botToken, chatId, draft, deps, callbackMessageId);
 
   if (!draft) {
     await startRegistrationWizard(botToken, chatId, lang, env, deps, persistDraft);
@@ -1149,8 +1256,7 @@ export async function handleRegistrationCallback(
     if (cat === 'New') {
       draft.studentType = 'New';
       draft.step = 'choose_new_subtype';
-      await persistDraft(draft);
-      await deps.sendTelegramMessage(botToken, chatId, c.chooseSubtypePrompt, [
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.chooseSubtypePrompt, [
         [
           {
             text: `${c.btnSubGrade9} (${cfg.newGrade9FeeEtb.toLocaleString()} ETB)`,
@@ -1171,11 +1277,13 @@ export async function handleRegistrationCallback(
     if (cat === 'Promoted' || cat === 'Repeated') {
       draft.studentType = cat;
       draft.step = 'enr_id';
-      await persistDraft(draft);
       const fee = cat === 'Promoted' ? cfg.promotedFeeEtb : cfg.repeatedFeeEtb;
-      await deps.sendTelegramMessage(
+      await sendWizardPrompt(
         botToken,
         chatId,
+        draft,
+        deps,
+        persistDraft,
         `${c.askEnrId}\n<i>Fee: ${fee.toLocaleString()} ETB</i>`,
         [[{text: c.btnForgotEnr, callback_data: 'menu:findid'}], cancelButtonRow(lang)],
       );
@@ -1190,15 +1298,17 @@ export async function handleRegistrationCallback(
       draft.grade = 9;
       draft.stream = 'General';
       draft.step = 'g8_code';
-      await persistDraft(draft);
-      await deps.sendTelegramMessage(botToken, chatId, c.askG8Code, [cancelButtonRow(lang)]);
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askG8Code, [
+        cancelButtonRow(lang),
+      ]);
       return true;
     }
     if (sub === 'TRANSFERRED') {
       draft.newAdmissionSubtype = 'TRANSFERRED';
       draft.step = 'oeb_id_req';
-      await persistDraft(draft);
-      await deps.sendTelegramMessage(botToken, chatId, c.askOebReq, [cancelButtonRow(lang)]);
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askOebReq, [
+        cancelButtonRow(lang),
+      ]);
       return true;
     }
   }
@@ -1206,8 +1316,9 @@ export async function handleRegistrationCallback(
   if (data === 'reg:skip_oeb' && draft.step === 'oeb_id_opt') {
     draft.oebStuCode = undefined;
     draft.step = 'full_name';
-    await persistDraft(draft);
-    await deps.sendTelegramMessage(botToken, chatId, c.askFullName, [cancelButtonRow(lang)]);
+    await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askFullName, [
+      cancelButtonRow(lang),
+    ]);
     return true;
   }
 
@@ -1217,26 +1328,37 @@ export async function handleRegistrationCallback(
       draft.grade = g;
       if (g >= 11) {
         draft.step = 'target_stream';
-        await persistDraft(draft);
-        await deps.sendTelegramMessage(botToken, chatId, c.askTargetStream, [
+        const streamCounter = draft.studentType === 'New' ? '2.5/4' : '2.2/4';
+        await sendWizardPrompt(
+          botToken,
+          chatId,
+          draft,
+          deps,
+          persistDraft,
+          `${c.stepPrefix} ${streamCounter}: ${c.askTargetStream}`,
           [
-            {text: '🔬 Natural Science', callback_data: 'reg:stream:Natural Science'},
-            {text: '⚖️ Social Science', callback_data: 'reg:stream:Social Science'},
+            [
+              {text: '🔬 Natural Science', callback_data: 'reg:stream:Natural Science'},
+              {text: '⚖️ Social Science', callback_data: 'reg:stream:Social Science'},
+            ],
+            cancelButtonRow(lang),
           ],
-          cancelButtonRow(lang),
-        ]);
+        );
       } else {
         draft.stream = 'General';
         if (draft.studentType === 'New') {
           draft.step = 'full_name';
-          await persistDraft(draft);
-          await deps.sendTelegramMessage(botToken, chatId, c.askFullName, [cancelButtonRow(lang)]);
+          await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askFullName, [
+            cancelButtonRow(lang),
+          ]);
         } else {
           draft.step = draft.address ? 'portal_password' : 'address';
-          await persistDraft(draft);
-          await deps.sendTelegramMessage(
+          await sendWizardPrompt(
             botToken,
             chatId,
+            draft,
+            deps,
+            persistDraft,
             draft.step === 'address' ? c.askAddress : c.askPortalPwd,
             draft.step === 'portal_password'
               ? [[{text: c.btnSkip, callback_data: 'reg:skip_pwd'}], cancelButtonRow(lang)]
@@ -1253,14 +1375,17 @@ export async function handleRegistrationCallback(
     draft.stream = s === 'Social Science' ? 'Social Science' : 'Natural Science';
     if (draft.studentType === 'New') {
       draft.step = 'full_name';
-      await persistDraft(draft);
-      await deps.sendTelegramMessage(botToken, chatId, c.askFullName, [cancelButtonRow(lang)]);
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askFullName, [
+        cancelButtonRow(lang),
+      ]);
     } else {
       draft.step = draft.address ? 'portal_password' : 'address';
-      await persistDraft(draft);
-      await deps.sendTelegramMessage(
+      await sendWizardPrompt(
         botToken,
         chatId,
+        draft,
+        deps,
+        persistDraft,
         draft.step === 'address' ? c.askAddress : c.askPortalPwd,
         draft.step === 'portal_password'
           ? [[{text: c.btnSkip, callback_data: 'reg:skip_pwd'}], cancelButtonRow(lang)]
@@ -1274,25 +1399,28 @@ export async function handleRegistrationCallback(
     const g = data.slice('reg:gender:'.length);
     draft.gender = g === 'Female' ? 'Female' : 'Male';
     draft.step = 'dob_ec';
-    await persistDraft(draft);
-    await deps.sendTelegramMessage(botToken, chatId, c.askDob, [cancelButtonRow(lang)]);
+    await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askDob, [
+      cancelButtonRow(lang),
+    ]);
     return true;
   }
 
   if (data === 'reg:skip_pwd' && draft.step === 'portal_password') {
     draft.portalCredSalt = undefined;
     draft.portalCredHash = undefined;
-    draft.step = 'upload_portrait';
-    await persistDraft(draft);
-    await deps.sendTelegramMessage(botToken, chatId, c.askPortrait, [cancelButtonRow(lang)]);
+    draft.step = 'STEP_4_PORTRAIT';
+    await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askPortrait, [
+      cancelButtonRow(lang),
+    ]);
     return true;
   }
 
   if (data === 'reg:skip_txref' && draft.step === 'tx_ref') {
     draft.paymentTxRef = undefined;
     draft.step = 'upload_receipt';
-    await persistDraft(draft);
-    await deps.sendTelegramMessage(botToken, chatId, c.askReceipt, [cancelButtonRow(lang)]);
+    await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askReceipt, [
+      cancelButtonRow(lang),
+    ]);
     return true;
   }
 
@@ -1324,11 +1452,22 @@ export async function handleRegistrationMessage(
 ): Promise<void> {
   const c = REG_COPY[lang];
   const text = typeof msg.text === 'string' ? msg.text.trim() : '';
+  const hasMedia = Boolean(
+    (Array.isArray(msg.photo) && msg.photo.length > 0) || msg.document?.file_id,
+  );
+  // Clean up previous prompt + user's transient text input safely in isolated try/catch
+  await cleanupWizardPrompts(
+    botToken,
+    chatId,
+    draft,
+    deps,
+    !hasMedia ? msg.message_id : undefined,
+  );
 
   if (draft.step === 'enr_id') {
     const enr = text.toUpperCase();
     if (!/^ENR-[A-Z0-9-]{3,48}$/.test(enr)) {
-      await deps.sendTelegramMessage(botToken, chatId, c.enrNotFound, [
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.enrNotFound, [
         [{text: c.btnForgotEnr, callback_data: 'menu:findid'}],
         cancelButtonRow(lang),
       ]);
@@ -1353,7 +1492,7 @@ export async function handleRegistrationMessage(
       }
     }
     if (!row || !payload || payload.deletedAt || payload.registrationStatus === 'Withdrawn') {
-      await deps.sendTelegramMessage(botToken, chatId, c.enrNotFound, [
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.enrNotFound, [
         [{text: c.btnForgotEnr, callback_data: 'menu:findid'}],
         cancelButtonRow(lang),
       ]);
@@ -1386,16 +1525,18 @@ export async function handleRegistrationMessage(
         ? payload.oebStuCode.trim()
         : undefined;
     draft.step = 'target_grade';
-    await persistDraft(draft);
 
     const suggestedGrade =
       draft.studentType === 'Promoted' ? Math.min(12, existingGrade + 1) : existingGrade;
-    await deps.sendTelegramMessage(
+    await sendWizardPrompt(
       botToken,
       chatId,
+      draft,
+      deps,
+      persistDraft,
       `✅ <b>${escapeHtml(draft.fullName)}</b> (<code>${escapeHtml(
         draft.enrollmentNumber,
-      )}</code>)\nCurrent: Grade ${existingGrade}${escapeHtml(draft.section)} · Recommended target: Grade ${suggestedGrade}\n\n${c.askTargetGrade}`,
+      )}</code>)\nCurrent: Grade ${existingGrade}${escapeHtml(draft.section)} · Recommended target: Grade ${suggestedGrade}\n\n${c.stepPrefix} 2.1/4: ${c.askTargetGrade}`,
       [
         [
           {text: 'Grade 9', callback_data: 'reg:grade:9'},
@@ -1413,13 +1554,14 @@ export async function handleRegistrationMessage(
 
   if (draft.step === 'g8_code') {
     if (!/^\d{7}$/.test(text)) {
-      await deps.sendTelegramMessage(botToken, chatId, c.invalidG8Code, [cancelButtonRow(lang)]);
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.invalidG8Code, [
+        cancelButtonRow(lang),
+      ]);
       return;
     }
     draft.grade8AdmissionCode = text;
     draft.step = 'oeb_id_opt';
-    await persistDraft(draft);
-    await deps.sendTelegramMessage(botToken, chatId, c.askOebOpt, [
+    await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askOebOpt, [
       [{text: c.btnSkip, callback_data: 'reg:skip_oeb'}],
       cancelButtonRow(lang),
     ]);
@@ -1428,7 +1570,7 @@ export async function handleRegistrationMessage(
 
   if (draft.step === 'oeb_id_opt') {
     if (!/^\d{4,20}$/.test(text)) {
-      await deps.sendTelegramMessage(botToken, chatId, c.invalidOeb, [
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.invalidOeb, [
         [{text: c.btnSkip, callback_data: 'reg:skip_oeb'}],
         cancelButtonRow(lang),
       ]);
@@ -1436,67 +1578,84 @@ export async function handleRegistrationMessage(
     }
     draft.oebStuCode = text;
     draft.step = 'full_name';
-    await persistDraft(draft);
-    await deps.sendTelegramMessage(botToken, chatId, c.askFullName, [cancelButtonRow(lang)]);
+    await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askFullName, [
+      cancelButtonRow(lang),
+    ]);
     return;
   }
 
   if (draft.step === 'oeb_id_req') {
     if (!/^\d{4,20}$/.test(text)) {
-      await deps.sendTelegramMessage(botToken, chatId, c.invalidOeb, [cancelButtonRow(lang)]);
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.invalidOeb, [
+        cancelButtonRow(lang),
+      ]);
       return;
     }
     draft.oebStuCode = text;
     draft.step = 'prev_school';
-    await persistDraft(draft);
-    await deps.sendTelegramMessage(botToken, chatId, c.askPrevSchool, [cancelButtonRow(lang)]);
+    await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askPrevSchool, [
+      cancelButtonRow(lang),
+    ]);
     return;
   }
 
   if (draft.step === 'prev_school') {
     if (text.length < 2) {
-      await deps.sendTelegramMessage(botToken, chatId, c.askPrevSchool, [cancelButtonRow(lang)]);
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askPrevSchool, [
+        cancelButtonRow(lang),
+      ]);
       return;
     }
     draft.previousSchool = text.slice(0, 140);
     draft.step = 'last_grade';
-    await persistDraft(draft);
-    await deps.sendTelegramMessage(botToken, chatId, c.askLastGrade, [cancelButtonRow(lang)]);
+    await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askLastGrade, [
+      cancelButtonRow(lang),
+    ]);
     return;
   }
 
   if (draft.step === 'last_grade') {
     if (!text) {
-      await deps.sendTelegramMessage(botToken, chatId, c.askLastGrade, [cancelButtonRow(lang)]);
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askLastGrade, [
+        cancelButtonRow(lang),
+      ]);
       return;
     }
     draft.lastGradeCompleted = text.slice(0, 40);
     draft.step = 'target_grade';
-    await persistDraft(draft);
-    await deps.sendTelegramMessage(botToken, chatId, c.askTargetGrade, [
+    await sendWizardPrompt(
+      botToken,
+      chatId,
+      draft,
+      deps,
+      persistDraft,
+      `${c.stepPrefix} 2.4/4: ${c.askTargetGrade}`,
       [
-        {text: 'Grade 9', callback_data: 'reg:grade:9'},
-        {text: 'Grade 10', callback_data: 'reg:grade:10'},
+        [
+          {text: 'Grade 9', callback_data: 'reg:grade:9'},
+          {text: 'Grade 10', callback_data: 'reg:grade:10'},
+        ],
+        [
+          {text: 'Grade 11', callback_data: 'reg:grade:11'},
+          {text: 'Grade 12', callback_data: 'reg:grade:12'},
+        ],
+        cancelButtonRow(lang),
       ],
-      [
-        {text: 'Grade 11', callback_data: 'reg:grade:11'},
-        {text: 'Grade 12', callback_data: 'reg:grade:12'},
-      ],
-      cancelButtonRow(lang),
-    ]);
+    );
     return;
   }
 
   if (draft.step === 'full_name') {
     const words = text.split(/\s+/).filter(Boolean);
     if (text.length < 5 || words.length < 2) {
-      await deps.sendTelegramMessage(botToken, chatId, c.invalidFullName, [cancelButtonRow(lang)]);
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.invalidFullName, [
+        cancelButtonRow(lang),
+      ]);
       return;
     }
     draft.fullName = text.slice(0, 120);
     draft.step = 'gender';
-    await persistDraft(draft);
-    await deps.sendTelegramMessage(botToken, chatId, c.askGender, [
+    await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askGender, [
       [
         {text: c.btnMale, callback_data: 'reg:gender:Male'},
         {text: c.btnFemale, callback_data: 'reg:gender:Female'},
@@ -1509,61 +1668,70 @@ export async function handleRegistrationMessage(
   if (draft.step === 'dob_ec') {
     const parsedDob = parseEthiopianDobInput(text);
     if (!parsedDob) {
-      await deps.sendTelegramMessage(botToken, chatId, c.invalidDob, [cancelButtonRow(lang)]);
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.invalidDob, [
+        cancelButtonRow(lang),
+      ]);
       return;
     }
     draft.dateOfBirthIso = parsedDob.iso;
     draft.dateOfBirthDisplay = parsedDob.display;
     draft.step = 'address';
-    await persistDraft(draft);
-    await deps.sendTelegramMessage(botToken, chatId, c.askAddress, [cancelButtonRow(lang)]);
+    await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askAddress, [
+      cancelButtonRow(lang),
+    ]);
     return;
   }
 
   if (draft.step === 'address') {
     const parsedAddr = parseAddressPartsInput(text);
     if (!parsedAddr) {
-      await deps.sendTelegramMessage(botToken, chatId, c.askAddress, [cancelButtonRow(lang)]);
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askAddress, [
+        cancelButtonRow(lang),
+      ]);
       return;
     }
     draft.address = parsedAddr.address;
     draft.addressParts = parsedAddr.addressParts;
     if (draft.studentType !== 'New' && draft.emergencyContactName && draft.emergencyContactNumber) {
       draft.step = 'portal_password';
-      await persistDraft(draft);
-      await deps.sendTelegramMessage(botToken, chatId, c.askPortalPwd, [
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askPortalPwd, [
         [{text: c.btnSkip, callback_data: 'reg:skip_pwd'}],
         cancelButtonRow(lang),
       ]);
       return;
     }
     draft.step = 'emergency_name';
-    await persistDraft(draft);
-    await deps.sendTelegramMessage(botToken, chatId, c.askEmName, [cancelButtonRow(lang)]);
+    await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askEmName, [
+      cancelButtonRow(lang),
+    ]);
     return;
   }
 
   if (draft.step === 'emergency_name') {
     if (text.length < 2) {
-      await deps.sendTelegramMessage(botToken, chatId, c.askEmName, [cancelButtonRow(lang)]);
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askEmName, [
+        cancelButtonRow(lang),
+      ]);
       return;
     }
     draft.emergencyContactName = text.slice(0, 120);
     draft.step = 'emergency_phone';
-    await persistDraft(draft);
-    await deps.sendTelegramMessage(botToken, chatId, c.askEmPhone, [cancelButtonRow(lang)]);
+    await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askEmPhone, [
+      cancelButtonRow(lang),
+    ]);
     return;
   }
 
   if (draft.step === 'emergency_phone') {
     if (deps.normalizePhoneComparable(text).length < 9) {
-      await deps.sendTelegramMessage(botToken, chatId, c.invalidPhone, [cancelButtonRow(lang)]);
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.invalidPhone, [
+        cancelButtonRow(lang),
+      ]);
       return;
     }
     draft.emergencyContactNumber = text.slice(0, 40);
     draft.step = 'portal_password';
-    await persistDraft(draft);
-    await deps.sendTelegramMessage(botToken, chatId, c.askPortalPwd, [
+    await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askPortalPwd, [
       [{text: c.btnSkip, callback_data: 'reg:skip_pwd'}],
       cancelButtonRow(lang),
     ]);
@@ -1571,9 +1739,8 @@ export async function handleRegistrationMessage(
   }
 
   if (draft.step === 'portal_password') {
-    await deps.deleteTelegramMessage(botToken, chatId, msg.message_id);
     if (text.length < 6 || text.length > 160) {
-      await deps.sendTelegramMessage(botToken, chatId, c.invalidPwd, [
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.invalidPwd, [
         [{text: c.btnSkip, callback_data: 'reg:skip_pwd'}],
         cancelButtonRow(lang),
       ]);
@@ -1582,31 +1749,36 @@ export async function handleRegistrationMessage(
     const cred = await hashPortalPasswordWithFreshSalt(text);
     draft.portalCredSalt = cred.passwordSalt;
     draft.portalCredHash = cred.passwordHash;
-    draft.step = 'upload_portrait';
-    await persistDraft(draft);
-    await deps.sendTelegramMessage(botToken, chatId, c.askPortrait, [cancelButtonRow(lang)]);
+    draft.step = 'STEP_4_PORTRAIT';
+    await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askPortrait, [
+      cancelButtonRow(lang),
+    ]);
     return;
   }
 
-  if (draft.step === 'upload_portrait') {
+  if (draft.step === 'STEP_4_PORTRAIT' || draft.step === 'upload_portrait') {
     const res = await downloadTelegramMediaToDraftR2(botToken, chatId, env, deps, msg, {
       slot: 'portrait',
       portraitOnly: true,
     });
     if (!res.ok) {
-      await deps.sendTelegramMessage(botToken, chatId, c.invalidPortrait, [cancelButtonRow(lang)]);
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.invalidPortrait, [
+        cancelButtonRow(lang),
+      ]);
       return;
     }
     draft.portraitFile = res.file;
     if (draft.studentType === 'New') {
       if (draft.newAdmissionSubtype === 'GRADE_9') {
         draft.step = 'upload_ministry_card';
-        await persistDraft(draft);
-        await deps.sendTelegramMessage(botToken, chatId, c.askMinistryCard, [cancelButtonRow(lang)]);
+        await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askMinistryCard, [
+          cancelButtonRow(lang),
+        ]);
       } else {
         draft.step = 'upload_transcript';
-        await persistDraft(draft);
-        await deps.sendTelegramMessage(botToken, chatId, c.askTranscript, [cancelButtonRow(lang)]);
+        await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askTranscript, [
+          cancelButtonRow(lang),
+        ]);
       }
       return;
     }
@@ -1620,7 +1792,9 @@ export async function handleRegistrationMessage(
       portraitOnly: false,
     });
     if (!res.ok) {
-      await deps.sendTelegramMessage(botToken, chatId, c.invalidDoc, [cancelButtonRow(lang)]);
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.invalidDoc, [
+        cancelButtonRow(lang),
+      ]);
       return;
     }
     draft.ministryCardFile = res.file;
@@ -1634,7 +1808,9 @@ export async function handleRegistrationMessage(
       portraitOnly: false,
     });
     if (!res.ok) {
-      await deps.sendTelegramMessage(botToken, chatId, c.invalidDoc, [cancelButtonRow(lang)]);
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.invalidDoc, [
+        cancelButtonRow(lang),
+      ]);
       return;
     }
     draft.transcriptFile = res.file;
@@ -1646,8 +1822,9 @@ export async function handleRegistrationMessage(
     const cleanedRef = text.toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 64);
     draft.paymentTxRef = cleanedRef || undefined;
     draft.step = 'upload_receipt';
-    await persistDraft(draft);
-    await deps.sendTelegramMessage(botToken, chatId, c.askReceipt, [cancelButtonRow(lang)]);
+    await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askReceipt, [
+      cancelButtonRow(lang),
+    ]);
     return;
   }
 
@@ -1657,7 +1834,9 @@ export async function handleRegistrationMessage(
       portraitOnly: false,
     });
     if (!res.ok) {
-      await deps.sendTelegramMessage(botToken, chatId, c.invalidDoc, [cancelButtonRow(lang)]);
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.invalidDoc, [
+        cancelButtonRow(lang),
+      ]);
       return;
     }
     draft.receiptFile = res.file;

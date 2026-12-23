@@ -1,5 +1,6 @@
 import type {D1Database, R2Bucket} from './worker-types';
 import {
+  cleanTrackedMessages,
   cleanupDraftR2Files,
   handleRegistrationCallback,
   handleRegistrationMessage,
@@ -63,6 +64,7 @@ interface TelegramChatStateRow {
 interface TelegramConversationState {
   step?:
     | 'await_status_code'
+    | 'await_lang_pick'
     | 'findid_name'
     | 'findid_dob'
     | 'findid_phone'
@@ -73,6 +75,8 @@ interface TelegramConversationState {
   pendingLinkRoleHint?: TelegramLinkRole;
   pendingLinkIdentifier?: string;
   findIdAttempts?: number[];
+  lastPromptMessageId?: number;
+  transientPromptIds?: number[];
   reg?: TelegramRegDraft;
 }
 
@@ -220,13 +224,13 @@ async function callTelegramApi<T = unknown>(
   }
 }
 
-export async function sendTelegramMessage(
+export async function sendTelegramMessageWithId(
   botToken: string,
   chatId: string,
   htmlText: string,
   inlineKeyboard?: InlineButton[][],
-): Promise<boolean> {
-  if (!botToken.trim() || !chatId.trim()) return false;
+): Promise<{ok: boolean; messageId?: number}> {
+  if (!botToken.trim() || !chatId.trim()) return {ok: false};
   const payload: Record<string, unknown> = {
     chat_id: chatId.trim(),
     text: htmlText.slice(0, 4090),
@@ -236,7 +240,20 @@ export async function sendTelegramMessage(
   if (inlineKeyboard && inlineKeyboard.length > 0) {
     payload.reply_markup = {inline_keyboard: inlineKeyboard};
   }
-  const res = await callTelegramApi(botToken, 'sendMessage', payload);
+  const res = await callTelegramApi<{message_id?: number}>(botToken, 'sendMessage', payload);
+  return {
+    ok: res.ok,
+    messageId: typeof res.result?.message_id === 'number' ? res.result.message_id : undefined,
+  };
+}
+
+export async function sendTelegramMessage(
+  botToken: string,
+  chatId: string,
+  htmlText: string,
+  inlineKeyboard?: InlineButton[][],
+): Promise<boolean> {
+  const res = await sendTelegramMessageWithId(botToken, chatId, htmlText, inlineKeyboard);
   return res.ok;
 }
 
@@ -246,10 +263,14 @@ async function deleteTelegramMessage(
   messageId?: number,
 ): Promise<void> {
   if (!botToken.trim() || !chatId.trim() || !messageId) return;
-  await callTelegramApi(botToken, 'deleteMessage', {
-    chat_id: chatId.trim(),
-    message_id: messageId,
-  });
+  try {
+    await callTelegramApi(botToken, 'deleteMessage', {
+      chat_id: chatId.trim(),
+      message_id: messageId,
+    });
+  } catch {
+    // Ignore Telegram delete permission quirks
+  }
 }
 
 async function answerCallbackQuery(
@@ -286,7 +307,10 @@ const LABELS = {
     btnNotices: '📢 Beeksisa (/notices)',
     btnMyClasses: '🏫 Kutaawwan Koo (/myclasses)',
     btnUnlink: '🔓 Herrega Addaan Kutuu (/unlink)',
+    btnClean: '🧹 Ergaawwan Yeroo Qulqulleessi (/clean)',
     btnCancel: '✖️ Haqi',
+    cleanedMsg:
+      '✅ Ergaawwan tarkaanfii yeroo qulqullaa’aniiru. Ragaaleen barbaachisoon hin tuqamne.',
     langChoosePrompt: '🌐 Afaan ittiin tajaajilamtan filadhaa:',
     langSaved: '✅ Afaan keessan gara <b>Afaan Oromo</b>tti jijjiirameera.',
     askAppCode:
@@ -358,7 +382,10 @@ const LABELS = {
     btnNotices: '📢 ማስታወቂያዎች (/notices)',
     btnMyClasses: '🏫 ክፍሎቼ (/myclasses)',
     btnUnlink: '🔓 መለያን ማቋረጥ (/unlink)',
+    btnClean: '🧹 ጊዜያዊ መልዕክቶችን አጽዳ (/clean)',
     btnCancel: '✖️ ሰርዝ',
+    cleanedMsg:
+      '✅ ጊዜያዊ የሂደት መልዕክቶች ተጽድተዋል። ዋና ማስረጃዎች እና ውጤቶች አልተነኩም።',
     langChoosePrompt: '🌐 የሚጠቀሙበትን ቋንቋ ይምረጡ:',
     langSaved: '✅ ቋንቋዎ ወደ <b>አማርኛ</b> ተቀይሯል።',
     askAppCode:
@@ -430,7 +457,10 @@ const LABELS = {
     btnNotices: '📢 Notices (/notices)',
     btnMyClasses: '🏫 My Classes (/myclasses)',
     btnUnlink: '🔓 Unlink Account (/unlink)',
+    btnClean: '🧹 Clear Temporary Messages (/clean)',
     btnCancel: '✖️ Cancel',
+    cleanedMsg:
+      '✅ Temporary step prompts cleared. Essential receipts, marks, and notices are untouched.',
     langChoosePrompt: '🌐 Choose your preferred language:',
     langSaved: '✅ Your language has been switched to <b>English</b>.',
     askAppCode:
@@ -516,6 +546,8 @@ async function getChatContext(
     ...linkState,
     ...tempState,
     findIdAttempts: tempState.findIdAttempts ?? linkState.findIdAttempts,
+    lastPromptMessageId: tempState.lastPromptMessageId ?? linkState.lastPromptMessageId,
+    transientPromptIds: tempState.transientPromptIds ?? linkState.transientPromptIds,
   };
   return {link: linkRow ?? null, lang, state: mergedState};
 }
@@ -574,7 +606,13 @@ async function saveChatState(
     };
   }
 
-  if (state.reg) {
+  const hasTrackedDraftOrWizard = Boolean(
+    state.reg ||
+      state.step ||
+      state.lastPromptMessageId ||
+      (state.transientPromptIds && state.transientPromptIds.length > 0),
+  );
+  if (hasTrackedDraftOrWizard) {
     await db
       .prepare(
         `INSERT INTO telegram_links (chat_id, role, linked_record_id, section_id, preferred_lang, state_json, linked_at, updated_at)
@@ -601,6 +639,66 @@ async function saveChatState(
   return null;
 }
 
+function collectBotTransientIds(state: TelegramConversationState): number[] {
+  const ids: number[] = [];
+  if (typeof state.lastPromptMessageId === 'number') ids.push(state.lastPromptMessageId);
+  if (Array.isArray(state.transientPromptIds)) {
+    for (const id of state.transientPromptIds) {
+      if (typeof id === 'number') ids.push(id);
+    }
+  }
+  if (state.reg) {
+    if (typeof state.reg.lastPromptMessageId === 'number') ids.push(state.reg.lastPromptMessageId);
+    if (Array.isArray(state.reg.transientPromptIds)) {
+      for (const id of state.reg.transientPromptIds) {
+        if (typeof id === 'number') ids.push(id);
+      }
+    }
+  }
+  return ids;
+}
+
+async function sendBotTransientPrompt(
+  botToken: string,
+  env: TelegramBotEnv,
+  chatId: string,
+  lang: TelegramLang,
+  nextState: TelegramConversationState,
+  linkRow: TelegramLinkRow | null,
+  htmlText: string,
+  inlineKeyboard?: InlineButton[][],
+  priorState?: TelegramConversationState,
+  ...extraDeleteIds: Array<number | undefined | null>
+): Promise<TelegramLinkRow | null> {
+  const toDelete: Array<number | undefined | null> = [
+    ...(priorState ? collectBotTransientIds(priorState) : collectBotTransientIds(nextState)),
+    ...extraDeleteIds,
+  ];
+  await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, toDelete);
+
+  const preSendState: TelegramConversationState = {
+    ...nextState,
+    lastPromptMessageId: undefined,
+    transientPromptIds: undefined,
+  };
+  let updatedLink = await saveChatState(env.DB, chatId, lang, preSendState, linkRow);
+  const sent = await sendTelegramMessageWithId(botToken, chatId, htmlText, inlineKeyboard);
+  if (sent.messageId) {
+    updatedLink = await saveChatState(
+      env.DB,
+      chatId,
+      lang,
+      {
+        ...preSendState,
+        lastPromptMessageId: sent.messageId,
+        transientPromptIds: [sent.messageId],
+      },
+      updatedLink,
+    );
+  }
+  return updatedLink;
+}
+
 function buildWizardHandlers(
   env: TelegramBotEnv,
   deps: TelegramBotDeps,
@@ -617,6 +715,7 @@ function buildWizardHandlers(
   const wizardDeps: EnrollmentWizardDeps = {
     callTelegramApi,
     sendTelegramMessage,
+    sendTelegramMessageWithId,
     deleteTelegramMessage,
     readPublicEnrollmentConfig: deps.readPublicEnrollmentConfig,
     resolvePublicSiteOrigin: (wEnv, req) =>
@@ -630,6 +729,8 @@ function buildWizardHandlers(
   const persistDraft = async (next?: TelegramRegDraft): Promise<void> => {
     const nextState: TelegramConversationState = {
       ...(initialAttempts ? {findIdAttempts: initialAttempts} : {}),
+      ...(next?.lastPromptMessageId ? {lastPromptMessageId: next.lastPromptMessageId} : {}),
+      ...(next?.transientPromptIds?.length ? {transientPromptIds: next.transientPromptIds} : {}),
       ...(next ? {reg: next} : {}),
     };
     activeLink = await saveChatState(env.DB, chatId, lang, nextState, activeLink);
@@ -732,7 +833,10 @@ function buildMainMenuKeyboard(
     ]);
   }
 
-  rows.push([{text: t.btnLang, callback_data: 'menu:lang'}]);
+  rows.push([
+    {text: t.btnLang, callback_data: 'menu:lang'},
+    {text: t.btnClean, callback_data: 'action:clean'},
+  ]);
   return rows;
 }
 
@@ -755,14 +859,39 @@ async function sendApplicationStatusResult(
   lang: TelegramLang,
   env: TelegramBotEnv,
   rawCode: string,
+  state?: TelegramConversationState,
+  linkRow?: TelegramLinkRow | null,
+  ...extraDeleteIds: Array<number | undefined | null>
 ): Promise<boolean> {
   const t = LABELS[lang];
   const code = rawCode.trim().toUpperCase();
   if (!/^APP-\d{4}-\d{4,6}$/.test(code)) {
-    await sendTelegramMessage(botToken, chatId, t.invalidAppCode, [
-      [{text: t.btnCancel, callback_data: 'action:cancel'}],
-    ]);
+    if (state) {
+      await sendBotTransientPrompt(
+        botToken,
+        env,
+        chatId,
+        lang,
+        {step: 'await_status_code', findIdAttempts: state.findIdAttempts},
+        linkRow ?? null,
+        t.invalidAppCode,
+        [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+        state,
+        ...extraDeleteIds,
+      );
+    } else {
+      await sendTelegramMessage(botToken, chatId, t.invalidAppCode, [
+        [{text: t.btnCancel, callback_data: 'action:cancel'}],
+      ]);
+    }
     return false;
+  }
+
+  if (state || extraDeleteIds.length > 0) {
+    await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, [
+      ...(state ? collectBotTransientIds(state) : []),
+      ...extraDeleteIds,
+    ]);
   }
 
   const row = await env.DB.prepare(
@@ -1570,6 +1699,9 @@ export async function handlePostTelegramWebhook(
       const t = LABELS[ctx.lang];
 
       if (data.startsWith('reg:')) {
+        if (data === 'reg:start') {
+          await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, collectBotTransientIds(ctx.state));
+        }
         const {wizardDeps, persistDraft, clearDraftAndLinkApp} = buildWizardHandlers(
           env,
           deps,
@@ -1588,9 +1720,14 @@ export async function handlePostTelegramWebhook(
           wizardDeps,
           persistDraft,
           clearDraftAndLinkApp,
+          data === 'reg:start' ? undefined : cq.message?.message_id,
         );
       } else if (data.startsWith('lang:')) {
         const nextLang = normalizeTelegramLang(data.slice(5));
+        await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, [
+          ...collectBotTransientIds(ctx.state),
+          cq.message?.message_id,
+        ]);
         await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
         await saveChatState(
           env.DB,
@@ -1600,6 +1737,7 @@ export async function handlePostTelegramWebhook(
           ctx.link,
         );
         const nt = LABELS[nextLang];
+        // Permanent updated welcome banner in selected language
         await sendTelegramMessage(
           botToken,
           chatId,
@@ -1607,37 +1745,54 @@ export async function handlePostTelegramWebhook(
           buildMainMenuKeyboard(nextLang, publicOrigin, ctx.link, isAdminChat),
         );
       } else if (data === 'menu:lang') {
-        await sendTelegramMessage(botToken, chatId, t.langChoosePrompt, [
+        await sendBotTransientPrompt(
+          botToken,
+          env,
+          chatId,
+          ctx.lang,
+          {
+            step: 'await_lang_pick',
+            findIdAttempts: ctx.state.findIdAttempts,
+            ...(ctx.state.reg ? {reg: ctx.state.reg} : {}),
+          },
+          ctx.link,
+          t.langChoosePrompt,
           [
-            {text: 'OM • Afaan Oromo', callback_data: 'lang:OM'},
-            {text: 'AM • አማርኛ', callback_data: 'lang:AM'},
-            {text: 'EN • English', callback_data: 'lang:EN'},
+            [
+              {text: 'OM • Afaan Oromo', callback_data: 'lang:OM'},
+              {text: 'AM • አማርኛ', callback_data: 'lang:AM'},
+              {text: 'EN • English', callback_data: 'lang:EN'},
+            ],
+            [{text: t.btnCancel, callback_data: 'action:cancel'}],
           ],
-        ]);
+          ctx.state,
+        );
       } else if (data === 'menu:status') {
         await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
-        await saveChatState(
-          env.DB,
+        await sendBotTransientPrompt(
+          botToken,
+          env,
           chatId,
           ctx.lang,
           {step: 'await_status_code', findIdAttempts: ctx.state.findIdAttempts},
           ctx.link,
+          t.askAppCode,
+          [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+          ctx.state,
         );
-        await sendTelegramMessage(botToken, chatId, t.askAppCode, [
-          [{text: t.btnCancel, callback_data: 'action:cancel'}],
-        ]);
       } else if (data === 'menu:findid') {
         await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
-        await saveChatState(
-          env.DB,
+        await sendBotTransientPrompt(
+          botToken,
+          env,
           chatId,
           ctx.lang,
           {step: 'findid_name', findIdAttempts: ctx.state.findIdAttempts},
           ctx.link,
+          t.findIdStart,
+          [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+          ctx.state,
         );
-        await sendTelegramMessage(botToken, chatId, t.findIdStart, [
-          [{text: t.btnCancel, callback_data: 'action:cancel'}],
-        ]);
       } else if (data === 'menu:student') {
         if (isVerifiedStudentLink(ctx.link)) {
           await sendTelegramMessage(
@@ -1647,8 +1802,10 @@ export async function handlePostTelegramWebhook(
             buildMainMenuKeyboard(ctx.lang, publicOrigin, ctx.link, isAdminChat),
           );
         } else {
-          await saveChatState(
-            env.DB,
+          await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
+          await sendBotTransientPrompt(
+            botToken,
+            env,
             chatId,
             ctx.lang,
             {
@@ -1657,17 +1814,19 @@ export async function handlePostTelegramWebhook(
               findIdAttempts: ctx.state.findIdAttempts,
             },
             ctx.link,
+            t.linkPromptId,
+            [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+            ctx.state,
           );
-          await sendTelegramMessage(botToken, chatId, t.linkPromptId, [
-            [{text: t.btnCancel, callback_data: 'action:cancel'}],
-          ]);
         }
       } else if (data === 'menu:teacher') {
         if (isVerifiedTeacherLink(ctx.link)) {
           await sendTeacherClasses(botToken, chatId, env, ctx.link!.linked_record_id);
         } else {
-          await saveChatState(
-            env.DB,
+          await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
+          await sendBotTransientPrompt(
+            botToken,
+            env,
             chatId,
             ctx.lang,
             {
@@ -1676,10 +1835,10 @@ export async function handlePostTelegramWebhook(
               findIdAttempts: ctx.state.findIdAttempts,
             },
             ctx.link,
+            t.linkPromptId,
+            [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+            ctx.state,
           );
-          await sendTelegramMessage(botToken, chatId, t.linkPromptId, [
-            [{text: t.btnCancel, callback_data: 'action:cancel'}],
-          ]);
         }
       } else if (data === 'action:marks') {
         if (isVerifiedStudentLink(ctx.link)) {
@@ -1724,7 +1883,26 @@ export async function handlePostTelegramWebhook(
         } else {
           await sendTelegramMessage(botToken, chatId, t.adminOnly);
         }
+      } else if (data === 'action:clean') {
+        await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, collectBotTransientIds(ctx.state));
+        if (ctx.state.reg) {
+          ctx.state.reg.lastPromptMessageId = undefined;
+          ctx.state.reg.transientPromptIds = undefined;
+        }
+        await saveChatState(
+          env.DB,
+          chatId,
+          ctx.lang,
+          {
+            ...ctx.state,
+            lastPromptMessageId: undefined,
+            transientPromptIds: undefined,
+          },
+          ctx.link,
+        );
+        await sendTelegramMessage(botToken, chatId, t.cleanedMsg);
       } else if (data === 'action:unlink') {
+        await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, collectBotTransientIds(ctx.state));
         await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
         await env.DB.prepare(`DELETE FROM telegram_links WHERE chat_id = ?`).bind(chatId).run();
         await saveChatState(
@@ -1736,6 +1914,10 @@ export async function handlePostTelegramWebhook(
         );
         await sendTelegramMessage(botToken, chatId, t.unlinked);
       } else if (data === 'action:cancel') {
+        await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, [
+          ...collectBotTransientIds(ctx.state),
+          cq.message?.message_id,
+        ]);
         await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
         await saveChatState(
           env.DB,
@@ -1770,9 +1952,12 @@ export async function handlePostTelegramWebhook(
     const isAdminChat = isConfiguredAdminChat(env, chatId);
     const t = LABELS[ctx.lang];
 
-    // If single-message `/link ID PASSWORD`, delete the password message immediately
+    // If single-message `/link ID PASSWORD`, delete previous transient prompt + password message immediately
     if (/^\/link(?:@\w+)?\s+\S+\s+\S+/i.test(text)) {
-      await deleteTelegramMessage(botToken, chatId, msg?.message_id);
+      await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, [
+        ...collectBotTransientIds(ctx.state),
+        msg?.message_id,
+      ]);
       const parts = text.split(/\s+/);
       const identifier = parts[1] || '';
       const password = parts.slice(2).join(' ');
@@ -1792,13 +1977,42 @@ export async function handlePostTelegramWebhook(
       });
     }
 
-    // Slash commands override active conversational step
-    if (text.startsWith('/')) {
+    // Slash commands override active conversational step (unless entering a password that isn't a known bot command)
+    const KNOWN_BOT_COMMANDS = new Set([
+      '/start',
+      '/menu',
+      '/help',
+      '/cancel',
+      '/clean',
+      '/lang',
+      '/status',
+      '/findid',
+      '/register',
+      '/enroll',
+      '/guide',
+      '/verify',
+      '/about',
+      '/link',
+      '/unlink',
+      '/marks',
+      '/tasks',
+      '/notices',
+      '/myclasses',
+      '/pending',
+      '/summary',
+    ]);
+    const rawFirstToken = text.startsWith('/') ? text.split(/\s+/)[0].split('@')[0].toLowerCase() : '';
+    const shouldHandleAsSlashCommand =
+      text.startsWith('/') &&
+      (ctx.state.reg?.step !== 'portal_password' || KNOWN_BOT_COMMANDS.has(rawFirstToken));
+
+    if (shouldHandleAsSlashCommand) {
       const [rawCmd, ...args] = text.split(/\s+/);
       const cmd = rawCmd.split('@')[0].toLowerCase();
       const argText = args.join(' ').trim();
 
       if (cmd === '/start' || cmd === '/menu' || cmd === '/help') {
+        await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, collectBotTransientIds(ctx.state));
         await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
         await saveChatState(
           env.DB,
@@ -1807,13 +2021,39 @@ export async function handlePostTelegramWebhook(
           {findIdAttempts: ctx.state.findIdAttempts},
           ctx.link,
         );
+        // Permanent /start welcome banner — never tracked in lastPromptMessageId
         await sendTelegramMessage(
           botToken,
           chatId,
           `${t.schoolTitle}\n${t.welcomeIntro}`,
           buildMainMenuKeyboard(ctx.lang, publicOrigin, ctx.link, isAdminChat),
         );
+      } else if (cmd === '/clean') {
+        await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, [
+          ...collectBotTransientIds(ctx.state),
+          msg?.message_id,
+        ]);
+        if (ctx.state.reg) {
+          ctx.state.reg.lastPromptMessageId = undefined;
+          ctx.state.reg.transientPromptIds = undefined;
+        }
+        await saveChatState(
+          env.DB,
+          chatId,
+          ctx.lang,
+          {
+            ...ctx.state,
+            lastPromptMessageId: undefined,
+            transientPromptIds: undefined,
+          },
+          ctx.link,
+        );
+        await sendTelegramMessage(botToken, chatId, t.cleanedMsg);
       } else if (cmd === '/cancel') {
+        await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, [
+          ...collectBotTransientIds(ctx.state),
+          msg?.message_id,
+        ]);
         await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
         await saveChatState(
           env.DB,
@@ -1826,6 +2066,14 @@ export async function handlePostTelegramWebhook(
       } else if (cmd === '/lang') {
         if (argText) {
           const nextLang = normalizeTelegramLang(argText);
+          await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, [
+            ...collectBotTransientIds(ctx.state),
+            msg?.message_id,
+          ]);
+          if (ctx.state.reg) {
+            ctx.state.reg.lastPromptMessageId = undefined;
+            ctx.state.reg.transientPromptIds = undefined;
+          }
           await saveChatState(
             env.DB,
             chatId,
@@ -1835,18 +2083,43 @@ export async function handlePostTelegramWebhook(
           );
           await sendTelegramMessage(botToken, chatId, LABELS[nextLang].langSaved);
         } else {
-          await sendTelegramMessage(botToken, chatId, t.langChoosePrompt, [
+          await sendBotTransientPrompt(
+            botToken,
+            env,
+            chatId,
+            ctx.lang,
+            {
+              step: 'await_lang_pick',
+              findIdAttempts: ctx.state.findIdAttempts,
+              ...(ctx.state.reg ? {reg: ctx.state.reg} : {}),
+            },
+            ctx.link,
+            t.langChoosePrompt,
             [
-              {text: 'OM • Afaan Oromo', callback_data: 'lang:OM'},
-              {text: 'AM • አማርኛ', callback_data: 'lang:AM'},
-              {text: 'EN • English', callback_data: 'lang:EN'},
+              [
+                {text: 'OM • Afaan Oromo', callback_data: 'lang:OM'},
+                {text: 'AM • አማርኛ', callback_data: 'lang:AM'},
+                {text: 'EN • English', callback_data: 'lang:EN'},
+              ],
+              [{text: t.btnCancel, callback_data: 'action:cancel'}],
             ],
-          ]);
+            ctx.state,
+            msg?.message_id,
+          );
         }
       } else if (cmd === '/status') {
         await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
         if (argText) {
-          const done = await sendApplicationStatusResult(botToken, chatId, ctx.lang, env, argText);
+          const done = await sendApplicationStatusResult(
+            botToken,
+            chatId,
+            ctx.lang,
+            env,
+            argText,
+            ctx.state,
+            ctx.link,
+            msg?.message_id,
+          );
           if (done) {
             await saveChatState(
               env.DB,
@@ -1857,30 +2130,38 @@ export async function handlePostTelegramWebhook(
             );
           }
         } else {
-          await saveChatState(
-            env.DB,
+          await sendBotTransientPrompt(
+            botToken,
+            env,
             chatId,
             ctx.lang,
             {step: 'await_status_code', findIdAttempts: ctx.state.findIdAttempts},
             ctx.link,
+            t.askAppCode,
+            [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+            ctx.state,
+            msg?.message_id,
           );
-          await sendTelegramMessage(botToken, chatId, t.askAppCode, [
-            [{text: t.btnCancel, callback_data: 'action:cancel'}],
-          ]);
         }
       } else if (cmd === '/findid') {
         await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
-        await saveChatState(
-          env.DB,
+        await sendBotTransientPrompt(
+          botToken,
+          env,
           chatId,
           ctx.lang,
           {step: 'findid_name', findIdAttempts: ctx.state.findIdAttempts},
           ctx.link,
+          t.findIdStart,
+          [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+          ctx.state,
+          msg?.message_id,
         );
-        await sendTelegramMessage(botToken, chatId, t.findIdStart, [
-          [{text: t.btnCancel, callback_data: 'action:cancel'}],
-        ]);
       } else if (cmd === '/register' || cmd === '/enroll') {
+        await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, [
+          ...collectBotTransientIds(ctx.state),
+          msg?.message_id,
+        ]);
         await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
         const {wizardDeps, persistDraft} = buildWizardHandlers(
           env,
@@ -1906,8 +2187,9 @@ export async function handlePostTelegramWebhook(
       } else if (cmd === '/link') {
         await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
         if (argText) {
-          await saveChatState(
-            env.DB,
+          await sendBotTransientPrompt(
+            botToken,
+            env,
             chatId,
             ctx.lang,
             {
@@ -1916,23 +2198,27 @@ export async function handlePostTelegramWebhook(
               findIdAttempts: ctx.state.findIdAttempts,
             },
             ctx.link,
+            t.linkPromptPassword,
+            [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+            ctx.state,
+            msg?.message_id,
           );
-          await sendTelegramMessage(botToken, chatId, t.linkPromptPassword, [
-            [{text: t.btnCancel, callback_data: 'action:cancel'}],
-          ]);
         } else {
-          await saveChatState(
-            env.DB,
+          await sendBotTransientPrompt(
+            botToken,
+            env,
             chatId,
             ctx.lang,
             {step: 'link_id', findIdAttempts: ctx.state.findIdAttempts},
             ctx.link,
+            t.linkPromptId,
+            [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+            ctx.state,
+            msg?.message_id,
           );
-          await sendTelegramMessage(botToken, chatId, t.linkPromptId, [
-            [{text: t.btnCancel, callback_data: 'action:cancel'}],
-          ]);
         }
       } else if (cmd === '/unlink') {
+        await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, collectBotTransientIds(ctx.state));
         await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
         await env.DB.prepare(`DELETE FROM telegram_links WHERE chat_id = ?`).bind(chatId).run();
         await saveChatState(
@@ -2033,7 +2319,16 @@ export async function handlePostTelegramWebhook(
 
     // Conversational multi-step continuation
     if (ctx.state.step === 'await_status_code') {
-      const done = await sendApplicationStatusResult(botToken, chatId, ctx.lang, env, text);
+      const done = await sendApplicationStatusResult(
+        botToken,
+        chatId,
+        ctx.lang,
+        env,
+        text,
+        ctx.state,
+        ctx.link,
+        msg?.message_id,
+      );
       if (done) {
         await saveChatState(
           env.DB,
@@ -2044,8 +2339,9 @@ export async function handlePostTelegramWebhook(
         );
       }
     } else if (ctx.state.step === 'findid_name') {
-      await saveChatState(
-        env.DB,
+      await sendBotTransientPrompt(
+        botToken,
+        env,
         chatId,
         ctx.lang,
         {
@@ -2054,19 +2350,34 @@ export async function handlePostTelegramWebhook(
           findIdAttempts: ctx.state.findIdAttempts,
         },
         ctx.link,
+        t.findIdAskDob,
+        [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+        ctx.state,
+        msg?.message_id,
       );
-      await sendTelegramMessage(botToken, chatId, t.findIdAskDob, [
-        [{text: t.btnCancel, callback_data: 'action:cancel'}],
-      ]);
     } else if (ctx.state.step === 'findid_dob') {
       const cleanedDob = text.trim();
       if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanedDob)) {
-        await sendTelegramMessage(botToken, chatId, t.findIdInvalidDob, [
-          [{text: t.btnCancel, callback_data: 'action:cancel'}],
-        ]);
+        await sendBotTransientPrompt(
+          botToken,
+          env,
+          chatId,
+          ctx.lang,
+          {
+            step: 'findid_dob',
+            pendingFullName: ctx.state.pendingFullName,
+            findIdAttempts: ctx.state.findIdAttempts,
+          },
+          ctx.link,
+          t.findIdInvalidDob,
+          [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+          ctx.state,
+          msg?.message_id,
+        );
       } else {
-        await saveChatState(
-          env.DB,
+        await sendBotTransientPrompt(
+          botToken,
+          env,
           chatId,
           ctx.lang,
           {
@@ -2076,12 +2387,17 @@ export async function handlePostTelegramWebhook(
             findIdAttempts: ctx.state.findIdAttempts,
           },
           ctx.link,
+          t.findIdAskPhone,
+          [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+          ctx.state,
+          msg?.message_id,
         );
-        await sendTelegramMessage(botToken, chatId, t.findIdAskPhone, [
-          [{text: t.btnCancel, callback_data: 'action:cancel'}],
-        ]);
       }
     } else if (ctx.state.step === 'findid_phone') {
+      await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, [
+        ...collectBotTransientIds(ctx.state),
+        msg?.message_id,
+      ]);
       await handleFindIdFinalCheck(
         botToken,
         chatId,
@@ -2093,8 +2409,9 @@ export async function handlePostTelegramWebhook(
         ctx.link,
       );
     } else if (ctx.state.step === 'link_id') {
-      await saveChatState(
-        env.DB,
+      await sendBotTransientPrompt(
+        botToken,
+        env,
         chatId,
         ctx.lang,
         {
@@ -2104,12 +2421,16 @@ export async function handlePostTelegramWebhook(
           findIdAttempts: ctx.state.findIdAttempts,
         },
         ctx.link,
+        t.linkPromptPassword,
+        [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+        ctx.state,
+        msg?.message_id,
       );
-      await sendTelegramMessage(botToken, chatId, t.linkPromptPassword, [
-        [{text: t.btnCancel, callback_data: 'action:cancel'}],
-      ]);
     } else if (ctx.state.step === 'link_password') {
-      await deleteTelegramMessage(botToken, chatId, msg?.message_id);
+      await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, [
+        ...collectBotTransientIds(ctx.state),
+        msg?.message_id,
+      ]);
       await handleLinkPasswordAttempt(
         botToken,
         chatId,
@@ -2450,6 +2771,7 @@ export async function handleAdminTelegramSetup(
         {command: 'notices', description: 'View school & section notices'},
         {command: 'myclasses', description: 'View teacher sections & subjects'},
         {command: 'lang', description: 'Switch language (OM / AM / EN)'},
+        {command: 'clean', description: 'Clear temporary wizard messages'},
         {command: 'unlink', description: 'Unlink Telegram account'},
       ],
     });
