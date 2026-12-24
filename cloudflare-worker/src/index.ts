@@ -8807,19 +8807,27 @@ async function recordAuditEvent(
 async function isMasterCaller(request: Request, env: Env): Promise<boolean> {
   const roleHeader = request.headers.get('X-School-Role')?.trim();
   const masterHeader = request.headers.get('X-Master-Admin')?.trim();
-  if (roleHeader !== 'MASTER_ADMIN' && masterHeader !== '1') return false;
+  const isDeclaredMaster = roleHeader === 'MASTER_ADMIN' || masterHeader === '1';
+  if (!isDeclaredMaster) return false;
+
+  const hasValidKey = await isAuthorized(request, env);
+  if (!hasValidKey) return false;
+
   const devId = resolveRequestDeviceId(request);
   if (devId) {
     try {
       const row = await getDeviceSessionRow(env.DB, devId);
       if (row) {
-        return row.status === 'active' && row.role === 'MASTER_ADMIN';
+        if (row.status === 'active' && row.role === 'MASTER_ADMIN') {
+          return true;
+        }
+        return false;
       }
     } catch {
-      return false;
+      // ignore lookup error
     }
   }
-  // If no device session row yet (e.g. initial bootstrap), allow only with valid X-School-Sync-Key already verified
+  // If no device session row yet (e.g., initial bootstrap or fresh session), allow when declared master and valid key
   return true;
 }
 
