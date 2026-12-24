@@ -5884,3 +5884,240 @@ export async function handleAdminTelegramSetup(
     },
   );
 }
+
+const WEBAPP_APP_CODE_RE = /\bAPP-[A-Z0-9-]{4,32}\b/i;
+
+function webAppBytesToHex(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let hex = '';
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i].toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+function extractActiveAppCode(
+  linkedRecordId: string | null | undefined,
+  linkStateJson: string | null | undefined,
+  chatStateJson: string | null | undefined,
+): string | null {
+  if (typeof linkedRecordId === 'string' && /^APP-/i.test(linkedRecordId.trim())) {
+    return linkedRecordId.trim().toUpperCase();
+  }
+  for (const raw of [linkStateJson, chatStateJson]) {
+    if (typeof raw !== 'string' || !raw) continue;
+    const match = raw.match(WEBAPP_APP_CODE_RE);
+    if (match) return match[0].toUpperCase();
+  }
+  return null;
+}
+
+export async function handlePostTelegramWebAppAuth(
+  request: Request,
+  env: TelegramBotEnv,
+  deps: Pick<TelegramBotDeps, 'constantTimeEqual'>,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  const respond = (body: Record<string, unknown>, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: {
+        ...corsHeaders,
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+
+  const botToken = env.TELEGRAM_BOT_TOKEN?.trim() || '';
+  if (!botToken) {
+    return respond({ok: false, error: 'Telegram integration is not configured.'}, 503);
+  }
+
+  let rawBody: unknown;
+  try {
+    rawBody = await request.json();
+  } catch {
+    return respond({ok: false, error: 'Invalid JSON request body.'}, 400);
+  }
+
+  const initData =
+    rawBody &&
+    typeof rawBody === 'object' &&
+    typeof (rawBody as {initData?: unknown}).initData === 'string'
+      ? (rawBody as {initData: string}).initData.trim()
+      : '';
+
+  if (!initData || initData.length > 8192) {
+    return respond({ok: false, error: 'Missing or invalid Telegram initData.'}, 400);
+  }
+
+  const params = new URLSearchParams(initData);
+  const providedHash = (params.get('hash') || '').trim().toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(providedHash)) {
+    return respond({ok: false, error: 'Invalid Telegram signature format.'}, 401);
+  }
+
+  const pairs: Array<[string, string]> = [];
+  for (const [k, v] of params.entries()) {
+    if (k === 'hash') continue;
+    pairs.push([k, v]);
+  }
+  pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const dataCheckString = pairs.map(([k, v]) => `${k}=${v}`).join('\n');
+
+  const enc = new TextEncoder();
+  const webAppKey = await crypto.subtle.importKey(
+    'raw',
+    enc.encode('WebAppData'),
+    {name: 'HMAC', hash: 'SHA-256'},
+    false,
+    ['sign'],
+  );
+  const secretKeyBytes = await crypto.subtle.sign('HMAC', webAppKey, enc.encode(botToken));
+  const dataKey = await crypto.subtle.importKey(
+    'raw',
+    secretKeyBytes,
+    {name: 'HMAC', hash: 'SHA-256'},
+    false,
+    ['sign'],
+  );
+  const expectedBytes = await crypto.subtle.sign('HMAC', dataKey, enc.encode(dataCheckString));
+  const expectedHash = webAppBytesToHex(expectedBytes);
+
+  const hashValid = await deps.constantTimeEqual(expectedHash, providedHash);
+  if (!hashValid) {
+    return respond({ok: false, error: 'Invalid Telegram signature.'}, 401);
+  }
+
+  const authDateRaw = Number(params.get('auth_date') || '');
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (
+    !Number.isFinite(authDateRaw) ||
+    authDateRaw <= 0 ||
+    authDateRaw > nowSec + 300 ||
+    nowSec - authDateRaw > 86400
+  ) {
+    return respond({ok: false, error: 'Telegram session expired. Please reopen the Mini App.'}, 401);
+  }
+
+  const userRaw = params.get('user') || '';
+  const parsedUser = safeParseJson<{id?: number | string}>(userRaw, {});
+  const chatId =
+    parsedUser.id !== undefined && /^\d{1,20}$/.test(String(parsedUser.id).trim())
+      ? String(parsedUser.id).trim()
+      : '';
+  if (!chatId) {
+    return respond({ok: false, error: 'Missing verified Telegram user ID.'}, 401);
+  }
+
+  await ensureTelegramTables(env.DB);
+  const [linkRow, chatStateRow] = await Promise.all([
+    env.DB.prepare(`SELECT * FROM telegram_links WHERE chat_id = ? LIMIT 1`)
+      .bind(chatId)
+      .first<TelegramLinkRow>(),
+    env.DB.prepare(`SELECT * FROM telegram_chat_states WHERE chat_id = ? LIMIT 1`)
+      .bind(chatId)
+      .first<TelegramChatStateRow>(),
+  ]);
+
+  const preferredLang = normalizeTelegramLang(
+    linkRow?.preferred_lang || chatStateRow?.preferred_lang || 'OM',
+  );
+  const activeAppCode = extractActiveAppCode(
+    linkRow?.linked_record_id,
+    linkRow?.state_json,
+    chatStateRow?.state_json,
+  );
+
+  // Admin recognition (env.TELEGRAM_ADMIN_CHAT_ID or explicit ADMIN link)
+  if (isConfiguredAdminChat(env, chatId) || linkRow?.role === 'ADMIN') {
+    return respond({
+      ok: true,
+      linkedRole: 'ADMIN',
+      preferredLang,
+      activeAppCode,
+    });
+  }
+
+  // Linked Teacher recognition (safe public display fields only)
+  if (linkRow?.role === 'TEACHER' && linkRow.linked_record_id) {
+    const teacherRes = await env.DB.prepare(
+      `SELECT payload_json FROM sync_records WHERE collection = 'teachers' AND record_id = ? AND deleted_at IS NULL LIMIT 1`,
+    )
+      .bind(linkRow.linked_record_id)
+      .first<{payload_json: string}>();
+    if (teacherRes?.payload_json) {
+      const teacher = safeParseJson<Record<string, unknown>>(teacherRes.payload_json, {});
+      const fullName =
+        typeof teacher.fullName === 'string'
+          ? teacher.fullName.trim().slice(0, 120)
+          : typeof teacher.name === 'string'
+            ? teacher.name.trim().slice(0, 120)
+            : '';
+      const username =
+        typeof teacher.username === 'string' ? teacher.username.trim().slice(0, 80) : '';
+      return respond({
+        ok: true,
+        linkedRole: 'TEACHER',
+        username,
+        fullName,
+        preferredLang,
+      });
+    }
+  }
+
+  // Linked Student recognition (explicit allow-list: NEVER return password hashes, FIN, FAN, or oebStuCode)
+  if (
+    linkRow?.role === 'STUDENT' &&
+    linkRow.linked_record_id &&
+    !/^APP-/i.test(linkRow.linked_record_id.trim())
+  ) {
+    const studentRes = await env.DB.prepare(
+      `SELECT payload_json FROM sync_records WHERE collection = 'students' AND record_id = ? AND deleted_at IS NULL LIMIT 1`,
+    )
+      .bind(linkRow.linked_record_id)
+      .first<{payload_json: string}>();
+    if (studentRes?.payload_json) {
+      const stu = safeParseJson<Record<string, unknown>>(studentRes.payload_json, {});
+      const enrollmentId =
+        typeof stu.id === 'string' && stu.id.trim()
+          ? stu.id.trim().slice(0, 64)
+          : linkRow.linked_record_id.trim().slice(0, 64);
+      const fullName =
+        typeof stu.fullName === 'string'
+          ? stu.fullName.trim().slice(0, 120)
+          : typeof stu.name === 'string'
+            ? stu.name.trim().slice(0, 120)
+            : '';
+      const grade =
+        typeof stu.grade === 'string' || typeof stu.grade === 'number'
+          ? String(stu.grade).trim().slice(0, 16)
+          : '';
+      const section =
+        typeof stu.section === 'string' ? stu.section.trim().slice(0, 16) : '';
+      const stream =
+        typeof stu.stream === 'string' ? stu.stream.trim().slice(0, 40) : '';
+
+      return respond({
+        ok: true,
+        linkedRole: 'STUDENT',
+        enrollmentId,
+        fullName,
+        grade,
+        section,
+        stream,
+        preferredLang,
+        activeAppCode,
+      });
+    }
+  }
+
+  // Guest (unlinked or pending APP-... application)
+  return respond({
+    ok: true,
+    linkedRole: 'GUEST',
+    activeAppCode,
+    preferredLang,
+  });
+}

@@ -1,19 +1,23 @@
-import React, {useCallback, useEffect, useMemo, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
+  BookOpen,
   Calendar,
   ChevronRight,
   Cloud,
   CloudDownload,
   Eye,
   EyeOff,
+  Info,
   KeyRound,
   Loader2,
   Lock,
+  QrCode,
   RefreshCw,
   Send,
   ShieldCheck,
+  Sparkles,
   Upload,
   User,
   UserPlus,
@@ -48,6 +52,12 @@ import {
   OFFICIAL_TELEGRAM_BOT_HANDLE,
   OFFICIAL_TELEGRAM_BOT_URL,
 } from '../utils/telegramLink';
+import {
+  useTelegramBackButton,
+  useTelegramWebApp,
+  verifyTelegramWebAppInitData,
+  type TelegramWebAppAuthResult,
+} from '../utils/telegramWebApp';
 
 type SignInLang = 'en' | 'om' | 'am';
 
@@ -189,6 +199,51 @@ export const SignInPage: React.FC = () => {
     updateSettings({uiLanguage: next});
   };
 
+  // Telegram Mini App detection, chrome lock, and server-verified initData auto-recognition
+  const {isTelegramMiniApp, initData: tgInitData, triggerHaptic} = useTelegramWebApp();
+  const [tgAuth, setTgAuth] = useState<TelegramWebAppAuthResult | null>(null);
+  const [tgAuthChecked, setTgAuthChecked] = useState(false);
+  const tgLangAppliedRef = useRef(false);
+  const tgAuthRequestedRef = useRef(false);
+
+  useEffect(() => {
+    if (!isTelegramMiniApp || !tgInitData || tgAuthRequestedRef.current) return;
+    tgAuthRequestedRef.current = true;
+    const workerUrl =
+      settings.cloudSync.endpointUrl ||
+      resolveCloudflareSyncUrl() ||
+      DEFAULT_CLOUDFLARE_SYNC_URL;
+    let cancelled = false;
+    void verifyTelegramWebAppInitData(workerUrl, tgInitData).then((res) => {
+      if (cancelled) return;
+      setTgAuthChecked(true);
+      if (res.ok) {
+        setTgAuth(res);
+        if (!tgLangAppliedRef.current && res.preferredLang) {
+          tgLangAppliedRef.current = true;
+          const mapped: SignInLang =
+            res.preferredLang === 'AM' ? 'am' : res.preferredLang === 'EN' ? 'en' : 'om';
+          setUiLang(mapped);
+          updateSettings({uiLanguage: mapped});
+        }
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isTelegramMiniApp, tgInitData, settings.cloudSync.endpointUrl, updateSettings]);
+
+  const handleQuickFillStudent = () => {
+    if (!tgAuth?.enrollmentId) return;
+    triggerHaptic('success');
+    setMode('signin');
+    setError('');
+    setUsername(tgAuth.enrollmentId);
+    window.setTimeout(() => {
+      document.getElementById('signin-password')?.focus();
+    }, 60);
+  };
+
   // Forgot / Restore password state
   const [recoveryCode, setRecoveryCode] = useState('');
   const [showRecoveryCode, setShowRecoveryCode] = useState(false);
@@ -237,6 +292,18 @@ export const SignInPage: React.FC = () => {
 
   const showBootstrapAdminCard = Boolean(
     isOnline && remoteNeedsBootstrap === true && !useStandardSignInDuringBootstrap,
+  );
+
+  useTelegramBackButton(
+    isTelegramMiniApp && (mode === 'forgot' || showCloudConnect),
+    () => {
+      if (showCloudConnect) {
+        setShowCloudConnect(false);
+      } else {
+        setMode('signin');
+        setError('');
+      }
+    },
   );
 
 
@@ -664,6 +731,171 @@ export const SignInPage: React.FC = () => {
           className="w-full max-w-[440px] space-y-3"
           aria-label="Sign in to Biftu Bari Secondary School"
         >
+          {/* Executive Navy-and-Gold Telegram Digital Campus Hub (strictly inside Telegram Mini App) */}
+          {isTelegramMiniApp && (
+            <div
+              className="w-full rounded-2xl border p-3.5 text-white space-y-3 shadow-lg"
+              style={{
+                background: 'linear-gradient(135deg, #0B2545 0%, #102D54 65%, #071930 100%)',
+                borderColor: 'rgba(217, 155, 38, 0.72)',
+              }}
+              aria-label="Telegram Digital Campus Hub"
+            >
+              <div className="flex items-center gap-3">
+                <div className="w-11 h-11 rounded-full p-[2px] bg-[#D99B26] shrink-0 shadow">
+                  <img
+                    src={getEffectiveSchoolLogo(settings)}
+                    alt=""
+                    className="w-full h-full rounded-full object-cover bg-white"
+                  />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5 text-[#F6C453] shrink-0" aria-hidden="true" />
+                    <p className="text-[11px] font-bold uppercase tracking-wider text-[#F6C453] truncate">
+                      Digital Campus Mini App
+                    </p>
+                  </div>
+                  <p className="text-[11px] text-slate-200/90 truncate">
+                    Kore Woreda • West Arsi • Oromia
+                  </p>
+                </div>
+                <div
+                  className="inline-flex items-center p-0.5 rounded-lg bg-white/10 border border-white/15 shrink-0"
+                  role="group"
+                  aria-label="Mini App language"
+                >
+                  {(
+                    [
+                      {id: 'om', label: 'OM'},
+                      {id: 'am', label: 'AM'},
+                      {id: 'en', label: 'EN'},
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        triggerHaptic('light');
+                        handleLangChange(item.id);
+                      }}
+                      className="min-h-[30px] px-2 rounded-md text-[10px] font-bold transition-colors"
+                      style={
+                        uiLang === item.id
+                          ? {backgroundColor: '#D99B26', color: '#0B2545'}
+                          : {color: 'rgba(255,255,255,0.85)'}
+                      }
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {tgAuth?.linkedRole === 'STUDENT' && tgAuth.enrollmentId && (
+                <div
+                  className="rounded-xl p-3 border space-y-2"
+                  style={{
+                    backgroundColor: 'rgba(217, 155, 38, 0.14)',
+                    borderColor: 'rgba(217, 155, 38, 0.55)',
+                  }}
+                >
+                  <div className="min-w-0">
+                    <p className="text-xs font-extrabold text-white leading-snug">
+                      Welcome back, {(tgAuth.fullName || 'Student').split(/\s+/)[0]} (
+                      <span className="text-[#F6C453] font-mono">{tgAuth.enrollmentId}</span>)
+                    </p>
+                    {(tgAuth.grade || tgAuth.section) && (
+                      <p className="text-[11px] text-slate-200">
+                        {tgAuth.grade ? `Grade ${tgAuth.grade}` : ''}
+                        {tgAuth.section ? ` • Section ${tgAuth.section}` : ''}
+                        {tgAuth.stream ? ` • ${tgAuth.stream}` : ''}
+                      </p>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleQuickFillStudent}
+                    className="w-full min-h-[44px] px-3 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 shadow-sm"
+                    style={{backgroundColor: '#D99B26', color: '#0B2545'}}
+                  >
+                    <KeyRound className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span>Open My Marks &amp; Tasks</span>
+                  </button>
+                </div>
+              )}
+
+              {tgAuth?.activeAppCode && (
+                <a
+                  href={`/?enroll=1&tab=track&code=${encodeURIComponent(tgAuth.activeAppCode)}`}
+                  onClick={() => triggerHaptic('light')}
+                  className="w-full min-h-[44px] px-3 rounded-xl border flex items-center justify-between gap-2 text-xs font-bold transition-colors hover:bg-white/10"
+                  style={{
+                    backgroundColor: 'rgba(16, 185, 129, 0.16)',
+                    borderColor: 'rgba(52, 211, 153, 0.55)',
+                    color: '#ECFDF5',
+                  }}
+                >
+                  <span className="truncate">
+                    Track Application • <span className="font-mono">{tgAuth.activeAppCode}</span>
+                  </span>
+                  <ChevronRight className="w-4 h-4 shrink-0 text-emerald-300" aria-hidden="true" />
+                </a>
+              )}
+
+              {!tgAuthChecked && !tgAuth && (
+                <div className="flex items-center justify-center gap-2 text-[11px] text-slate-300 py-0.5">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#F6C453]" aria-hidden="true" />
+                  <span>Verifying Telegram profile...</span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-2">
+                {(
+                  [
+                    {
+                      href: '/?enroll=1',
+                      label: uiLang === 'om' ? 'Galmee' : uiLang === 'am' ? 'ምዝገባ' : 'Online Registration',
+                      icon: UserPlus,
+                    },
+                    {
+                      href: '/?guide=1',
+                      label: uiLang === 'om' ? 'Qajeelfama' : uiLang === 'am' ? 'መመሪያ' : 'Step-by-Step Guide',
+                      icon: BookOpen,
+                    },
+                    {
+                      href: '/?verify=1',
+                      label: uiLang === 'om' ? 'ID Mirkaneessi' : uiLang === 'am' ? 'መለያ አረጋግጥ' : 'Verify ID Card',
+                      icon: QrCode,
+                    },
+                    {
+                      href: '/?about=1',
+                      label: uiLang === 'om' ? "Waa'ee Keenya" : uiLang === 'am' ? 'ስለ ት/ቤቱ' : 'About Biftu Bari',
+                      icon: Info,
+                    },
+                  ] as const
+                ).map((action) => {
+                  const Icon = action.icon;
+                  return (
+                    <a
+                      key={action.href}
+                      href={action.href}
+                      onClick={() => triggerHaptic('light')}
+                      className="min-h-[44px] px-2.5 py-2 rounded-xl border text-[11px] font-bold text-white flex items-center gap-2 transition-colors hover:bg-white/10"
+                      style={{
+                        backgroundColor: 'rgba(255,255,255,0.06)',
+                        borderColor: 'rgba(217, 155, 38, 0.55)',
+                      }}
+                    >
+                      <Icon className="w-4 h-4 shrink-0 text-[#F6C453]" aria-hidden="true" />
+                      <span className="leading-tight min-w-0 truncate">{action.label}</span>
+                    </a>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           <div
             className="w-full rounded-2xl overflow-hidden border bg-white"
             style={{

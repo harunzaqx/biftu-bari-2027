@@ -22,6 +22,7 @@ import {
   readCachedSchoolLogo,
   refreshPublicLogoFromWorker,
 } from '../utils/schoolLogo';
+import {useTelegramBackButton, useTelegramWebApp} from '../utils/telegramWebApp';
 
 /**
  * Standalone Public QR Verification Sandbox (?verify=1).
@@ -39,6 +40,16 @@ export const PublicVerificationPage: React.FC = () => {
   const [checkedAt, setCheckedAt] = useState<string>('');
   const [trackOpen, setTrackOpen] = useState(false);
   const [trackAuthenticated, setTrackAuthenticated] = useState(false);
+  const {isTelegramMiniApp} = useTelegramWebApp();
+  useTelegramBackButton(isTelegramMiniApp, () => {
+    if (trackOpen) {
+      setTrackOpen(false);
+    } else if (window.history.length > 1) {
+      window.history.back();
+    } else {
+      window.location.href = '/';
+    }
+  });
 
   useEffect(() => {
     let robotsMeta = document.querySelector('meta[name="robots"]');

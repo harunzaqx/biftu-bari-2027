@@ -38,6 +38,11 @@ import {
   OFFICIAL_TELEGRAM_BOT_URL,
 } from '../utils/telegramLink';
 import {
+  useTelegramBackButton,
+  useTelegramMainButton,
+  useTelegramWebApp,
+} from '../utils/telegramWebApp';
+import {
   DEFAULT_ENROLLMENT_WORKER_URL,
   extractEnrollmentIdFromQrText,
   fetchPublicEnrollmentConfig,
@@ -584,12 +589,21 @@ export const OnlineEnrollmentPage: React.FC = () => {
   } | null>(null);
 
   // Track Status tab (supports both APP-... and ENR-...)
-  const [trackCode, setTrackCode] = useState('');
+  const [trackCode, setTrackCode] = useState(() => {
+    try {
+      const code = new URLSearchParams(window.location.search).get('code');
+      return code ? code.trim().toUpperCase().slice(0, 40) : '';
+    } catch {
+      return '';
+    }
+  });
   const [trackBusy, setTrackBusy] = useState(false);
   const [trackError, setTrackError] = useState('');
   const [trackStatus, setTrackStatus] = useState<PublicEnrollmentStatus | null>(null);
 
   const isMountedRef = useRef(true);
+  const enrollmentFormRef = useRef<HTMLFormElement | null>(null);
+  const {isTelegramMiniApp, triggerHaptic} = useTelegramWebApp();
 
   const stopCamera = useCallback(() => {
     if (rafRef.current !== null) {
@@ -1291,6 +1305,45 @@ export const OnlineEnrollmentPage: React.FC = () => {
     setTrackStatus(res.status);
   };
 
+  useTelegramBackButton(isTelegramMiniApp, () => {
+    if (findIdOpen) {
+      setFindIdOpen(false);
+    } else if (activeTab === 'apply' && studentType === 'New' && newStep > 0 && !receiptResult) {
+      setSubmitError('');
+      setNewStep((prev) => Math.max(0, prev - 1));
+    } else if (activeTab === 'track') {
+      setActiveTab('apply');
+    } else {
+      window.location.href = '/';
+    }
+  });
+
+  useTelegramMainButton({
+    visible: isTelegramMiniApp && activeTab === 'apply' && studentType === 'New' && !receiptResult,
+    text:
+      newStep < 3
+        ? `Continue — Step ${newStep + 1}/4`
+        : submitting
+          ? 'Submitting...'
+          : 'Submit Application',
+    loading: submitting,
+    disabled: submitting,
+    color: '#D99B26',
+    textColor: '#0B2545',
+    onClick: () => {
+      if (newStep < 3) {
+        if (validateNewStudentStep(newStep)) {
+          triggerHaptic('success');
+          setNewStep((prev) => Math.min(3, prev + 1));
+        } else {
+          triggerHaptic('error');
+        }
+      } else {
+        enrollmentFormRef.current?.requestSubmit();
+      }
+    },
+  });
+
   const grade9Fee = config?.newGrade9FeeEtb ?? config?.fees.New ?? 0;
   const transferredFee = config?.newTransferredFeeEtb ?? config?.fees.New ?? 0;
   const promotedFee = config?.promotedFeeEtb ?? config?.fees.Promoted ?? 0;
@@ -1783,7 +1836,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
               </div>
             </section>
           ) : (
-            <form onSubmit={handleSubmitApplication} className="space-y-5">
+            <form ref={enrollmentFormRef} onSubmit={handleSubmitApplication} className="space-y-5">
               {/* Step 1: Student Type & Payment Account */}
               <section
                 className="bb-card rounded-2xl p-4 sm:p-6 space-y-4 border"

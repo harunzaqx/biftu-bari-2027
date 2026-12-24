@@ -10,6 +10,7 @@ import {
   ensureTelegramTables,
   getOrGenerateAutoCardBytes,
   handleAdminTelegramSetup,
+  handlePostTelegramWebAppAuth,
   handlePostTelegramWebhook,
   primeTelegramCelebrationStickerFileId,
   primeTelegramLogoAnimationFileId,
@@ -9965,6 +9966,36 @@ export default {
         status: 405,
         headers: {'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store'},
       });
+    }
+
+    if (pathname === '/public/telegram/webapp-auth') {
+      const rawOrigin = request.headers.get('Origin');
+      const normalizedOrigin = rawOrigin ? normalizeOrigin(rawOrigin) : '';
+      const allowedOrigins = parseAllowedOrigins(env);
+      const exactMatch = Boolean(
+        normalizedOrigin && normalizedOrigin !== '*' && allowedOrigins.has(normalizedOrigin),
+      );
+      const exactCorsHeaders: Record<string, string> = {
+        Vary: 'Origin',
+        'Access-Control-Allow-Methods': 'POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type',
+        'Access-Control-Max-Age': '86400',
+        ...(exactMatch ? {'Access-Control-Allow-Origin': normalizedOrigin} : {}),
+      };
+      if (rawOrigin && !exactMatch) {
+        return jsonResponse({ok: false, error: 'Origin not allowed.'}, 403, exactCorsHeaders);
+      }
+      if (request.method === 'OPTIONS') {
+        return new Response(null, {status: 204, headers: exactCorsHeaders});
+      }
+      if (request.method === 'POST') {
+        try {
+          return await handlePostTelegramWebAppAuth(request, env, getTelegramBotDeps(), exactCorsHeaders);
+        } catch {
+          return jsonResponse({ok: false, error: 'Internal server error'}, 500, exactCorsHeaders);
+        }
+      }
+      return jsonResponse({ok: false, error: 'Method not allowed'}, 405, exactCorsHeaders);
     }
 
     if (pathname === '/public/verify') {

@@ -58,6 +58,7 @@ import {OPEN_ASSISTANT_EVENT} from '../utils/assistantContext';
 import {formatDateByMode, formatShortTime} from '../utils/ethiopianDate';
 import {buildClassFolderHierarchy} from '../utils/folderHierarchy';
 import {getEffectiveSchoolLogo} from '../utils/schoolLogo';
+import {useTelegramBackButton, useTelegramWebApp} from '../utils/telegramWebApp';
 import {AdminChatSheet} from './AdminChatSheet';
 import {ChangePasswordModal} from './ChangePasswordModal';
 import {PWAInstallBanner} from './PWAInstallBanner';
@@ -252,6 +253,23 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [scannerOpen, overflowOpen, mobileMenuOpen, activeRoute, historyStack.length, goBack]);
+
+  const {isTelegramMiniApp} = useTelegramWebApp();
+  const hasInternalBack =
+    scannerOpen ||
+    changePasswordOpen ||
+    uploadSheetOpen ||
+    overflowOpen ||
+    mobileMenuOpen ||
+    (activeRoute !== 'dashboard' && historyStack.length > 0);
+  useTelegramBackButton(isTelegramMiniApp && hasInternalBack, () => {
+    if (scannerOpen) setScannerOpen(false);
+    else if (changePasswordOpen) setChangePasswordOpen(false);
+    else if (uploadSheetOpen) setUploadSheetOpen(false);
+    else if (overflowOpen) setOverflowOpen(false);
+    else if (mobileMenuOpen) setMobileMenuOpen(false);
+    else if (activeRoute !== 'dashboard' && historyStack.length > 0) goBack();
+  });
 
   // Close overflow menu on outside click
   useEffect(() => {

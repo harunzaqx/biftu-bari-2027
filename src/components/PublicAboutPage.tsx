@@ -23,6 +23,7 @@ import {
   OFFICIAL_TELEGRAM_BOT_HANDLE,
   OFFICIAL_TELEGRAM_BOT_URL,
 } from '../utils/telegramLink';
+import {useTelegramBackButton, useTelegramWebApp} from '../utils/telegramWebApp';
 
 type AboutLang = 'om' | 'am' | 'en';
 
@@ -261,6 +262,10 @@ export const PublicAboutPage: React.FC = () => {
   const [campusFailed, setCampusFailed] = useState(false);
   const [copiedHandle, setCopiedHandle] = useState(false);
   const t = ABOUT_COPY[lang];
+  const {isTelegramMiniApp} = useTelegramWebApp();
+  useTelegramBackButton(isTelegramMiniApp, () => {
+    window.location.href = '/';
+  });
   const ethiopicFont =
     lang === 'am' ? "'Noto Sans Ethiopic', system-ui, sans-serif" : undefined;
 
