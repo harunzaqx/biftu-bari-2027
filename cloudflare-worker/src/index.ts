@@ -208,7 +208,7 @@ function buildCorsHeaders(request: Request, env: Env): Record<string, string> {
       'Content-Type, X-School-Sync-Key, X-School-Device-Id, X-School-Role, X-Master-Admin, X-School-Session-Epoch, Cache-Control',
     'Access-Control-Max-Age': '86400',
   };
-  if (origin && (allowed.has(origin) || allowed.has('*'))) {
+  if (origin && origin !== '*' && allowed.has(origin)) {
     headers['Access-Control-Allow-Origin'] = origin;
   }
   return headers;
@@ -343,7 +343,13 @@ function sanitizeAssetKey(rawKey: string): string | null {
   } catch {
     return null;
   }
-  if (!decoded || decoded.includes('..') || decoded.includes('/')) {
+  if (
+    !decoded ||
+    decoded.includes('\0') ||
+    decoded.startsWith('/') ||
+    decoded.includes('..') ||
+    decoded.includes('/')
+  ) {
     return null;
   }
   if (!/^[A-Za-z0-9._-]{1,120}$/.test(decoded)) {
@@ -617,7 +623,13 @@ function sanitizePrivateEnrollmentMediaKey(rawKey: string): string | null {
   } catch {
     return null;
   }
-  if (!decoded || decoded.includes('..') || decoded.includes('\\')) {
+  if (
+    !decoded ||
+    decoded.includes('\0') ||
+    decoded.startsWith('/') ||
+    decoded.includes('..') ||
+    decoded.includes('\\')
+  ) {
     return null;
   }
   return PRIVATE_ENROLLMENT_MEDIA_RE.test(decoded) ? decoded : null;
@@ -3041,6 +3053,17 @@ async function handlePostStudentTrack(
   env: Env,
 ): Promise<Response> {
   const publicCors = buildPublicVerifyCorsHeaders();
+  const clientIp = extractClientIp(request);
+  if (!checkEndpointRateLimit(studentAuthRateLimitMap, clientIp, 12, 60_000, Date.now())) {
+    return jsonResponse(
+      {ok: false, error: 'Too many login attempts. Please wait a minute and try again.'},
+      429,
+      {...publicCors, 'Retry-After': '60'},
+    );
+  }
+  if (isOversizedContentLength(request, 16_384)) {
+    return jsonResponse({ok: false, error: 'Request payload too large.'}, 413, publicCors);
+  }
   const genericUnauthorized = () =>
     jsonResponse({ok: false, error: 'Invalid credentials.'}, 401, publicCors);
 
@@ -3829,6 +3852,17 @@ async function handlePostStudentMaterialAttachment(
   env: Env,
 ): Promise<Response> {
   const publicCors = buildPublicVerifyCorsHeaders();
+  const clientIp = extractClientIp(request);
+  if (!checkEndpointRateLimit(studentAttachmentRateLimitMap, clientIp, 20, 60_000, Date.now())) {
+    return jsonResponse(
+      {ok: false, error: 'Too many requests. Please wait a minute and try again.'},
+      429,
+      {...publicCors, 'Retry-After': '60'},
+    );
+  }
+  if (isOversizedContentLength(request, 16_384)) {
+    return jsonResponse({ok: false, error: 'Request payload too large.'}, 413, publicCors);
+  }
   const deny = () => jsonResponse({ok: false, error: 'Unauthorized'}, 401, publicCors);
 
   let body: {enrollmentCode?: unknown; password?: unknown; materialId?: unknown};
@@ -5202,8 +5236,19 @@ async function handlePostPublicEnroll(
   env: Env,
   ctx?: ExecutionContext,
 ): Promise<Response> {
-  await ensureSchemaUpgrades(env.DB);
   const publicCors = buildPublicVerifyCorsHeaders();
+  const clientIp = extractClientIp(request);
+  if (!checkEndpointRateLimit(publicEnrollRateLimitMap, clientIp, 10, 5 * 60_000, Date.now())) {
+    return jsonResponse(
+      {ok: false, error: 'Too many registration submissions. Please wait a few minutes and try again.'},
+      429,
+      {...publicCors, 'Retry-After': '300'},
+    );
+  }
+  if (isOversizedContentLength(request, 12 * 1024 * 1024)) {
+    return jsonResponse({ok: false, error: 'Upload payload exceeds maximum allowed size.'}, 413, publicCors);
+  }
+  await ensureSchemaUpgrades(env.DB);
   const contentTypeHeader = (request.headers.get('content-type') || '').toLowerCase();
   const isMultipart = contentTypeHeader.includes('multipart/form-data');
 
@@ -5803,6 +5848,14 @@ async function handleGetPublicEnrollmentStatus(
   env: Env,
 ): Promise<Response> {
   const publicCors = buildPublicVerifyCorsHeaders();
+  const clientIp = extractClientIp(request);
+  if (!checkEndpointRateLimit(enrollmentStatusRateLimitMap, clientIp, 30, 60_000, Date.now())) {
+    return jsonResponse(
+      {found: false, message: 'Too many requests. Please wait a minute and try again.'},
+      429,
+      {...publicCors, 'Retry-After': '60'},
+    );
+  }
   const url = new URL(request.url);
   const rawCode = (url.searchParams.get('code') || '').trim().toUpperCase();
   const isAppCode = APPLICATION_CODE_RE.test(rawCode);
@@ -5889,6 +5942,52 @@ async function handleGetPublicEnrollmentStatus(
 const FIND_ID_RATE_WINDOW_MS = 60 * 1000;
 const FIND_ID_RATE_MAX_REQUESTS = 8;
 const findIdRateLimitMap = new Map<string, number[]>();
+const publicEnrollRateLimitMap = new Map<string, number[]>();
+const enrollmentStatusRateLimitMap = new Map<string, number[]>();
+const studentAuthRateLimitMap = new Map<string, number[]>();
+const studentAttachmentRateLimitMap = new Map<string, number[]>();
+const webAppAuthRateLimitMap = new Map<string, number[]>();
+
+function extractClientIp(request: Request): string {
+  return (
+    (request.headers.get('CF-Connecting-IP') || '').trim() ||
+    (request.headers.get('X-Forwarded-For') || '').split(',')[0].trim() ||
+    'unknown'
+  );
+}
+
+function isOversizedContentLength(request: Request, maxBytes: number): boolean {
+  const raw = request.headers.get('Content-Length');
+  if (!raw) return false;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > maxBytes;
+}
+
+function checkEndpointRateLimit(
+  bucket: Map<string, number[]>,
+  clientKey: string,
+  maxRequests: number,
+  windowMs: number,
+  nowMs: number,
+): boolean {
+  const cutoff = nowMs - windowMs;
+  const existing = bucket.get(clientKey) || [];
+  const recent = existing.filter((t) => t > cutoff);
+  if (recent.length >= maxRequests) {
+    bucket.set(clientKey, recent);
+    return false;
+  }
+  recent.push(nowMs);
+  bucket.set(clientKey, recent);
+  if (bucket.size > 500) {
+    for (const [k, list] of bucket.entries()) {
+      const kept = list.filter((t) => t > cutoff);
+      if (kept.length === 0) bucket.delete(k);
+      else bucket.set(k, kept);
+    }
+  }
+  return true;
+}
 
 function buildExactOriginPublicCors(
   request: Request,
@@ -5954,6 +6053,9 @@ async function handlePostFindEnrollmentId(
       429,
       {...corsHeaders, 'Retry-After': '60'},
     );
+  }
+  if (isOversizedContentLength(request, 16_384)) {
+    return jsonResponse({ok: false, error: 'Request payload too large.'}, 413, corsHeaders);
   }
 
   let body: {
@@ -6856,6 +6958,9 @@ async function handlePostCbeSmsWebhook(
     return jsonResponse({ok: false, error: 'Unauthorized'}, 401, corsHeaders);
   }
 
+  if (isOversizedContentLength(request, 64_000)) {
+    return jsonResponse({ok: false, error: 'Request payload too large.'}, 413, corsHeaders);
+  }
   let body: Record<string, unknown>;
   try {
     body = (await request.json()) as Record<string, unknown>;
@@ -8961,6 +9066,9 @@ async function handlePostMasterLogin(
       {...corsHeaders, 'Retry-After': '60'},
     );
   }
+  if (isOversizedContentLength(request, 16_384)) {
+    return jsonResponse({ok: false, error: 'Request payload too large.'}, 413, corsHeaders);
+  }
 
   const genericUnauthorized = () =>
     jsonResponse({ok: false, error: 'Invalid credentials.'}, 401, corsHeaders);
@@ -9989,6 +10097,17 @@ export default {
         return new Response(null, {status: 204, headers: exactCorsHeaders});
       }
       if (request.method === 'POST') {
+        const clientIp = extractClientIp(request);
+        if (!checkEndpointRateLimit(webAppAuthRateLimitMap, clientIp, 20, 60_000, Date.now())) {
+          return jsonResponse(
+            {ok: false, error: 'Too many verification requests. Please wait a minute.'},
+            429,
+            {...exactCorsHeaders, 'Retry-After': '60'},
+          );
+        }
+        if (isOversizedContentLength(request, 16_384)) {
+          return jsonResponse({ok: false, error: 'Request payload too large.'}, 413, exactCorsHeaders);
+        }
         try {
           return await handlePostTelegramWebAppAuth(request, env, getTelegramBotDeps(), exactCorsHeaders);
         } catch {
@@ -10495,7 +10614,11 @@ export default {
 
       if (pathname === '/admin/telegram/setup') {
         const rawOrigin = request.headers.get('Origin');
-        if (rawOrigin && !parseAllowedOrigins(env).has(normalizeOrigin(rawOrigin))) {
+        const normalizedSetupOrigin = rawOrigin ? normalizeOrigin(rawOrigin) : '';
+        if (
+          rawOrigin &&
+          (normalizedSetupOrigin === '*' || !parseAllowedOrigins(env).has(normalizedSetupOrigin))
+        ) {
           return jsonResponse({ok: false, error: 'Origin not allowed.'}, 403, corsHeaders);
         }
         const headerRole = request.headers.get('X-School-Role')?.trim();

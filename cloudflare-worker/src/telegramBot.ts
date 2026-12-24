@@ -173,6 +173,44 @@ const BOT_LOGO_MEDIA_STATE_KEY = '__BOT_LOGO_MEDIA__';
 const BOT_SECTION_MEDIA_STATE_KEY = '__BOT_SECTION_MEDIA__';
 
 let telegramTablesReady = false;
+const recentProcessedUpdateIds = new Set<number>();
+
+async function markTelegramUpdateProcessed(db: D1Database, updateId: number): Promise<boolean> {
+  if (!Number.isFinite(updateId) || updateId <= 0) return true;
+  if (recentProcessedUpdateIds.has(updateId)) {
+    return false;
+  }
+  const nowIso = new Date().toISOString();
+  try {
+    const res = await db
+      .prepare(
+        `INSERT OR IGNORE INTO telegram_processed_updates (update_id, processed_at)
+         VALUES (?, ?)`,
+      )
+      .bind(Math.floor(updateId), nowIso)
+      .run();
+    const inserted = (res.meta?.changes ?? 1) > 0;
+    if (!inserted) {
+      return false;
+    }
+    if (recentProcessedUpdateIds.size > 1000) {
+      recentProcessedUpdateIds.clear();
+    }
+    recentProcessedUpdateIds.add(updateId);
+    // Periodically prune processed IDs older than 24 hours
+    if (Math.random() < 0.05) {
+      const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+      await db
+        .prepare(`DELETE FROM telegram_processed_updates WHERE processed_at < ?`)
+        .bind(cutoff)
+        .run()
+        .catch(() => {});
+    }
+    return true;
+  } catch {
+    return true;
+  }
+}
 
 export async function ensureTelegramTables(db: D1Database): Promise<void> {
   if (telegramTablesReady) return;
@@ -222,6 +260,14 @@ export async function ensureTelegramTables(db: D1Database): Promise<void> {
            guide_video_r2_key TEXT,
            guide_video_file_id TEXT,
            updated_at TEXT NOT NULL
+         )`,
+      )
+      .run();
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS telegram_processed_updates (
+           update_id INTEGER PRIMARY KEY,
+           processed_at TEXT NOT NULL
          )`,
       )
       .run();
@@ -3619,6 +3665,14 @@ export async function handlePostTelegramWebhook(
     });
   }
 
+  const contentLength = Number(request.headers.get('Content-Length') || '');
+  if (Number.isFinite(contentLength) && contentLength > 262_144) {
+    return new Response(JSON.stringify({ok: false, error: 'Payload too large'}), {
+      status: 413,
+      headers: {'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store'},
+    });
+  }
+
   let update: TelegramUpdate;
   try {
     update = (await request.json()) as TelegramUpdate;
@@ -3630,6 +3684,15 @@ export async function handlePostTelegramWebhook(
   }
 
   await ensureTelegramTables(env.DB);
+  if (typeof update.update_id === 'number') {
+    const isFresh = await markTelegramUpdateProcessed(env.DB, update.update_id);
+    if (!isFresh) {
+      return new Response(JSON.stringify({ok: true, duplicate: true}), {
+        status: 200,
+        headers: {'Content-Type': 'application/json; charset=utf-8'},
+      });
+    }
+  }
   const publicOrigin = deps.resolvePublicSiteOrigin(env, request);
 
   try {

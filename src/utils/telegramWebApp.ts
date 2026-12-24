@@ -317,12 +317,15 @@ export async function verifyTelegramWebAppInitData(
   if (!cleanBase || !cleanInit) {
     return {ok: false, error: 'Missing Telegram Mini App context.'};
   }
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 12_000);
   try {
     const res = await fetch(`${cleanBase}/public/telegram/webapp-auth`, {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({initData: cleanInit}),
       cache: 'no-store',
+      signal: controller.signal,
     });
     const data = (await res.json().catch(() => null)) as TelegramWebAppAuthResult | null;
     if (!res.ok || !data?.ok) {
@@ -331,5 +334,7 @@ export async function verifyTelegramWebAppInitData(
     return data;
   } catch {
     return {ok: false, error: 'Could not verify Telegram session right now.'};
+  } finally {
+    window.clearTimeout(timer);
   }
 }

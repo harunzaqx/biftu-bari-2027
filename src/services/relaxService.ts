@@ -259,11 +259,14 @@ export async function searchRelaxMedia(
   };
 
   const qs = new URLSearchParams({q: query, mode});
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 12_000);
   try {
     const res = await fetch(`${base}/admin/relax/search?${qs.toString()}`, {
       method: 'GET',
       headers,
       cache: 'no-store',
+      signal: controller.signal,
     });
     const data = (await res.json().catch(() => null)) as Partial<RelaxSearchResponse> | null;
     if (!res.ok || !data?.ok) {
@@ -319,5 +322,7 @@ export async function searchRelaxMedia(
       stations: [],
       error: 'Could not reach the music search service. Check your connection.',
     };
+  } finally {
+    window.clearTimeout(timer);
   }
 }
