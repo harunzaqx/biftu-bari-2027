@@ -4574,40 +4574,64 @@ export async function handlePostTelegramWebhook(
       if (cmd === '/start') {
         await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, collectBotTransientIds(ctx.state));
         await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
-        const startCard = await renderBotCard(
-          botToken,
-          chatId,
-          env,
-          'welcome',
-          TRILINGUAL_START_PROMPT,
-          TRILINGUAL_LANG_BUTTONS,
-        );
-        if (startCard.ok && startCard.messageId) {
-          await saveChatState(
+        const deepLinkMatch = /^lang_(OM|AM|EN)$/i.exec(argText);
+        if (deepLinkMatch) {
+          const nextLang = normalizeTelegramLang(deepLinkMatch[1].toUpperCase());
+          const updatedLink = await saveChatState(
             env.DB,
             chatId,
-            ctx.lang,
-            {
-              step: 'await_lang_pick',
-              findIdAttempts: ctx.state.findIdAttempts,
-              activeWizardMessageId: startCard.messageId,
-              lastPromptMessageId: startCard.messageId,
-              transientPromptIds: [startCard.messageId],
-            },
+            nextLang,
+            {findIdAttempts: ctx.state.findIdAttempts},
             ctx.link,
+            true,
+          );
+          const nt = LABELS[nextLang];
+          await renderBotCard(
+            botToken,
+            chatId,
+            env,
+            'menu',
+            `${nt.langSaved}\n\n${nt.schoolTitle}\n${nt.welcomeIntro}`,
+            buildMainMenuKeyboard(nextLang, publicOrigin, updatedLink, isAdminChat),
+            undefined,
+            {allowLongSplit: true},
           );
         } else {
-          await sendWelcomeStickerMedia(botToken, chatId, env).catch(() => {});
-          await sendBotTransientPrompt(
+          const startCard = await renderBotCard(
             botToken,
-            env,
             chatId,
-            ctx.lang,
-            {step: 'await_lang_pick', findIdAttempts: ctx.state.findIdAttempts},
-            ctx.link,
+            env,
+            'welcome',
             TRILINGUAL_START_PROMPT,
             TRILINGUAL_LANG_BUTTONS,
           );
+          if (startCard.ok && startCard.messageId) {
+            await saveChatState(
+              env.DB,
+              chatId,
+              ctx.lang,
+              {
+                step: 'await_lang_pick',
+                findIdAttempts: ctx.state.findIdAttempts,
+                activeWizardMessageId: startCard.messageId,
+                lastPromptMessageId: startCard.messageId,
+                transientPromptIds: [startCard.messageId],
+              },
+              ctx.link,
+            );
+          } else {
+            await sendWelcomeStickerMedia(botToken, chatId, env).catch(() => {});
+            await sendBotTransientPrompt(
+              botToken,
+              env,
+              chatId,
+              ctx.lang,
+              {step: 'await_lang_pick', findIdAttempts: ctx.state.findIdAttempts},
+              ctx.link,
+              TRILINGUAL_START_PROMPT,
+              TRILINGUAL_LANG_BUTTONS,
+            );
+          }
         }
       } else if (cmd === '/menu' || cmd === '/help') {
         await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, collectBotTransientIds(ctx.state));

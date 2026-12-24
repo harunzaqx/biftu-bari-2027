@@ -483,8 +483,16 @@ export const OnlineEnrollmentPage: React.FC = () => {
   const [configLoading, setConfigLoading] = useState(true);
   const [configError, setConfigError] = useState('');
 
-  // Portal language for prominent returning-student warning (OM default, AM, EN)
-  const [portalLang, setPortalLang] = useState<PortalLang>('om');
+  // Portal language for prominent returning-student warning & UI (OM default, or ?lang=OM|AM|EN)
+  const [portalLang, setPortalLang] = useState<PortalLang>(() => {
+    const raw = new URLSearchParams(window.location.search)
+      .get('lang')
+      ?.trim()
+      .toUpperCase();
+    if (raw === 'AM') return 'am';
+    if (raw === 'EN') return 'en';
+    return 'om';
+  });
 
   // Shared type & payment fields
   const [studentType, setStudentType] = useState<StudentAdmissionType>('New');

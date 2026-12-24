@@ -16,3 +16,9 @@ export const OFFICIAL_TELEGRAM_BOT_HANDLE = rawBotHandle
     ? rawBotHandle
     : `@${rawBotHandle}`
   : '@BiftuBariSchoolBot';
+
+export function getTelegramBotDeepLink(startParam?: string): string {
+  const clean = startParam?.trim();
+  if (!clean) return OFFICIAL_TELEGRAM_BOT_URL;
+  return `${OFFICIAL_TELEGRAM_BOT_URL}?start=${encodeURIComponent(clean)}`;
+}
