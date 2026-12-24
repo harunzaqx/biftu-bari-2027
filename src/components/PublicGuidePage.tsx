@@ -16,8 +16,14 @@ import {
   OFFICIAL_TELEGRAM_BOT_URL,
 } from '../utils/telegramLink';
 import {useTelegramBackButton, useTelegramWebApp} from '../utils/telegramWebApp';
+import {
+  PublicLanguageGate,
+  readExplicitUrlLang,
+  replaceUrlLang,
+  type PublicPortalLang,
+} from './PublicLanguageGate';
 
-type GuideLang = 'om' | 'am' | 'en';
+type GuideLang = PublicPortalLang;
 
 interface GuideCopy {
   back: string;
@@ -219,7 +225,15 @@ const GUIDE_COPY: Record<GuideLang, GuideCopy> = {
 };
 
 export const PublicGuidePage: React.FC = () => {
-  const [lang, setLang] = useState<GuideLang>('om');
+  const [langConfirmed, setLangConfirmed] = useState<boolean>(
+    () => readExplicitUrlLang() !== null,
+  );
+  const [lang, setLang] = useState<GuideLang>(() => readExplicitUrlLang() ?? 'om');
+  const selectLang = (next: GuideLang) => {
+    setLang(next);
+    replaceUrlLang(next);
+    setLangConfirmed(true);
+  };
   const t = GUIDE_COPY[lang];
   const {isTelegramMiniApp} = useTelegramWebApp();
   useTelegramBackButton(isTelegramMiniApp, () => {
@@ -243,6 +257,16 @@ export const PublicGuidePage: React.FC = () => {
     }
     return SCHOOL_CREST_URL;
   }, []);
+
+  if (!langConfirmed) {
+    return (
+      <PublicLanguageGate
+        destination="guide"
+        schoolLogo={schoolLogo}
+        onSelect={selectLang}
+      />
+    );
+  }
 
   return (
     <div
@@ -276,7 +300,7 @@ export const PublicGuidePage: React.FC = () => {
                 <button
                   key={code}
                   type="button"
-                  onClick={() => setLang(code)}
+                  onClick={() => selectLang(code)}
                   className="min-h-[34px] px-2.5 rounded-md text-[11px] font-bold transition-colors"
                   style={
                     lang === code

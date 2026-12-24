@@ -76,7 +76,6 @@ const SIGNIN_COPY: Record<
     enrollSub: string;
     tgTitle: string;
     tgSub: string;
-    chooseLangLabel: string;
     guideTitle: string;
     guideBody: string;
     aboutTitle: string;
@@ -97,7 +96,6 @@ const SIGNIN_COPY: Record<
     tgTitle: `${OFFICIAL_TELEGRAM_BOT_HANDLE} — Telegram Assistant`,
     tgSub:
       'Register, track APP-... status, find ENR ID & get class notices in Afaan Oromo, Amharic & English',
-    chooseLangLabel: 'Choose Language:',
     guideTitle: 'Online Self-Registration Guide',
     guideBody: 'Step-by-step instructions, required codes, portrait & receipt rules',
     aboutTitle: 'About Biftu Bari Secondary School',
@@ -117,7 +115,6 @@ const SIGNIN_COPY: Record<
     tgTitle: `${OFFICIAL_TELEGRAM_BOT_HANDLE} — Gargaaraa Telegram`,
     tgSub:
       'Afaan Oromoo, Amaariffaa & Ingiliffaan galmaa\'i, haala APP-... hordofi, ID ENR barbaadi & beeksisa argadhu',
-    chooseLangLabel: 'Afaan Filadhu:',
     guideTitle: 'Qajeelfama Galmee Toora Interneetii',
     guideBody: 'Tarkaanfiiwwan galmee, koodii barbaachisu, suuraa & nagahee',
     aboutTitle: 'Waa\'ee M.B. Sad. 2ffaa Biiftuu Barii',
@@ -137,7 +134,6 @@ const SIGNIN_COPY: Record<
     tgTitle: `${OFFICIAL_TELEGRAM_BOT_HANDLE} — የቴሌግራም ረዳት`,
     tgSub:
       'በአፋን ኦሮሞ፣ በአማርኛ እና በእንግሊዝኛ ይመዝገቡ፣ APP-... ይከታተሉ፣ ENR መለያ ይፈልጉ እና ማስታወቂያ ያግኙ',
-    chooseLangLabel: 'ቋንቋ ይምረጡ:',
     guideTitle: 'የመስመር ላይ ምዝገባ መመሪያ',
     guideBody: 'የደረጃ በደረጃ መመሪያ፣ የሚያስፈልጉ ኮዶች፣ ፎቶና ደረሰኝ',
     aboutTitle: 'ስለ ቢፍቱ ባሪ ሁለተኛ ደረጃ ትምህርት ቤት',
@@ -1637,106 +1633,48 @@ export const SignInPage: React.FC = () => {
 
             {/* Compact Card Footer */}
             <footer className="mt-4 pt-3.5 border-t border-slate-100 flex flex-col items-center gap-2.5">
-              <div
-                className="w-full rounded-xl border text-left overflow-hidden"
+              <a
+                href="/?enroll=1"
+                className="w-full min-h-[56px] px-4 py-2.5 rounded-xl border text-left transition-colors hover:opacity-95 flex items-center gap-3"
                 style={{
                   backgroundColor: 'rgba(217, 155, 38, 0.14)',
                   borderColor: 'rgba(217, 155, 38, 0.6)',
                   color: '#0B2545',
                 }}
               >
-                <a
-                  href="/?enroll=1"
-                  className="w-full min-h-[56px] px-3.5 sm:px-4 pt-2.5 pb-2 transition-opacity hover:opacity-90 flex items-center gap-3"
-                >
-                  <span className="w-9 h-9 rounded-lg bg-[#0B2545] text-[#F6C453] inline-flex items-center justify-center shrink-0">
-                    <UserPlus className="w-4 h-4" aria-hidden="true" />
+                <span className="w-9 h-9 rounded-lg bg-[#0B2545] text-[#F6C453] inline-flex items-center justify-center shrink-0">
+                  <UserPlus className="w-4 h-4" aria-hidden="true" />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block text-xs font-extrabold leading-tight">
+                    {t.enrollBtn}
                   </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block text-xs font-extrabold leading-tight">
-                      {t.enrollBtn}
-                    </span>
-                    <span className="block text-[11px] font-medium text-slate-700 leading-snug mt-0.5">
-                      {t.enrollSub}
-                    </span>
+                  <span className="block text-[11px] font-medium text-slate-700 leading-snug mt-0.5">
+                    {t.enrollSub}
                   </span>
-                  <ChevronRight className="w-4 h-4 shrink-0 text-[#0B2545]" aria-hidden="true" />
-                </a>
-                <div className="px-3.5 sm:px-4 pb-2.5">
-                  <div className="border-t border-[#D99B26]/35 pt-2 min-[400px]:ml-12 flex flex-col gap-1.5">
-                    <span className="text-[10px] font-semibold tracking-wide text-[#0B2545]/75">
-                      {t.chooseLangLabel}
-                    </span>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {(
-                        [
-                          {code: 'OM', label: 'Afaan Oromo'},
-                          {code: 'AM', label: 'አማርኛ'},
-                          {code: 'EN', label: 'English'},
-                        ] as const
-                      ).map((opt) => (
-                        <a
-                          key={opt.code}
-                          href={`/?enroll=1&lang=${opt.code}`}
-                          onClick={(e) => e.stopPropagation()}
-                          className="min-h-[36px] px-2.5 rounded-full border border-[#0B2545]/25 bg-white/85 hover:bg-[#0B2545] hover:text-[#F6C453] hover:border-[#0B2545] text-[#0B2545] text-[11px] font-bold inline-flex items-center justify-center whitespace-nowrap transition-colors"
-                        >
-                          {opt.label}
-                        </a>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              </div>
+                </span>
+                <ChevronRight className="w-4 h-4 shrink-0 text-[#0B2545]" aria-hidden="true" />
+              </a>
 
-              <div className="w-full rounded-xl border border-[#D99B26]/65 bg-[#0B2545] text-white text-left shadow-sm overflow-hidden">
-                <a
-                  href={OFFICIAL_TELEGRAM_BOT_URL}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="w-full min-h-[52px] px-3.5 sm:px-4 pt-2.5 pb-2 transition-colors hover:bg-[#13345e] flex items-center gap-3"
-                >
-                  <span className="w-9 h-9 rounded-lg bg-[#D99B26]/20 border border-[#D99B26]/55 text-[#F6C453] inline-flex items-center justify-center shrink-0">
-                    <Send className="w-4 h-4" aria-hidden="true" />
+              <a
+                href={getTelegramBotDeepLink('welcome')}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="w-full min-h-[52px] px-4 py-2.5 rounded-xl border border-[#D99B26]/65 bg-[#0B2545] text-white text-left transition-colors hover:bg-[#13345e] flex items-center gap-3 shadow-sm"
+              >
+                <span className="w-9 h-9 rounded-lg bg-[#D99B26]/20 border border-[#D99B26]/55 text-[#F6C453] inline-flex items-center justify-center shrink-0">
+                  <Send className="w-4 h-4" aria-hidden="true" />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block text-xs font-extrabold leading-tight text-white">
+                    {t.tgTitle}
                   </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block text-xs font-extrabold leading-tight text-white">
-                      {t.tgTitle}
-                    </span>
-                    <span className="block text-[11px] font-medium text-slate-200 leading-snug mt-0.5">
-                      {t.tgSub}
-                    </span>
+                  <span className="block text-[11px] font-medium text-slate-200 leading-snug mt-0.5">
+                    {t.tgSub}
                   </span>
-                  <ChevronRight className="w-4 h-4 shrink-0 text-[#F6C453]" aria-hidden="true" />
-                </a>
-                <div className="px-3.5 sm:px-4 pb-2.5">
-                  <div className="border-t border-[#D99B26]/30 pt-2 min-[400px]:ml-12 flex flex-col gap-1.5">
-                    <span className="text-[10px] font-semibold tracking-wide text-[#F6C453]/90">
-                      {t.chooseLangLabel}
-                    </span>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {(
-                        [
-                          {code: 'OM', label: 'Afaan Oromo'},
-                          {code: 'AM', label: 'አማርኛ'},
-                          {code: 'EN', label: 'English'},
-                        ] as const
-                      ).map((opt) => (
-                        <a
-                          key={opt.code}
-                          href={getTelegramBotDeepLink(`lang_${opt.code}`)}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          onClick={(e) => e.stopPropagation()}
-                          className="min-h-[36px] px-2.5 rounded-full border border-[#D99B26]/65 bg-[#D99B26]/15 hover:bg-[#D99B26] hover:text-[#0B2545] text-[#F6C453] text-[11px] font-bold inline-flex items-center justify-center whitespace-nowrap transition-colors"
-                        >
-                          {opt.label}
-                        </a>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              </div>
+                </span>
+                <ChevronRight className="w-4 h-4 shrink-0 text-[#F6C453]" aria-hidden="true" />
+              </a>
 
               <div className="flex flex-wrap items-center justify-center gap-2 text-[11px]">
                 <span

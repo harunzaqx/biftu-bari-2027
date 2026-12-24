@@ -24,8 +24,14 @@ import {
   OFFICIAL_TELEGRAM_BOT_URL,
 } from '../utils/telegramLink';
 import {useTelegramBackButton, useTelegramWebApp} from '../utils/telegramWebApp';
+import {
+  PublicLanguageGate,
+  readExplicitUrlLang,
+  replaceUrlLang,
+  type PublicPortalLang,
+} from './PublicLanguageGate';
 
-type AboutLang = 'om' | 'am' | 'en';
+type AboutLang = PublicPortalLang;
 
 interface AboutCopy {
   back: string;
@@ -258,7 +264,15 @@ const ABOUT_COPY: Record<AboutLang, AboutCopy> = {
 };
 
 export const PublicAboutPage: React.FC = () => {
-  const [lang, setLang] = useState<AboutLang>('om');
+  const [langConfirmed, setLangConfirmed] = useState<boolean>(
+    () => readExplicitUrlLang() !== null,
+  );
+  const [lang, setLang] = useState<AboutLang>(() => readExplicitUrlLang() ?? 'om');
+  const selectLang = (next: AboutLang) => {
+    setLang(next);
+    replaceUrlLang(next);
+    setLangConfirmed(true);
+  };
   const [campusFailed, setCampusFailed] = useState(false);
   const [copiedHandle, setCopiedHandle] = useState(false);
   const t = ABOUT_COPY[lang];
@@ -333,6 +347,16 @@ export const PublicAboutPage: React.FC = () => {
     }
   };
 
+  if (!langConfirmed) {
+    return (
+      <PublicLanguageGate
+        destination="about"
+        schoolLogo={schoolLogo}
+        onSelect={selectLang}
+      />
+    );
+  }
+
   return (
     <div
       className="min-h-[100dvh] bg-[#F8FAFC] text-slate-900 flex flex-col"
@@ -380,7 +404,7 @@ export const PublicAboutPage: React.FC = () => {
                 <button
                   key={code}
                   type="button"
-                  onClick={() => setLang(code)}
+                  onClick={() => selectLang(code)}
                   className="min-h-[34px] px-2.5 rounded-md text-[11px] font-bold transition-colors"
                   style={
                     lang === code

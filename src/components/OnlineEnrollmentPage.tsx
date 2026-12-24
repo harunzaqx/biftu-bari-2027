@@ -95,8 +95,14 @@ import {
   refreshPublicLogoFromWorker,
 } from '../utils/schoolLogo';
 import {PortraitAdjusterSheet} from './PortraitAdjusterSheet';
+import {
+  PublicLanguageGate,
+  readExplicitUrlLang,
+  replaceUrlLang,
+  type PublicPortalLang,
+} from './PublicLanguageGate';
 
-type PortalLang = 'om' | 'am' | 'en';
+type PortalLang = PublicPortalLang;
 
 const RETURNING_BANNER_COPY: Record<PortalLang, {title: string; body: string; guideLabel: string}> = {
   om: {
@@ -483,16 +489,18 @@ export const OnlineEnrollmentPage: React.FC = () => {
   const [configLoading, setConfigLoading] = useState(true);
   const [configError, setConfigError] = useState('');
 
-  // Portal language for prominent returning-student warning & UI (OM default, or ?lang=OM|AM|EN)
-  const [portalLang, setPortalLang] = useState<PortalLang>(() => {
-    const raw = new URLSearchParams(window.location.search)
-      .get('lang')
-      ?.trim()
-      .toUpperCase();
-    if (raw === 'AM') return 'am';
-    if (raw === 'EN') return 'en';
-    return 'om';
-  });
+  // Portal language gate & active language (shows chooser first if ?lang= is missing)
+  const [langConfirmed, setLangConfirmed] = useState<boolean>(
+    () => readExplicitUrlLang() !== null,
+  );
+  const [portalLang, setPortalLang] = useState<PortalLang>(
+    () => readExplicitUrlLang() ?? 'om',
+  );
+  const selectPortalLang = useCallback((next: PortalLang) => {
+    setPortalLang(next);
+    replaceUrlLang(next);
+    setLangConfirmed(true);
+  }, []);
 
   // Shared type & payment fields
   const [studentType, setStudentType] = useState<StudentAdmissionType>('New');
@@ -1544,6 +1552,16 @@ export const OnlineEnrollmentPage: React.FC = () => {
     </div>
   );
 
+  if (!langConfirmed) {
+    return (
+      <PublicLanguageGate
+        destination="enroll"
+        schoolLogo={schoolLogo}
+        onSelect={selectPortalLang}
+      />
+    );
+  }
+
   return (
     <div
       className="min-h-[100dvh] flex flex-col"
@@ -1554,8 +1572,8 @@ export const OnlineEnrollmentPage: React.FC = () => {
         className="w-full border-b px-4 py-3 sm:px-6"
         style={{backgroundColor: '#0B2545', borderColor: 'rgba(217,155,38,0.35)'}}
       >
-        <div className="max-w-3xl mx-auto flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
+        <div className="max-w-3xl mx-auto flex items-center justify-between gap-2 sm:gap-3">
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
             <img
               src={schoolLogo || SCHOOL_CREST_URL}
               alt="Biftu Bari Secondary School Crest"
@@ -1571,19 +1589,40 @@ export const OnlineEnrollmentPage: React.FC = () => {
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <div
+              className="inline-flex items-center p-0.5 rounded-lg bg-white/10 border border-white/15 shrink-0"
+              role="group"
+              aria-label="Language switcher"
+            >
+              {(['om', 'am', 'en'] as const).map((code) => (
+                <button
+                  key={code}
+                  type="button"
+                  onClick={() => selectPortalLang(code)}
+                  className="min-h-[34px] px-2 rounded-md text-[11px] font-bold transition-colors"
+                  style={
+                    portalLang === code
+                      ? {backgroundColor: '#D99B26', color: '#0B2545'}
+                      : {color: 'rgba(255,255,255,0.85)'}
+                  }
+                >
+                  {code.toUpperCase()}
+                </button>
+              ))}
+            </div>
             <a
-              href="/?guide=1"
+              href={`/?guide=1&lang=${portalLang.toUpperCase()}`}
               target="_blank"
               rel="noreferrer"
-              className="min-h-[44px] px-3 rounded-xl inline-flex items-center gap-1.5 text-xs font-semibold text-white/95 border border-[#D99B26]/55 bg-[#D99B26]/15 hover:bg-[#D99B26]/25 transition-colors"
+              className="min-h-[44px] px-2.5 sm:px-3 rounded-xl inline-flex items-center gap-1.5 text-xs font-semibold text-white/95 border border-[#D99B26]/55 bg-[#D99B26]/15 hover:bg-[#D99B26]/25 transition-colors"
             >
               <BookOpen className="w-4 h-4 shrink-0" style={{color: '#F6D383'}} aria-hidden="true" />
-              <span>Guide</span>
+              <span className="hidden sm:inline">Guide</span>
             </a>
             <a
               href="/"
-              className="min-h-[44px] px-3 rounded-xl inline-flex items-center gap-1.5 text-xs font-semibold text-white/95 border border-white/25 hover:bg-white/10 transition-colors"
+              className="min-h-[44px] px-2.5 sm:px-3 rounded-xl inline-flex items-center gap-1.5 text-xs font-semibold text-white/95 border border-white/25 hover:bg-white/10 transition-colors"
             >
               <ArrowLeft className="w-4 h-4" aria-hidden="true" />
               <span className="hidden sm:inline">Sign In</span>
@@ -1676,7 +1715,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
                   <button
                     key={code}
                     type="button"
-                    onClick={() => setPortalLang(code)}
+                    onClick={() => selectPortalLang(code)}
                     className="min-h-[34px] px-2.5 text-[11px] font-bold uppercase transition-colors"
                     style={
                       portalLang === code
