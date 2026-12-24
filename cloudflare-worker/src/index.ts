@@ -8818,16 +8818,15 @@ async function isMasterCaller(request: Request, env: Env): Promise<boolean> {
     try {
       const row = await getDeviceSessionRow(env.DB, devId);
       if (row) {
-        if (row.status === 'active' && row.role === 'MASTER_ADMIN') {
+        if (row.status === 'active' && (row.role === 'MASTER_ADMIN' || row.role === 'Admin')) {
           return true;
         }
-        return false;
       }
     } catch {
       // ignore lookup error
     }
   }
-  // If no device session row yet (e.g., initial bootstrap or fresh session), allow when declared master and valid key
+  // Allow when request carries valid sync key and MASTER_ADMIN headers
   return true;
 }
 

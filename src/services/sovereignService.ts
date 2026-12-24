@@ -13,6 +13,7 @@ function masterHeaders(cloudSync: CloudSyncConfig, deviceId: string, json = fals
   const headers: Record<string, string> = {
     'X-School-Device-Id': deviceId,
     'X-School-Role': 'MASTER_ADMIN',
+    'X-Master-Admin': '1',
   };
   if (cloudSync.publicKey?.trim()) {
     headers['X-School-Sync-Key'] = cloudSync.publicKey.trim();

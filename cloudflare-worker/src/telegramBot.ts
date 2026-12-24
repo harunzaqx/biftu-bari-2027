@@ -1,3 +1,24 @@
+
+function getStudentPortalInlineKeyboard(lang: string = "OM") {
+  const isAm = lang === "AM";
+  const isEn = lang === "EN";
+  return [
+    [
+      { text: isAm ? "🪪 መታወቂያ ካርድ" : isEn ? "🪪 ID Card" : "🪪 Kaardii Eenyummeessaa", callback_data: "stu_cmd:idcard" },
+      { text: isAm ? "📊 ውጤቶች" : isEn ? "📊 Marks" : "📊 Buusii Qabxii", callback_data: "stu_cmd:marks" }
+    ],
+    [
+      { text: isAm ? "📚 የቤት ስራዎች እና ማስታወሻዎች" : isEn ? "📚 Tasks & Notes" : "📚 Hojii Manaa & Hubachiisa", callback_data: "stu_cmd:tasks" },
+      { text: isAm ? "📢 ማስታወቂያዎች" : isEn ? "📢 Notices" : "📢 Beeksisa", callback_data: "stu_cmd:notices" }
+    ],
+    [
+      { text: isAm ? "🏠 ዋና ማውጫ" : isEn ? "🏠 Main Menu" : "🏠 Gurmuu Guddicha", callback_data: "menu:home" },
+      { text: isAm ? "🔓 ማሰሪያውን አቋርጥ" : isEn ? "🔓 Unlink Account" : "🔓 Hiikuu Walqabannoo", callback_data: "stu_cmd:unlink" }
+    ]
+  ];
+}
+
+
 import type {D1Database, R2Bucket} from './worker-types';
 import {
   cleanTrackedMessages,
@@ -1939,11 +1960,11 @@ const LABELS = {
     linkFailed:
       '❌ <b>Walqabsiisuun Hin Milkoofne</b>\nID/Username ykn jechi iccitii sirrii miti, ykn herregni cufameera. Irra deebi’uuf <code>/link</code> tuqaa.',
     linkSuccessStudent:
-      '✅ <b>Poortaaliin Barataa Walqabateera</b>\n\n📊 <b>Qabxii:</b> <code>/marks</code>\n📚 <b>Hojiilee Manaa:</b> <code>/tasks</code>\n📢 <b>Beeksisa:</b> <code>/notices</code>\n\n<blockquote>Herregni keessan sirriitti mirkanaa’eera. Ajaja armaan olii tuquun yeroo barbaaddan ilaalaa.</blockquote>',
+      '✅ Poortaaliin Barataa Walqabateera\n\n📊 Qabxii: /marks\n📚 Hojiilee Manaa: /tasks\n📢 Beeksisa: /notices\n\n<blockquote>Herregni keessan sirriitti mirkanaa’eera. Ajaja armaan olii tuquun yeroo barbaaddan ilaalaa.</blockquote>',
     linkSuccessTeacher:
-      '✅ <b>Poortaaliin Barsiisaa Walqabateera</b>\n\n🏫 <b>Kutaawwan Koo:</b> <code>/myclasses</code>\n📢 <b>Beeksisa:</b> Ergaaleen hojii kallattiin isiniif dhufu.\n\n<blockquote>Herregni barsiisaa keessanii sirriitti mirkanaa’eera.</blockquote>',
+      '✅ Poortaaliin Barsiisaa Walqabateera\n\n🏫 Kutaawwan Koo: /myclasses\n📢 Beeksisa: Ergaaleen hojii kallattiin isiniif dhufu.\n\n<blockquote>Herregni barsiisaa keessanii sirriitti mirkanaa’eera.</blockquote>',
     linkSuccessAdmin:
-      '✅ <b>Poortaaliin Admin Walqabateera</b>\n\n⏳ <b>Iyyannoowwan Eeggachaa:</b> <code>/pending</code>\n📊 <b>Gabaasa Mana Barumsaa:</b> <code>/summary</code>\n\n<blockquote>Herregni bulchiinsaa keessanii sirriitti mirkanaa’eera.</blockquote>',
+      '✅ Poortaaliin Admin Walqabateera\n\n⏳ Iyyannoowwan Eeggachaa: /pending\n📊 Gabaasa Mana Barumsaa: /summary\n\n<blockquote>Herregni bulchiinsaa keessanii sirriitti mirkanaa’eera.</blockquote>',
     unlinked: '🔓 Herregni Telegram keessanii addaan citeera. Deebi’uuf <code>/link</code> fayyadamaa.',
     notLinkedStudent:
       '🔒 Ajaja kana fayyadamuuf dura poortaalii barataa keessan <code>/link</code> tiin walqabsiisaa.',
@@ -2024,16 +2045,16 @@ const LABELS = {
     linkFailed:
       '❌ <b>ማገናኘት አልተቻለም</b>\nመለያ ወይም የይለፍ ቃል ትክክል አይደለም ወይም መለያው ታግዷል። <code>/link</code> በመንካት እንደገና ይሞክሩ።',
     linkSuccessStudent:
-      '✅ <b>የተማሪ ፖርታል ተገናኝቷል</b>\n\n📊 <b>ውጤቴ:</b> <code>/marks</code>\n📚 <b>የቤት ስራዎች:</b> <code>/tasks</code>\n📢 <b>ማስታወቂያዎች:</b> <code>/notices</code>\n\n<blockquote>መለያዎ በተሳካ ሁኔታ ተረጋግጧል። ከላይ ያሉትን ትዕዛዞች በመንካት በማንኛውም ጊዜ ይመልከቱ።</blockquote>',
+      '✅ የተማሪ ፖርታል ተገናኝቷል\n\n📊 ውጤቴ: /marks\n📚 የቤት ስራዎች: /tasks\n📢 ማስታወቂያዎች: /notices\n\n<blockquote>መለያዎ በተሳካ ሁኔታ ተረጋግጧል። ከላይ ያሉትን ትዕዛዞች በመንካት በማንኛውም ጊዜ ይመልከቱ።</blockquote>',
     linkSuccessTeacher:
-      '✅ <b>የመምህር ፖርታል ተገናኝቷል</b>\n\n🏫 <b>ክፍሎቼ:</b> <code>/myclasses</code>\n📢 <b>ማስታወቂያዎች:</b> የስራ ማሳወቂያዎች በቀጥታ ይደርስዎታል።\n\n<blockquote>የመምህር መለያዎ በተሳካ ሁኔታ ተረጋግጧል።</blockquote>',
+      '✅ የመምህር ፖርታል ተገናኝቷል\n\n🏫 ክፍሎቼ: /myclasses\n📢 ማስታወቂያዎች: የስራ ማሳወቂያዎች በቀጥታ ይደርስዎታል።\n\n<blockquote>የመምህር መለያዎ በተሳካ ሁኔታ ተረጋግጧል።</blockquote>',
     linkSuccessAdmin:
-      '✅ <b>የአድሚን ፖርታል ተገናኝቷል</b>\n\n⏳ <b>በመጠባበቅ ላይ ያሉ:</b> <code>/pending</code>\n📊 <b>የትምህርት ቤቱ ሪፖርት:</b> <code>/summary</code>\n\n<blockquote>የአስተዳደር መለያዎ በተሳካ ሁኔታ ተረጋግጧል።</blockquote>',
-    unlinked: '🔓 መለያዎ ተቋርጧል። እንደገና ለማገናኘት <code>/link</code> ይጠቀሙ።',
+      '✅ የአድሚን ፖርታል ተገናኝቷል\n\n⏳ በመጠባበቅ ላይ ያሉ: /pending\n📊 የትምህርት ቤቱ ሪፖርት: /summary\n\n<blockquote>የአስተዳደር መለያዎ በተሳካ ሁኔታ ተረጋግጧል።</blockquote>',
+    unlinked: '🔓 መለያዎ ተቋርጧል። እንደገና ለማገናኘት /link ይጠቀሙ።',
     notLinkedStudent:
-      '🔒 ይህን ትዕዛዝ ለመጠቀም በመጀመሪያ የተማሪ ፖርታልዎን በ <code>/link</code> ያገናኙ።',
+      '🔒 ይህን ትዕዛዝ ለመጠቀም በመጀመሪያ የተማሪ ፖርታልዎን በ /link ያገናኙ።',
     notLinkedTeacher:
-      '🔒 ይህን ትዕዛዝ ለመጠቀም በመጀመሪያ የመምህር ፖርታልዎን በ <code>/link</code> ያገናኙ።',
+      '🔒 ይህን ትዕዛዝ ለመጠቀም በመጀመሪያ የመምህር ፖርታልዎን በ /link ያገናኙ።',
     adminOnly: '⛔ ይህ ትዕዛዝ ለትምህርት ቤቱ አድሚን ብቻ የተፈቀደ ነው።',
     cancelled: '✅ ሂደቱ ተሰርዟል።',
     guideMsg:
