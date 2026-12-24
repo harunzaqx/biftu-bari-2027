@@ -559,9 +559,9 @@ function parseAddressPartsInput(raw: string): {
 const REG_COPY = {
   OM: {
     stepPrefix: 'Tarkaanfii',
-    step0Title: '📝 <b>Galmee Online — Mana Barumsaa Biftuu Barii</b>',
+    step0Title: '🎓 <b>Galmee Online — Mana Barumsaa Biiftuu Barii</b>',
     step0Guard:
-      '<blockquote>⚠️ <b>Barataa Mana Barumsaa Biftuu Barii keessa jirtaa?</b>\nKanaan dura Biftuu Bariitti barachaa yoo turte <b>Promoted</b> ykn <b>Repeated</b> filadhuuti ID <code>ENR-...</code> kee galchi — gonkumaa <b>New</b> hin filatin.</blockquote>',
+      '<blockquote>⚠️ <b>Kanaan dura Mana Barumsaa Biiftuu Barii keessa barachaa turtanii?</b>\nYoo barataa deebi’aa taatan <b>Darbaa (Promoted)</b> ykn <b>Irra Deebi’aa (Repeated)</b> filadhaa — gonkumaa <b>Barataa Haaraa (New)</b> hin filatinaa.</blockquote>',
     btnForgotEnr: '🪪 ID ENR Koo Dagadheera',
     btnCatNew: '🆕 Barataa Haaraa (New Student)',
     btnCatPromoted: '⬆️ Darbaa (Promoted)',
@@ -571,94 +571,96 @@ const REG_COPY = {
     btnRestart: '✏️ Fooyyessi (Jalqabaa)',
     btnConfirmSubmit: '✅ Mirkaneessi &amp; Ergi',
     chooseSubtypePrompt:
-      '📝 <b>Tarkaanfii 1.1/4 · Gosa Barataa Haaraa</b>\nGosa galmee keessanii filadhaa:',
+      '📝 <b>Tarkaanfii 1.1/4 • Gosa Barataa Haaraa</b>\nKaffaltii fi dokumentii sirrii isiniif agarsiisuuf gosa galmee keessanii filadhaa.',
     btnSubGrade9: '🎓 Galmee Kutaa 9ffaa',
     btnSubTransferred: '🔄 Jijjiirraa (Transferred)',
     askEnrId:
-      '🆔 <b>Tarkaanfii 1.1/4 · ID Barataa Deebi’aa</b>\nLakkoofsa galmee keessanii ergaa (<i>fakkeenya:</i> <code>ENR-2019-0001</code>):',
+      '🆔 <b>Tarkaanfii 1.1/4 • ID Barataa Deebi’aa (ENR)</b>\nGalmee keessan duraanii adda baasuuf lakkoofsa eenyummaa barataa keessanii barreessaa.\n<i>Fakkeenya:</i> <code>ENR-2019-0001</code>',
     enrNotFound:
-      '❌ <b>Barataan Hin Argamne</b>\nBarataan ID <code>ENR-...</code> kanaan galmaa’e hin argamne. Sirriitti galchaa ykn qabduu "ID ENR Koo Dagadheera" tuqaa.',
+      '❌ <b>Barataan Hin Argamne</b>\nBarataan ID kanaan galmaa’e hin argamne. Lakkoofsa isaa mirkaneeffadhaa ykn "ID ENR Koo Dagadheera" tuqaa.',
     askG8Code:
-      '🆔 <b>Tarkaanfii 2.1/4 · Koodii Qormaata Kutaa 8ffaa</b>\nKoodii <b>lakkoofsa 7 qofa</b> galchaa (<i>fakkeenya:</i> <code>0054391</code>):',
+      '🆔 <b>Tarkaanfii 2.1/4 • Koodii Qormaata Kutaa 8ffaa</b>\nKaardii miinistirii Kutaa 8ffaa irratti kan barreeffame koodii lakkoofsa 7 sirriitti (zeeroo jalqabaa osoo hin dhiisin) barreessaa.\n<i>Fakkeenya:</i> <code>0054391</code>',
     invalidG8Code:
-      '⚠️ <b>Koodiin Sirrii Miti</b>\nKoodiin Kutaa 8ffaa lakkoofsa 7 qofa ta’uu qaba (<i>fakkeenya:</i> <code>0054391</code>). Qubee ykn iddoo duwwaa hin dabaliinaa.',
+      '⚠️ <b>Koodiin Sirrii Miti</b>\nKoodiin Kutaa 8ffaa lakkoofsa 7 qofa ta’uu qaba (qubee ykn iddoo duwwaa malee).\n<i>Fakkeenya:</i> <code>0054391</code>',
     askOebOpt:
-      '🆔 <b>Tarkaanfii 2.2/4 · ID Barataa OEB / STU (Dirqama Miti)</b>\nYoo qabaattan lakkoofsa 4–20 qofa galchaa (<i>fakkeenya:</i> <code>2018001234</code>), ykn <b>Irra Darbi</b> tuqaa:',
+      '🆔 <b>Tarkaanfii 2.2/4 • ID Barataa OEB / STU (Dirqama Miti)</b>\nYoo waraqaa barnootaa irratti qabaattan lakkoofsa 4–20 qofa galchaa, ykn <b>Irra Darbi</b> tuqaa.\n<i>Fakkeenya:</i> <code>2018001234</code>',
     askOebReq:
-      '🆔 <b>Tarkaanfii 2.1/4 · ID Barataa OEB / STU (Dirqama)</b>\nLakkoofsa STU <b>dijitii 4–20 qofa</b> (qubee fi <code>STU-</code> malee) galchaa:',
+      '🆔 <b>Tarkaanfii 2.1/4 • ID Barataa OEB / STU (Dirqama)</b>\nBarataa jijjiirraa mirkaneessuuf lakkoofsa STU dijitii 4–20 qofa (qubee fi STU- malee) barreessaa.\n<i>Fakkeenya:</i> <code>2018001234</code>',
     invalidOeb:
-      '⚠️ <b>ID OEB / STU Sirrii Miti</b>\nLakkoofsa qofa (dijitii 4–20) ta’uu qaba; qubee ykn <code>STU-</code> hin barreessinaa.',
+      '⚠️ <b>ID OEB / STU Sirrii Miti</b>\nLakkoofsa qofa (dijitii 4–20) ta’uu qaba; qubee ykn <code>STU-</code> hin dabaliinaa.',
     askPrevSchool:
-      '🏫 <b>Tarkaanfii 2.2/4 · Mana Barumsaa Duraanii</b>\nMaqaa Mana Barumsaa duraanii guutuu barreessaa:',
+      '🏫 <b>Tarkaanfii 2.2/4 • Maqaa Mana Barumsaa Duraanii</b>\nTiraansikriiptii keessan mirkaneessuuf maqaa guutuu mana barumsaa itti barachaa turtan barreessaa.\n<i>Fakkeenya:</i> Kore Secondary School',
     askLastGrade:
-      '🎓 <b>Tarkaanfii 2.3/4 · Kutaa Xumurame</b>\nKutaa xumurtanii fi Stream yoo jiraate barreessaa (<i>fakkeenya:</i> <code>Grade 10</code> ykn <code>Grade 11 Natural Science</code>):',
+      '🎓 <b>Tarkaanfii 2.3/4 • Kutaa Xumurame</b>\nKutaa itti aanutti sirriitti isin ramaduuf kutaa xumurtanii fi Stream yoo jiraate barreessaa.\n<i>Fakkeenya:</i> Grade 10 ykn Grade 11 Natural Science',
     askTargetGrade: 'Kutaa galmaa’uu barbaaddan filadhaa:',
     askTargetStream: 'Stream (Kutaa 11–12) filadhaa:',
     askFullName:
-      '👤 <b>Tarkaanfii 3/4 (1/3) · Maqaa Guutuu</b>\nMaqaa guutuu barataa barreessaa (<i>Maqaa 3: Maqaa, Abbaa, Akaakayyuu</i>):',
+      '👤 <b>Tarkaanfii 3/4 (1/3) • Maqaa Guutuu Barataa</b>\nGalmee fi kaardii eenyummaa irratti akka bahuuf maqaa guutuu barataa (Maqaa, Abbaa, Akaakayyuu) barreessaa.\n<i>Fakkeenya:</i> Tolaa Gammachuu Bultuu',
     invalidFullName:
       '⚠️ <b>Maqaan Guutuu Miti</b>\nMaaloo maqaa guutuu barataa (yoo xiqqaate maqaa 2–3) sirriitti barreessaa.',
-    askGender: '⚧️ <b>Tarkaanfii 3/4 (2/3) · Saala (Gender)</b>\nSaala barataa filadhaa:',
+    askGender:
+      '⚧️ <b>Tarkaanfii 3/4 (2/3) • Saala (Gender)</b>\nGalmee barataa guutuuf saala barataa armaan gaditti filadhaa.',
     btnMale: '👨 Dhiira (Male)',
     btnFemale: '👩 Dubara (Female)',
     askDob:
-      '🎂 <b>Tarkaanfii 3/4 (3/3) · Guyyaa Dhalootaa (E.C.)</b>\nGuyyaa dhalootaa Itoophiyaa bifa <code>DD/MM/YYYY</code> tiin ergaa (<i>fakkeenya:</i> <code>14/05/2002</code>):',
+      '🎂 <b>Tarkaanfii 3/4 (3/3) • Guyyaa Dhalootaa (E.C.)</b>\nUmurii barataa galmeessuuf guyyaa dhalootaa Itoophiyaa (E.C.) bifa DD/MM/YYYY tiin ergaa.\n<i>Fakkeenya:</i> <code>14/05/2002</code>',
     invalidDob:
-      '⚠️ <b>Guyyaan Dhalootaa Sirrii Miti</b>\nGuyyaa dhalootaa E.C. bifa <code>DD/MM/YYYY</code> tiin galchaa (<i>fakkeenya:</i> <code>14/05/2002</code>).',
+      '⚠️ <b>Guyyaan Dhalootaa Sirrii Miti</b>\nMaaloo guyyaa dhalootaa E.C. bifa DD/MM/YYYY tiin galchaa.\n<i>Fakkeenya:</i> <code>14/05/2002</code>',
     askAddress:
-      '📍 <b>Tarkaanfii 3.1/4 · Teessoo Barataa</b>\nTeessoo keessan bifa <code>Naannoo / Godina / Aanaa / Ganda</code> (<i>Region / Zone / Woreda / Kebele</i>) tiin barreessaa:',
+      '📍 <b>Tarkaanfii 3.1/4 • Teessoo Barataa</b>\nIddoo jireenyaa barataa galmeessuuf Naannoo / Godina / Aanaa / Ganda barreessaa.\n<i>Fakkeenya:</i> Oromia / West Arsi / Kore / Kore 01',
     askEmName:
-      '📞 <b>Tarkaanfii 3.2/4 · Nama Yeroo Hatattamaa</b>\nMaqaa guutuu maatii ykn nama yeroo hatattamaa (<i>Emergency Contact</i>) barreessaa:',
+      '📞 <b>Tarkaanfii 3.2/4 • Maqaa Nama Yeroo Hatattamaa</b>\nYeroo barbaachisutti maatii qunnamuuf maqaa guutuu abbaa, haadha ykn guddistuu barreessaa.\n<i>Fakkeenya:</i> Gammachuu Bultuu Waqoo',
     askEmPhone:
-      '📱 <b>Tarkaanfii 3.3/4 · Bilbila Hatattamaa</b>\nLakkoofsa bilbilaa nama hatattamaa ergaa (<i>fakkeenya:</i> <code>0912345678</code> ykn <code>+251912345678</code>):',
+      '📱 <b>Tarkaanfii 3.3/4 • Bilbila Nama Yeroo Hatattamaa</b>\nKutaa bulchiinsaa yeroo haalli hatattamaa uumamu akka bilbiluuf lakkoofsa bilbilaa hojjetu ergaa.\n<i>Fakkeenya:</i> <code>0912345678</code> ykn <code>+251912345678</code>',
     invalidPhone:
-      '⚠️ <b>Lakkoofsi Bilbilaa Sirrii Miti</b>\nMaaloo lakkoofsa bilbilaa sirrii Itoophiyaa (dijitii 9+) galchaa.',
+      '⚠️ <b>Lakkoofsi Bilbilaa Sirrii Miti</b>\nMaaloo lakkoofsa bilbilaa Itoophiyaa sirrii (dijitii 9+) galchaa.',
     askPortalPwd:
-      '🔐 <b>Tarkaanfii 3.4/4 · Jecha Iccitii Poortaalii (Password)</b>\nJecha iccitii barataa (yoo xiqqaate arfii/lakkoofsa 6) galchaa ykn <b>Irra Darbi (Skip)</b> tuqaa.\n\n<blockquote>🔒 <i>Nageenya keessaniif ergaan password keessanii battalumatti haqama; salt + PBKDF2 tiin eegama.</i></blockquote>',
+      '🔐 <b>Tarkaanfii 3.4/4 • Jecha Iccitii Poortaalii (Dirqama Miti)</b>\nBoodarra qabxii keessan marsariitii fi Telegram irratti ilaaluuf jecha iccitii (yoo xiqqaate arfii/lakkoofsa 6) filadhaa ykn <b>Irra Darbi</b> tuqaa.\n\n<blockquote>🔒 <i>Nageenya keessaniif ergaan password keessanii battalumatti haqama.</i></blockquote>',
     invalidPwd:
-      '⚠️ <b>Jechi Iccitii Gabaabaadha</b>\nYoo xiqqaate arfii ykn lakkoofsa 6 ta’uu qaba. Irra deebi’aa galchaa ykn <b>Irra Darbi (Skip)</b> tuqaa:',
+      '⚠️ <b>Jechi Iccitii Gabaabaadha</b>\nYoo xiqqaate arfii ykn lakkoofsa 6 ta’uu qaba. Irra deebi’aa galchaa ykn <b>Irra Darbi</b> tuqaa.',
     askPortrait:
-      '📸 <b>Tarkaanfii 4.1/4 · Suuraa Barataa (Portrait Photo - Dirqama)</b>\nSuuraa fuula barataa qulqulluu fuulduraan ka’ame ergaa.\n\n<blockquote>📸 <i>Ulaagaa Suuraa:</i> Telegram Photo qofa (<code>&gt;= 240px</code>, <code>&lt;= 3 MB</code>). Nagahee, PDF, ykn sticker hin erginaa.</blockquote>',
+      '📸 <b>Tarkaanfii 4.1/4 • Suuraa Barataa (Dirqama)</b>\nKaardii eenyummaa barataa irratti kan maxxanu suuraa fuulaa qulqulluu fuulduraan ka’ame ergaa.\n\n<blockquote>📸 <i>Ulaagaa:</i> Telegram Photo qofa (hanga 3 MB). Nagahee, PDF, ykn sticker asitti hin erginaa.</blockquote>',
     invalidPortrait:
-      '⚠️ <b>Suuraan Hin Fudhatamne</b>\nMaaloo suuraa fuula barataa qulqulluu (Telegram Photo qofa — nagahee, PDF ykn sticker hin erginaa) ergaa.',
+      '⚠️ <b>Suuraan Hin Fudhatamne</b>\nMaaloo suuraa fuula barataa qulqulluu (Telegram Photo qofa) ergaa.',
     invalidPortraitNotPhoto:
       '⚠️ <b>Telegram Photo Qofa Ergaa</b>\nMaaloo suuraa fuula barataa qulqulluu ergaa — nagaheen, PDF, sticker ykn sagaleen asitti hin fudhataman.',
     invalidPortraitLowRes:
-      '⚠️ <b>Qulqullinni Suuraa Xiqqaadha</b>\nSuuraan kun <code>&lt; 240px</code> waan ta’eef ifa miti. Maaloo suuraa ifa fi guddina ga’aa qabu ergaa.',
+      '⚠️ <b>Qulqullinni Suuraa Xiqqaadha</b>\nSuuraan kun ifa miti (guddina 240px gadi). Maaloo suuraa ifa fi guddina ga’aa qabu ergaa.',
     invalidPortraitTooLarge:
-      '⚠️ <b>Suuraan Guddaadha</b>\nGuddinni suuraa <code>3 MB</code> caaleera. Maaloo suuraa <code>&lt;= 3 MB</code> ta’e ergaa.',
+      '⚠️ <b>Suuraan Guddaadha</b>\nGuddinni suuraa 3 MB caaleera. Maaloo suuraa hanga 3 MB ta’e ergaa.',
     invalidPortraitAspect:
-      '⚠️ <b>Bifti Suuraa Sirrii Miti</b>\nSuuraan kun screenshot ykn waraqaa dheeraa fakkaata. Maaloo suuraa fuula barataa sirrii (<i>portrait</i>) ergaa.',
+      '⚠️ <b>Bifti Suuraa Sirrii Miti</b>\nSuuraan kun screenshot ykn waraqaa dheeraa fakkaata. Maaloo suuraa fuula barataa sirrii ergaa.',
     invalidPortraitBlank:
-      '⚠️ <b>Suuraan Duwwaa / Dukkanaa’aa Fakkaata</b>\nMaaloo suuraa fuula barataa ifaa fi ifa ga’aa qabu irra deebi’aa ergaa.',
+      '⚠️ <b>Suuraan Duwwaa / Dukkanaa’aa Fakkaata</b>\nMaaloo suuraa fuula barataa ifa ga’aa qabu irra deebi’aa ergaa.',
     btnRetakePortrait: '📸 Suuraa Barataa Irra Deebi’i',
     portraitPreviewCaption:
-      '📸 <b>Ilaalcha Suuraa Barataa</b>\n<i>Qulqullinaa fi fuulli sirriitti mul’achuu isaa mirkaneeffadhaa.</i>',
+      '📸 <b>Ilaalcha Suuraa Barataa</b>\n<i>Fuulli barataa qulqullinaan mul’achuu isaa mirkaneeffadhaa.</i>',
     askMinistryCard:
-      '🪪 <b>Tarkaanfii 4.2/4 · Kaardii Miinistirii Kutaa 8ffaa (Dirqama)</b>\nSuuraa ykn PDF Kaardii Miinistirii Kutaa 8ffaa (<code>&lt;= 3 MB</code>) ergaa:',
+      '🪪 <b>Tarkaanfii 4.2/4 • Kaardii Miinistirii Kutaa 8ffaa (Dirqama)</b>\nKutaa 9ffaa seenuu keessan mirkaneessuuf suuraa ifaa ykn PDF Kaardii Miinistirii Kutaa 8ffaa (hanga 3 MB) ergaa.\n<i>Fakkeenya:</i> Suuraa kaardii ykn faayilii PDF qulqulluu.',
     askTranscript:
-      '📄 <b>Tarkaanfii 4.2/4 · Tiraansikriiptii Duraanii (Dirqama)</b>\nSuuraa ykn PDF Tiraansikriiptii Mana Barumsaa Duraanii (<code>&lt;= 3 MB</code>) ergaa:',
+      '📄 <b>Tarkaanfii 4.2/4 • Tiraansikriiptii Duraanii (Dirqama)</b>\nKutaa itti aanu mirkaneessuuf suuraa ifaa ykn PDF tiraansikriiptii mana barumsaa duraanii (hanga 3 MB) ergaa.\n<i>Fakkeenya:</i> Suuraa waraqaa ykn faayilii PDF qulqulluu.',
     invalidDoc:
-      '⚠️ <b>Faayiliin Hin Fudhatamne</b>\nMaaloo suuraa (<code>PNG / JPEG / WebP</code>) ykn <code>PDF</code> hanga <code>3 MB</code> ergaa.',
-    askTxRefPrefix: '🧾 <b>Tarkaanfii 4.3/4 · Kaffaltii &amp; Nagahee CBE (Dirqama)</b>',
+      '⚠️ <b>Faayiliin Hin Fudhatamne</b>\nMaaloo suuraa (PNG / JPEG / WebP) ykn PDF hanga 3 MB ergaa.',
+    askTxRefPrefix: '🧾 <b>Tarkaanfii 4.3/4 • Koodii Kaffaltii CBE (FT...)</b>',
     askTxRefPrompt:
-      'Yoo qabaattan koodii daldalaa baankii (<i>fakkeenya:</i> <code>FT260...</code>) ergaa, ykn <b>Irra Darbi</b> tuqaa:',
+      'Kaffaltii keessan dafanii mirkaneessuuf koodii baankii FT... barreessaa, ykn <b>Irra Darbi</b> tuqaa.\n<i>Fakkeenya:</i> <code>FT2601234567</code>',
     askReceipt:
-      '🧾 <b>Tarkaanfii 4.3/4 · Nagahee Kaffaltii CBE (Receipt - Dirqama)</b>\nAmma suuraa ykn PDF nagahee kaffaltii CBE (<code>&lt;= 3 MB</code>) ergaa:',
+      '🧾 <b>Tarkaanfii 4.3/4 • Nagahee Kaffaltii CBE (Dirqama)</b>\nKaffaltii galmee mirkaneessuuf suuraa ifaa ykn PDF nagahee baankii CBE (hanga 3 MB) ergaa.\n<i>Fakkeenya:</i> Screenshot nagahee CBE maqaa, hammi ETB fi FT... mul’isu.',
     mediaAlbumCaption: '📎 Faayiloota Galmee Keessanii (Mirkaneessaa)',
-    previewHeader: '✦ <b>XUMURA &amp; ILAALCHA GALMEE (PREVIEW)</b>',
+    previewHeader: '📋 <b>XUMURA &amp; ILAALCHA GALMEE</b>\n<i>Odeeffannoo keessan osoo hin ergin dura mirkaneeffadhaa:</i>',
     previewFooter:
-      '<blockquote>✅ Odeeffannoo armaan olii fi suuraa barataa sirriitti mirkaneessaa, ergasii <b>Mirkaneessi &amp; Ergi</b> tuqaa.</blockquote>',
-    submittedTitle: '✦ <b>IYYANNOON GALMEE ERGAMEERA</b>',
+      '<blockquote>✅ Odeeffannoo armaan olii fi suuraa barataa sirriitti ilaalaa, ergasii <b>Mirkaneessi &amp; Ergi</b> tuqaa.</blockquote>',
+    submittedTitle:
+      '🎓 <b>BIFTU BARI SECONDARY SCHOOL</b>\n<i>Nagahee Galmee Toora Interneetii (Official Receipt)</i>',
     submittedNote:
-      '<blockquote>⏳ Iyyannoon keessan bulchiinsa mana barumsaaf ergameera.\nAkkuma Admin mirkaneessen kallattiin Telegram irratti beeksifamtu. Yeroo barbaaddan <code>/status APP-...</code> tiin hordofaa.</blockquote>',
+      '<blockquote>✅ Galmeen keessan milkaa’inaan ergameera. Kutaa Bulchiinsa Mana Barumsaa erga mirkaneessee booda, lakkoofsa eenyummaa barataa (ENR ID) keessan kallattiin Telegram irratti isiniif ergina.</blockquote>',
     cancelled: '✅ Adeemsi galmee haqameera.',
   },
   AM: {
     stepPrefix: 'ደረጃ',
-    step0Title: '📝 <b>የመስመር ላይ ምዝገባ — ቢፍቱ ባሪ ሁለተኛ ደረጃ ትምህርት ቤት</b>',
+    step0Title: '🎓 <b>የመስመር ላይ ምዝገባ — ቢፍቱ ባሪ ሁለተኛ ደረጃ ትምህርት ቤት</b>',
     step0Guard:
-      '<blockquote>⚠️ <b>ቀደም ሲል በቢፍቱ ባሪ ትምህርት ቤት እየተማሩ ነው?</b>\nነባር ተማሪ ከሆኑ <b>Promoted</b> ወይም <b>Repeated</b> የሚለውን ይምረጡና <code>ENR-...</code> መለያዎን ያስገቡ — በፍጹም <b>New</b> አይምረጡ።</blockquote>',
+      '<blockquote>⚠️ <b>ቀደም ሲል በቢፍቱ ባሪ ትምህርት ቤት እየተማሩ ነው?</b>\nነባር ተማሪ ከሆኑ <b>Darbaa (Promoted)</b> ወይም <b>Irra Deebi’aa (Repeated)</b> ይምረጡ — በፍጹም <b>አዲስ ተማሪ (New)</b> አይምረጡ።</blockquote>',
     btnForgotEnr: '🪪 የENR መለያዬን ረስቻለሁ',
     btnCatNew: '🆕 አዲስ ተማሪ (New Student)',
     btnCatPromoted: '⬆️ ተዛዋሪ/ያለፈ (Promoted)',
@@ -668,62 +670,63 @@ const REG_COPY = {
     btnRestart: '✏️ አስተካክል (ከመጀመሪያ)',
     btnConfirmSubmit: '✅ አረጋግጥ እና ላክ',
     chooseSubtypePrompt:
-      '📝 <b>ደረጃ 1.1/4 · የአዲስ ተማሪ ምድብ</b>\nየምዝገባ ምድብዎን ይምረጡ:',
+      '📝 <b>ደረጃ 1.1/4 • የአዲስ ተማሪ ምድብ</b>\nትክክለኛውን ክፍያ እና ሰነድ ለማሳየት የምዝገባ ምድብዎን ይምረጡ።',
     btnSubGrade9: '🎓 የ9ኛ ክፍል መግቢያ',
     btnSubTransferred: '🔄 ከሌላ ትምህርት ቤት የመጣ',
     askEnrId:
-      '🆔 <b>ደረጃ 1.1/4 · የነባር ተማሪ ENR መለያ</b>\nየተማሪ መለያዎን ይላኩ (<i>ምሳሌ:</i> <code>ENR-2019-0001</code>):',
+      '🆔 <b>ደረጃ 1.1/4 • የነባር ተማሪ ENR መለያ</b>\nያለፈው ዓመት መዝገብዎን ለማግኘት የቋሚ ተማሪ መለያዎን ይላኩ።\n<i>ምሳሌ:</i> <code>ENR-2019-0001</code>',
     enrNotFound:
-      '❌ <b>ተማሪው አልተገኘም</b>\nበዚህ <code>ENR-...</code> መለያ ንቁ ተማሪ አልተገኘም። እንደገና ይሞክሩ ወይም "የENR መለያዬን ረስቻለሁ" ይንኩ።',
+      '❌ <b>ተማሪው አልተገኘም</b>\nበዚህ መለያ ንቁ ተማሪ አልተገኘም። ቁጥሩን ያረጋግጡ ወይም "የENR መለያዬን ረስቻለሁ" ይንኩ።',
     askG8Code:
-      '🆔 <b>ደረጃ 2.1/4 · የ8ኛ ክፍል መግቢያ ኮድ</b>\nየ8ኛ ክፍል መግቢያ ኮድ (<b>7 አሃዞች ብቻ</b>፣ <i>ምሳሌ:</i> <code>0054391</code>) ያስገቡ:',
+      '🆔 <b>ደረጃ 2.1/4 • የ8ኛ ክፍል ሚኒስትሪ መግቢያ ኮድ</b>\nበ8ኛ ክፍል ሚኒስትሪ ካርድዎ ላይ ያለውን 7 አሃዝ ቁጥር (መጀመሪያ ላይ ያሉ ዜሮዎችን ሳያስቀሩ) ያስገቡ።\n<i>ምሳሌ:</i> <code>0054391</code>',
     invalidG8Code:
-      '⚠️ <b>ኮዱ ትክክል አይደለም</b>\nየ8ኛ ክፍል ኮድ ትክክለኛ 7 አሃዞች ብቻ መሆን አለበት (<i>ምሳሌ:</i> <code>0054391</code>)።',
+      '⚠️ <b>ኮዱ ትክክል አይደለም</b>\nየ8ኛ ክፍል ኮድ ትክክለኛ 7 አሃዞች ብቻ መሆን አለበት (ያለ ፊደል ወይም ክፍተት)።\n<i>ምሳሌ:</i> <code>0054391</code>',
     askOebOpt:
-      '🆔 <b>ደረጃ 2.2/4 · የOEB / STU መለያ (አማራጭ)</b>\nካለዎት 4–20 አሃዞችን ብቻ ያስገቡ (<i>ምሳሌ:</i> <code>2018001234</code>)፣ ወይም <b>እለፍ</b> ይንኩ:',
+      '🆔 <b>ደረጃ 2.2/4 • የOEB / STU መለያ (አማራጭ)</b>\nበሰነድዎ ላይ ካለ 4–20 አሃዞችን ብቻ ያስገቡ፣ ወይም <b>እለፍ</b> ይንኩ።\n<i>ምሳሌ:</i> <code>2018001234</code>',
     askOebReq:
-      '🆔 <b>ደረጃ 2.1/4 · የOEB / STU መለያ (ግዴታ)</b>\nየSTU ቁጥር (<b>4–20 አሃዞች ብቻ</b>፣ ያለ ፊደል/<code>STU-</code>) ያስገቡ:',
+      '🆔 <b>ደረጃ 2.1/4 • የOEB / STU መለያ (ግዴታ)</b>\nዝውውርዎን ለማረጋገጥ የSTU ቁጥሩን (4–20 አሃዞች ብቻ፣ ያለ ፊደል/STU-) ያስገቡ።\n<i>ምሳሌ:</i> <code>2018001234</code>',
     invalidOeb:
       '⚠️ <b>የOEB STU መለያ ትክክል አይደለም</b>\nቁጥር ብቻ (4–20 አሃዞች) መሆን አለበት፤ ፊደል ወይም <code>STU-</code> አይጠቀሙ።',
     askPrevSchool:
-      '🏫 <b>ደረጃ 2.2/4 · የቀድሞ ትምህርት ቤት</b>\nየቀድሞ ትምህርት ቤትዎን ሙሉ ስም ያስገቡ:',
+      '🏫 <b>ደረጃ 2.2/4 • የቀድሞ ትምህርት ቤት ስም</b>\nትራንስክሪፕትዎን ለማረጋገጥ ቀደም ሲል የተማሩበትን ትምህርት ቤት ሙሉ ስም ያስገቡ።\n<i>ምሳሌ:</i> Kore Secondary School',
     askLastGrade:
-      '🎓 <b>ደረጃ 2.3/4 · ያጠናቀቁት ክፍል</b>\nያጠናቀቁትን ክፍል / Stream ያስገቡ (<i>ምሳሌ:</i> <code>Grade 10</code>):',
+      '🎓 <b>ደረጃ 2.3/4 • ያጠናቀቁት ክፍል</b>\nበትክክለኛው ክፍል ለመመደብ ያጠናቀቁትን ክፍልና Stream ካለ ያስገቡ።\n<i>ምሳሌ:</i> Grade 10 ወይም Grade 11 Natural Science',
     askTargetGrade: 'የሚመዘገቡበትን ክፍል ይምረጡ:',
     askTargetStream: 'Stream (ለ11–12ኛ ክፍል) ይምረጡ:',
     askFullName:
-      '👤 <b>ደረጃ 3/4 (1/3) · ሙሉ ስም</b>\nየተማሪውን ሙሉ ስም ያስገቡ (<i>3 ስም — ስም፣ የአባት፣ የአያት</i>):',
+      '👤 <b>ደረጃ 3/4 (1/3) • የተማሪው ሙሉ ስም</b>\nበመዝገብና በመታወቂያ ካርድ ላይ እንዲወጣ ሙሉ ስም (ስም፣ የአባት ስም፣ የአያት ስም) ያስገቡ።\n<i>ምሳሌ:</i> ቶላ ገመቹ ቡልቱ',
     invalidFullName:
       '⚠️ <b>ሙሉ ስም አልተሟላም</b>\nእባክዎ ሙሉ ስም (ቢያንስ 2–3 ስሞች) በትክክል ያስገቡ።',
-    askGender: '⚧️ <b>ደረጃ 3/4 (2/3) · ጾታ (Gender)</b>\nየተማሪውን ጾታ ይምረጡ:',
+    askGender:
+      '⚧️ <b>ደረጃ 3/4 (2/3) • ጾታ (Gender)</b>\nየተማሪውን መረጃ ለማሟላት ከታች ጾታ ይምረጡ።',
     btnMale: '👨 ወንድ (Male)',
     btnFemale: '👩 ሴት (Female)',
     askDob:
-      '🎂 <b>ደረጃ 3/4 (3/3) · የልደት ቀን (E.C.)</b>\nየኢትዮጵያ የልደት ቀን በ <code>DD/MM/YYYY</code> መልክ ይላኩ (<i>ምሳሌ:</i> <code>14/05/2002</code>):',
+      '🎂 <b>ደረጃ 3/4 (3/3) • የልደት ቀን (E.C.)</b>\nዕድሜን ለመመዝገብ የኢትዮጵያ የልደት ቀን (E.C.) በ DD/MM/YYYY መልክ ይላኩ።\n<i>ምሳሌ:</i> <code>14/05/2002</code>',
     invalidDob:
-      '⚠️ <b>የልደት ቀን ትክክል አይደለም</b>\nበ <code>DD/MM/YYYY</code> መልክ ያስገቡ (<i>ምሳሌ:</i> <code>14/05/2002</code>)።',
+      '⚠️ <b>የልደት ቀን ትክክል አይደለም</b>\nእባክዎ በ DD/MM/YYYY መልክ ያስገቡ።\n<i>ምሳሌ:</i> <code>14/05/2002</code>',
     askAddress:
-      '📍 <b>ደረጃ 3.1/4 · አድራሻ</b>\nአድራሻዎን በ <code>ክልል / ዞን / ወረዳ / ቀበሌ</code> (<i>Region / Zone / Woreda / Kebele</i>) መልክ ያስገቡ:',
+      '📍 <b>ደረጃ 3.1/4 • መኖሪያ አድራሻ</b>\nየመኖሪያ አድራሻዎን በ ክልል / ዞን / ወረዳ / ቀበሌ መልክ ያስገቡ።\n<i>ምሳሌ:</i> Oromia / West Arsi / Kore / Kore 01',
     askEmName:
-      '📞 <b>ደረጃ 3.2/4 · የአደጋ ጊዜ ተጠሪ</b>\nየአደጋ ጊዜ ተጠሪ ሙሉ ስም (<i>Emergency Contact</i>) ያስገቡ:',
+      '📞 <b>ደረጃ 3.2/4 • የአደጋ ጊዜ ተጠሪ ሙሉ ስም</b>\nአስፈላጊ ሲሆን ቤተሰብን ለማግኘት የወላጅ ወይም የአሳዳጊ ሙሉ ስም ያስገቡ።\n<i>ምሳሌ:</i> ገመቹ ቡልቱ ዋቆ',
     askEmPhone:
-      '📱 <b>ደረጃ 3.3/4 · የአደጋ ጊዜ ስልክ</b>\nየአደጋ ጊዜ ተጠሪ ስልክ ቁጥር ይላኩ (<i>ምሳሌ:</i> <code>0912345678</code> ወይም <code>+251912345678</code>):',
+      '📱 <b>ደረጃ 3.3/4 • የአደጋ ጊዜ ተጠሪ ስልክ</b>\nትምህርት ቤቱ በአስቸኳይ ጊዜ መደወል እንዲችል የሚሰራ ስልክ ቁጥር ይላኩ።\n<i>ምሳሌ:</i> <code>0912345678</code> ወይም <code>+251912345678</code>',
     invalidPhone:
       '⚠️ <b>ስልክ ቁጥሩ ትክክል አይደለም</b>\nትክክለኛ የስልክ ቁጥር (9+ አሃዞች) ያስገቡ።',
     askPortalPwd:
-      '🔐 <b>ደረጃ 3.4/4 · የፖርታል የይለፍ ቃል (Password)</b>\nለተማሪ ፖርታል የይለፍ ቃል (ቢያንስ 6 ቁምፊ) ይላኩ ወይም <b>እለፍ (Skip)</b> ይንኩ።\n\n<blockquote>🔒 <i>ለደህንነት የይለፍ ቃል መልዕክትዎ ወዲያውኑ ይሰረዛል።</i></blockquote>',
+      '🔐 <b>ደረጃ 3.4/4 • የፖርታል የይለፍ ቃል (አማራጭ)</b>\nወደፊት ውጤትዎን በድረ-ገጽና በቴሌግራም ለማየት የይለፍ ቃል (ቢያንስ 6 ቁምፊ) ይላኩ ወይም <b>እለፍ</b> ይንኩ።\n\n<blockquote>🔒 <i>ለደህንነትዎ የይለፍ ቃል መልዕክትዎ ወዲያውኑ ይሰረዛል።</i></blockquote>',
     invalidPwd:
-      '⚠️ <b>የይለፍ ቃሉ አጭር ነው</b>\nቢያንስ 6 ቁምፊ መሆን አለበት። እንደገና ይሞክሩ ወይም <b>እለፍ (Skip)</b> ይንኩ:',
+      '⚠️ <b>የይለፍ ቃሉ አጭር ነው</b>\nቢያንስ 6 ቁምፊ መሆን አለበት። እንደገና ይሞክሩ ወይም <b>እለፍ</b> ይንኩ።',
     askPortrait:
-      '📸 <b>ደረጃ 4.1/4 · የተማሪ ፎቶ (Portrait Photo - ግዴታ)</b>\nየተማሪውን ግልጽ የፊት ፎቶ ይላኩ።\n\n<blockquote>📸 <i>መስፈርት:</i> Telegram Photo ብቻ (<code>&gt;= 240px</code>, <code>&lt;= 3 MB</code>)። ደረሰኝ፣ PDF ወይም ስቲከር አይላኩ።</blockquote>',
+      '📸 <b>ደረጃ 4.1/4 • የተማሪ ፎቶ (ግዴታ)</b>\nበተማሪ መታወቂያ ካርድ ላይ የሚወጣ ግልጽ የፊት ፎቶ ይላኩ።\n\n<blockquote>📸 <i>መስፈርት:</i> Telegram Photo ብቻ (እስከ 3 MB)። ደረሰኝ፣ PDF ወይም ስቲከር አይላኩ።</blockquote>',
     invalidPortrait:
       '⚠️ <b>ፎቶው ተቀባይነት አላገኘም</b>\nእባክዎ የተማሪ ግልጽ የፊት ፎቶ (Telegram Photo ብቻ) ይላኩ።',
     invalidPortraitNotPhoto:
       '⚠️ <b>Telegram Photo ብቻ ይላኩ</b>\nእባክዎ የተማሪ ግልጽ የፊት ፎቶ ይላኩ — ደረሰኝ፣ PDF፣ ስቲከር ወይም ድምፅ እዚህ አይቀበሉም።',
     invalidPortraitLowRes:
-      '⚠️ <b>የፎቶው ጥራት ዝቅተኛ ነው</b>\nመጠኑ <code>&lt; 240px</code> ነው። እባክዎ የጠራ የተማሪ ፎቶ ይላኩ።',
+      '⚠️ <b>የፎቶው ጥራት ዝቅተኛ ነው</b>\nፎቶው ግልጽ አይደለም (ከ240px በታች)። እባክዎ የጠራ ፎቶ ይላኩ።',
     invalidPortraitTooLarge:
-      '⚠️ <b>ፎቶው ከ 3 MB በላይ ነው</b>\nእባክዎ <code>&lt;= 3 MB</code> የሆነ ፎቶ ይላኩ።',
+      '⚠️ <b>ፎቶው ከ 3 MB በላይ ነው</b>\nእባክዎ እስከ 3 MB የሆነ ፎቶ ይላኩ።',
     invalidPortraitAspect:
       '⚠️ <b>የፎቶው ቅርጽ ትክክል አይደለም</b>\nየባንክ ስክሪንሾት ወይም ረጅም ምስል ይመስላል። እባክዎ ትክክለኛ የፊት ፎቶ ይላኩ።',
     invalidPortraitBlank:
@@ -732,28 +735,29 @@ const REG_COPY = {
     portraitPreviewCaption:
       '📸 <b>የተማሪ ፎቶ ቅድመ እይታ</b>\n<i>የፊት አቀማመጥና ጥራት ያረጋግጡ።</i>',
     askMinistryCard:
-      '🪪 <b>ደረጃ 4.2/4 · የ8ኛ ክፍል ሚኒስትሪ ካርድ (ግዴታ)</b>\nየ8ኛ ክፍል ሚኒስትሪ ካርድ ፎቶ ወይም PDF (<code>&lt;= 3 MB</code>) ይላኩ:',
+      '🪪 <b>ደረጃ 4.2/4 • የ8ኛ ክፍል ሚኒስትሪ ካርድ (ግዴታ)</b>\nየ9ኛ ክፍል መግቢያዎን ለማረጋገጥ ግልጽ ፎቶ ወይም PDF (እስከ 3 MB) ይላኩ።\n<i>ምሳሌ:</i> የተጠራ የካርድ ፎቶ ወይም PDF።',
     askTranscript:
-      '📄 <b>ደረጃ 4.2/4 · የቀድሞ ትምህርት ቤት ትራንስክሪፕት (ግዴታ)</b>\nየትራንስክሪፕት ፎቶ ወይም PDF (<code>&lt;= 3 MB</code>) ይላኩ:',
+      '📄 <b>ደረጃ 4.2/4 • የቀድሞ ትምህርት ቤት ትራንስክሪፕት (ግዴታ)</b>\nክፍልዎን ለማረጋገጥ የትራንስክሪፕት ግልጽ ፎቶ ወይም PDF (እስከ 3 MB) ይላኩ።\n<i>ምሳሌ:</i> የተጠራ የሰነድ ፎቶ ወይም PDF።',
     invalidDoc:
-      '⚠️ <b>ፋይሉ ተቀባይነት የለውም</b>\nእባክዎ ፎቶ (<code>PNG / JPEG / WebP</code>) ወይም <code>PDF</code> እስከ <code>3 MB</code> ይላኩ።',
-    askTxRefPrefix: '🧾 <b>ደረጃ 4.3/4 · የCBE ክፍያ እና ደረሰኝ (ግዴታ)</b>',
+      '⚠️ <b>ፋይሉ ተቀባይነት የለውም</b>\nእባክዎ ፎቶ (PNG / JPEG / WebP) ወይም PDF እስከ 3 MB ይላኩ።',
+    askTxRefPrefix: '🧾 <b>ደረጃ 4.3/4 • የCBE ክፍያ መለያ (FT...)</b>',
     askTxRefPrompt:
-      'የባንክ ግብይት መለያ (<i>ምሳሌ:</i> <code>FT260...</code>) ካለዎት ይላኩ፣ ወይም <b>እለፍ</b> ይንኩ:',
+      'ክፍያዎ ፈጥኖ እንዲረጋገጥ የባንክ FT... ኮድ ይላኩ፣ ወይም <b>እለፍ</b> ይንኩ።\n<i>ምሳሌ:</i> <code>FT2601234567</code>',
     askReceipt:
-      '🧾 <b>ደረጃ 4.3/4 · የCBE ክፍያ ደረሰኝ (Receipt - ግዴታ)</b>\nአሁን የCBE ደረሰኝ ፎቶ ወይም PDF (<code>&lt;= 3 MB</code>) ይላኩ:',
+      '🧾 <b>ደረጃ 4.3/4 • የCBE ክፍያ ደረሰኝ (ግዴታ)</b>\nክፍያውን ለማረጋገጥ ስም፣ መጠን (ETB) እና FT... የሚያሳይ ግልጽ የCBE ደረሰኝ ፎቶ ወይም PDF (እስከ 3 MB) ይላኩ።\n<i>ምሳሌ:</i> ግልጽ የCBE ስክሪንሾት ወይም PDF።',
     mediaAlbumCaption: '📎 የምዝገባ ፋይሎችዎ ማረጋገጫ',
-    previewHeader: '✦ <b>የማመልከቻ ቅድመ እይታ (SUMMARY)</b>',
+    previewHeader: '📋 <b>የማመልከቻ ማጠቃለያ እና ቅድመ እይታ</b>\n<i>ከመላክዎ በፊት መረጃዎን በትክክል ያረጋግጡ:</i>',
     previewFooter:
       '<blockquote>✅ ከላይ የተጠቀሱትን መረጃዎች እና ፎቶ ካረጋገጡ በኋላ <b>አረጋግጥ እና ላክ</b> የሚለውን ይንኩ።</blockquote>',
-    submittedTitle: '✦ <b>የመስመር ላይ ምዝገባዎ ተልኳል</b>',
+    submittedTitle:
+      '🎓 <b>BIFTU BARI SECONDARY SCHOOL</b>\n<i>ይፋዊ የመስመር ላይ ምዝገባ ደረሰኝ</i>',
     submittedNote:
-      '<blockquote>⏳ ማመልከቻዎ ለትምህርት ቤቱ አስተዳደር ደርሷል።\nአድሚኑ እንዳጸደቀው ወዲያውኑ በቴሌግራም ማሳወቂያ ይደርስዎታል። በ <code>/status APP-...</code> መከታተል ይችላሉ።</blockquote>',
+      '<blockquote>✅ ምዝገባዎ በተሳካ ሁኔታ ተልኳል። የትምህርት ቤቱ አስተዳደር እንዳረጋገጠው የቋሚ ተማሪ መለያ ቁጥርዎን (ENR ID) በቀጥታ በቴሌግራም እንልክልዎታለን።</blockquote>',
     cancelled: '✅ ምዝገባው ተሰርዟል።',
   },
   EN: {
     stepPrefix: 'Step',
-    step0Title: '📝 <b>Online Self-Registration — Biftu Bari Secondary School</b>',
+    step0Title: '🎓 <b>Online Registration — Biftu Bari Secondary School</b>',
     step0Guard:
       '<blockquote>⚠️ <b>Already studying at Biftu Bari Secondary School?</b>\nChoose <b>Promoted</b> or <b>Repeated</b> and enter your <code>ENR-...</code> ID — never choose <b>New</b>.</blockquote>',
     btnForgotEnr: '🪪 Forgot my ENR ID',
@@ -765,87 +769,89 @@ const REG_COPY = {
     btnRestart: '✏️ Edit Details (Restart)',
     btnConfirmSubmit: '✅ Confirm &amp; Submit Application',
     chooseSubtypePrompt:
-      '📝 <b>Step 1.1/4 · Admission Category</b>\nSelect New Student admission type:',
+      '📝 <b>Step 1.1 of 4 • Admission Category</b>\nChoose your admission path so we can show the right fee and required documents.',
     btnSubGrade9: '🎓 Grade 9 Admission',
     btnSubTransferred: '🔄 Transferred Student',
     askEnrId:
-      '🆔 <b>Step 1.1/4 · Returning Student ENR ID</b>\nSend your existing Student ID (<i>example:</i> <code>ENR-2019-0001</code>):',
+      '🆔 <b>Step 1.1 of 4 • Returning Student ENR ID</b>\nEnter your existing Student ID so we can pull up your previous school record.\n<i>Example:</i> <code>ENR-2019-0001</code>',
     enrNotFound:
-      '❌ <b>Student ID Not Found</b>\nNo active student record matched that <code>ENR-...</code> ID. Double-check or tap "Forgot my ENR ID".',
+      '❌ <b>Student ID Not Found</b>\nNo active student record matched that ID. Double-check the number or tap "Forgot my ENR ID".',
     askG8Code:
-      '🆔 <b>Step 2.1/4 · Grade 8 Admission Code</b>\nSend your <b>7-digit Grade 8 Admission Code</b> (preserving leading zeros, <i>e.g.,</i> <code>0054391</code>):',
+      '🆔 <b>Step 2.1 of 4 • Grade 8 Ministry Admission Code</b>\nEnter the exact 7-digit admission number printed on your Grade 8 Ministry certificate, including any leading zeros.\n<i>Example:</i> <code>0054391</code>',
     invalidG8Code:
-      '⚠️ <b>Invalid Grade 8 Code</b>\nCode must be exactly 7 digits (<i>e.g.,</i> <code>0054391</code>) with no letters or spaces.',
+      '⚠️ <b>Invalid Grade 8 Code</b>\nThe Grade 8 admission code must be exactly 7 digits with no letters or spaces.\n<i>Example:</i> <code>0054391</code>',
     askOebOpt:
-      '🆔 <b>Step 2.2/4 · OEB / STU ID (Optional)</b>\nSend your OEB STU ID (4–20 digits only, <i>e.g.,</i> <code>2018001234</code>) or tap <b>Skip</b>:',
+      '🆔 <b>Step 2.2 of 4 • OEB Student ID (Optional)</b>\nIf your certificate lists an OEB / STU number, enter 4–20 digits only, or tap <b>Skip</b>.\n<i>Example:</i> <code>2018001234</code>',
     askOebReq:
-      '🆔 <b>Step 2.1/4 · OEB Student ID (Mandatory)</b>\nSend your <b>OEB STU Number</b> (4–20 digits only, without letters or <code>STU-</code> prefix):',
+      '🆔 <b>Step 2.1 of 4 • OEB Student ID (Mandatory)</b>\nEnter your OEB STU number using digits only (4–20 digits, without letters or STU- prefix) so we can verify your transfer record.\n<i>Example:</i> <code>2018001234</code>',
     invalidOeb:
-      '⚠️ <b>Invalid OEB STU ID</b>\nMust contain digits only (4–20 digits, no letters or <code>STU-</code> prefix).',
+      '⚠️ <b>Invalid OEB Student ID</b>\nEnter digits only (4–20 digits, no letters or <code>STU-</code> prefix).',
     askPrevSchool:
-      '🏫 <b>Step 2.2/4 · Previous School</b>\nSend your full <b>Previous School Name</b>:',
+      '🏫 <b>Step 2.2 of 4 • Previous School Name</b>\nType the full name of the school you last attended so the Registrar can verify your transcript.\n<i>Example:</i> Kore Secondary School',
     askLastGrade:
-      '🎓 <b>Step 2.3/4 · Last Grade Completed</b>\nSend your <b>Last Completed Grade / Stream</b> (<i>e.g.,</i> <code>Grade 10</code> or <code>Grade 11 Natural Science</code>):',
-    askTargetGrade: 'Select your target Grade:',
-    askTargetStream: 'Select your target Stream (Grades 11–12):',
+      '🎓 <b>Step 2.3 of 4 • Last Grade Completed</b>\nEnter the last grade (and stream if applicable) you completed so we can place you accurately.\n<i>Example:</i> Grade 10 or Grade 11 Natural Science',
+    askTargetGrade: 'Select the grade you are enrolling in:',
+    askTargetStream: 'Select your academic stream (Grades 11–12):',
     askFullName:
-      '👤 <b>Step 3/4 (1/3) · Student Full Name</b>\nSend the student’s <b>Full Name</b> (<i>3 names: First, Father, Grandfather</i>):',
+      '👤 <b>Step 3 of 4 (1/3) • Student Full Name</b>\nEnter the student’s full name (First, Father’s, and Grandfather’s name) exactly as it should appear on official records and ID cards.\n<i>Example:</i> Tola Gemechu Bultu',
     invalidFullName:
-      '⚠️ <b>Full Name Required</b>\nPlease enter the full name properly (at least 2–3 words).',
-    askGender: '⚧️ <b>Step 3/4 (2/3) · Gender</b>\nSelect Gender:',
+      '⚠️ <b>Full Name Required</b>\nPlease enter at least 2–3 names cleanly.',
+    askGender:
+      '⚧️ <b>Step 3 of 4 (2/3) • Gender</b>\nSelect the student’s gender to complete their official profile.',
     btnMale: '👨 Male',
     btnFemale: '👩 Female',
     askDob:
-      '🎂 <b>Step 3/4 (3/3) · Date of Birth (E.C.)</b>\nSend Ethiopian Date of Birth in <code>DD/MM/YYYY</code> format (<i>e.g.,</i> <code>14/05/2002</code>):',
+      '🎂 <b>Step 3 of 4 (3/3) • Date of Birth (E.C.)</b>\nEnter the Ethiopian Calendar date of birth using DD/MM/YYYY format.\n<i>Example:</i> <code>14/05/2002</code>',
     invalidDob:
-      '⚠️ <b>Invalid Date of Birth</b>\nPlease use <code>DD/MM/YYYY</code> E.C. format (<i>e.g.,</i> <code>14/05/2002</code>).',
+      '⚠️ <b>Invalid Date of Birth</b>\nPlease use DD/MM/YYYY Ethiopian Calendar format.\n<i>Example:</i> <code>14/05/2002</code>',
     askAddress:
-      '📍 <b>Step 3.1/4 · Residential Address</b>\nSend Address as <code>Region / Zone / Woreda / Kebele</code>:',
+      '📍 <b>Step 3.1 of 4 • Residential Address</b>\nEnter the student’s current address as Region / Zone / Woreda / Kebele.\n<i>Example:</i> Oromia / West Arsi / Kore / Kore 01',
     askEmName:
-      '📞 <b>Step 3.2/4 · Emergency Contact Name</b>\nSend <b>Emergency Contact Full Name</b>:',
+      '📞 <b>Step 3.2 of 4 • Emergency Contact Name</b>\nEnter the full name of a parent or guardian we can reach if needed.\n<i>Example:</i> Gemechu Bultu Wako',
     askEmPhone:
-      '📱 <b>Step 3.3/4 · Emergency Contact Phone</b>\nSend <b>Emergency Contact Phone Number</b> (<i>e.g.,</i> <code>0912345678</code> or <code>+251912345678</code>):',
+      '📱 <b>Step 3.3 of 4 • Emergency Contact Phone</b>\nProvide an active mobile number for the parent or guardian listed above.\n<i>Example:</i> <code>0912345678</code> or <code>+251912345678</code>',
     invalidPhone:
-      '⚠️ <b>Invalid Phone Number</b>\nPlease send a valid Ethiopian phone number (9+ digits).',
+      '⚠️ <b>Invalid Phone Number</b>\nPlease enter a valid Ethiopian phone number (9+ digits).',
     askPortalPwd:
-      '🔐 <b>Step 3.4/4 · Student Portal Password (Optional)</b>\nSend a <b>Student Portal Password</b> (min 6 characters) or tap <b>Skip</b>.\n\n<blockquote>🔒 <i>For security, your password message is deleted immediately and hashed cleanly.</i></blockquote>',
+      '🔐 <b>Step 3.4 of 4 • Student Portal Password (Optional)</b>\nChoose a password (at least 6 characters) so you can later sign in to view marks and notices, or tap <b>Skip</b>.\n\n<blockquote>🔒 <i>For your privacy, your password message is deleted immediately.</i></blockquote>',
     invalidPwd:
-      '⚠️ <b>Password Too Short</b>\nPassword must be at least 6 characters. Try again or tap <b>Skip</b>:',
+      '⚠️ <b>Password Too Short</b>\nPlease use at least 6 characters, or tap <b>Skip</b>.',
     askPortrait:
-      '📸 <b>Step 4.1/4 · Student Portrait Photo (Mandatory)</b>\nSend a clear front-facing student portrait photo.\n\n<blockquote>📸 <i>Rules:</i> Telegram Photo only (<code>&gt;= 240px</code>, <code>&lt;= 3 MB</code>). Receipts, PDFs, or stickers are not accepted.</blockquote>',
+      '📸 <b>Step 4.1 of 4 • Student Portrait Photo (Mandatory)</b>\nUpload a clear, well-lit, front-facing photo of the student for their official ID card.\n\n<blockquote>📸 <i>Rules:</i> Send as a Telegram Photo (up to 3 MB). Receipts, PDFs, or stickers are not accepted here.</blockquote>',
     invalidPortrait:
-      '⚠️ <b>Invalid Portrait Photo</b>\nPlease send a clear front-facing student portrait photo (Telegram Photo only, <code>&lt;= 3 MB</code>).',
+      '⚠️ <b>Invalid Portrait Photo</b>\nPlease send a clear front-facing student portrait photo (Telegram Photo only, up to 3 MB).',
     invalidPortraitNotPhoto:
       '⚠️ <b>Telegram Photo Required</b>\nPlease send a clear front-facing student portrait photo — receipts, PDFs, or stickers are not accepted here.',
     invalidPortraitLowRes:
-      '⚠️ <b>Low Resolution Photo</b>\nMinimum size is <code>240 px</code> on each side. Please send a crisp, full-size portrait photo.',
+      '⚠️ <b>Low Resolution Photo</b>\nMinimum size is 240 px on each side. Please send a crisp, full-size portrait photo.',
     invalidPortraitTooLarge:
-      '⚠️ <b>File Too Large</b>\nPhoto size exceeds <code>3 MB</code>. Please send a portrait photo up to <code>3 MB</code>.',
+      '⚠️ <b>File Too Large</b>\nPhoto size exceeds 3 MB. Please send a portrait photo up to 3 MB.',
     invalidPortraitAspect:
       '⚠️ <b>Invalid Aspect Ratio</b>\nThis image looks like a screenshot or receipt. Please send a standard front-facing student portrait photo.',
     invalidPortraitBlank:
-      '⚠️ <b>Photo Blank or Unclear</b>\nThis image appears blank, solid-color, or corrupted. Please send a well-lit front-facing student selfie.',
+      '⚠️ <b>Photo Blank or Unclear</b>\nThis image appears blank or dark. Please send a well-lit front-facing student portrait photo.',
     btnRetakePortrait: '📸 Retake Portrait Photo',
     portraitPreviewCaption:
-      '📸 <b>Student Portrait Preview</b>\n<i>Verify face framing &amp; clarity before submitting.</i>',
+      '📸 <b>Student Portrait Preview</b>\n<i>Confirm the face is centered and clear before submitting.</i>',
     askMinistryCard:
-      '🪪 <b>Step 4.2/4 · Grade 8 Ministry Card (Mandatory)</b>\nSend a photo or PDF of your Grade 8 Ministry Card (<code>&lt;= 3 MB</code>):',
+      '🪪 <b>Step 4.2 of 4 • Grade 8 Ministry Card (Mandatory)</b>\nUpload a clear photo or PDF of your Grade 8 Ministry Certificate (up to 3 MB) so our office can confirm your eligibility.\n<i>Example:</i> A sharp photo or PDF scan showing your name and admission number.',
     askTranscript:
-      '📄 <b>Step 4.2/4 · Previous School Transcript (Mandatory)</b>\nSend a photo or PDF of your Previous School Transcript (<code>&lt;= 3 MB</code>):',
+      '📄 <b>Step 4.2 of 4 • Previous School Transcript (Mandatory)</b>\nUpload a clear photo or PDF of your previous school transcript (up to 3 MB) so we can verify your grade placement.\n<i>Example:</i> A sharp photo or PDF scan of your official transcript.',
     invalidDoc:
-      '⚠️ <b>Unsupported or Oversized File</b>\nSend a <code>PNG / JPEG / WebP</code> photo or <code>PDF</code> up to <code>3 MB</code>.',
-    askTxRefPrefix: '🧾 <b>Step 4.3/4 · CBE Payment &amp; Receipt (Mandatory)</b>',
+      '⚠️ <b>Unsupported or Oversized File</b>\nPlease send a PNG, JPEG, WebP photo or PDF file up to 3 MB.',
+    askTxRefPrefix: '🧾 <b>Step 4.3 of 4 • CBE Transaction Reference (Optional)</b>',
     askTxRefPrompt:
-      'Send your optional <code>FT...</code> bank transaction reference, or tap <b>Skip</b>:',
+      'Typing your bank FT... reference helps our office verify your payment faster, or tap <b>Skip</b>.\n<i>Example:</i> <code>FT2601234567</code>',
     askReceipt:
-      '🧾 <b>Step 4.3/4 · CBE Payment Receipt (Mandatory)</b>\nNow upload your <b>CBE Payment Receipt</b> (photo or PDF <code>&lt;= 3 MB</code>):',
+      '🧾 <b>Step 4.3 of 4 • CBE Bank Payment Receipt (Mandatory)</b>\nUpload a clear photo or PDF of your Commercial Bank of Ethiopia payment receipt (up to 3 MB) showing the paid ETB amount and FT... reference.\n<i>Example:</i> Sharp CBE screenshot or PDF receipt.',
     mediaAlbumCaption: '📎 Uploaded Enrollment Files Preview',
-    previewHeader: '✦ <b>APPLICATION SUMMARY • PREVIEW</b>',
+    previewHeader: '📋 <b>APPLICATION SUMMARY &amp; REVIEW</b>\n<i>Please double-check every detail before submitting:</i>',
     previewFooter:
-      '<blockquote>✅ Review every detail and the portrait preview, then tap <b>Confirm &amp; Submit Application</b> or <b>Retake Portrait Photo</b>.</blockquote>',
-    submittedTitle: '✦ <b>REGISTRATION SUBMITTED</b>',
+      '<blockquote>✅ Check your details and portrait preview above, then tap <b>Confirm &amp; Submit Application</b>.</blockquote>',
+    submittedTitle:
+      '🎓 <b>BIFTU BARI SECONDARY SCHOOL</b>\n<i>Official Online Registration Receipt</i>',
     submittedNote:
-      '<blockquote>⏳ Your application is in the Admin review queue.\nYou will receive an instant Telegram notification once approved. Track anytime with <code>/status APP-...</code>.</blockquote>',
+      '<blockquote>✅ Your application has been received by the Registrar’s Office. Once our team verifies your documents and bank receipt, your official Student ID (ENR) will be sent directly to this chat.</blockquote>',
     cancelled: '✅ Registration cancelled.',
   },
 } as const;
@@ -1110,18 +1116,17 @@ async function sendLivePreviewAndConfirm(
     return `${icon} <b>${escapeHtml(label)}:</b> ✅ <code>${kindTag} · ${kb} KB</code>`;
   };
 
-  const hudRows: string[] = [
-    `[ TYPE    ]  ${escapeHtml(catLabel)}`,
-    `[ NAME    ]  ${escapeHtml(draft.fullName || '—')}`,
-    `[ GRADE   ]  Grade ${escapeHtml(draft.grade ?? 9)} • ${escapeHtml(draft.stream || 'General')}`,
-    `[ FEE     ]  ${escapeHtml(fee.toLocaleString())} ETB`,
-    `[ STATUS  ]  READY TO SUBMIT`,
+  const summaryRows: string[] = [
+    `👤 <b>Student Name:</b> ${escapeHtml(draft.fullName || '—')}`,
+    `🎓 <b>Category &amp; Grade:</b> ${escapeHtml(catLabel)} • Grade ${escapeHtml(draft.grade ?? 9)} (${escapeHtml(draft.stream || 'General')})`,
+    `💳 <b>Registration Fee:</b> ${escapeHtml(fee.toLocaleString())} ETB`,
+    `⏳ <b>Status:</b> Ready to Submit`,
   ];
 
   const detailLines: string[] = [
-    `⚧️ <b>Gender:</b> ${escapeHtml(draft.gender || '—')} · 🎂 <b>DOB:</b> <code>${escapeHtml(
+    `⚧️ <b>Gender:</b> ${escapeHtml(draft.gender || '—')} • 🎂 <b>DOB (E.C.):</b> ${escapeHtml(
       draft.dateOfBirthDisplay || draft.dateOfBirthIso || '—',
-    )}</code>`,
+    )}`,
     draft.enrollmentNumber
       ? `🆔 <b>Returning ENR ID:</b> <code>${escapeHtml(draft.enrollmentNumber)}</code>`
       : '',
@@ -1135,13 +1140,13 @@ async function sendLivePreviewAndConfirm(
       ? `🏫 <b>Previous School:</b> ${escapeHtml(draft.previousSchool)}`
       : '',
     draft.lastGradeCompleted
-      ? `🎓 <b>Last Grade:</b> ${escapeHtml(draft.lastGradeCompleted)}`
+      ? `🎓 <b>Last Grade Completed:</b> ${escapeHtml(draft.lastGradeCompleted)}`
       : '',
     `📍 <b>Address:</b> ${escapeHtml(draft.address || '—')}`,
-    `📞 <b>Emergency:</b> ${escapeHtml(
+    `📞 <b>Emergency Contact:</b> ${escapeHtml(
       draft.emergencyContactName || '—',
     )} (<code>${escapeHtml(draft.emergencyContactNumber || '—')}</code>)`,
-    `🔐 <b>Portal Password:</b> ${draft.portalCredHash ? '✅ Configured' : '⏭ Skipped'} · 🧾 <b>Ref:</b> ${
+    `🔐 <b>Portal Password:</b> ${draft.portalCredHash ? '✅ Saved' : '⏭ Skipped'} • 🧾 <b>Bank Ref:</b> ${
       draft.paymentTxRef ? `<code>${escapeHtml(draft.paymentTxRef)}</code>` : '⏭ Skipped'
     }`,
     formatFileStat('📸', 'Portrait Photo', draft.portraitFile),
@@ -1156,8 +1161,11 @@ async function sendLivePreviewAndConfirm(
 
   const lines: string[] = [
     c.previewHeader,
-    `<pre>${hudRows.join('\n')}</pre>`,
+    '',
+    summaryRows.join('\n'),
+    '',
     detailLines.join('\n'),
+    '',
     c.previewFooter,
   ];
 
@@ -1436,39 +1444,44 @@ async function finalizeAndSubmitTelegramEnrollment(
   if (adminChat) {
     const publicOrigin = deps.resolvePublicSiteOrigin(env).trim().replace(/\/+$/, '');
     const alertMsg = [
-      `✦ <b>NEW ONLINE APPLICATION</b>`,
-      `<pre>[ APP ID  ]  ${escapeHtml(applicationCode)}\n[ TYPE    ]  ${escapeHtml(catText)}\n[ GRADE   ]  Grade ${escapeHtml(grade)} • ${escapeHtml(stream)}\n[ FEE     ]  ${escapeHtml(fee.toLocaleString())} ETB\n[ STATUS  ]  PENDING APPROVAL</pre>`,
-      `👤 <b>Applicant:</b> ${escapeHtml(draft.fullName || draft.enrollmentNumber || 'Applicant')}`,
+      `📥 <b>NEW ONLINE REGISTRATION RECEIVED</b>`,
+      `<i>Biftu Bari Secondary School • Registrar’s Office</i>`,
+      '',
+      `🆔 <b>Application Code:</b> <code>${escapeHtml(applicationCode)}</code>`,
+      `👤 <b>Student Name:</b> ${escapeHtml(draft.fullName || draft.enrollmentNumber || 'Applicant')}`,
+      `🎓 <b>Category &amp; Grade:</b> ${escapeHtml(catText)} • Grade ${escapeHtml(grade)} (${escapeHtml(stream)})`,
+      `💳 <b>Registration Fee:</b> ${escapeHtml(fee.toLocaleString())} ETB`,
+      `⏳ <b>Current Status:</b> Pending Office Review`,
     ].join('\n');
     const btns: InlineBtn[][] = publicOrigin
       ? [
           [
             /^https:\/\//i.test(publicOrigin)
-              ? {text: '✦ Open Admin Dashboard', web_app: {url: publicOrigin}}
-              : {text: '✦ Open Admin Dashboard', url: `${publicOrigin}/`},
+              ? {text: '🎓 Open Admin Dashboard', web_app: {url: publicOrigin}}
+              : {text: '🎓 Open Admin Dashboard', url: `${publicOrigin}/`},
           ],
         ]
       : [];
     await deps.sendTelegramMessage(botToken, adminChat, alertMsg, btns);
   }
 
-  const receiptHudRows: string[] = [
-    `[ APP ID  ]  ${escapeHtml(applicationCode)}`,
-    `[ TYPE    ]  ${escapeHtml(catText)}`,
-    `[ FEE     ]  ${escapeHtml(fee.toLocaleString())} ETB`,
-    `[ STATUS  ]  PENDING APPROVAL`,
-  ];
   const doneMsg = [
     c.submittedTitle,
-    `<pre>${receiptHudRows.join('\n')}</pre>`,
-    `👤 <b>Student:</b> ${escapeHtml(draft.fullName || draft.enrollmentNumber || 'Applicant')} · <b>Grade ${escapeHtml(grade)}</b> (${escapeHtml(stream)})`,
+    '',
+    `🆔 <b>Application Code:</b> <code>${escapeHtml(applicationCode)}</code>`,
+    `👤 <b>Student Name:</b> ${escapeHtml(draft.fullName || draft.enrollmentNumber || 'Applicant')}`,
+    `🎓 <b>Category &amp; Grade:</b> ${escapeHtml(catText)} • Grade ${escapeHtml(grade)} (${escapeHtml(stream)})`,
+    `💳 <b>Registration Fee:</b> ${escapeHtml(fee.toLocaleString())} ETB`,
     draft.paymentTxRef
-      ? `🏦 <b>Bank Ref:</b> <code>${escapeHtml(draft.paymentTxRef)}</code>`
+      ? `🏦 <b>Bank Reference:</b> <code>${escapeHtml(draft.paymentTxRef)}</code>`
       : '',
+    `⏳ <b>Current Status:</b> Pending Office Review`,
+    '',
     c.submittedNote,
   ]
-    .filter(Boolean)
-    .join('\n');
+    .filter((line) => line !== undefined)
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n');
   // Optional celebration sticker / GIF (isolated, non-blocking)
   if (deps.sendCelebrationMedia) {
     await deps.sendCelebrationMedia(botToken, chatId, env).catch(() => {});
@@ -2255,45 +2268,60 @@ export async function pushApplicantDecisionTelegramAlert(
         params.assignedGrade || params.assignedSection
           ? `Grade ${params.assignedGrade ?? ''}${params.assignedSection ?? ''}`
           : '—';
-      const hud = `<pre>[ APP ID  ]  ${escapeHtml(params.applicationCode)}\n[ ENR ID  ]  ${escapeHtml(
-        params.assignedEnrollmentId || '—',
-      )}\n[ CLASS   ]  ${escapeHtml(place)}\n[ STATUS  ]  APPROVED</pre>`;
+      const summary = [
+        `🆔 <b>Application Code:</b> <code>${escapeHtml(params.applicationCode)}</code>`,
+        `🪪 <b>Official Student ID:</b> <code>${escapeHtml(params.assignedEnrollmentId || '—')}</code>`,
+        `🏫 <b>Assigned Class:</b> ${escapeHtml(place)}`,
+        `✅ <b>Current Status:</b> Approved`,
+      ].join('\n');
       if (lang === 'AM') {
         msgText = [
-          `✦ <b>የምዝገባ ማመልከቻዎ ጸድቋል</b>`,
-          hud,
-          `<blockquote>🔗 <i>ውጤት፣ የቤት ስራ እና ማስታወቂያዎችን ለማግኘት በ <code>/link</code> ይገናኙ።</i></blockquote>`,
+          `🎓 <b>የምዝገባ ማመልከቻዎ ጸድቋል</b>`,
+          `<i>ቢፍቱ ባሪ ሁለተኛ ደረጃ ትምህርት ቤት</i>`,
+          '',
+          summary,
+          '',
+          `<blockquote>✅ እንኳን ወደ ቢፍቱ ባሪ በደህና መጡ! ውጤት፣ የቤት ስራ እና ማስታወቂያዎችን ለማግኘት በ <code>/link</code> ይገናኙ።</blockquote>`,
         ].join('\n');
       } else if (lang === 'EN') {
         msgText = [
-          `✦ <b>REGISTRATION APPROVED</b>`,
-          hud,
-          `<blockquote>🔗 <i>Tap <code>/link</code> with your ENR ID &amp; portal password anytime to view marks, tasks, and notices.</i></blockquote>`,
+          `🎓 <b>REGISTRATION APPROVED</b>`,
+          `<i>Biftu Bari Secondary School • Registrar’s Office</i>`,
+          '',
+          summary,
+          '',
+          `<blockquote>✅ Welcome to Biftu Bari Secondary School! Use <code>/link</code> with your official ENR ID and password to view marks, class tasks, and notices.</blockquote>`,
         ].join('\n');
       } else {
         msgText = [
-          `✦ <b>GALMEEN KEESSAN MIRKANAA’EERA</b>`,
-          hud,
-          `<blockquote>🔗 <i>Qabxii, hojii manaa fi beeksisa hordofuuf <code>/link</code> tuqaa walqabsiisaa.</i></blockquote>`,
+          `🎓 <b>GALMEEN KEESSAN MIRKANAA’EERA</b>`,
+          `<i>Mana Barumsaa Sadarkaa 2ffaa Biiftuu Barii</i>`,
+          '',
+          summary,
+          '',
+          `<blockquote>✅ Baga gara Biiftuu Barii nagaan dhuftan! Qabxii, hojii manaa fi beeksisa hordofuuf <code>/link</code> tuqaa walqabsiisaa.</blockquote>`,
         ].join('\n');
       }
       if (deps.sendCelebrationMedia) {
         await deps.sendCelebrationMedia(botToken, row.chat_id, env).catch(() => {});
       }
     } else {
-      const hud = `<pre>[ APP ID  ]  ${escapeHtml(params.applicationCode)}\n[ STATUS  ]  REJECTED</pre>`;
+      const summary = [
+        `🆔 <b>Application Code:</b> <code>${escapeHtml(params.applicationCode)}</code>`,
+        `⚠️ <b>Current Status:</b> Action Needed`,
+      ].join('\n');
       const reason = params.adminFeedback?.trim()
-        ? `\n📝 <b>Feedback:</b> <i>${escapeHtml(params.adminFeedback.trim().slice(0, 300))}</i>`
+        ? `\n\n📝 <b>Office Note:</b> ${escapeHtml(params.adminFeedback.trim().slice(0, 300))}`
         : '';
       if (lang === 'AM') {
         msgText =
-          `✦ <b>ማመልከቻዎ ውድቅ ተደርጓል</b>\n${hud}${reason}\n<blockquote>ℹ️ <i>መረጃዎን አስተካክለው እንደገና ለማመልከት <code>/enroll</code> ይጠቀሙ።</i></blockquote>`;
+          `⚠️ <b>ማመልከቻዎ ማስተካከያ ያስፈልገዋል</b>\n<i>ቢፍቱ ባሪ ሁለተኛ ደረጃ ትምህርት ቤት</i>\n\n${summary}${reason}\n\n<blockquote>እባክዎ ማስታወሻውን ተመልክተው መረጃዎን በማስተካከል በ <code>/enroll</code> እንደገና ይላኩ።</blockquote>`;
       } else if (lang === 'EN') {
         msgText =
-          `✦ <b>APPLICATION NOT APPROVED</b>\n${hud}${reason}\n<blockquote>ℹ️ <i>Tap <code>/enroll</code> to submit a corrected application.</i></blockquote>`;
+          `⚠️ <b>APPLICATION UPDATE — ACTION NEEDED</b>\n<i>Biftu Bari Secondary School • Registrar’s Office</i>\n\n${summary}${reason}\n\n<blockquote>Please review the note above, correct your details, and submit again using <code>/enroll</code>.</blockquote>`;
       } else {
         msgText =
-          `✦ <b>IYYANNOON GALMEE KUFAMEERA</b>\n${hud}${reason}\n<blockquote>ℹ️ <i>Sirreessitanii irra deebi’uuf <code>/enroll</code> tuqaa.</i></blockquote>`;
+          `⚠️ <b>IYYANNOON KEESSAN SIRREEFFAMA BARBAADA</b>\n<i>Mana Barumsaa Sadarkaa 2ffaa Biiftuu Barii</i>\n\n${summary}${reason}\n\n<blockquote>Maaloo yaada armaan olii dubbisaa sirreessuun <code>/enroll</code> tuqaa irra deebi’aa ergaa.</blockquote>`;
       }
     }
 
@@ -2301,8 +2329,8 @@ export async function pushApplicantDecisionTelegramAlert(
       ? [
           [
             /^https:\/\//i.test(publicOrigin)
-              ? {text: '✦ Open School Portal (Mini App)', web_app: {url: publicOrigin}}
-              : {text: '✦ Open School Portal', url: `${publicOrigin}/`},
+              ? {text: '🎓 Open School Portal (Mini App)', web_app: {url: publicOrigin}}
+              : {text: '🎓 Open School Portal', url: `${publicOrigin}/`},
           ],
         ]
       : [];

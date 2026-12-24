@@ -1835,20 +1835,19 @@ async function sendGuidePreviewMedia(
 
 const LABELS = {
   OM: {
-    schoolTitle: '✦ <b>BIFTU BARI SECONDARY SCHOOL • OS</b>',
+    schoolTitle: '🎓 <b>BIFTU BARI SECONDARY SCHOOL</b>',
     welcomeIntro:
-      '<i>Mana Barumsaa Sadarkaa 2ffaa Biftu Bari · Oromia</i>\n' +
-      '<pre>[ SYSTEM ]  Online • Live Sync\n' +
-      '[ YEAR   ]  2019 E.C. / 2026–27\n' +
-      '[ PORTAL ]  OM • AM • EN Ready</pre>\n' +
-      '<blockquote>✦ Galmee, haala iyyannoo, qabxii fi poortaalii banuuf qabduu armaan gadii tuqaa.</blockquote>',
-    btnStatus: '⚡ Haala Galmee',
+      '<i>Mana Barumsaa Sadarkaa 2ffaa Biiftuu Barii • Aanaa Koree, Arsii Lixaa</i>\n\n' +
+      '📅 <b>Bara Barnootaa:</b> 2019 E.C. (2026–27)\n' +
+      '🌐 <b>Afaanota:</b> Afaan Oromo • አማርኛ • English\n\n' +
+      '<blockquote>Baga nagaan dhuftan! Galmee toora interneetii, haala iyyannoo, qabxii fi beeksisa argachuuf qabduu armaan gadii tuqaa.</blockquote>',
+    btnStatus: '📋 Haala Galmee',
     btnFindId: '🆔 ID Barbaadi',
     btnStudentPortal: '🎓 Poortaalii Barataa',
     btnTeacherPortal: '👨‍🏫 Poortaalii Barsiisaa',
     btnGuide: '📘 Qajeelfama',
     btnAbout: '🏛 Mana Barumsaa',
-    btnEnrollOnline: '✦ Galmee Online',
+    btnEnrollOnline: '📝 Galmee Online',
     btnEnroll: '🌐 Marsariitii',
     btnVerify: '✅ Mirkaneessa ID',
     btnLang: '🌐 Afaan',
@@ -1861,44 +1860,44 @@ const LABELS = {
     btnUnlink: '🔓 Addaan Kuti',
     btnClean: '🧹 Qulqulleessi (/clean)',
     btnCancel: '✖️ Haqi',
-    btnOpenMiniApp: '✦ OPEN BIFTU BARI PORTAL (MINI APP)',
+    btnOpenMiniApp: '🎓 Open School Portal (Mini App)',
     cleanedMsg:
-      '✦ <b>TEMPORARY PROMPTS CLEARED</b>\n<i>Nageenya ragaalee keessaniif nagaheen galmee fi qabxiin hin tuqamne.</i>',
+      '✅ <b>Ergaaleen Yeroo Qulqullaa’aniiru</b>\n<i>Nageenya ragaalee keessaniif nagaheen galmee fi qabxiin hin tuqamne.</i>',
     langChoosePrompt: '🌐 <b>Afaan Filadhaa</b>\nAfaan ittiin tajaajilamtan filadhaa:',
     langSaved: '✅ Afaan keessan gara <b>Afaan Oromo</b>tti jijjiirameera.',
     askAppCode:
-      '⚡ <b>APPLICATION TELEMETRY</b>\nKoodii iyyannoo keessanii ergaa (<i>fakkeenya:</i> <code>APP-2019-0012</code>):',
+      '📋 <b>Hordoffii Haala Galmee</b>\nIyyannoon keessan sadarkaa kam akka irra jiru ilaaluuf koodii galmee yeroo xumurtan isiniif kenname barreessaa.\n<i>Fakkeenya:</i> <code>APP-2019-0012</code>',
     invalidAppCode:
-      '⚠️ <b>Koodiin Sirrii Miti</b>\nFakkeenya sirrii: <code>APP-2019-0012</code>. Irra deebi’aa yaalaa ykn <code>/cancel</code> tuqaa.',
-    appNotFound: '❌ Iyyannoon koodii kanaan galmaa’e hin argamne.',
-    statusPending: 'PENDING APPROVAL',
-    statusApproved: 'APPROVED',
-    statusRejected: 'REJECTED',
+      '⚠️ <b>Koodiin Sirrii Miti</b>\nMaaloo koodii sirrii <code>APP-YYYY-XXXX</code> galchaa (<i>Fakkeenya:</i> <code>APP-2019-0012</code>) ykn <code>/cancel</code> tuqaa.',
+    appNotFound: '❌ Iyyannoon koodii kanaan galmaa’e hin argamne. Lakkoofsa isaa irra deebi’aa mirkaneeffadhaa.',
+    statusPending: 'Pending Office Review — Ragaan keessan qoratamaa jira',
+    statusApproved: 'Approved — Baga gara Biiftuu Barii nagaan dhuftan!',
+    statusRejected: 'Action Needed — Maaloo yaada armaan gadii dubbisaatii sirreessaa',
     findIdStart:
-      '🆔 <b>RETURNING ENR ID FINDER</b>\n<pre>[ STEP   ]  1/3 • FULL NAME</pre>\nMaqaa guutuu barataa (akkuma galmeeffametti) barreessaa:',
+      '🆔 <b>Barbaacha ID Barataa (ENR) • Tarkaanfii 1/3</b>\nGalmee mana barumsaa irraa ID keessan adda baasuuf maqaa guutuu barataa (maqaa 3) akkuma galmeeffametti barreessaa.\n<i>Fakkeenya:</i> Tolaa Gammachuu Bultuu',
     findIdAskDob:
-      '🎂 <b>RETURNING ENR ID FINDER</b>\n<pre>[ STEP   ]  2/3 • BIRTH DATE (E.C.)</pre>\nBifa <code>YYYY-MM-DD</code> tiin barreessaa (<i>fakkeenya:</i> <code>2002-05-14</code>):',
+      '🎂 <b>Barbaacha ID Barataa (ENR) • Tarkaanfii 2/3</b>\nEenyummaa barataa mirkaneessuuf guyyaa dhalootaa Itoophiyaa (E.C.) bifa YYYY-MM-DD tiin barreessaa.\n<i>Fakkeenya:</i> <code>2002-05-14</code>',
     findIdInvalidDob:
-      '⚠️ <b>Bifa Sirrii Miti</b>\nGuyyaan dhalootaa bifa <code>YYYY-MM-DD</code> (<i>lakkoofsa qofa</i>) ta’uu qaba.',
+      '⚠️ <b>Bifa Sirrii Miti</b>\nGuyyaan dhalootaa bifa YYYY-MM-DD (lakkoofsa qofa) ta’uu qaba.\n<i>Fakkeenya:</i> <code>2002-05-14</code>',
     findIdAskPhone:
-      '📱 <b>RETURNING ENR ID FINDER</b>\n<pre>[ STEP   ]  3/3 • EMERGENCY PHONE</pre>\nLakkoofsa bilbilaa nama yeroo hatattamaa barreessaa:',
+      '📱 <b>Barbaacha ID Barataa (ENR) • Tarkaanfii 3/3</b>\nMirkaneessa dhumaa gochuuf lakkoofsa bilbilaa maatii ykn nama yeroo hatattamaa yeroo galmee kenname barreessaa.\n<i>Fakkeenya:</i> <code>0912345678</code>',
     findIdRateLimited:
-      '⏳ <b>Yaaliin Heddummaateera</b>\nMaaloo daqiiqaa <code>15</code> booda irra deebi’aa yaalaa.',
+      '⏳ <b>Yaaliin Heddummaateera</b>\nNageenya keessaniif maaloo daqiiqaa 15 booda irra deebi’aa yaalaa.',
     findIdNotFound:
       '❌ <b>Ragaan Barataa Hin Argamne</b>\nMaqaa guutuu, guyyaa dhalootaa E.C. fi bilbila hatattamaa sirriitti galchuu keessan mirkaneeffadhaa.',
-    findIdFound: '✦ <b>RETURNING STUDENT ID FOUND</b>',
+    findIdFound: '✅ <b>ID Barataa Deebi’aa Argamera</b>',
     linkPromptId:
-      '🔐 <b>PORTAL ACCOUNT LINK</b>\n<pre>[ STEP   ]  1/2 • ACCOUNT ID</pre>\nLakkoofsa ENR barataa (<code>ENR-...</code>) ykn maqaa fayyadamaa barsiisaa/admin ergaa:',
+      '🔐 <b>Poortaalii Walqabsiisuu • Tarkaanfii 1/2</b>\nQabxii, hojii manaa fi beeksisa argachuuf lakkoofsa ENR barataa ykn maqaa fayyadamaa barsiisaa/admin barreessaa.\n<i>Fakkeenya:</i> <code>ENR-2019-0001</code>',
     linkPromptPassword:
-      '🔑 <b>PORTAL ACCOUNT LINK</b>\n<pre>[ STEP   ]  2/2 • PASSWORD</pre>\nJecha iccitii keessan ergaa.\n\n<blockquote>🔒 <i>Nageenya keessaniif ergaan password keessanii battalumatti haqama.</i></blockquote>',
+      '🔑 <b>Poortaalii Walqabsiisuu • Tarkaanfii 2/2</b>\nEenyummaa keessan mirkaneessuuf jecha iccitii (password) poortaalii keessanii ergaa.\n\n<blockquote>🔒 <i>Nageenya keessaniif ergaan password keessanii battalumatti haqama.</i></blockquote>',
     linkFailed:
       '❌ <b>Walqabsiisuun Hin Milkoofne</b>\nID/Username ykn jechi iccitii sirrii miti, ykn herregni cufameera. Irra deebi’uuf <code>/link</code> tuqaa.',
     linkSuccessStudent:
-      '✦ <b>STUDENT PORTAL • CONNECTED</b>\n<pre>[ STATUS ]  Verified • Live Sync\n[ MARKS  ]  /marks\n[ TASKS  ]  /tasks\n[ NOTICE ]  /notices</pre>',
+      '✅ <b>Poortaaliin Barataa Walqabateera</b>\n\n📊 <b>Qabxii:</b> <code>/marks</code>\n📚 <b>Hojiilee Manaa:</b> <code>/tasks</code>\n📢 <b>Beeksisa:</b> <code>/notices</code>\n\n<blockquote>Herregni keessan sirriitti mirkanaa’eera. Ajaja armaan olii tuquun yeroo barbaaddan ilaalaa.</blockquote>',
     linkSuccessTeacher:
-      '✦ <b>TEACHER PORTAL • CONNECTED</b>\n<pre>[ STATUS ]  Verified • Live Sync\n[ CLASS  ]  /myclasses\n[ NOTICE ]  Live Staff Alerts</pre>',
+      '✅ <b>Poortaaliin Barsiisaa Walqabateera</b>\n\n🏫 <b>Kutaawwan Koo:</b> <code>/myclasses</code>\n📢 <b>Beeksisa:</b> Ergaaleen hojii kallattiin isiniif dhufu.\n\n<blockquote>Herregni barsiisaa keessanii sirriitti mirkanaa’eera.</blockquote>',
     linkSuccessAdmin:
-      '✦ <b>ADMIN PORTAL • CONNECTED</b>\n<pre>[ STATUS ]  Verified • Live Sync\n[ QUEUE  ]  /pending\n[ REPORT ]  /summary</pre>',
+      '✅ <b>Poortaaliin Admin Walqabateera</b>\n\n⏳ <b>Iyyannoowwan Eeggachaa:</b> <code>/pending</code>\n📊 <b>Gabaasa Mana Barumsaa:</b> <code>/summary</code>\n\n<blockquote>Herregni bulchiinsaa keessanii sirriitti mirkanaa’eera.</blockquote>',
     unlinked: '🔓 Herregni Telegram keessanii addaan citeera. Deebi’uuf <code>/link</code> fayyadamaa.',
     notLinkedStudent:
       '🔒 Ajaja kana fayyadamuuf dura poortaalii barataa keessan <code>/link</code> tiin walqabsiisaa.',
@@ -1907,12 +1906,13 @@ const LABELS = {
     adminOnly: '⛔ Ajajni kun Admin Mana Barumsaa qofaaf hayyamame.',
     cancelled: '✅ Adeemsi haqameera.',
     guideMsg:
-      '📘 <b>BIFTU BARI • REGISTRATION GUIDE</b>\n' +
-      '<pre>[ 1/4 ]  Category (New / Returning ENR)\n' +
-      '[ 2/4 ]  Grade 9–12 &amp; Stream\n' +
-      '[ 3/4 ]  Profile, E.C. DOB &amp; Contact\n' +
-      '[ 4/4 ]  Portrait, Card &amp; CBE Receipt</pre>\n' +
-      '<blockquote>✦ <i>Yeroo xumurtan koodii <code>APP-...</code> ni argattu.</i></blockquote>',
+      '📘 <b>Qajeelfama Galmee Toora Interneetii</b>\n' +
+      '<i>Mana Barumsaa Sadarkaa 2ffaa Biiftuu Barii</i>\n\n' +
+      '<b>1. Gosa Barataa:</b> Haaraa (Grade 9 / Jijjiirraa) ykn Deebi’aa (ENR ID)\n' +
+      '<b>2. Odeeffannoo Barnootaa:</b> Koodii Kutaa 8ffaa (dijitii 7) ykn ID OEB/STU\n' +
+      '<b>3. Odeeffannoo Dhuunfaa:</b> Maqaa guutuu, guyyaa dhalootaa E.C., teessoo fi bilbila maatii\n' +
+      '<b>4. Faayiloota &amp; Kaffaltii:</b> Suuraa fuulaa, kaardii/tiraansikriiptii fi nagahee CBE\n\n' +
+      '<blockquote>✅ Yeroo xumurtan koodii hordoffii <code>APP-...</code> ni argattu. Akkuma mirkanaa’een ID ENR keessan kallattiin isiniif ergama.</blockquote>',
     noTasks: '📚 Ammaaf hojiin manaa ykn yaadannoon kutaaf ergame hin jiru.',
     noNotices: '📢 Ammaaf beeksisni haaraan hin jiru.',
     noMarks: '📊 Qabxiin bara kanaa ammaaf hin galmoofne.',
@@ -1920,20 +1920,19 @@ const LABELS = {
       '<blockquote>ℹ️ <i>Bulchiinsi Mana Barumsaa qabxii bal’aa dhoksuu filateera; ida’ama qofa agarsiisa.</i></blockquote>',
   },
   AM: {
-    schoolTitle: '✦ <b>BIFTU BARI SECONDARY SCHOOL • OS</b>',
+    schoolTitle: '🎓 <b>BIFTU BARI SECONDARY SCHOOL</b>',
     welcomeIntro:
-      '<i>ቢፍቱ ባሪ ሁለተኛ ደረጃ ትምህርት ቤት · ኦሮሚያ</i>\n' +
-      '<pre>[ SYSTEM ]  Online • Live Sync\n' +
-      '[ YEAR   ]  2019 E.C. / 2026–27\n' +
-      '[ PORTAL ]  OM • AM • EN Ready</pre>\n' +
-      '<blockquote>✦ ምዝገባ፣ ውጤትና የትምህርት ቤት አገልግሎቶችን ለመጠቀም ከታች ያለውን ይንኩ።</blockquote>',
-    btnStatus: '⚡ የምዝገባ ሁኔታ',
+      '<i>ቢፍቱ ባሪ ሁለተኛ ደረጃ ትምህርት ቤት • ኮሬ ወረዳ፣ ምዕራብ አርሲ</i>\n\n' +
+      '📅 <b>የትምህርት ዘመን:</b> 2019 E.C. (2026–27)\n' +
+      '🌐 <b>ቋንቋዎች:</b> Afaan Oromo • አማርኛ • English\n\n' +
+      '<blockquote>እንኳን በደህና መጡ! ለመስመር ላይ ምዝገባ፣ የማመልከቻ ሁኔታ፣ ውጤት እና ማስታወቂያ ከታች ያሉትን ቁልፎች ይንኩ።</blockquote>',
+    btnStatus: '📋 የምዝገባ ሁኔታ',
     btnFindId: '🆔 ENR መፈለጊያ',
     btnStudentPortal: '🎓 የተማሪ ፖርታል',
     btnTeacherPortal: '👨‍🏫 የመምህር ፖርታል',
     btnGuide: '📘 መመሪያ',
     btnAbout: '🏛 ስለ ትምህርት ቤቱ',
-    btnEnrollOnline: '✦ ምዝገባ ጀምር',
+    btnEnrollOnline: '📝 ምዝገባ ጀምር',
     btnEnroll: '🌐 ድረ-ገጽ',
     btnVerify: '✅ መታወቂያ አረጋግጥ',
     btnLang: '🌐 ቋንቋ',
@@ -1946,44 +1945,44 @@ const LABELS = {
     btnUnlink: '🔓 ማቋረጥ',
     btnClean: '🧹 አጽዳ (/clean)',
     btnCancel: '✖️ ሰርዝ',
-    btnOpenMiniApp: '✦ OPEN BIFTU BARI PORTAL (MINI APP)',
+    btnOpenMiniApp: '🎓 Open School Portal (Mini App)',
     cleanedMsg:
-      '✦ <b>TEMPORARY PROMPTS CLEARED</b>\n<i>ዋና የምዝገባ ደረሰኞች እና ውጤቶች አልተነኩም።</i>',
+      '✅ <b>ጊዜያዊ መልዕክቶች ተጽድተዋል</b>\n<i>ዋና የምዝገባ ደረሰኞች እና ውጤቶች አልተነኩም።</i>',
     langChoosePrompt: '🌐 <b>ቋንቋ ይምረጡ</b>\nየሚጠቀሙበትን ቋንቋ ይምረጡ:',
     langSaved: '✅ ቋንቋዎ ወደ <b>አማርኛ</b> ተቀይሯል።',
     askAppCode:
-      '⚡ <b>APPLICATION TELEMETRY</b>\nየማመልከቻ ኮድዎን ይላኩ (<i>ምሳሌ:</i> <code>APP-2019-0012</code>):',
+      '📋 <b>የማመልከቻ ሁኔታ መከታተያ</b>\nምዝገባዎ ያለበትን ደረጃ ለማየት በምዝገባ መጨረሻ የተሰጠዎትን የማመልከቻ ኮድ ይላኩ።\n<i>ምሳሌ:</i> <code>APP-2019-0012</code>',
     invalidAppCode:
-      '⚠️ <b>ትክክለኛ የማመልከቻ ኮድ አይደለም</b>\nምሳሌ: <code>APP-2019-0012</code>። እንደገና ይሞክሩ ወይም <code>/cancel</code> ይንኩ።',
-    appNotFound: '❌ በዚህ ኮድ የተመዘገበ ማመልከቻ አልተገኘም።',
-    statusPending: 'PENDING APPROVAL',
-    statusApproved: 'APPROVED',
-    statusRejected: 'REJECTED',
+      '⚠️ <b>ትክክለኛ የማመልከቻ ኮድ አይደለም</b>\nእባክዎ ትክክለኛ <code>APP-YYYY-XXXX</code> ኮድ ያስገቡ (<i>ምሳሌ:</i> <code>APP-2019-0012</code>) ወይም <code>/cancel</code> ይንኩ።',
+    appNotFound: '❌ በዚህ ኮድ የተመዘገበ ማመልከቻ አልተገኘም። ቁጥሩን እንደገና ያረጋግጡ።',
+    statusPending: 'Pending Office Review — ሰነዶችዎ በመታየት ላይ ናቸው',
+    statusApproved: 'Approved — እንኳን ወደ ቢፍቱ ባሪ በደህና መጡ!',
+    statusRejected: 'Action Needed — እባክዎ ከታች ያለውን ማስታወሻ አይተው ያስተካክሉ',
     findIdStart:
-      '🆔 <b>RETURNING ENR ID FINDER</b>\n<pre>[ STEP   ]  1/3 • FULL NAME</pre>\nየተማሪውን ሙሉ ስም (እንደተመዘገበው) ያስገቡ:',
+      '🆔 <b>የተማሪ መለያ (ENR) መፈለጊያ • ደረጃ 1/3</b>\nመለያዎን ከትምህርት ቤቱ መዝገብ ለማግኘት የተማሪውን ሙሉ ስም (3 ስሞች) እንደተመዘገበው ይላኩ።\n<i>ምሳሌ:</i> ቶላ ገመቹ ቡልቱ',
     findIdAskDob:
-      '🎂 <b>RETURNING ENR ID FINDER</b>\n<pre>[ STEP   ]  2/3 • BIRTH DATE (E.C.)</pre>\nበ <code>YYYY-MM-DD</code> መልክ ያስገቡ (<i>ምሳሌ:</i> <code>2002-05-14</code>):',
+      '🎂 <b>የተማሪ መለያ (ENR) መፈለጊያ • ደረጃ 2/3</b>\nማንነትዎን ለማረጋገጥ የኢትዮጵያ የልደት ቀን (E.C.) በ YYYY-MM-DD መልክ ይላኩ።\n<i>ምሳሌ:</i> <code>2002-05-14</code>',
     findIdInvalidDob:
-      '⚠️ <b>ቅርጹ ትክክል አይደለም</b>\nየልደት ቀን በ <code>YYYY-MM-DD</code> መልክ መሆን አለበት።',
+      '⚠️ <b>ቅርጹ ትክክል አይደለም</b>\nየልደት ቀን በ YYYY-MM-DD (ቁጥር ብቻ) መሆን አለበት።\n<i>ምሳሌ:</i> <code>2002-05-14</code>',
     findIdAskPhone:
-      '📱 <b>RETURNING ENR ID FINDER</b>\n<pre>[ STEP   ]  3/3 • EMERGENCY PHONE</pre>\nየአደጋ ጊዜ ተጠሪ ስልክ ቁጥር ያስገቡ:',
+      '📱 <b>የተማሪ መለያ (ENR) መፈለጊያ • ደረጃ 3/3</b>\nየመጨረሻ ማረጋገጫ ለማድረግ በምዝገባ ወቅት የተሰጠውን የአደጋ ጊዜ ተጠሪ ስልክ ቁጥር ይላኩ።\n<i>ምሳሌ:</i> <code>0912345678</code>',
     findIdRateLimited:
-      '⏳ <b>ብዙ ሙከራዎች ተደርገዋል</b>\nእባክዎ ከ<code>15</code> ደቂቃ በኋላ ይሞክሩ።',
+      '⏳ <b>ብዙ ሙከራዎች ተደርገዋል</b>\nለደህንነትዎ እባክዎ ከ15 ደቂቃ በኋላ እንደገና ይሞክሩ።',
     findIdNotFound:
       '❌ <b>ተዛማጅ የተማሪ መረጃ አልተገኘም</b>\nሙሉ ስም፣ የልደት ቀን (E.C.) እና የአደጋ ጊዜ ስልክ በትክክል መግባታቸውን ያረጋግጡ።',
-    findIdFound: '✦ <b>RETURNING STUDENT ID FOUND</b>',
+    findIdFound: '✅ <b>የነባር ተማሪ መለያ ተገኝቷል</b>',
     linkPromptId:
-      '🔐 <b>PORTAL ACCOUNT LINK</b>\n<pre>[ STEP   ]  1/2 • ACCOUNT ID</pre>\nየተማሪ ENR መለያ (<code>ENR-...</code>) ወይም የመምህር/አድሚን የተጠቃሚ ስም ይላኩ:',
+      '🔐 <b>ፖርታል ማገናኘት • ደረጃ 1/2</b>\nውጤት፣ የቤት ስራ እና ማስታወቂያዎችን ለማየት የተማሪ ENR መለያዎን ወይም የመምህር/አድሚን የተጠቃሚ ስምዎን ይላኩ።\n<i>ምሳሌ:</i> <code>ENR-2019-0001</code>',
     linkPromptPassword:
-      '🔑 <b>PORTAL ACCOUNT LINK</b>\n<pre>[ STEP   ]  2/2 • PASSWORD</pre>\nየይለፍ ቃልዎን ይላኩ።\n\n<blockquote>🔒 <i>ለደህንነትዎ ሲባል የይለፍ ቃል መልዕክትዎ ወዲያውኑ ይሰረዛል።</i></blockquote>',
+      '🔑 <b>ፖርታል ማገናኘት • ደረጃ 2/2</b>\nመለያዎን ለማረጋገጥ የፖርታል የይለፍ ቃልዎን ይላኩ።\n\n<blockquote>🔒 <i>ለደህንነትዎ ሲባል የይለፍ ቃል መልዕክትዎ ወዲያውኑ ይሰረዛል።</i></blockquote>',
     linkFailed:
       '❌ <b>ማገናኘት አልተቻለም</b>\nመለያ ወይም የይለፍ ቃል ትክክል አይደለም ወይም መለያው ታግዷል። <code>/link</code> በመንካት እንደገና ይሞክሩ።',
     linkSuccessStudent:
-      '✦ <b>STUDENT PORTAL • CONNECTED</b>\n<pre>[ STATUS ]  Verified • Live Sync\n[ MARKS  ]  /marks\n[ TASKS  ]  /tasks\n[ NOTICE ]  /notices</pre>',
+      '✅ <b>የተማሪ ፖርታል ተገናኝቷል</b>\n\n📊 <b>ውጤቴ:</b> <code>/marks</code>\n📚 <b>የቤት ስራዎች:</b> <code>/tasks</code>\n📢 <b>ማስታወቂያዎች:</b> <code>/notices</code>\n\n<blockquote>መለያዎ በተሳካ ሁኔታ ተረጋግጧል። ከላይ ያሉትን ትዕዛዞች በመንካት በማንኛውም ጊዜ ይመልከቱ።</blockquote>',
     linkSuccessTeacher:
-      '✦ <b>TEACHER PORTAL • CONNECTED</b>\n<pre>[ STATUS ]  Verified • Live Sync\n[ CLASS  ]  /myclasses\n[ NOTICE ]  Live Staff Alerts</pre>',
+      '✅ <b>የመምህር ፖርታል ተገናኝቷል</b>\n\n🏫 <b>ክፍሎቼ:</b> <code>/myclasses</code>\n📢 <b>ማስታወቂያዎች:</b> የስራ ማሳወቂያዎች በቀጥታ ይደርስዎታል።\n\n<blockquote>የመምህር መለያዎ በተሳካ ሁኔታ ተረጋግጧል።</blockquote>',
     linkSuccessAdmin:
-      '✦ <b>ADMIN PORTAL • CONNECTED</b>\n<pre>[ STATUS ]  Verified • Live Sync\n[ QUEUE  ]  /pending\n[ REPORT ]  /summary</pre>',
+      '✅ <b>የአድሚን ፖርታል ተገናኝቷል</b>\n\n⏳ <b>በመጠባበቅ ላይ ያሉ:</b> <code>/pending</code>\n📊 <b>የትምህርት ቤቱ ሪፖርት:</b> <code>/summary</code>\n\n<blockquote>የአስተዳደር መለያዎ በተሳካ ሁኔታ ተረጋግጧል።</blockquote>',
     unlinked: '🔓 መለያዎ ተቋርጧል። እንደገና ለማገናኘት <code>/link</code> ይጠቀሙ።',
     notLinkedStudent:
       '🔒 ይህን ትዕዛዝ ለመጠቀም በመጀመሪያ የተማሪ ፖርታልዎን በ <code>/link</code> ያገናኙ።',
@@ -1992,33 +1991,33 @@ const LABELS = {
     adminOnly: '⛔ ይህ ትዕዛዝ ለትምህርት ቤቱ አድሚን ብቻ የተፈቀደ ነው።',
     cancelled: '✅ ሂደቱ ተሰርዟል።',
     guideMsg:
-      '📘 <b>BIFTU BARI • REGISTRATION GUIDE</b>\n' +
-      '<pre>[ 1/4 ]  Category (New / Returning ENR)\n' +
-      '[ 2/4 ]  Grade 9–12 &amp; Stream\n' +
-      '[ 3/4 ]  Profile, E.C. DOB &amp; Contact\n' +
-      '[ 4/4 ]  Portrait, Card &amp; CBE Receipt</pre>\n' +
-      '<blockquote>✦ <i>ሲጨርሱ <code>APP-...</code> ኮድ ያገኛሉ።</i></blockquote>',
-    noTasks: '📚 ለአሁኑ ለክፍልዎ የተላከ የቤት ስራ ወይም ማስታወሻ የለም።',
+      '📘 <b>የመስመር ላይ ምዝገባ መመሪያ</b>\n' +
+      '<i>ቢፍቱ ባሪ ሁለተኛ ደረጃ ትምህርት ቤት</i>\n\n' +
+      '<b>1. የተማሪ ምድብ:</b> አዲስ (9ኛ ክፍል / ዝውውር) ወይም ነባር (ENR መለያ)\n' +
+      '<b>2. የትምህርት መረጃ:</b> የ8ኛ ክፍል ኮድ (7 አሃዞች) ወይም የOEB/STU መለያ\n' +
+      '<b>3. የግል መረጃ:</b> ሙሉ ስም፣ የልደት ቀን (E.C.)፣ አድራሻ እና የቤተሰብ ስልክ\n' +
+      '<b>4. ሰነዶችና ክፍያ:</b> የተማሪ ፎቶ፣ ካርድ/ትራንስክሪፕት እና የCBE ደረሰኝ\n\n' +
+      '<blockquote>✅ ሲጨርሱ <code>APP-...</code> የመከታተያ ኮድ ያገኛሉ። እንዳጸደቀን የቋሚ ENR መለያዎ በቀጥታ ይላክልዎታል።</blockquote>',
+    noTasks: '📚 ለአሁኑ ለክፍልዎ የተላከ የቤት ስራ ወይም ማስታወቂያ የለም።',
     noNotices: '📢 ለአሁኑ አዲስ ማስታወቂያ የለም።',
     noMarks: '📊 ለዚህ የትምህርት ዘመን የተመዘገበ ውጤት ገና የለም።',
     detailedHiddenNote:
       '<blockquote>ℹ️ <i>ትምህርት ቤቱ ዝርዝር ነጥቦችን መደበቅን መርጧል፤ ጠቅላላ ውጤት ብቻ ይታያል።</i></blockquote>',
   },
   EN: {
-    schoolTitle: '✦ <b>BIFTU BARI SECONDARY SCHOOL • OS</b>',
+    schoolTitle: '🎓 <b>BIFTU BARI SECONDARY SCHOOL</b>',
     welcomeIntro:
-      '<i>Kore Woreda • West Arsi Zone • Oromia</i>\n' +
-      '<pre>[ SYSTEM ]  Online • Live Sync\n' +
-      '[ YEAR   ]  2019 E.C. / 2026–27\n' +
-      '[ PORTAL ]  OM • AM • EN Ready</pre>\n' +
-      '<blockquote>✦ Tap a module below to register, track applications, or launch your verified portal.</blockquote>',
-    btnStatus: '⚡ Status Tracker',
+      '<i>Kore Woreda • West Arsi Zone • Oromia</i>\n\n' +
+      '📅 <b>Academic Year:</b> 2019 E.C. (2026–27)\n' +
+      '🌐 <b>Languages:</b> Afaan Oromo • አማርኛ • English\n\n' +
+      '<blockquote>Welcome! Choose a service below to register online, check your application status, view marks, or read school notices.</blockquote>',
+    btnStatus: '📋 Check Status',
     btnFindId: '🆔 Find ENR ID',
     btnStudentPortal: '🎓 Student Portal',
     btnTeacherPortal: '👨‍🏫 Teacher Portal',
     btnGuide: '📘 Guide',
     btnAbout: '🏛 School Info',
-    btnEnrollOnline: '✦ Register',
+    btnEnrollOnline: '📝 Register',
     btnEnroll: '🌐 Web Form',
     btnVerify: '✅ Verify ID',
     btnLang: '🌐 Language',
@@ -2031,58 +2030,59 @@ const LABELS = {
     btnUnlink: '🔓 Unlink',
     btnClean: '🧹 Clear Prompts (/clean)',
     btnCancel: '✖️ Cancel',
-    btnOpenMiniApp: '✦ OPEN BIFTU BARI PORTAL (MINI APP)',
+    btnOpenMiniApp: '🎓 Open School Portal (Mini App)',
     cleanedMsg:
-      '✦ <b>TEMPORARY PROMPTS CLEARED</b>\n<i>Your permanent receipts, marks, and school notices remain untouched.</i>',
+      '✅ <b>Temporary Messages Cleared</b>\n<i>Your official receipts, marks, and school notices remain safely saved.</i>',
     langChoosePrompt: '🌐 <b>Choose Language</b>\nSelect your preferred language:',
     langSaved: '✅ Your language has been switched to <b>English</b>.',
     askAppCode:
-      '⚡ <b>APPLICATION TELEMETRY</b>\nSend your application code (<i>example:</i> <code>APP-2019-0012</code>):',
+      '📋 <b>Application Status Tracker</b>\nEnter the application code given when you submitted your registration to see the Registrar’s latest update.\n<i>Example:</i> <code>APP-2019-0012</code>',
     invalidAppCode:
-      '⚠️ <b>Invalid Application Code</b>\nExample: <code>APP-2019-0012</code>. Try again or tap <code>/cancel</code>.',
-    appNotFound: '❌ No application was found matching that code.',
-    statusPending: 'PENDING APPROVAL',
-    statusApproved: 'APPROVED',
-    statusRejected: 'REJECTED',
+      '⚠️ <b>Invalid Application Code</b>\nPlease enter a valid code in <code>APP-YYYY-XXXX</code> format (<i>Example:</i> <code>APP-2019-0012</code>) or tap <code>/cancel</code>.',
+    appNotFound: '❌ No application was found matching that code. Please double-check the number and try again.',
+    statusPending: 'Pending Office Review — Your documents are currently being checked',
+    statusApproved: 'Approved — Welcome to Biftu Bari Secondary School!',
+    statusRejected: 'Action Needed — Please review the note below and resubmit',
     findIdStart:
-      '🆔 <b>RETURNING ENR ID FINDER</b>\n<pre>[ STEP   ]  1/3 • FULL NAME</pre>\nSend the student’s exact <b>Full Name</b> as registered:',
+      '🆔 <b>Find Forgotten Student ID • Step 1 of 3</b>\nTo locate your returning Student ID (ENR), enter the student’s full name (3 names) exactly as registered.\n<i>Example:</i> Tola Gemechu Bultu',
     findIdAskDob:
-      '🎂 <b>RETURNING ENR ID FINDER</b>\n<pre>[ STEP   ]  2/3 • BIRTH DATE (E.C.)</pre>\nSend as <code>YYYY-MM-DD</code> (<i>example:</i> <code>2002-05-14</code>):',
+      '🎂 <b>Find Forgotten Student ID • Step 2 of 3</b>\nTo confirm the student’s identity, enter the Ethiopian Date of Birth (E.C.) as YYYY-MM-DD.\n<i>Example:</i> <code>2002-05-14</code>',
     findIdInvalidDob:
-      '⚠️ <b>Invalid Format</b>\nDate of birth must use <code>YYYY-MM-DD</code> format.',
+      '⚠️ <b>Invalid Date Format</b>\nPlease enter the E.C. date of birth using YYYY-MM-DD (numbers only).\n<i>Example:</i> <code>2002-05-14</code>',
     findIdAskPhone:
-      '📱 <b>RETURNING ENR ID FINDER</b>\n<pre>[ STEP   ]  3/3 • EMERGENCY PHONE</pre>\nSend the registered <b>Emergency Contact Number</b>:',
+      '📱 <b>Find Forgotten Student ID • Step 3 of 3</b>\nFor final verification, enter the parent or guardian emergency contact phone number saved on the student’s record.\n<i>Example:</i> <code>0912345678</code>',
     findIdRateLimited:
-      '⏳ <b>Too Many Attempts</b>\nPlease wait <code>15</code> minutes and try again.',
+      '⏳ <b>Too Many Attempts</b>\nFor account safety, please wait 15 minutes before trying again.',
     findIdNotFound:
       '❌ <b>No Matching Student Record</b>\nDouble-check the full name, E.C. date of birth, and emergency contact number.',
-    findIdFound: '✦ <b>RETURNING STUDENT ID FOUND</b>',
+    findIdFound: '✅ <b>Returning Student ID Found</b>',
     linkPromptId:
-      '🔐 <b>PORTAL ACCOUNT LINK</b>\n<pre>[ STEP   ]  1/2 • ACCOUNT ID</pre>\nSend your Student ENR ID (<code>ENR-...</code>) or Staff/Admin username:',
+      '🔐 <b>Connect School Portal • Step 1 of 2</b>\nTo receive marks, tasks, and notices directly in Telegram, enter your Student ENR ID or Staff/Admin username.\n<i>Example:</i> <code>ENR-2019-0001</code>',
     linkPromptPassword:
-      '🔑 <b>PORTAL ACCOUNT LINK</b>\n<pre>[ STEP   ]  2/2 • PASSWORD</pre>\nNow send your portal <b>password</b>.\n\n<blockquote>🔒 <i>For security, your password message is deleted immediately.</i></blockquote>',
+      '🔑 <b>Connect School Portal • Step 2 of 2</b>\nNow send your portal password to verify ownership of your account.\n\n<blockquote>🔒 <i>For your privacy, your password message is deleted immediately.</i></blockquote>',
     linkFailed:
       '❌ <b>Sign-In Failed</b>\nInvalid ID/username or password, or account is disabled. Tap <code>/link</code> to try again.',
     linkSuccessStudent:
-      '✦ <b>STUDENT PORTAL • CONNECTED</b>\n<pre>[ STATUS ]  Verified • Live Sync\n[ MARKS  ]  /marks\n[ TASKS  ]  /tasks\n[ NOTICE ]  /notices</pre>',
+      '✅ <b>Student Portal Connected</b>\n\n📊 <b>Marks &amp; Grades:</b> <code>/marks</code>\n📚 <b>Class Tasks:</b> <code>/tasks</code>\n📢 <b>School Notices:</b> <code>/notices</code>\n\n<blockquote>Your account is verified. Use the commands above anytime for live updates.</blockquote>',
     linkSuccessTeacher:
-      '✦ <b>TEACHER PORTAL • CONNECTED</b>\n<pre>[ STATUS ]  Verified • Live Sync\n[ CLASS  ]  /myclasses\n[ NOTICE ]  Live Staff Alerts</pre>',
+      '✅ <b>Teacher Portal Connected</b>\n\n🏫 <b>My Classes:</b> <code>/myclasses</code>\n📢 <b>Staff Notices:</b> Delivered directly to this chat.\n\n<blockquote>Your teacher account is verified and active.</blockquote>',
     linkSuccessAdmin:
-      '✦ <b>ADMIN PORTAL • CONNECTED</b>\n<pre>[ STATUS ]  Verified • Live Sync\n[ QUEUE  ]  /pending\n[ REPORT ]  /summary</pre>',
+      '✅ <b>Admin Portal Connected</b>\n\n⏳ <b>Pending Applications:</b> <code>/pending</code>\n📊 <b>School Summary:</b> <code>/summary</code>\n\n<blockquote>Your administrator account is verified and active.</blockquote>',
     unlinked: '🔓 Your Telegram chat has been unlinked. Use <code>/link</code> anytime to reconnect.',
     notLinkedStudent:
       '🔒 Link your student account first using <code>/link</code> before checking marks or tasks.',
     notLinkedTeacher:
       '🔒 Link your teacher account first using <code>/link</code> before viewing classes.',
     adminOnly: '⛔ This command is restricted to verified School Admin accounts.',
-    cancelled: '✅ Cancelled.',
+    cancelled: '✅ Action cancelled.',
     guideMsg:
-      '📘 <b>BIFTU BARI • REGISTRATION GUIDE</b>\n' +
-      '<pre>[ 1/4 ]  Category (New / Returning ENR)\n' +
-      '[ 2/4 ]  Grade 9–12 &amp; Stream\n' +
-      '[ 3/4 ]  Profile, E.C. DOB &amp; Contact\n' +
-      '[ 4/4 ]  Portrait, Card &amp; CBE Receipt</pre>\n' +
-      '<blockquote>✦ <i>Once confirmed, you receive an <code>APP-...</code> tracking code.</i></blockquote>',
+      '📘 <b>Online Registration Guide</b>\n' +
+      '<i>Biftu Bari Secondary School</i>\n\n' +
+      '<b>1. Admission Category:</b> New (Grade 9 or Transferred) or Returning (ENR ID)\n' +
+      '<b>2. Academic Details:</b> Grade 8 code (7 digits with leading zeros) or OEB/STU ID\n' +
+      '<b>3. Student Profile:</b> Full name, E.C. date of birth, address &amp; emergency contact\n' +
+      '<b>4. Documents &amp; Payment:</b> Portrait photo, ministry card/transcript &amp; CBE receipt\n\n' +
+      '<blockquote>✅ After submitting, you receive an <code>APP-...</code> tracking code. Once verified by our office, your official ENR ID will arrive directly here.</blockquote>',
     noTasks: '📚 No assignments, worksheets, or notes posted for your section yet.',
     noNotices: '📢 No active announcements right now.',
     noMarks: '📊 No marks have been recorded for the active academic year yet.',
@@ -2092,11 +2092,12 @@ const LABELS = {
 } as const;
 
 const TRILINGUAL_START_PROMPT = [
-  '✦ <b>MANA BARUMSAA SADARKAA 2FFAA BIFTU BARI</b>',
+  '🎓 <b>BIFTU BARI SECONDARY SCHOOL</b>',
   '<i>Kore Woreda • West Arsi Zone • Oromia</i>',
-  '<pre>[ SYSTEM ]  Online • Live Sync\n[ PORTAL ]  OM • AM • EN Ready</pre>',
-  '<blockquote>✦ <i>Afaan filadhaa · ቋንቋ ይምረጡ · Choose language</i></blockquote>',
-  '<b>ቢፍቱ ባሪ ሁለተኛ ደረጃ ትምህርት ቤት</b> · <b>BIFTU BARI OS</b>',
+  '',
+  '<b>Baga nagaan dhuftan!</b> • <b>እንኳን በደህና መጡ!</b> • <b>Welcome!</b>',
+  '',
+  '<blockquote>Maaloo afaan keessan filadhaa\nቋንቋ ይምረጡ\nChoose your language:</blockquote>',
 ].join('\n');
 
 const TRILINGUAL_LANG_BUTTONS: InlineButton[][] = [
@@ -2726,40 +2727,44 @@ async function sendApplicationStatusResult(
         : t.statusPending;
   const feeValue = Number(row.expected_fee_etb ?? 0);
 
-  const hudRows: string[] = [
-    `[ APP ID  ]  ${escapeHtml(row.application_code)}`,
-    `[ TYPE    ]  ${escapeHtml(categoryLabel)}`,
-    `[ FEE     ]  ${escapeHtml(feeValue.toLocaleString())} ETB`,
-    `[ STATUS  ]  ${escapeHtml(statusLabel)}`,
+  const statusIcon =
+    row.decision_status === 'APPROVED'
+      ? '✅'
+      : row.decision_status === 'REJECTED'
+        ? '⚠️'
+        : '⏳';
+  const lines: string[] = [
+    `📋 <b>APPLICATION STATUS REPORT</b>`,
+    `<i>Biftu Bari Secondary School • Registrar’s Office</i>`,
+    '',
+    `🆔 <b>Application Code:</b> <code>${escapeHtml(row.application_code)}</code>`,
+    `🎓 <b>Category:</b> ${escapeHtml(categoryLabel)}`,
+    `💳 <b>Registration Fee:</b> ${escapeHtml(feeValue.toLocaleString())} ETB`,
+    `${statusIcon} <b>Current Status:</b> ${escapeHtml(statusLabel)}`,
   ];
 
   if (row.decision_status === 'APPROVED') {
     if (row.assigned_enrollment_id) {
-      hudRows.push(`[ ENR ID  ]  ${escapeHtml(row.assigned_enrollment_id)}`);
+      lines.push(`🪪 <b>Official Student ID:</b> <code>${escapeHtml(row.assigned_enrollment_id)}</code>`);
     }
     if (row.assigned_grade || row.assigned_section) {
-      hudRows.push(
-        `[ CLASS   ]  Grade ${escapeHtml(row.assigned_grade ?? '')}${escapeHtml(row.assigned_section ?? '')}`,
+      lines.push(
+        `🏫 <b>Assigned Class:</b> Grade ${escapeHtml(row.assigned_grade ?? '')}${escapeHtml(row.assigned_section ?? '')}`,
       );
     }
-  }
-
-  const lines: string[] = [
-    `✦ <b>APPLICATION TELEMETRY</b>`,
-    `<pre>${hudRows.join('\n')}</pre>`,
-  ];
-
-  if (row.decision_status === 'APPROVED') {
     lines.push(
-      `<blockquote>✅ <i>Use <code>/link</code> with your official ENR ID to unlock marks, tasks, and notices.</i></blockquote>`,
+      `\n<blockquote>✅ Your Student ID is ready! Tap <code>/link</code> with your ENR ID and password to access marks, class tasks, and notices.</blockquote>`,
     );
-  } else if (row.decision_status === 'REJECTED' && row.admin_feedback?.trim()) {
+  } else if (row.decision_status === 'REJECTED') {
+    const note = row.admin_feedback?.trim()
+      ? `\n\n📝 <b>Office Note:</b> ${escapeHtml(row.admin_feedback.trim().slice(0, 300))}`
+      : '';
     lines.push(
-      `<blockquote>📝 <i>${escapeHtml(row.admin_feedback.trim().slice(0, 300))}</i></blockquote>`,
+      `${note}\n<blockquote>Please review the note above, correct your details, and submit again using <code>/enroll</code>.</blockquote>`,
     );
   } else {
     lines.push(
-      `<blockquote>⏳ <i>Track anytime with <code>/status ${escapeHtml(row.application_code)}</code>.</i></blockquote>`,
+      `\n<blockquote>⏳ Our Registrar’s Office is reviewing your submitted documents and bank receipt. You will receive an automatic update right in this chat once finalized.</blockquote>`,
     );
   }
 
@@ -2861,10 +2866,15 @@ async function sendStudentMarks(
   }
 
   const studentName = String(student.fullName || studentId).slice(0, 40);
-  const lines: string[] = [
-    `✦ <b>STUDENT ACADEMIC LEDGER</b>`,
-    `<pre>[ STUDENT ]  ${escapeHtml(studentName)}\n[ ID      ]  ${escapeHtml(studentId)}\n[ CLASS   ]  ${escapeHtml(classLabel)}\n[ STATUS  ]  ${escapeHtml(activeSemester)} • ${escapeHtml(academicYear)} E.C.</pre>`,
-  ];
+  const studentHeader = [
+    `📊 <b>STUDENT MARKS &amp; GRADES</b>`,
+    `<i>Biftu Bari Secondary School • ${escapeHtml(activeSemester)} (${escapeHtml(academicYear)} E.C.)</i>`,
+    '',
+    `👤 <b>Student Name:</b> ${escapeHtml(studentName)}`,
+    `🆔 <b>Student ID:</b> <code>${escapeHtml(studentId)}</code>`,
+    `🏫 <b>Class:</b> ${escapeHtml(classLabel)}`,
+  ].join('\n');
+  const lines: string[] = [studentHeader, ''];
 
   let sum = 0;
   let graded = 0;
@@ -2893,10 +2903,10 @@ async function sendStudentMarks(
 
     sum += total;
     graded += 1;
-    const statusIcon = total >= pass ? '✦' : '⚠️';
+    const statusIcon = total >= pass ? '✅' : '⚠️';
 
     if (!showDetailedMarks) {
-      subjectCards.push(`${statusIcon} <b>${escapeHtml(name)}</b> — <code>${total.toFixed(1)}/100</code>`);
+      subjectCards.push(`${statusIcon} <b>${escapeHtml(name)}:</b> ${total.toFixed(1)} / 100`);
     } else {
       const comps = Array.isArray(m.components) && m.components.length > 0
         ? m.components
@@ -2907,7 +2917,7 @@ async function sendStudentMarks(
             .join(' · ')
         : `CA ${continuous} · Mid ${midterm} · Final ${finalExam}`;
       subjectCards.push(
-        `${statusIcon} <b>${escapeHtml(name)}</b> — <code>${total.toFixed(1)}/100</code>\n   <i>${comps}</i>`,
+        `${statusIcon} <b>${escapeHtml(name)}:</b> ${total.toFixed(1)} / 100\n   <i>${comps}</i>`,
       );
     }
   }
@@ -2916,7 +2926,7 @@ async function sendStudentMarks(
 
   if (graded > 0) {
     lines.push(
-      `<blockquote>📈 <b>Average:</b> <code>${(sum / graded).toFixed(2)}%</code> · <b>Subjects:</b> <code>${graded}</code></blockquote>`,
+      `\n<blockquote>📈 <b>Semester Average:</b> ${(sum / graded).toFixed(2)}% • <b>Subjects Graded:</b> ${graded}</blockquote>`,
     );
   }
   if (!showDetailedMarks) {
@@ -2925,7 +2935,7 @@ async function sendStudentMarks(
 
   await renderBotCard(botToken, chatId, env, 'student_marks', lines.join('\n'), undefined, undefined, {
     allowLongSplit: true,
-    headerCaption: `✦ <b>STUDENT ACADEMIC LEDGER</b>\n<pre>[ STUDENT ]  ${escapeHtml(studentName)}\n[ ID      ]  ${escapeHtml(studentId)}\n[ CLASS   ]  ${escapeHtml(classLabel)}\n[ TERM    ]  ${escapeHtml(activeSemester)} • ${escapeHtml(academicYear)} E.C.</pre>`,
+    headerCaption: studentHeader,
   });
 }
 
@@ -3011,11 +3021,13 @@ async function sendStudentTasks(
   });
 
   const header = [
-    `✦ <b>STUDENT TASK &amp; NOTE FEED</b>`,
-    `<pre>[ STUDENT ]  ${escapeHtml(stuName)}\n[ ID      ]  ${escapeHtml(studentId || '—')}\n[ CLASS   ]  ${escapeHtml(classLabel)}\n[ STATUS  ]  ${rows.length} Active Items</pre>`,
+    `📚 <b>CLASS TASKS &amp; STUDY NOTES</b>`,
+    `👤 <b>Student Name:</b> ${escapeHtml(stuName)}`,
+    `🆔 <b>Student ID:</b> <code>${escapeHtml(studentId || '—')}</code>`,
+    `🏫 <b>Class:</b> ${escapeHtml(classLabel)} • <b>Items:</b> ${rows.length}`,
   ].join('\n');
 
-  await renderBotCard(botToken, chatId, env, 'student_tasks', `${header}\n${cards.join('\n')}`, undefined, undefined, {
+  await renderBotCard(botToken, chatId, env, 'student_tasks', `${header}\n\n${cards.join('\n')}`, undefined, undefined, {
     allowLongSplit: true,
     headerCaption: header,
   });
@@ -3187,7 +3199,7 @@ async function sendTeacherClasses(
 
   await renderBotCard(botToken, chatId, env, 'teacher_portal', lines.join('\n'), undefined, undefined, {
     allowLongSplit: true,
-    headerCaption: `✦ <b>TEACHER PORTAL</b>\n<pre>[ NAME    ]  ${escapeHtml(String(teacher.fullName || 'Teacher').slice(0, 32))}\n[ CLASSES ]  ${assignedFolderIds.length}</pre>`,
+    headerCaption: `👨‍🏫 <b>TEACHER PORTAL</b>\n👤 <b>Teacher:</b> ${escapeHtml(String(teacher.fullName || 'Teacher').slice(0, 40))}\n🏫 <b>Assigned Sections:</b> ${assignedFolderIds.length}`,
   });
 }
 
@@ -3221,14 +3233,17 @@ async function sendAdminPendingApprovals(
     await sendTelegramMessage(
       botToken,
       chatId,
-      `✦ <b>PENDING APPROVAL QUEUE</b>\n<pre>[ PENDING ]  0 Awaiting Review\n[ SYNC    ]  Live • Zero PII Mode</pre>`,
+      `⏳ <b>PENDING REGISTRATIONS</b>\n<i>Biftu Bari Secondary School • Registrar’s Office</i>\n\n✅ There are currently no applications waiting for review.`,
     );
     return;
   }
 
   const lines: string[] = [
-    `✦ <b>PENDING APPROVAL QUEUE</b>`,
-    `<pre>[ PENDING ]  ${count} Awaiting Review\n[ SYNC    ]  Live • Zero PII Mode</pre>`,
+    `⏳ <b>PENDING REGISTRATIONS</b>`,
+    `<i>Biftu Bari Secondary School • Registrar’s Office</i>`,
+    '',
+    `📋 <b>Awaiting Review:</b> ${count} application${count === 1 ? '' : 's'}`,
+    '',
   ];
   const queueRows: string[] = [];
   for (const row of latestRows.results || []) {
@@ -3236,12 +3251,13 @@ async function sendAdminPendingApprovals(
     const cat = formatCategoryBadge(row.student_type, row.new_admission_subtype);
     const grade = app.grade ? `Grade ${escapeHtml(app.grade)}` : 'Grade —';
     queueRows.push(
-      `✦ <code>${escapeHtml(row.application_code)}</code> · ${escapeHtml(cat)} · ${grade}`,
+      `• <code>${escapeHtml(row.application_code)}</code> — ${escapeHtml(cat)} • ${grade}`,
     );
   }
   lines.push(queueRows.join('\n'));
+  lines.push('\n<blockquote>Open the Admin Dashboard to review documents and approve applications.</blockquote>');
 
-  const dashBtn = buildPortalLaunchButton('✦ Open Admin Dashboard', publicOrigin);
+  const dashBtn = buildPortalLaunchButton('🎓 Open Admin Dashboard', publicOrigin);
   const buttons: InlineButton[][] = dashBtn ? [[dashBtn]] : [];
   await sendTelegramMessage(botToken, chatId, lines.join('\n'), buttons);
 }
@@ -3282,12 +3298,18 @@ async function sendAdminSummary(
   }
 
   const lines = [
-    `✦ <b>BIFTU BARI • EXECUTIVE TELEMETRY</b>`,
-    `<pre>[ PENDING ]  ${Number(pendingRes?.cnt || 0)} Applications\n[ STUDENTS]  ${counts.students || 0} Active\n[ STAFF   ]  ${counts.teachers || 0} Teachers\n[ SYNC    ]  Live • D1 Online</pre>`,
-    `<blockquote>📊 <b>Classes:</b> <code>${counts.classFolders || 0}</code> · <b>Subjects:</b> <code>${counts.subjects || 0}</code>\n🏦 <b>CBE SMS:</b> <code>${Number(cbeRes?.cnt || 0)}</code> · <b>TG Links:</b> <code>${tgCounts.STUDENT || 0}</code> Stu / <code>${(tgCounts.TEACHER || 0) + (tgCounts.ADMIN || 0)}</code> Staff</blockquote>`,
+    `📊 <b>SCHOOL SUMMARY REPORT</b>`,
+    `<i>Biftu Bari Secondary School • Registrar’s Office</i>`,
+    '',
+    `⏳ <b>Pending Applications:</b> ${Number(pendingRes?.cnt || 0)}`,
+    `🎓 <b>Active Students:</b> ${counts.students || 0}`,
+    `👨‍🏫 <b>Active Teachers:</b> ${counts.teachers || 0}`,
+    `🏫 <b>Class Sections:</b> ${counts.classFolders || 0} • <b>Subjects:</b> ${counts.subjects || 0}`,
+    `🏦 <b>CBE SMS Receipts:</b> ${Number(cbeRes?.cnt || 0)}`,
+    `🔗 <b>Connected Telegram Chats:</b> ${tgCounts.STUDENT || 0} Students • ${(tgCounts.TEACHER || 0) + (tgCounts.ADMIN || 0)} Staff`,
   ];
 
-  const dashBtn = buildPortalLaunchButton('✦ Open Admin Dashboard', publicOrigin);
+  const dashBtn = buildPortalLaunchButton('🎓 Open Admin Dashboard', publicOrigin);
   const buttons: InlineButton[][] = dashBtn ? [[dashBtn]] : [];
   await sendTelegramMessage(botToken, chatId, lines.join('\n'), buttons);
 }
