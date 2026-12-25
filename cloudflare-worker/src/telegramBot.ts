@@ -3312,6 +3312,219 @@ async function sendStudentMarks(
   return {messageId: rendered.messageId, secondaryMessageId: rendered.secondaryMessageId};
 }
 
+interface SectionMaterialTaskRow {
+  material_id: string;
+  title: string;
+  category: string;
+  subject_id: string | null;
+  body_text: string;
+  due_date_ec: string | null;
+  due_date_gc: string | null;
+  author_name: string;
+  attachment_r2_key: string | null;
+  attachment_name: string | null;
+  attachment_mime: string | null;
+}
+
+function sanitizeDownloadFilename(raw: string, fallback = 'Study-Material'): string {
+  const cleaned = (raw || '')
+    .normalize('NFKD')
+    .replace(/[\u0000-\u001F\u007F/\\:*?"<>|]+/g, '')
+    .replace(/\s+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^[-.]+|[-.]+$/g, '')
+    .slice(0, 60);
+  return cleaned || fallback;
+}
+
+function formatMaterialDueLine(dueEc: string | null, dueGc: string | null): string {
+  const ec = dueEc?.trim();
+  const gc = dueGc?.trim();
+  if (ec && gc) return `${ec} E.C. / ${gc} G.C.`;
+  if (ec) return `${ec} E.C.`;
+  if (gc) return `${gc} G.C.`;
+  return '';
+}
+
+function buildMaterialDownloadButtons(
+  rows: SectionMaterialTaskRow[],
+  lang: TelegramLang,
+): InlineButton[][] {
+  const buttons: InlineButton[] = [];
+  const top = rows.slice(0, 6);
+  for (let idx = 0; idx < top.length; idx++) {
+    const m = top[idx];
+    const callbackData = `stu:dl_mat:${m.material_id}`;
+    if (!m.material_id || callbackData.length > 64) continue;
+    const rawTitle = (m.title || '').trim();
+    const shortTitle = rawTitle.length > 16 ? `${rawTitle.slice(0, 15)}…` : rawTitle || `Item ${idx + 1}`;
+    const label =
+      lang === 'AM'
+        ? `📥 አውርድ #${idx + 1}: ${shortTitle}`
+        : lang === 'EN'
+          ? `📥 Download #${idx + 1}: ${shortTitle}`
+          : `📥 Buufadhu #${idx + 1}: ${shortTitle}`;
+    buttons.push({text: label, callback_data: callbackData});
+  }
+
+  const buttonRows: InlineButton[][] = [];
+  for (let i = 0; i < buttons.length; i += 2) {
+    buttonRows.push(buttons.slice(i, i + 2));
+  }
+  return buttonRows;
+}
+
+async function handleStudentMaterialDownload(
+  botToken: string,
+  chatId: string,
+  lang: TelegramLang,
+  env: TelegramBotEnv,
+  link: TelegramLinkRow,
+  materialId: string,
+): Promise<void> {
+  if (!isVerifiedStudentLink(link) || !link.section_id || !materialId.trim()) {
+    await callTelegramApi(botToken, 'sendMessage', {
+      chat_id: chatId,
+      text: LABELS[lang].notLinkedStudent,
+      parse_mode: 'HTML',
+    });
+    return;
+  }
+
+  const material = await env.DB.prepare(
+    `SELECT material_id, title, category, subject_id, body_text, due_date_ec, due_date_gc,
+            author_name, attachment_r2_key, attachment_name, attachment_mime
+     FROM section_materials
+     WHERE material_id = ?
+       AND section_id = ?
+       AND deleted_at IS NULL
+       AND category IN ('SHORT_NOTE', 'WORKSHEET', 'ASSIGNMENT')
+     LIMIT 1`,
+  )
+    .bind(materialId.trim(), link.section_id)
+    .first<SectionMaterialTaskRow>();
+
+  if (!material) {
+    const notFoundText =
+      lang === 'AM'
+        ? '⚠️ ይህ መረጃ አልተገኘም ወይም ለክፍልዎ አልተፈቀደም።'
+        : lang === 'EN'
+          ? '⚠️ This study material was not found or is not assigned to your section.'
+          : '⚠️ Barruun kun hin argamne ykn kutaa keessaniif hin hayyamamne.';
+    await callTelegramApi(botToken, 'sendMessage', {
+      chat_id: chatId,
+      text: notFoundText,
+      parse_mode: 'HTML',
+    });
+    return;
+  }
+
+  const [folderRes, subjectsRes] = await Promise.all([
+    env.DB.prepare(
+      `SELECT payload_json FROM sync_records WHERE collection = 'classFolders' AND record_id = ? AND deleted_at IS NULL LIMIT 1`,
+    )
+      .bind(link.section_id)
+      .first<{payload_json: string}>(),
+    material.subject_id
+      ? env.DB.prepare(
+          `SELECT payload_json FROM sync_records WHERE collection = 'subjects' AND record_id = ? AND deleted_at IS NULL LIMIT 1`,
+        )
+          .bind(material.subject_id)
+          .first<{payload_json: string}>()
+      : Promise.resolve(null),
+  ]);
+
+  const fldObj = folderRes ? safeParseJson<{label?: unknown}>(folderRes.payload_json, {}) : {};
+  const classLabel =
+    typeof fldObj.label === 'string' && fldObj.label.trim() ? fldObj.label.trim() : link.section_id;
+  const subjObj = subjectsRes ? safeParseJson<{name?: unknown}>(subjectsRes.payload_json, {}) : {};
+  const subjectName =
+    typeof subjObj.name === 'string' && subjObj.name.trim()
+      ? subjObj.name.trim()
+      : material.subject_id || '';
+  const categoryLabel = material.category.replace(/_/g, ' ');
+  const dueLine = formatMaterialDueLine(material.due_date_ec, material.due_date_gc);
+
+  const captionLines = [
+    `📚 <b>${escapeHtml(material.title)}</b> [<code>${escapeHtml(categoryLabel)}</code>]`,
+    ...(subjectName ? [`📘 <b>Subject:</b> ${escapeHtml(subjectName)}`] : []),
+    `🏫 <b>Class:</b> ${escapeHtml(classLabel)}`,
+    `👤 <b>Teacher:</b> ${escapeHtml(material.author_name)}`,
+    ...(dueLine ? [`📅 <b>Due Date:</b> ${escapeHtml(dueLine)}`] : []),
+  ];
+  const captionHtml = captionLines.join('\n');
+
+  const r2Key = material.attachment_r2_key?.trim() || '';
+  if (r2Key) {
+    try {
+      const obj = await env.MEDIA.get(r2Key);
+      if (obj) {
+        const bytes = await obj.arrayBuffer();
+        const filename =
+          material.attachment_name?.trim() ||
+          `Biftu-Bari-${sanitizeDownloadFilename(material.title)}.pdf`;
+        const contentType =
+          material.attachment_mime?.trim() ||
+          obj.httpMetadata?.contentType ||
+          'application/octet-stream';
+        const sent = await sendTelegramDocumentBytes(
+          botToken,
+          chatId,
+          bytes,
+          filename,
+          contentType,
+          captionHtml,
+        );
+        if (sent.ok) return;
+      }
+    } catch {
+      // Fall through to polite error notice below if R2 fetch fails
+    }
+    const missingFileMsg =
+      lang === 'AM'
+        ? '⚠️ የተያያዘው ፋይል በአሁኑ ጊዜ ማውረድ አልተቻለም። እባክዎ ቆይተው ይሞክሩ።'
+        : lang === 'EN'
+          ? '⚠️ The attached file is temporarily unavailable in storage. Please try again later.'
+          : '⚠️ Faayilli maxxanfame yeroof hin argamne. Maaloo turtanii irra deebi’aa yaalaa.';
+    await callTelegramApi(botToken, 'sendMessage', {
+      chat_id: chatId,
+      text: missingFileMsg,
+      parse_mode: 'HTML',
+    });
+    return;
+  }
+
+  // Case B — Text-only note: generate a clean, printable UTF-8 study sheet
+  const sheetLines = [
+    '==================================================',
+    'BIFTU BARI SECONDARY SCHOOL — DIGITAL LEARNING HUB',
+    '==================================================',
+    `Title & Category : ${material.title} [${categoryLabel}]`,
+    ...(subjectName ? [`Subject          : ${subjectName}`] : []),
+    `Class & Section  : ${classLabel}`,
+    `Teacher / Author : ${material.author_name}`,
+    ...(dueLine ? [`Due Date         : ${dueLine}`] : []),
+    '--------------------------------------------------',
+    'FULL NOTE / INSTRUCTIONS',
+    '--------------------------------------------------',
+    material.body_text || '(No additional text provided.)',
+    '==================================================',
+    'Downloaded via @BiftuBariSchoolBot • Read offline anytime',
+    '',
+  ];
+  const docBytes = new TextEncoder().encode(sheetLines.join('\n'));
+  const docFilename = `Biftu-Bari-${sanitizeDownloadFilename(material.title)}.txt`;
+
+  await sendTelegramDocumentBytes(
+    botToken,
+    chatId,
+    docBytes,
+    docFilename,
+    'text/plain; charset=utf-8',
+    captionHtml,
+  );
+}
+
 async function sendStudentTasks(
   botToken: string,
   chatId: string,
@@ -3337,7 +3550,8 @@ async function sendStudentTasks(
 
   const [matsRes, subjectsRes, studentRes, folderRes] = await Promise.all([
     env.DB.prepare(
-      `SELECT title, category, subject_id, body_text, due_date_ec, due_date_gc, author_name
+      `SELECT material_id, title, category, subject_id, body_text, due_date_ec, due_date_gc,
+              author_name, attachment_r2_key, attachment_name, attachment_mime
        FROM section_materials
        WHERE section_id = ?
          AND deleted_at IS NULL
@@ -3346,15 +3560,7 @@ async function sendStudentTasks(
        LIMIT 10`,
     )
       .bind(sectionId)
-      .all<{
-        title: string;
-        category: string;
-        subject_id: string | null;
-        body_text: string;
-        due_date_ec: string | null;
-        due_date_gc: string | null;
-        author_name: string;
-      }>(),
+      .all<SectionMaterialTaskRow>(),
     env.DB.prepare(
       `SELECT payload_json FROM sync_records WHERE collection = 'subjects' AND deleted_at IS NULL`,
     ).all<{payload_json: string}>(),
@@ -3402,7 +3608,8 @@ async function sendStudentTasks(
     const subj = m.subject_id ? subjectNames.get(m.subject_id) || m.subject_id : '';
     const due = m.due_date_ec || m.due_date_gc || '';
     const cat = m.category.replace('_', ' ');
-    return `<blockquote>${idx + 1}. <b>${escapeHtml(m.title)}</b> [<code>${escapeHtml(cat)}</code>]\n${
+    const clip = m.attachment_r2_key?.trim() ? ' 📎' : '';
+    return `<blockquote>${idx + 1}. <b>${escapeHtml(m.title)}</b>${clip} [<code>${escapeHtml(cat)}</code>]\n${
       subj ? `📘 ${escapeHtml(subj)} · ` : ''
     }${due ? `Due: <code>${escapeHtml(due)}</code> · ` : ''}<i>${escapeHtml(m.author_name)}</i>\n${escapeHtml(
       m.body_text.slice(0, 140),
@@ -3416,13 +3623,16 @@ async function sendStudentTasks(
     `🏫 <b>Class:</b> ${escapeHtml(classLabel)} • <b>Items:</b> ${rows.length}`,
   ].join('\n');
 
+  const downloadRows = buildMaterialDownloadButtons(rows, lang);
+  const keyboard: InlineButton[][] = [...downloadRows, ...getStudentPortalInlineKeyboard(lang)];
+
   const rendered = await renderBotCard(
     botToken,
     chatId,
     env,
     'student_tasks',
     `${header}\n\n${cards.join('\n')}`,
-    getStudentPortalInlineKeyboard(lang),
+    keyboard,
     targetMessageId,
     {
       allowLongSplit: true,
@@ -4832,6 +5042,27 @@ export async function handlePostTelegramWebhook(
               ctx.link,
             );
           }
+        } else {
+          await editOrSendWithKeyboard(
+            botToken,
+            chatId,
+            t.notLinkedStudent,
+            [mainMenuButtonRow(ctx.lang)],
+            cq.message?.message_id,
+            cq.message?.caption !== undefined,
+          );
+        }
+      } else if (data.startsWith('stu:dl_mat:')) {
+        if (isVerifiedStudentLink(ctx.link)) {
+          const materialId = data.slice('stu:dl_mat:'.length).trim();
+          await handleStudentMaterialDownload(
+            botToken,
+            chatId,
+            ctx.lang,
+            env,
+            ctx.link!,
+            materialId,
+          );
         } else {
           await editOrSendWithKeyboard(
             botToken,
