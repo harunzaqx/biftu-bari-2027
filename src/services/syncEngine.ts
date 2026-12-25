@@ -1498,18 +1498,24 @@ export async function pullRemoteCredentials(
           : [];
     const valid = list
       .filter((c) => c && c.accountId && c.username && c.passwordSalt && c.passwordHash)
-      .map((c) => ({
-        ...c,
-        username: c.username.trim(),
-        ...(c.role === 'Teacher'
-          ? {
-              canEnrollStudents: Boolean(
-                c.canEnrollStudents ??
-                  (c as unknown as {can_enroll_students?: number | boolean}).can_enroll_students,
-              ),
-            }
-          : {}),
-      }));
+      .map((c) => {
+        const rawIter = Number(c.iterations);
+        const iterations =
+          Number.isFinite(rawIter) && rawIter >= 10000 ? Math.floor(rawIter) : undefined;
+        return {
+          ...c,
+          username: c.username.trim().toLowerCase(),
+          ...(iterations ? {iterations} : {}),
+          ...(c.role === 'Teacher'
+            ? {
+                canEnrollStudents: Boolean(
+                  c.canEnrollStudents ??
+                    (c as unknown as {can_enroll_students?: number | boolean}).can_enroll_students,
+                ),
+              }
+            : {}),
+        };
+      });
     return {
       ok: true,
       credentials: valid,
@@ -2892,13 +2898,69 @@ export function mergeCredentials(
           Date.parse(existing.passwordUpdatedAt || '0') || 0,
         )
       : 0;
-    if (!existing || remoteTs >= localTs) {
+    const remotePwdTs = Date.parse(r.passwordUpdatedAt || '0') || 0;
+    const localPwdTs = existing ? Date.parse(existing.passwordUpdatedAt || '0') || 0 : 0;
+    const rawRemoteIter = Number(r.iterations);
+    const resolvedRemoteIter =
+      Number.isFinite(rawRemoteIter) && rawRemoteIter >= 10000
+        ? Math.floor(rawRemoteIter)
+        : existing &&
+            r.passwordHash === existing.passwordHash &&
+            r.passwordSalt === existing.passwordSalt &&
+            typeof existing.iterations === 'number' &&
+            existing.iterations >= 10000
+          ? existing.iterations
+          : undefined;
+
+    if (!existing) {
+      register({
+        ...r,
+        username: normUser,
+        ...(resolvedRemoteIter ? {iterations: resolvedRemoteIter} : {}),
+        ...(r.role === 'Teacher'
+          ? {
+              canEnrollStudents: Boolean(
+                r.canEnrollStudents ??
+                  (r as unknown as {can_enroll_students?: number | boolean}).can_enroll_students,
+              ),
+            }
+          : {}),
+      });
+    } else if (localPwdTs > remotePwdTs) {
+      // Preserve newer local password reset verifier & iterations while accepting newer non-password status if remote is newer
+      if (remoteTs > localTs) {
+        register({
+          ...r,
+          accountId: existing.accountId,
+          username: normUser || existing.username.trim().toLowerCase(),
+          passwordSalt: existing.passwordSalt,
+          passwordHash: existing.passwordHash,
+          ...(typeof existing.iterations === 'number' && existing.iterations >= 10000
+            ? {iterations: existing.iterations}
+            : {}),
+          passwordUpdatedAt: existing.passwordUpdatedAt,
+          sessionEpoch: Math.max(
+            Number(existing.sessionEpoch || 1),
+            Number(r.sessionEpoch || 1),
+          ),
+          ...(r.role === 'Teacher'
+            ? {
+                canEnrollStudents: Boolean(
+                  r.canEnrollStudents ??
+                    (r as unknown as {can_enroll_students?: number | boolean}).can_enroll_students,
+                ),
+              }
+            : {}),
+        });
+      }
+    } else if (remoteTs >= localTs) {
       if (matchedId && matchedId !== r.accountId) {
         map.delete(matchedId);
       }
       register({
         ...r,
-        username: r.username.trim().toLowerCase(),
+        username: normUser,
+        ...(resolvedRemoteIter ? {iterations: resolvedRemoteIter} : {}),
         ...(r.role === 'Teacher'
           ? {
               canEnrollStudents: Boolean(

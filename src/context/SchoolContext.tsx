@@ -118,6 +118,7 @@ import {
   signWithDeviceHmac,
   updateCredentialPassword,
   verifyCredentialPassword,
+  verifyCredentialPasswordWithMatch,
   verifyRecoveryPin,
   verifyWithDeviceHmac,
 } from '../utils/crypto';
@@ -2425,8 +2426,8 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
             message: 'Session credentials are outdated. Please connect to the internet and sign in again.',
           };
         }
-        const match = await verifyCredentialPassword(cred, password);
-        if (!match) {
+        const match = await verifyCredentialPasswordWithMatch(cred, password);
+        if (!match.ok) {
           const nextLock = await recordOfflineAuthFailure(cleanUser);
           if (nextLock.remainingSeconds > 0) {
             return {
@@ -2439,10 +2440,10 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
 
         await clearOfflineAuthLockout(cleanUser);
 
-        // Silent PBKDF2 upgrade from legacy 100,000 iterations to 310,000 iterations
+        // Self-heal missing/wrong iterations metadata or silently upgrade legacy 100,000-iter hashes to 310,000
         let activeCred = cred;
         let upgradedOutbox = snapshotRef.current.syncOutbox;
-        if (!cred.iterations || cred.iterations < PBKDF2_ITERATIONS) {
+        if (match.matchedIterations !== null && match.matchedIterations < PBKDF2_ITERATIONS) {
           try {
             activeCred = await updateCredentialPassword(
               cred,
@@ -2460,6 +2461,22 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
               activeCred.accountId,
               'upsert',
               activeCred,
+            );
+            await saveEncryptedCredentialsVault(availableCredentials);
+          } catch {
+            activeCred = cred;
+          }
+        } else if (
+          match.matchedIterations === PBKDF2_ITERATIONS &&
+          cred.iterations !== PBKDF2_ITERATIONS
+        ) {
+          try {
+            activeCred = {
+              ...cred,
+              iterations: PBKDF2_ITERATIONS,
+            };
+            availableCredentials = availableCredentials.map((c) =>
+              c.accountId === activeCred.accountId ? activeCred : c,
             );
             await saveEncryptedCredentialsVault(availableCredentials);
           } catch {
@@ -2780,7 +2797,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       setSnapshot(nextSnapshot);
       await flushSaveNow();
 
-      const cloudCfg = snapshotRef.current.settings.cloudSync;
+      const cloudCfg = resolveEffectiveCloudSyncConfig(snapshotRef.current.settings.cloudSync);
       if (navigator.onLine && cloudCfg.enabled && normalizeEndpoint(cloudCfg.endpointUrl)) {
         const pushRes = await pushRemoteCredentials(cloudCfg, [updated], deviceIdRef.current);
         if (pushRes.banned) {
@@ -2788,12 +2805,15 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           return {ok: false, message: 'This device has been banned by the school Admin.'};
         }
         if (pushRes.ok) {
-          setSnapshot((curr) => ({
-            ...curr,
-            syncOutbox: curr.syncOutbox.filter(
-              (item) => !(item.collection === 'credentials' && item.recordId === updated.accountId),
-            ),
-          }));
+          const cleanedOutbox = snapshotRef.current.syncOutbox.filter(
+            (item) => !(item.collection === 'credentials' && item.recordId === updated.accountId),
+          );
+          snapshotRef.current = {
+            ...snapshotRef.current,
+            syncOutbox: cleanedOutbox,
+          };
+          setSnapshot(snapshotRef.current);
+          await flushSaveNow();
         }
         if (signOutOtherDevices && cloudCfg.provider === 'cloudflare-worker') {
           await manageConnectedDevice(
@@ -5502,6 +5522,84 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     [enforceDeviceBan, forceRemoteLogout, isAdmin, showToast],
   );
 
+  const flushPendingCredentialOutbox = useCallback(
+    async (
+      configOverride?: CloudSyncConfig,
+      extraCredentials: SchoolCredential[] = [],
+    ): Promise<{
+      attempted: boolean;
+      ok: boolean;
+      banned?: boolean;
+      banReason?: string | null;
+      pushedCount: number;
+      cloudCfg: CloudSyncConfig;
+    }> => {
+      const cloudCfg = resolveEffectiveCloudSyncConfig(
+        configOverride ?? snapshotRef.current.settings.cloudSync,
+      );
+      if (!navigator.onLine || !cloudCfg.enabled || !normalizeEndpoint(cloudCfg.endpointUrl)) {
+        return {attempted: false, ok: false, pushedCount: 0, cloudCfg};
+      }
+      const credMap = new Map<string, SchoolCredential>();
+      for (const item of snapshotRef.current.syncOutbox) {
+        if (item.collection !== 'credentials') continue;
+        const fromState = snapshotRef.current.credentials.find(
+          (c) => c.accountId === item.recordId,
+        );
+        const candidate =
+          fromState ||
+          (item.payload && typeof item.payload === 'object'
+            ? (item.payload as SchoolCredential)
+            : undefined);
+        if (candidate?.accountId) {
+          credMap.set(candidate.accountId, candidate);
+        }
+      }
+      for (const c of extraCredentials) {
+        if (c?.accountId) {
+          credMap.set(c.accountId, c);
+        }
+      }
+      const credsToPush = Array.from(credMap.values());
+      if (credsToPush.length === 0) {
+        return {attempted: false, ok: true, pushedCount: 0, cloudCfg};
+      }
+      const pushRes = await pushRemoteCredentials(cloudCfg, credsToPush, deviceIdRef.current);
+      if (pushRes.banned) {
+        await enforceDeviceBan(pushRes.banReason);
+        return {
+          attempted: true,
+          ok: false,
+          banned: true,
+          banReason: pushRes.banReason,
+          pushedCount: 0,
+          cloudCfg,
+        };
+      }
+      if (pushRes.ok) {
+        const pushedIds = new Set(credsToPush.map((c) => c.accountId));
+        const cleanedOutbox = snapshotRef.current.syncOutbox.filter(
+          (item) => !(item.collection === 'credentials' && pushedIds.has(item.recordId)),
+        );
+        if (cleanedOutbox.length !== snapshotRef.current.syncOutbox.length) {
+          snapshotRef.current = {
+            ...snapshotRef.current,
+            syncOutbox: cleanedOutbox,
+          };
+          setSnapshot(snapshotRef.current);
+          await flushSaveNow();
+        }
+      }
+      return {
+        attempted: true,
+        ok: pushRes.ok,
+        pushedCount: pushRes.pushedCount,
+        cloudCfg,
+      };
+    },
+    [enforceDeviceBan, flushSaveNow],
+  );
+
   const upsertCredential = useCallback(
     async (params: {
       accountId?: string;
@@ -5584,28 +5682,18 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       setSnapshot(snapshotRef.current);
       await flushSaveNow();
 
-      const cloudCfg = snapshotRef.current.settings.cloudSync;
-      if (navigator.onLine && cloudCfg.enabled && normalizeEndpoint(cloudCfg.endpointUrl)) {
-        const pushRes = await pushRemoteCredentials(cloudCfg, [cred], deviceIdRef.current);
-        if (pushRes.banned) {
-          await enforceDeviceBan(pushRes.banReason);
-          return {ok: false, message: 'This device has been banned by the school Admin.'};
-        }
-        if (pushRes.ok) {
-          setSnapshot((curr) => ({
-            ...curr,
-            syncOutbox: curr.syncOutbox.filter(
-              (item) => !(item.collection === 'credentials' && item.recordId === cred.accountId),
-            ),
-          }));
-          showToast('Saved & synced to cloud');
-          return {ok: true, synced: true, message: 'Saved & synced to cloud'};
-        }
+      const flushRes = await flushPendingCredentialOutbox(undefined, [cred]);
+      if (flushRes.banned) {
+        return {ok: false, message: 'This device has been banned by the school Admin.'};
+      }
+      if (flushRes.attempted && flushRes.ok) {
+        showToast('Saved & synced to cloud');
+        return {ok: true, synced: true, message: 'Saved & synced to cloud'};
       }
       showToast('Saved offline • queued for sync');
       return {ok: true, synced: false, message: 'Saved offline • queued for sync'};
     },
-    [enforceDeviceBan, flushSaveNow, isAdmin, showToast],
+    [flushPendingCredentialOutbox, flushSaveNow, isAdmin, showToast],
   );
 
   const upsertStudentPortalCredential = useCallback(
@@ -5690,26 +5778,16 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       setSnapshot(snapshotRef.current);
       await flushSaveNow();
 
-      const cloudCfg = snapshotRef.current.settings.cloudSync;
-      if (navigator.onLine && cloudCfg.enabled && normalizeEndpoint(cloudCfg.endpointUrl)) {
-        const pushRes = await pushRemoteCredentials(cloudCfg, [updated], deviceIdRef.current);
-        if (pushRes.banned) {
-          await enforceDeviceBan(pushRes.banReason);
-          return {ok: false, message: 'This device has been banned by the school Admin.'};
-        }
-        if (pushRes.ok) {
-          setSnapshot((curr) => ({
-            ...curr,
-            syncOutbox: curr.syncOutbox.filter(
-              (item) => !(item.collection === 'credentials' && item.recordId === updated.accountId),
-            ),
-          }));
-          const msg = disabled
-            ? 'Account disabled • Saved & synced to cloud'
-            : 'Account enabled • Saved & synced to cloud';
-          showToast(msg);
-          return {ok: true, message: msg};
-        }
+      const flushRes = await flushPendingCredentialOutbox(undefined, [updated]);
+      if (flushRes.banned) {
+        return {ok: false, message: 'This device has been banned by the school Admin.'};
+      }
+      if (flushRes.attempted && flushRes.ok) {
+        const msg = disabled
+          ? 'Account disabled • Saved & synced to cloud'
+          : 'Account enabled • Saved & synced to cloud';
+        showToast(msg);
+        return {ok: true, message: msg};
       }
       const msg = disabled
         ? 'Account disabled • Saved offline'
@@ -5717,7 +5795,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       showToast(msg);
       return {ok: true, message: msg};
     },
-    [enforceDeviceBan, flushSaveNow, isAdmin, isMasterAdmin, showToast],
+    [flushPendingCredentialOutbox, flushSaveNow, isAdmin, isMasterAdmin, showToast],
   );
 
   const updateAccountRecoveryPhone = useCallback(
@@ -5770,26 +5848,16 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       setSnapshot(snapshotRef.current);
       await flushSaveNow();
 
-      const cloudCfg = snapshotRef.current.settings.cloudSync;
-      if (navigator.onLine && cloudCfg.enabled && normalizeEndpoint(cloudCfg.endpointUrl)) {
-        const pushRes = await pushRemoteCredentials(cloudCfg, [updated], deviceIdRef.current);
-        if (pushRes.banned) {
-          await enforceDeviceBan(pushRes.banReason);
-          return {ok: false, message: 'This device has been banned by the school Admin.'};
-        }
-        if (pushRes.ok) {
-          setSnapshot((curr) => ({
-            ...curr,
-            syncOutbox: curr.syncOutbox.filter(
-              (item) => !(item.collection === 'credentials' && item.recordId === updated.accountId),
-            ),
-          }));
-          const msg = cleanPhone
-            ? 'Recovery phone updated • Synced to cloud'
-            : 'Recovery phone cleared • Synced to cloud';
-          showToast(msg);
-          return {ok: true, message: msg};
-        }
+      const flushRes = await flushPendingCredentialOutbox(undefined, [updated]);
+      if (flushRes.banned) {
+        return {ok: false, message: 'This device has been banned by the school Admin.'};
+      }
+      if (flushRes.attempted && flushRes.ok) {
+        const msg = cleanPhone
+          ? 'Recovery phone updated • Synced to cloud'
+          : 'Recovery phone cleared • Synced to cloud';
+        showToast(msg);
+        return {ok: true, message: msg};
       }
       const msg = cleanPhone
         ? 'Recovery phone updated • Saved offline'
@@ -5797,7 +5865,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       showToast(msg);
       return {ok: true, message: msg};
     },
-    [enforceDeviceBan, flushSaveNow, isAdmin, isMasterAdmin, showToast],
+    [flushPendingCredentialOutbox, flushSaveNow, isAdmin, isMasterAdmin, showToast],
   );
 
   const verifyActiveMasterPassword = useCallback(
@@ -5929,26 +5997,16 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       setSnapshot(snapshotRef.current);
       await flushSaveNow();
 
-      const cloudCfg = snapshotRef.current.settings.cloudSync;
-      if (navigator.onLine && cloudCfg.enabled && normalizeEndpoint(cloudCfg.endpointUrl)) {
-        const pushRes = await pushRemoteCredentials(cloudCfg, [updated], deviceIdRef.current);
-        if (pushRes.banned) {
-          await enforceDeviceBan(pushRes.banReason);
-          return {ok: false, message: 'This device has been banned by the school Admin.'};
-        }
-        if (pushRes.ok) {
-          setSnapshot((curr) => ({
-            ...curr,
-            syncOutbox: curr.syncOutbox.filter(
-              (item) => !(item.collection === 'credentials' && item.recordId === updated.accountId),
-            ),
-          }));
-          const msg = allow
-            ? 'Student enrollment enabled for teacher.'
-            : 'Student enrollment revoked; teacher session refreshed.';
-          showToast(msg);
-          return {ok: true, message: msg};
-        }
+      const flushRes = await flushPendingCredentialOutbox(undefined, [updated]);
+      if (flushRes.banned) {
+        return {ok: false, message: 'This device has been banned by the school Admin.'};
+      }
+      if (flushRes.attempted && flushRes.ok) {
+        const msg = allow
+          ? 'Student enrollment enabled for teacher.'
+          : 'Student enrollment revoked; teacher session refreshed.';
+        showToast(msg);
+        return {ok: true, message: msg};
       }
       const msg = allow
         ? 'Student enrollment enabled offline.'
@@ -5956,7 +6014,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       showToast(msg);
       return {ok: true, message: msg};
     },
-    [enforceDeviceBan, flushSaveNow, isAdmin, showToast],
+    [flushPendingCredentialOutbox, flushSaveNow, isAdmin, showToast],
   );
 
   const importCredentialsList = useCallback(
@@ -6057,26 +6115,16 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       setSnapshot(snapshotRef.current);
       await flushSaveNow();
 
-      const cloudCfg = snapshotRef.current.settings.cloudSync;
+      const flushRes = await flushPendingCredentialOutbox(undefined, [updated]);
+      if (flushRes.banned) {
+        return {ok: false, message: 'This device has been banned by the school Admin.'};
+      }
       let cloudSuffix = '';
-      if (navigator.onLine && cloudCfg.enabled && normalizeEndpoint(cloudCfg.endpointUrl)) {
-        const pushRes = await pushRemoteCredentials(cloudCfg, [updated], deviceIdRef.current);
-        if (pushRes.banned) {
-          await enforceDeviceBan(pushRes.banReason);
-          return {ok: false, message: 'This device has been banned by the school Admin.'};
-        }
-        if (pushRes.ok) {
-          setSnapshot((curr) => ({
-            ...curr,
-            syncOutbox: curr.syncOutbox.filter(
-              (item) => !(item.collection === 'credentials' && item.recordId === updated.accountId),
-            ),
-          }));
-        }
-        cloudSuffix = pushRes.ok ? ' • Synced to cloud' : ' • Saved offline (queued for sync)';
-        if (pushRes.ok && signOutOtherDevices && cloudCfg.provider === 'cloudflare-worker') {
+      if (flushRes.attempted && flushRes.ok) {
+        cloudSuffix = ' • Synced to cloud';
+        if (signOutOtherDevices && flushRes.cloudCfg.provider === 'cloudflare-worker') {
           await manageConnectedDevice(
-            cloudCfg,
+            flushRes.cloudCfg,
             {action: 'logout_others', excludeDeviceId: deviceIdRef.current},
             deviceIdRef.current,
           );
@@ -6088,7 +6136,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       }
       return {ok: true, message: `Password updated securely${cloudSuffix}.`};
     },
-    [enforceDeviceBan, flushSaveNow, isAdmin, persistSessionMeta, refreshConnectedDevices],
+    [flushPendingCredentialOutbox, flushSaveNow, isAdmin, persistSessionMeta, refreshConnectedDevices],
   );
 
   const adminResetAccountPassword = useCallback(
@@ -6138,34 +6186,24 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       setSnapshot(snapshotRef.current);
       await flushSaveNow();
 
-      const cloudCfg = snapshotRef.current.settings.cloudSync;
+      const flushRes = await flushPendingCredentialOutbox(undefined, [updated]);
+      if (flushRes.banned) {
+        return {ok: false, message: 'This device has been banned by the school Admin.'};
+      }
       let cloudSuffix = ' • Saved offline (queued for sync)';
-      if (navigator.onLine && cloudCfg.enabled && normalizeEndpoint(cloudCfg.endpointUrl)) {
-        const pushRes = await pushRemoteCredentials(cloudCfg, [updated], deviceIdRef.current);
-        if (pushRes.banned) {
-          await enforceDeviceBan(pushRes.banReason);
-          return {ok: false, message: 'This device has been banned by the school Admin.'};
-        }
-        if (pushRes.ok) {
-          setSnapshot((curr) => ({
-            ...curr,
-            syncOutbox: curr.syncOutbox.filter(
-              (item) => !(item.collection === 'credentials' && item.recordId === updated.accountId),
-            ),
-          }));
-          cloudSuffix = ' • Saved & synced to cloud';
-          if (
-            params.signOutOtherDevices &&
-            cloudCfg.provider === 'cloudflare-worker'
-          ) {
-            await manageConnectedDevice(
-              cloudCfg,
-              {action: 'logout_others', excludeDeviceId: deviceIdRef.current},
-              deviceIdRef.current,
-            );
-            void refreshConnectedDevices();
-            cloudSuffix += ' • Other active devices signed out';
-          }
+      if (flushRes.attempted && flushRes.ok) {
+        cloudSuffix = ' • Saved & synced to cloud';
+        if (
+          params.signOutOtherDevices &&
+          flushRes.cloudCfg.provider === 'cloudflare-worker'
+        ) {
+          await manageConnectedDevice(
+            flushRes.cloudCfg,
+            {action: 'logout_others', excludeDeviceId: deviceIdRef.current},
+            deviceIdRef.current,
+          );
+          void refreshConnectedDevices();
+          cloudSuffix += ' • Other active devices signed out';
         }
       }
       showToast(`Password reset${cloudSuffix}`);
@@ -6174,7 +6212,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         message: `Password reset${cloudSuffix}.`,
       };
     },
-    [enforceDeviceBan, flushSaveNow, isAdmin, refreshConnectedDevices, showToast],
+    [flushPendingCredentialOutbox, flushSaveNow, isAdmin, refreshConnectedDevices, showToast],
   );
 
   const replaceImportedData = useCallback(
@@ -6360,9 +6398,20 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   const pullCredentialsNow = useCallback(
     async (configOverride?: CloudSyncConfig) => {
       const res = await runSyncWithSingleFlight('creds', async () => {
-        const effectiveCfg = configOverride ?? snapshotRef.current.settings.cloudSync;
+        const effectiveCfg = resolveEffectiveCloudSyncConfig(
+          configOverride ?? snapshotRef.current.settings.cloudSync,
+        );
         if (configOverride) {
-          saveCloudSyncMirror(configOverride);
+          saveCloudSyncMirror(effectiveCfg);
+        }
+        // Always push any pending local credential edits/resets before pulling remote records
+        const flushRes = await flushPendingCredentialOutbox(effectiveCfg);
+        if (flushRes.banned) {
+          return {
+            ok: false,
+            count: 0,
+            message: 'This device has been banned by the school Admin.',
+          };
         }
         const pull = await pullRemoteCredentials(effectiveCfg, deviceIdRef.current);
         setLastSyncMessage(pull.message);
@@ -6404,7 +6453,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         }
       );
     },
-    [flushSaveNow, runSyncWithSingleFlight, showToast],
+    [flushPendingCredentialOutbox, flushSaveNow, runSyncWithSingleFlight, showToast],
   );
 
   const hasLocalAdmin = useMemo(

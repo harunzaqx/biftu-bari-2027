@@ -478,10 +478,14 @@ async function ensureSchemaUpgrades(db: D1Database): Promise<void> {
     }
     if (!(await tableHasColumn(db, 'school_credentials', 'iterations'))) {
       await db
-        .prepare(`ALTER TABLE school_credentials ADD COLUMN iterations INTEGER`)
+        .prepare(`ALTER TABLE school_credentials ADD COLUMN iterations INTEGER NOT NULL DEFAULT 100000`)
         .run()
         .catch(() => {});
     }
+    await db
+      .prepare(`UPDATE school_credentials SET iterations = 100000 WHERE iterations IS NULL OR iterations < 10000`)
+      .run()
+      .catch(() => {});
     if (!(await tableHasColumn(db, 'school_credentials', 'recovery_phone'))) {
       await db
         .prepare(`ALTER TABLE school_credentials ADD COLUMN recovery_phone TEXT`)
@@ -1297,9 +1301,12 @@ async function handleGetCredentials(
     ...(row.student_id ? {studentId: row.student_id} : {}),
     passwordSalt: row.password_salt,
     passwordHash: row.password_hash,
-    ...(typeof row.iterations === 'number' && Number.isFinite(row.iterations) && row.iterations > 0
-      ? {iterations: Math.floor(row.iterations)}
-      : {}),
+    iterations:
+      typeof row.iterations === 'number' && Number.isFinite(row.iterations) && row.iterations >= 10000
+        ? Math.floor(row.iterations)
+        : Number(row.iterations) >= 10000
+          ? Math.floor(Number(row.iterations))
+          : 100000,
     recoveryPinHash: row.recovery_pin_hash,
     ...(row.recovery_phone?.trim() ? {recoveryPhone: row.recovery_phone.trim()} : {}),
     disabled: Boolean(row.disabled),
@@ -1354,6 +1361,11 @@ function validateCredentialRecord(raw: unknown): CredentialPayload | null {
       : undefined;
   const passwordSalt = typeof record.passwordSalt === 'string' ? record.passwordSalt.trim() : '';
   const passwordHash = typeof record.passwordHash === 'string' ? record.passwordHash.trim() : '';
+  const rawIterations = Number(record.iterations);
+  const iterations =
+    Number.isFinite(rawIterations) && rawIterations >= 10000 && rawIterations <= 2000000
+      ? Math.floor(rawIterations)
+      : 100000;
   const recoveryPinHashRaw =
     typeof record.recoveryPinHash === 'string' ? record.recoveryPinHash.trim() : '';
   const recoveryPinHash = recoveryPinHashRaw || 'NONE';
@@ -1403,6 +1415,7 @@ function validateCredentialRecord(raw: unknown): CredentialPayload | null {
     studentId,
     passwordSalt,
     passwordHash,
+    iterations,
     recoveryPinHash,
     ...(recoveryPhone ? {recoveryPhone} : {}),
     disabled,
@@ -1537,6 +1550,7 @@ async function handlePostCredentials(
         ['password_salt', validated.passwordSalt],
         ['password_hash', validated.passwordHash],
       ];
+      if (liveCols.has('iterations')) bootstrapEntries.push(['iterations', validated.iterations ?? 100000]);
       if (liveCols.has('display_name')) bootstrapEntries.push(['display_name', validated.displayName]);
       if (liveCols.has('teacher_id')) bootstrapEntries.push(['teacher_id', null]);
       if (liveCols.has('student_id')) bootstrapEntries.push(['student_id', null]);
@@ -1648,6 +1662,7 @@ async function handlePostCredentials(
         ['password_salt', validated.passwordSalt],
         ['password_hash', validated.passwordHash],
       ];
+      if (liveCols.has('iterations')) entries.push(['iterations', validated.iterations ?? 100000]);
       if (liveCols.has('display_name')) entries.push(['display_name', validated.displayName]);
       if (liveCols.has('teacher_id')) entries.push(['teacher_id', validated.teacherId ?? null]);
       if (liveCols.has('student_id')) entries.push(['student_id', validated.studentId ?? null]);
@@ -3229,6 +3244,12 @@ async function verifyPbkdf2Password(
   try {
     const safeIterations =
       Number.isFinite(iterations) && iterations >= 10000 ? Math.floor(iterations) : 100000;
+    const candidateIterations = [safeIterations];
+    for (const fallback of [310000, 100000]) {
+      if (!candidateIterations.includes(fallback)) {
+        candidateIterations.push(fallback);
+      }
+    }
     const saltBytes = decodeBase64ToBytes(saltBase64);
     const keyMaterial = await crypto.subtle.importKey(
       'raw',
@@ -3239,18 +3260,23 @@ async function verifyPbkdf2Password(
     );
     const saltBuffer = new Uint8Array(saltBytes.byteLength);
     saltBuffer.set(saltBytes);
-    const derivedBits = await crypto.subtle.deriveBits(
-      {
-        name: 'PBKDF2',
-        salt: saltBuffer.buffer,
-        iterations: safeIterations,
-        hash: 'SHA-256',
-      },
-      keyMaterial,
-      256,
-    );
-    const computed = bytesToBase64(new Uint8Array(derivedBits));
-    return constantTimeEqual(computed, expectedHashBase64);
+    for (const iterCount of candidateIterations) {
+      const derivedBits = await crypto.subtle.deriveBits(
+        {
+          name: 'PBKDF2',
+          salt: saltBuffer.buffer,
+          iterations: iterCount,
+          hash: 'SHA-256',
+        },
+        keyMaterial,
+        256,
+      );
+      const computed = bytesToBase64(new Uint8Array(derivedBits));
+      if (await constantTimeEqual(computed, expectedHashBase64)) {
+        return true;
+      }
+    }
+    return false;
   } catch {
     return false;
   }
@@ -4086,7 +4112,7 @@ async function handlePostStudentMaterialAttachment(
   }
 
   const credRes = await env.DB.prepare(
-    `SELECT account_id, role, student_id, password_salt, password_hash, disabled
+    `SELECT account_id, role, student_id, password_salt, password_hash, iterations, disabled
      FROM school_credentials
      WHERE role = 'Student'
        AND deleted_at IS NULL
@@ -4100,12 +4126,18 @@ async function handlePostStudentMaterialAttachment(
       student_id: string | null;
       password_salt: string;
       password_hash: string;
+      iterations: number | null;
       disabled: number;
     }>();
   const cred = credRes.results?.[0];
   if (!cred || Boolean(cred.disabled) || !cred.student_id) return deny();
 
-  const valid = await verifyPbkdf2Password(password, cred.password_salt, cred.password_hash);
+  const valid = await verifyPbkdf2Password(
+    password,
+    cred.password_salt,
+    cred.password_hash,
+    typeof cred.iterations === 'number' && cred.iterations >= 10000 ? cred.iterations : 100000,
+  );
   if (!valid) return deny();
 
   const studentRowRes = await env.DB.prepare(
@@ -9333,6 +9365,9 @@ async function ensureMasterRoleSchemaConstraints(db: D1Database): Promise<void> 
       .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'school_credentials'`)
       .first<{sql?: string}>();
     if (credMeta?.sql && /CHECK/i.test(credMeta.sql) && !credMeta.sql.includes('MASTER_ADMIN')) {
+      const existingCols = await getTableColumns(db, 'school_credentials');
+      const hasIterCol = existingCols.has('iterations');
+      const hasRecPhoneCol = existingCols.has('recovery_phone');
       await db.batch([
         db.prepare(`DROP TABLE IF EXISTS school_credentials_m_tmp`),
         db.prepare(
@@ -9345,7 +9380,9 @@ async function ensureMasterRoleSchemaConstraints(db: D1Database): Promise<void> 
             student_id TEXT,
             password_salt TEXT NOT NULL,
             password_hash TEXT NOT NULL,
+            iterations INTEGER NOT NULL DEFAULT 100000,
             recovery_pin_hash TEXT NOT NULL,
+            recovery_phone TEXT,
             disabled INTEGER NOT NULL DEFAULT 0,
             can_enroll_students INTEGER NOT NULL DEFAULT 0,
             session_epoch INTEGER NOT NULL DEFAULT 1,
@@ -9358,12 +9395,16 @@ async function ensureMasterRoleSchemaConstraints(db: D1Database): Promise<void> 
         db.prepare(
           `INSERT INTO school_credentials_m_tmp (
              account_id, username, display_name, role, teacher_id, student_id,
-             password_salt, password_hash, recovery_pin_hash, disabled,
+             password_salt, password_hash, iterations, recovery_pin_hash, recovery_phone, disabled,
              can_enroll_students, session_epoch, password_updated_at,
              device_id, updated_at, deleted_at
            )
            SELECT account_id, username, display_name, role, teacher_id, student_id,
-                  password_salt, password_hash, recovery_pin_hash, disabled,
+                  password_salt, password_hash,
+                  ${hasIterCol ? 'COALESCE(iterations, 100000)' : '100000'},
+                  recovery_pin_hash,
+                  ${hasRecPhoneCol ? 'recovery_phone' : 'NULL'},
+                  disabled,
                   COALESCE(can_enroll_students, 0), COALESCE(session_epoch, 1), password_updated_at,
                   device_id, updated_at, deleted_at
            FROM school_credentials`,
@@ -10645,7 +10686,7 @@ async function handlePostMasterLogin(
 
   const existing = await env.DB.prepare(
     `SELECT account_id, username, display_name, role, password_salt, password_hash,
-            recovery_pin_hash, disabled, session_epoch, password_updated_at,
+            iterations, recovery_pin_hash, disabled, session_epoch, password_updated_at,
             device_id, updated_at, deleted_at
      FROM school_credentials
      WHERE role = 'MASTER_ADMIN'
@@ -10666,6 +10707,9 @@ async function handlePostMasterLogin(
       password,
       existing.password_salt,
       existing.password_hash,
+      typeof existing.iterations === 'number' && existing.iterations >= 10000
+        ? existing.iterations
+        : 100000,
     );
   }
 
@@ -10885,7 +10929,7 @@ async function handlePostMasterChangePassword(
   const configuredMasterName = env.MASTER_ADMIN_USERNAME?.trim() || 'Harun_ZaqX';
   const existing = await env.DB.prepare(
     `SELECT account_id, username, display_name, role, password_salt, password_hash,
-            recovery_pin_hash, recovery_phone, disabled, session_epoch, password_updated_at,
+            iterations, recovery_pin_hash, recovery_phone, disabled, session_epoch, password_updated_at,
             device_id, updated_at, deleted_at
      FROM school_credentials
      WHERE role = 'MASTER_ADMIN'
@@ -10901,18 +10945,29 @@ async function handlePostMasterChangePassword(
     currentPassword,
     existing.password_salt,
     existing.password_hash,
+    typeof existing.iterations === 'number' && existing.iterations >= 10000
+      ? existing.iterations
+      : 100000,
   );
   if (!currentValid) {
     return jsonResponse({ok: false, error: 'Invalid credentials.'}, 401, corsHeaders);
   }
 
   const nextSalt = generateSaltBase64Server(16);
-  const nextHash = await derivePbkdf2HashServer(newPassword, nextSalt);
+  const nextHash = await derivePbkdf2HashServer(
+    newPassword,
+    nextSalt,
+    PASSWORD_RESET_PBKDF2_ITERATIONS,
+  );
   let nextRecoveryPinHash = existing.recovery_pin_hash || 'NONE';
   if (newRecoveryPin) {
     const pinSalt = generateSaltBase64Server(16);
-    const pinHash = await derivePbkdf2HashServer(newRecoveryPin, pinSalt);
-    nextRecoveryPinHash = `${pinSalt}:${pinHash}`;
+    const pinHash = await derivePbkdf2HashServer(
+      newRecoveryPin,
+      pinSalt,
+      PASSWORD_RESET_PBKDF2_ITERATIONS,
+    );
+    nextRecoveryPinHash = `${pinSalt}:${pinHash}:${PASSWORD_RESET_PBKDF2_ITERATIONS}`;
   }
   const nextRecoveryPhone = hasRecoveryPhone
     ? recoveryPhoneInput || null
@@ -10926,6 +10981,7 @@ async function handlePostMasterChangePassword(
      SET username = ?,
          password_salt = ?,
          password_hash = ?,
+         iterations = ?,
          recovery_pin_hash = ?,
          recovery_phone = ?,
          session_epoch = ?,
@@ -10938,6 +10994,7 @@ async function handlePostMasterChangePassword(
       configuredMasterName.toLowerCase(),
       nextSalt,
       nextHash,
+      PASSWORD_RESET_PBKDF2_ITERATIONS,
       nextRecoveryPinHash,
       nextRecoveryPhone,
       nextEpoch,

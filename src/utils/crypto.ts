@@ -344,18 +344,46 @@ export async function verifyRecoveryPin(
   return constantTimeEqual(computed, parts[1]);
 }
 
-export async function verifyCredentialPassword(
+export async function verifyCredentialPasswordWithMatch(
   credential: SchoolCredential,
   password: string,
-): Promise<boolean> {
-  const iterations =
+): Promise<{ok: boolean; matchedIterations: number | null}> {
+  if (!credential?.passwordSalt || !credential?.passwordHash) {
+    return {ok: false, matchedIterations: null};
+  }
+  const primaryIterations =
     typeof credential.iterations === 'number' &&
     Number.isFinite(credential.iterations) &&
     credential.iterations >= 10000
       ? Math.floor(credential.iterations)
       : LEGACY_PBKDF2_ITERATIONS;
-  const computed = await derivePbkdf2Hash(password, credential.passwordSalt, iterations);
-  return constantTimeEqual(computed, credential.passwordHash);
+
+  const candidateIterations = [primaryIterations];
+  for (const fallback of [PBKDF2_ITERATIONS, LEGACY_PBKDF2_ITERATIONS]) {
+    if (!candidateIterations.includes(fallback)) {
+      candidateIterations.push(fallback);
+    }
+  }
+
+  for (const iterations of candidateIterations) {
+    try {
+      const computed = await derivePbkdf2Hash(password, credential.passwordSalt, iterations);
+      if (constantTimeEqual(computed, credential.passwordHash)) {
+        return {ok: true, matchedIterations: iterations};
+      }
+    } catch {
+      // try next iteration candidate
+    }
+  }
+  return {ok: false, matchedIterations: null};
+}
+
+export async function verifyCredentialPassword(
+  credential: SchoolCredential,
+  password: string,
+): Promise<boolean> {
+  const res = await verifyCredentialPasswordWithMatch(credential, password);
+  return res.ok;
 }
 
 export async function createCredentialRecord(params: {
