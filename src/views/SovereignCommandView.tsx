@@ -88,11 +88,188 @@ function formatBytes(bytes: number): string {
 }
 
 function prettyJson(raw: string | null | undefined): string {
-  if (!raw) return '—';
+  if (!raw) return '';
   try {
     return JSON.stringify(JSON.parse(raw), null, 2);
   } catch {
     return raw;
+  }
+}
+
+const AUDIT_KEY_LABELS: Record<string, string> = {
+  accountId: 'Account',
+  account_id: 'Account',
+  username: 'Username',
+  displayName: 'Display Name',
+  display_name: 'Display Name',
+  role: 'Role',
+  sessionEpoch: 'Session Version',
+  session_epoch: 'Session Version',
+  savedCount: 'Updated Records',
+  deletedCount: 'Removed Records',
+  restoredCount: 'Restored Records',
+  status: 'Status',
+  registrationStatus: 'Status',
+  actionType: 'Action',
+  action_type: 'Action',
+  collection: 'Data Area',
+  recordId: 'Record ID',
+  record_id: 'Record ID',
+  deviceId: 'Device ID',
+  device_id: 'Device ID',
+  deviceLabel: 'Device Name',
+  disabled: 'Account Status',
+  canEnrollStudents: 'Can Enroll Students',
+  recoveryPhone: 'Recovery Phone',
+  recovery_phone: 'Recovery Phone',
+  phone: 'Phone Number',
+  emergencyPhone: 'Emergency Phone',
+  fullName: 'Full Name',
+  studentId: 'Student ID',
+  teacherId: 'Teacher ID',
+  grade: 'Grade',
+  section: 'Section',
+  stream: 'Stream',
+  gender: 'Gender',
+  total: 'Total Score',
+  semester: 'Semester',
+  academicYear: 'Academic Year',
+  title: 'Title',
+  summary: 'Summary',
+  priority: 'Priority',
+  category: 'Category',
+  updatedAt: 'Updated At',
+  createdAt: 'Created At',
+  deletedAt: 'Deleted At',
+  passwordUpdatedAt: 'Password Updated',
+  cardStatus: 'ID Card Status',
+  idCardPdfR2Key: 'ID Card PDF',
+  receiptR2Key: 'Payment Receipt',
+  photoR2Key: 'Photo File',
+  portraitR2Key: 'Portrait File',
+  transcriptR2Key: 'Transcript File',
+  ministryCardR2Key: 'Ministry Card File',
+  passwordHash: 'Password Security',
+  password_hash: 'Password Security',
+  passwordSalt: 'Password Salt',
+  password_salt: 'Password Salt',
+  recoveryPinHash: 'Recovery PIN',
+  recovery_pin_hash: 'Recovery PIN',
+  ipAddress: 'IP Address',
+  reason: 'Reason',
+  notes: 'Notes',
+};
+
+const AUDIT_COLLECTION_LABELS: Record<string, string> = {
+  students: 'Students',
+  teachers: 'Teachers',
+  subjects: 'Subjects',
+  marks: 'Marks & Grades',
+  attendance: 'Attendance',
+  credentials: 'Accounts & Logins',
+  school_credentials: 'Accounts & Logins',
+  settings: 'School Settings',
+  online_enrollments: 'Online Enrollments',
+  announcements: 'Announcements',
+  section_materials: 'Study Materials',
+  timetable: 'Timetable',
+  calendar_events: 'Calendar Events',
+  director_logs: 'Director Logs',
+};
+
+const AUDIT_ROLE_LABELS: Record<string, string> = {
+  MASTER_ADMIN: 'Sovereign Master Admin',
+  ADMIN: 'School Admin',
+  Admin: 'School Admin',
+  TEACHER: 'Teacher',
+  Teacher: 'Teacher',
+  STUDENT: 'Student',
+  Student: 'Student',
+};
+
+function humanizeKey(key: string): string {
+  if (AUDIT_KEY_LABELS[key]) return AUDIT_KEY_LABELS[key];
+  return key
+    .replace(/_/g, ' ')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/\b\w/g, (m) => m.toUpperCase());
+}
+
+function titleCaseEnum(val: string): string {
+  return val
+    .replace(/_/g, ' ')
+    .toLowerCase()
+    .replace(/\b\w/g, (m) => m.toUpperCase());
+}
+
+function formatAuditFieldValue(key: string, val: unknown): string {
+  if (val === null || val === undefined || val === '') return 'None';
+  if (/passwordHash|password_hash|passwordSalt|password_salt|recoveryPinHash|recovery_pin_hash/i.test(key)) {
+    return val === 'NONE' ? 'Not set' : 'Encrypted (hidden)';
+  }
+  if (key === 'disabled') {
+    return val === true ? 'Disabled' : 'Active';
+  }
+  if (typeof val === 'boolean') return val ? 'Yes' : 'No';
+  if (typeof val === 'number') return String(val);
+  if (typeof val === 'string') {
+    if (key === 'accountId' || key === 'account_id') {
+      if (/harun/i.test(val)) return 'Harun_ZaqX';
+      if (val === 'admin-default') return 'Default Admin';
+      return val;
+    }
+    if (key === 'role' && AUDIT_ROLE_LABELS[val]) {
+      return AUDIT_ROLE_LABELS[val];
+    }
+    if (key === 'collection' && AUDIT_COLLECTION_LABELS[val]) {
+      return AUDIT_COLLECTION_LABELS[val];
+    }
+    if (key === 'status' || key === 'registrationStatus' || key === 'cardStatus' || key === 'priority') {
+      return /^[A-Z_]+$/.test(val) || /^[a-z_]+$/.test(val) ? titleCaseEnum(val) : val;
+    }
+    if (/At$|_at$/i.test(key) && /^\d{4}-\d{2}-\d{2}T/.test(val)) {
+      return formatShortTime(val);
+    }
+    if (/R2Key$/i.test(key)) {
+      return 'Stored in cloud';
+    }
+    return val;
+  }
+  if (Array.isArray(val)) {
+    if (val.length === 0) return 'None';
+    if (val.every((item) => typeof item === 'string' || typeof item === 'number')) {
+      return val.slice(0, 6).join(', ') + (val.length > 6 ? ` (+${val.length - 6} more)` : '');
+    }
+    return `${val.length} item${val.length === 1 ? '' : 's'}`;
+  }
+  if (typeof val === 'object') {
+    const entries = Object.entries(val as Record<string, unknown>);
+    if (entries.length === 0) return 'None';
+    return `${entries.length} detail${entries.length === 1 ? '' : 's'}`;
+  }
+  return String(val);
+}
+
+function formatAuditStatePlainEnglish(
+  rawState: string | null | undefined,
+): Array<{label: string; value: string}> {
+  if (!rawState || !rawState.trim()) return [];
+  try {
+    const parsed = JSON.parse(rawState) as unknown;
+    if (parsed === null || parsed === undefined) return [];
+    if (typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return [{label: 'Details', value: formatAuditFieldValue('details', parsed)}];
+    }
+    const entries = Object.entries(parsed as Record<string, unknown>);
+    if (entries.length === 0) return [];
+    return entries
+      .filter(([, v]) => v !== undefined)
+      .map(([k, v]) => ({
+        label: humanizeKey(k),
+        value: formatAuditFieldValue(k, v),
+      }));
+  } catch {
+    return [{label: 'Details', value: rawState.trim()}];
   }
 }
 
@@ -751,34 +928,66 @@ export const SovereignCommandView: React.FC = () => {
                         style={{borderColor: 'var(--border-subtle)'}}
                       >
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                          <div className="space-y-1 min-w-0">
-                            <span className="text-[11px] font-bold uppercase tracking-wide text-rose-300">
-                              Before State
-                            </span>
-                            <pre
-                              className="rounded-lg p-2.5 text-[11px] overflow-x-auto max-h-64 border font-mono"
-                              style={{
-                                backgroundColor: 'rgba(0,0,0,0.28)',
-                                borderColor: 'var(--border-subtle)',
-                              }}
-                            >
-                              {prettyJson(entry.beforeJson)}
-                            </pre>
-                          </div>
-                          <div className="space-y-1 min-w-0">
-                            <span className="text-[11px] font-bold uppercase tracking-wide text-emerald-300">
-                              After State
-                            </span>
-                            <pre
-                              className="rounded-lg p-2.5 text-[11px] overflow-x-auto max-h-64 border font-mono"
-                              style={{
-                                backgroundColor: 'rgba(0,0,0,0.28)',
-                                borderColor: 'var(--border-subtle)',
-                              }}
-                            >
-                              {prettyJson(entry.afterJson)}
-                            </pre>
-                          </div>
+                          {(['before', 'after'] as const).map((side) => {
+                            const items = formatAuditStatePlainEnglish(
+                              side === 'before' ? entry.beforeJson : entry.afterJson,
+                            );
+                            const isBefore = side === 'before';
+                            return (
+                              <div key={side} className="space-y-1.5 min-w-0">
+                                <span
+                                  className={`text-[11px] font-bold uppercase tracking-wide ${
+                                    isBefore ? 'text-rose-300' : 'text-emerald-300'
+                                  }`}
+                                >
+                                  {isBefore ? 'Before State' : 'After State'}
+                                </span>
+                                <div
+                                  className="rounded-xl p-3 max-h-64 overflow-y-auto border space-y-1.5"
+                                  style={{
+                                    backgroundColor: 'rgba(0,0,0,0.22)',
+                                    borderColor: isBefore
+                                      ? 'rgba(244, 63, 94, 0.25)'
+                                      : 'rgba(16, 185, 129, 0.25)',
+                                  }}
+                                >
+                                  {items.length === 0 ? (
+                                    <p className="text-xs italic" style={{color: 'var(--text-muted)'}}>
+                                      {isBefore
+                                        ? 'No previous record recorded'
+                                        : 'No new record recorded'}
+                                    </p>
+                                  ) : (
+                                    <div className="flex flex-wrap gap-1.5">
+                                      {items.map((item, idx) => (
+                                        <div
+                                          key={`${item.label}-${idx}`}
+                                          className="inline-flex flex-wrap items-baseline gap-1 px-2.5 py-1 rounded-lg border text-xs leading-snug max-w-full"
+                                          style={{
+                                            backgroundColor: 'var(--surface-card)',
+                                            borderColor: 'var(--border-subtle)',
+                                          }}
+                                        >
+                                          <span
+                                            className="font-semibold"
+                                            style={{color: 'var(--text-muted)'}}
+                                          >
+                                            {item.label}:
+                                          </span>
+                                          <span
+                                            className="font-bold break-words"
+                                            style={{color: 'var(--text-primary)'}}
+                                          >
+                                            {item.value}
+                                          </span>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
                         </div>
 
                         {canRollback && (

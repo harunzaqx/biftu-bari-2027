@@ -26,6 +26,7 @@ import {
 import {AnnouncementsHubModal} from '../components/AnnouncementsHubModal';
 import {DashboardHeroCarousel} from '../components/DashboardHeroCarousel';
 import {LearningHubPanel} from '../components/LearningHubPanel';
+import {MasterDashboardWidgets} from '../components/MasterDashboardWidgets';
 import {useSchool} from '../context/SchoolContext';
 import {subjectAppliesToFolder} from '../data/subjectPresets';
 import {
@@ -47,6 +48,7 @@ export const DashboardView: React.FC = () => {
     visibleStudents,
     visibleFolders,
     isAdmin,
+    isMasterAdmin,
     isSubjectOnlyTeacher,
     isOnline,
     isSyncing,
@@ -406,9 +408,22 @@ export const DashboardView: React.FC = () => {
             ? `${autoSyncEnabled ? 'Up to date • Auto-Sync Active' : 'Up to date • Auto-Sync Paused'} • Last synced: ${lastCloudSyncLabel}`
             : updateCheck.message || lastSyncMessage || 'Ready to sync with Cloud';
 
+  const isMasterAccount =
+    (isMasterAdmin ||
+      session.role === 'MASTER_ADMIN' ||
+      session.username?.trim().toLowerCase() === 'harun_zaqx') &&
+    !session.impersonatingRole;
+
   return (
     <div className="space-y-6 max-w-7xl mx-auto">
-      <DashboardHeroCarousel />
+      <DashboardHeroCarousel onOpenAnnouncements={() => setAnnouncementsOpen(true)} />
+
+      {isMasterAccount && (
+        <MasterDashboardWidgets
+          onOpenAnnouncements={() => setAnnouncementsOpen(true)}
+          onOpenLearningHub={() => setLearningHubOpen(true)}
+        />
+      )}
 
       {/* Scoped Admin Notices banner for Teacher / Homeroom accounts */}
       {!isAdmin && unreadStaffNotices.length > 0 && (

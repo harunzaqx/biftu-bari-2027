@@ -1,20 +1,35 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
+  Activity,
   Award,
+  BarChart3,
   BookOpenCheck,
   CalendarClock,
   CalendarDays,
   ChevronLeft,
   ChevronRight,
   ClipboardCheck,
+  Cloud,
+  Crown,
+  Database,
   GraduationCap,
+  History,
+  Lock,
+  Megaphone,
+  Monitor,
   QrCode,
   RefreshCw,
+  Send,
+  Shield,
   ShieldCheck,
   Sparkles,
+  Terminal,
+  Unlock,
+  UserPlus,
   Users,
 } from 'lucide-react';
 import {useSchool} from '../context/SchoolContext';
+import {useMasterPrivacy} from './MasterPrivacyShield';
 import {SCHOOL_CAMPUS_URL} from '../data/defaults';
 import type {WelcomeLang} from './WelcomeBanner';
 import {
@@ -24,6 +39,49 @@ import {
   todayISO,
 } from '../utils/ethiopianDate';
 import {getEffectiveSchoolLogo} from '../utils/schoolLogo';
+
+function resolveMasterGreetingName(
+  displayName?: string | null,
+  username?: string | null,
+): string {
+  const cleanDisplay = (displayName || '').trim();
+  if (cleanDisplay && !/^system$/i.test(cleanDisplay)) {
+    return cleanDisplay;
+  }
+  const cleanUser = (username || '').trim();
+  if (cleanUser && !/^system$/i.test(cleanUser)) {
+    return cleanUser;
+  }
+  return 'Harun_ZaqX';
+}
+
+function getTimeOfDayGreetingOnly(): {word: string; clockText: string} {
+  const now = new Date();
+  let hour = now.getHours();
+  let clockText = '';
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Africa/Addis_Ababa',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+    }).formatToParts(now);
+    const h24 = Number(
+      new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'Africa/Addis_Ababa',
+        hour: '2-digit',
+        hour12: false,
+      }).format(now),
+    );
+    if (Number.isFinite(h24)) hour = h24;
+    clockText = parts.map((p) => p.value).join('');
+  } catch {
+    clockText = now.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
+  }
+  if (hour >= 5 && hour < 12) return {word: 'Good morning', clockText};
+  if (hour >= 12 && hour < 18) return {word: 'Good afternoon', clockText};
+  return {word: 'Good evening', clockText};
+}
 
 const GREETING_LANG_LS_KEY = 'bb_greeting_lang';
 
@@ -351,9 +409,15 @@ const AdminHeroCarousel: React.FC = () => {
   }, []);
 
   const effectiveLogo = getEffectiveSchoolLogo(settings);
+  const safeGreetingName =
+    session.role === 'MASTER_ADMIN' || session.username?.trim().toLowerCase() === 'harun_zaqx'
+      ? resolveMasterGreetingName(session.displayName, session.username)
+      : session.displayName && !/^system$/i.test(session.displayName.trim())
+        ? session.displayName
+        : session.username || 'Admin';
   const greeting = useMemo(
-    () => getAddisAbabaGreeting(lang, session.displayName),
-    [lang, session.displayName],
+    () => getAddisAbabaGreeting(lang, safeGreetingName),
+    [lang, safeGreetingName],
   );
   const dualDate = useMemo(() => formatDualDateWithWeekday(new Date()), []);
 
@@ -802,12 +866,640 @@ const AdminHeroCarousel: React.FC = () => {
   );
 };
 
-export const DashboardHeroCarousel: React.FC = () => {
-  const {session} = useSchool();
+interface MasterHeroProps {
+  onOpenAnnouncements?: () => void;
+}
+
+/**
+ * Imperial Sovereign Throne hero shown exclusively to MASTER_ADMIN when
+ * settings.theme === 'sovereign-obsidian-gold'.
+ */
+const MasterObsidianHero: React.FC<MasterHeroProps> = ({onOpenAnnouncements}) => {
+  const {
+    settings,
+    snapshot,
+    session,
+    visibleStudents,
+    pendingEnrollmentCount,
+    pendingSyncCount,
+    isOnline,
+    isSyncing,
+    checkForUpdateAndSync,
+    navigate,
+    navigateAndScrollTo,
+    setTheme,
+  } = useSchool();
+
+  const [clockTick, setClockTick] = useState(0);
+  useEffect(() => {
+    const id = window.setInterval(() => setClockTick((n) => n + 1), 30000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const masterName = resolveMasterGreetingName(session.displayName, session.username);
+  const timeInfo = useMemo(() => getTimeOfDayGreetingOnly(), [clockTick]);
+  const dualDate = useMemo(() => formatDualDateWithWeekday(new Date()), [clockTick]);
+  const effectiveLogo = getEffectiveSchoolLogo(settings);
+
+  const metrics = useMemo(() => {
+    const activeStudents = visibleStudents.filter((s) => s.registrationStatus === 'Active').length;
+    const activeTeachers = snapshot.teachers.filter(
+      (t) => !t.deletedAt && t.registrationStatus === 'Active',
+    ).length;
+    const activeAdmins = snapshot.credentials.filter(
+      (c) => !c.deletedAt && c.role === 'Admin' && !c.disabled,
+    ).length;
+    return {activeStudents, activeTeachers, activeAdmins};
+  }, [visibleStudents, snapshot.teachers, snapshot.credentials]);
+
+  const vaultStatusLabel = !isOnline
+    ? pendingSyncCount > 0
+      ? `Offline (${pendingSyncCount})`
+      : 'Offline Ready'
+    : pendingSyncCount > 0
+      ? `${pendingSyncCount} Pending`
+      : 'Vault Synced';
+
+  return (
+    <section
+      aria-label="Imperial Sovereign Throne Command Center"
+      className="relative rounded-2xl overflow-hidden shadow-2xl border"
+      style={{
+        background: 'linear-gradient(140deg, #060A14 0%, #0A1120 52%, #0D1526 100%)',
+        borderColor: 'rgba(245, 158, 11, 0.72)',
+        boxShadow: '0 20px 44px -18px rgba(0, 0, 0, 0.85), 0 0 0 1px rgba(245, 158, 11, 0.16) inset',
+        color: '#F8FAFC',
+      }}
+    >
+      {/* Liquid gold top crown hairline */}
+      <div
+        aria-hidden="true"
+        className="h-[3px] w-full"
+        style={{
+          background: 'linear-gradient(90deg, #B45309 0%, #F59E0B 30%, #FDE68A 50%, #F59E0B 70%, #B45309 100%)',
+        }}
+      />
+
+      {/* Ambient radial gold crown glow */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute -top-20 -right-16 w-72 h-72 rounded-full opacity-20"
+        style={{
+          background: 'radial-gradient(circle, rgba(245, 158, 11, 0.55) 0%, rgba(245, 158, 11, 0) 70%)',
+        }}
+      />
+
+      <div className="relative p-4 sm:p-6 space-y-5">
+        {/* Top Authority Row + Dual Clock */}
+        <div className="flex flex-wrap items-center justify-between gap-2.5 pb-3 border-b border-amber-400/20">
+          <span
+            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold tracking-[0.12em] uppercase border"
+            style={{
+              backgroundColor: 'rgba(245, 158, 11, 0.14)',
+              borderColor: 'rgba(245, 158, 11, 0.6)',
+              color: '#FDE68A',
+            }}
+          >
+            <Crown className="w-3.5 h-3.5 shrink-0 text-[#F59E0B]" />
+            <span>Sovereign Throne • Supreme Authority</span>
+          </span>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <span
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-[11px] font-medium tabular-data"
+              style={{
+                backgroundColor: 'rgba(17, 25, 44, 0.88)',
+                borderColor: 'rgba(245, 158, 11, 0.3)',
+                color: '#E2E8F0',
+              }}
+            >
+              <CalendarDays className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" />
+              <span className="hidden sm:inline">{dualDate.ecDate} • {dualDate.gcDate}</span>
+              <span className="sm:hidden">{dualDate.ecDate}</span>
+              <span className="text-amber-300 font-bold">· {timeInfo.clockText} EAT</span>
+            </span>
+
+            <button
+              type="button"
+              onClick={() => checkForUpdateAndSync()}
+              disabled={isSyncing}
+              className="min-h-[36px] px-3 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 border transition-colors"
+              style={{
+                backgroundColor: 'rgba(245, 158, 11, 0.16)',
+                borderColor: 'rgba(245, 158, 11, 0.58)',
+                color: '#FDE68A',
+              }}
+            >
+              <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${isSyncing ? 'animate-spin' : ''}`} />
+              <span>{isSyncing ? 'Syncing' : 'Sync'}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Executive Greeting Header */}
+        <div className="flex flex-col sm:flex-row sm:items-center gap-4">
+          <div
+            className="w-16 h-16 sm:w-20 sm:h-20 rounded-full p-[3px] shrink-0"
+            style={{
+              background: 'linear-gradient(135deg, #FDE68A 0%, #F59E0B 50%, #B45309 100%)',
+              boxShadow: '0 0 26px rgba(245, 158, 11, 0.32)',
+            }}
+          >
+            <img
+              src={effectiveLogo}
+              alt="Biftu Bari Secondary School Crest"
+              className="w-full h-full rounded-full object-cover bg-[#060A14]"
+            />
+          </div>
+
+          <div className="min-w-0 space-y-1">
+            <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-amber-300/90">
+              {settings.schoolName || 'Biftu Bari Secondary School'} • Academic Year {settings.academicYear} E.C.
+            </p>
+            <h2
+              className="text-xl sm:text-3xl font-bold tracking-tight text-white leading-tight break-words"
+              style={{fontFamily: "'Georgia', 'Times New Roman', ui-serif, serif"}}
+            >
+              {timeInfo.word}, Sovereign Commander {masterName}
+            </h2>
+            <p className="text-xs sm:text-sm text-slate-300/90">
+              Imperial Obsidian &amp; Liquid Gold • Full oversight of academic operations, governance, and encrypted cloud state.
+            </p>
+          </div>
+        </div>
+
+        {/* 4 Interactive Executive KPIs */}
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3 tabular-data">
+          <button
+            type="button"
+            onClick={() => navigate('students')}
+            className="text-left rounded-xl p-3 sm:p-3.5 border transition-colors hover:border-amber-400/70"
+            style={{
+              backgroundColor: 'rgba(17, 25, 44, 0.85)',
+              borderColor: 'rgba(245, 158, 11, 0.25)',
+            }}
+          >
+            <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-slate-300">
+              <span>Total Active Students</span>
+              <GraduationCap className="w-4 h-4 text-[#F59E0B] shrink-0" />
+            </div>
+            <div className="text-2xl font-extrabold text-white mt-1">
+              {metrics.activeStudents}
+            </div>
+            <div className="text-[11px] text-amber-300/85 mt-0.5">Open registry →</div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => navigate('teachers')}
+            className="text-left rounded-xl p-3 sm:p-3.5 border transition-colors hover:border-amber-400/70"
+            style={{
+              backgroundColor: 'rgba(17, 25, 44, 0.85)',
+              borderColor: 'rgba(245, 158, 11, 0.25)',
+            }}
+          >
+            <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-slate-300">
+              <span>Faculty &amp; Admins</span>
+              <Users className="w-4 h-4 text-[#F59E0B] shrink-0" />
+            </div>
+            <div className="text-2xl font-extrabold text-white mt-1">
+              {metrics.activeTeachers} <span className="text-sm font-bold text-amber-300">/ {metrics.activeAdmins}</span>
+            </div>
+            <div className="text-[11px] text-amber-300/85 mt-0.5">Teachers / Admins →</div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              navigateAndScrollTo({
+                route: 'students',
+                tab: 'pending-approvals',
+                disclosureIds: ['nav-enroll'],
+              })
+            }
+            className="text-left rounded-xl p-3 sm:p-3.5 border transition-colors hover:border-amber-400/80"
+            style={{
+              backgroundColor:
+                pendingEnrollmentCount > 0
+                  ? 'rgba(245, 158, 11, 0.14)'
+                  : 'rgba(17, 25, 44, 0.85)',
+              borderColor:
+                pendingEnrollmentCount > 0
+                  ? 'rgba(245, 158, 11, 0.7)'
+                  : 'rgba(245, 158, 11, 0.25)',
+            }}
+          >
+            <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-slate-300">
+              <span>Pending Online Approvals</span>
+              <ShieldCheck className="w-4 h-4 text-[#FDE68A] shrink-0" />
+            </div>
+            <div className="text-2xl font-extrabold text-[#FDE68A] mt-1">
+              {pendingEnrollmentCount}
+            </div>
+            <div className="text-[11px] text-amber-200/90 mt-0.5">Review queue →</div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => navigate('database')}
+            className="text-left rounded-xl p-3 sm:p-3.5 border transition-colors hover:border-amber-400/70"
+            style={{
+              backgroundColor: 'rgba(17, 25, 44, 0.85)',
+              borderColor: 'rgba(245, 158, 11, 0.25)',
+            }}
+          >
+            <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-slate-300">
+              <span>Cloud Vault &amp; Outbox</span>
+              <Cloud className="w-4 h-4 text-emerald-400 shrink-0" />
+            </div>
+            <div className="text-lg sm:text-xl font-extrabold text-white mt-1.5 truncate">
+              {vaultStatusLabel}
+            </div>
+            <div className="text-[11px] text-emerald-300/90 mt-0.5">
+              {isOnline ? 'Edge Connected' : 'Local Safe Mode'}
+            </div>
+          </button>
+        </div>
+
+        {/* Wide 1-Tap Sovereign Action Bar */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+          <button
+            type="button"
+            onClick={() => navigate('sovereign')}
+            className="min-h-[44px] px-3 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-transform active:scale-[0.98]"
+            style={{
+              background: 'linear-gradient(135deg, #F59E0B 0%, #D97706 100%)',
+              color: '#060A14',
+            }}
+          >
+            <Crown className="w-4 h-4 shrink-0" />
+            <span>Sovereign Command</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => navigate('sovereign')}
+            className="min-h-[44px] px-3 rounded-xl text-xs font-semibold border inline-flex items-center justify-center gap-1.5 hover:bg-white/10"
+            style={{
+              backgroundColor: 'rgba(17, 25, 44, 0.8)',
+              borderColor: 'rgba(245, 158, 11, 0.42)',
+              color: '#FDE68A',
+            }}
+          >
+            <History className="w-4 h-4 shrink-0" />
+            <span>Audit Ledger</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onOpenAnnouncements?.()}
+            className="min-h-[44px] px-3 rounded-xl text-xs font-semibold border inline-flex items-center justify-center gap-1.5 hover:bg-white/10"
+            style={{
+              backgroundColor: 'rgba(17, 25, 44, 0.8)',
+              borderColor: 'rgba(245, 158, 11, 0.35)',
+              color: '#F8FAFC',
+            }}
+          >
+            <Megaphone className="w-4 h-4 shrink-0 text-[#F59E0B]" />
+            <span>Announcements</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              navigateAndScrollTo({
+                route: 'settings',
+                disclosureIds: ['settings-credentials'],
+                targetId: 'settings-credentials',
+              })
+            }
+            className="min-h-[44px] px-3 rounded-xl text-xs font-semibold border inline-flex items-center justify-center gap-1.5 hover:bg-white/10"
+            style={{
+              backgroundColor: 'rgba(17, 25, 44, 0.8)',
+              borderColor: 'rgba(245, 158, 11, 0.35)',
+              color: '#F8FAFC',
+            }}
+          >
+            <UserPlus className="w-4 h-4 shrink-0 text-[#F59E0B]" />
+            <span>Create Admin</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setTheme('sovereign-cyber-matrix')}
+            className="min-h-[44px] px-3 rounded-xl text-xs font-bold border inline-flex items-center justify-center gap-1.5 col-span-2 sm:col-span-1 hover:opacity-90"
+            style={{
+              backgroundColor: 'rgba(0, 255, 136, 0.1)',
+              borderColor: 'rgba(0, 255, 136, 0.55)',
+              color: '#00FF88',
+            }}
+          >
+            <Terminal className="w-4 h-4 shrink-0" />
+            <span>Hacker Terminal</span>
+          </button>
+        </div>
+      </div>
+    </section>
+  );
+};
+
+/**
+ * Hacker Command Terminal hero shown exclusively to MASTER_ADMIN when
+ * settings.theme === 'sovereign-cyber-matrix'.
+ */
+const MasterCyberTerminalHero: React.FC = () => {
+  const {
+    session,
+    deviceCounts,
+    pendingSyncCount,
+    isOnline,
+    isSyncing,
+    checkForUpdateAndSync,
+    navigate,
+    navigateAndScrollTo,
+    setTheme,
+  } = useSchool();
+  const masterPrivacy = useMasterPrivacy();
+
+  const [clockTick, setClockTick] = useState(0);
+  useEffect(() => {
+    const id = window.setInterval(() => setClockTick((n) => n + 1), 30000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const masterName = resolveMasterGreetingName(session.displayName, session.username);
+  const timeInfo = useMemo(() => getTimeOfDayGreetingOnly(), [clockTick]);
+  const dualDate = useMemo(() => formatDualDateWithWeekday(new Date()), [clockTick]);
+
+  const d1SyncState = !isOnline
+    ? pendingSyncCount > 0
+      ? `OFFLINE // ${pendingSyncCount}_QUEUED`
+      : 'OFFLINE_LOCAL'
+    : pendingSyncCount > 0
+      ? `SYNCING // ${pendingSyncCount}_OUTBOX`
+      : 'ONLINE // EDGE_SYNCED';
+
+  const shieldLabel = masterPrivacy.isCaptureAllowed
+    ? `60s UNLOCKED (${masterPrivacy.captureRemainingSec}s)`
+    : 'CAPTURE_LOCKED';
+
+  return (
+    <section
+      aria-label="Cyber Matrix Hacker Command Terminal"
+      className="relative rounded-2xl overflow-hidden border font-mono"
+      style={{
+        backgroundColor: '#020408',
+        backgroundImage:
+          'linear-gradient(to right, rgba(0, 255, 136, 0.04) 1px, transparent 1px), linear-gradient(to bottom, rgba(0, 255, 136, 0.04) 1px, transparent 1px)',
+        backgroundSize: '24px 24px',
+        borderColor: '#00FF88',
+        boxShadow: '0 0 28px -8px rgba(0, 255, 136, 0.32), inset 0 0 24px rgba(0, 255, 136, 0.05)',
+        color: '#E2E8F0',
+        fontFamily: "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace",
+      }}
+    >
+      {/* Top phosphor scanline */}
+      <div
+        aria-hidden="true"
+        className="h-[2px] w-full"
+        style={{
+          background: 'linear-gradient(90deg, #00FF88 0%, #22D3EE 50%, #00FF88 100%)',
+        }}
+      />
+
+      <div className="p-4 sm:p-5 space-y-4">
+        {/* Terminal Prompt Header */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#00FF88]/25">
+          <div className="min-w-0 flex items-center gap-2 text-[11px] sm:text-xs font-bold tracking-wide text-[#00FF88] break-all">
+            <Terminal className="w-4 h-4 shrink-0 text-[#22D3EE]" />
+            <span>
+              [ROOT@BIFTU-BARI-OS ~]# SESSION: VERIFIED // AES-GCM-256 + PBKDF2-310K
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => checkForUpdateAndSync()}
+            disabled={isSyncing}
+            className="min-h-[36px] px-3 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1.5 shrink-0"
+            style={{
+              backgroundColor: 'rgba(0, 255, 136, 0.1)',
+              borderColor: 'rgba(0, 255, 136, 0.6)',
+              color: '#00FF88',
+            }}
+          >
+            <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${isSyncing ? 'animate-spin' : ''}`} />
+            <span>{isSyncing ? 'SYNCING...' : '[SYNC_EDGE]'}</span>
+          </button>
+        </div>
+
+        {/* Operator Greeting */}
+        <div className="space-y-1">
+          <h2 className="text-lg sm:text-2xl font-bold tracking-tight text-[#00FF88] break-words">
+            &gt; {timeInfo.word}, {masterName}_
+          </h2>
+          <p className="text-[11px] sm:text-xs text-[#22D3EE] tabular-data">
+            SYS_CLOCK: {dualDate.ecDate} // {dualDate.gcDate} // {timeInfo.clockText} EAT
+          </p>
+        </div>
+
+        {/* Live System Telemetry Strip */}
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 tabular-data">
+          <div
+            className="rounded-xl p-3 border space-y-1"
+            style={{
+              backgroundColor: 'rgba(4, 12, 18, 0.9)',
+              borderColor: 'rgba(0, 255, 136, 0.35)',
+            }}
+          >
+            <div className="flex items-center justify-between gap-1 text-[10px] uppercase tracking-wider text-[#22D3EE]">
+              <span>D1_EDGE_SYNC</span>
+              <Activity className="w-3.5 h-3.5 text-[#00FF88] shrink-0" />
+            </div>
+            <div className="text-xs sm:text-sm font-bold text-[#00FF88] truncate">
+              {d1SyncState}
+            </div>
+          </div>
+
+          <div
+            className="rounded-xl p-3 border space-y-1"
+            style={{
+              backgroundColor: 'rgba(4, 12, 18, 0.9)',
+              borderColor: 'rgba(34, 211, 238, 0.35)',
+            }}
+          >
+            <div className="flex items-center justify-between gap-1 text-[10px] uppercase tracking-wider text-[#22D3EE]">
+              <span>ACTIVE_DEVICES</span>
+              <Monitor className="w-3.5 h-3.5 text-[#22D3EE] shrink-0" />
+            </div>
+            <div className="text-lg sm:text-xl font-bold text-white leading-none pt-0.5">
+              {deviceCounts.active}{' '}
+              <span className="text-[10px] font-semibold text-[#00FF88]">NODES</span>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              if (masterPrivacy.isCaptureAllowed) {
+                masterPrivacy.revokeCaptureImmediately();
+              } else {
+                masterPrivacy.openUnlockModal();
+              }
+            }}
+            className="text-left rounded-xl p-3 border space-y-1 transition-colors hover:border-[#00FF88]"
+            style={{
+              backgroundColor: 'rgba(4, 12, 18, 0.9)',
+              borderColor: masterPrivacy.isCaptureAllowed
+                ? 'rgba(0, 255, 136, 0.7)'
+                : 'rgba(245, 158, 11, 0.55)',
+            }}
+          >
+            <div className="flex items-center justify-between gap-1 text-[10px] uppercase tracking-wider text-[#22D3EE]">
+              <span>PRIVACY_SHIELD</span>
+              {masterPrivacy.isCaptureAllowed ? (
+                <Unlock className="w-3.5 h-3.5 text-[#00FF88] shrink-0" />
+              ) : (
+                <Shield className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              )}
+            </div>
+            <div
+              className="text-xs sm:text-sm font-bold truncate"
+              style={{color: masterPrivacy.isCaptureAllowed ? '#00FF88' : '#FDE68A'}}
+            >
+              {shieldLabel}
+            </div>
+          </button>
+
+          <a
+            href="https://t.me/BiftuBariSchoolBot"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="rounded-xl p-3 border space-y-1 transition-colors hover:border-[#22D3EE] block"
+            style={{
+              backgroundColor: 'rgba(4, 12, 18, 0.9)',
+              borderColor: 'rgba(34, 211, 238, 0.35)',
+            }}
+          >
+            <div className="flex items-center justify-between gap-1 text-[10px] uppercase tracking-wider text-[#22D3EE]">
+              <span>TELEGRAM_BOT</span>
+              <Send className="w-3.5 h-3.5 text-[#22D3EE] shrink-0" />
+            </div>
+            <div className="text-xs sm:text-sm font-bold text-[#00FF88] truncate">
+              @BiftuBariSchoolBot
+            </div>
+          </a>
+        </div>
+
+        {/* Wide 1-Tap Terminal Action Pills */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+          <button
+            type="button"
+            onClick={() => navigate('sovereign')}
+            className="min-h-[44px] px-2.5 rounded-lg border text-[11px] font-bold inline-flex items-center justify-center gap-1.5 hover:opacity-90"
+            style={{
+              backgroundColor: '#00FF88',
+              borderColor: '#00FF88',
+              color: '#020408',
+            }}
+          >
+            <Crown className="w-3.5 h-3.5 shrink-0" />
+            <span>[EXEC: SOVEREIGN]</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              navigateAndScrollTo({
+                route: 'settings',
+                disclosureIds: ['settings-credentials'],
+                targetId: 'settings-credentials',
+              })
+            }
+            className="min-h-[44px] px-2.5 rounded-lg border text-[11px] font-bold inline-flex items-center justify-center gap-1.5 hover:bg-[#00FF88]/10"
+            style={{
+              backgroundColor: 'rgba(4, 12, 18, 0.92)',
+              borderColor: 'rgba(0, 255, 136, 0.5)',
+              color: '#00FF88',
+            }}
+          >
+            <Lock className="w-3.5 h-3.5 shrink-0" />
+            <span>[SECURITY_VAULT]</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => navigate('database')}
+            className="min-h-[44px] px-2.5 rounded-lg border text-[11px] font-bold inline-flex items-center justify-center gap-1.5 hover:bg-[#22D3EE]/10"
+            style={{
+              backgroundColor: 'rgba(4, 12, 18, 0.92)',
+              borderColor: 'rgba(34, 211, 238, 0.5)',
+              color: '#22D3EE',
+            }}
+          >
+            <Database className="w-3.5 h-3.5 shrink-0" />
+            <span>[DB_SNAPSHOT]</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => navigate('analytics')}
+            className="min-h-[44px] px-2.5 rounded-lg border text-[11px] font-bold inline-flex items-center justify-center gap-1.5 hover:bg-[#22D3EE]/10"
+            style={{
+              backgroundColor: 'rgba(4, 12, 18, 0.92)',
+              borderColor: 'rgba(34, 211, 238, 0.5)',
+              color: '#22D3EE',
+            }}
+          >
+            <BarChart3 className="w-3.5 h-3.5 shrink-0" />
+            <span>[ANALYTICS_ENGINE]</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setTheme('sovereign-obsidian-gold')}
+            className="min-h-[44px] px-2.5 rounded-lg border text-[11px] font-bold inline-flex items-center justify-center gap-1.5 col-span-2 sm:col-span-1 hover:opacity-90"
+            style={{
+              backgroundColor: 'rgba(245, 158, 11, 0.14)',
+              borderColor: 'rgba(245, 158, 11, 0.65)',
+              color: '#FDE68A',
+            }}
+          >
+            <Crown className="w-3.5 h-3.5 shrink-0" />
+            <span>[THEME: OBSIDIAN_GOLD]</span>
+          </button>
+        </div>
+      </div>
+    </section>
+  );
+};
+
+export interface DashboardHeroCarouselProps {
+  onOpenAnnouncements?: () => void;
+}
+
+export const DashboardHeroCarousel: React.FC<DashboardHeroCarouselProps> = ({
+  onOpenAnnouncements,
+}) => {
+  const {session, settings, isMasterAdmin} = useSchool();
+  const isImpersonatingNonAdmin =
+    session.impersonatingRole === 'Teacher' || session.impersonatingRole === 'Student';
+  const isMasterAccount =
+    (isMasterAdmin ||
+      session.role === 'MASTER_ADMIN' ||
+      session.username?.trim().toLowerCase() === 'harun_zaqx') &&
+    !session.impersonatingRole;
+
+  if (isMasterAccount && settings.theme === 'sovereign-obsidian-gold') {
+    return <MasterObsidianHero onOpenAnnouncements={onOpenAnnouncements} />;
+  }
+  if (isMasterAccount && settings.theme === 'sovereign-cyber-matrix') {
+    return <MasterCyberTerminalHero />;
+  }
+
   const isTrueAdminOrMaster =
     (session.role === 'Admin' || session.role === 'MASTER_ADMIN') &&
-    session.impersonatingRole !== 'Teacher' &&
-    session.impersonatingRole !== 'Student';
+    !isImpersonatingNonAdmin;
 
   return isTrueAdminOrMaster ? <AdminHeroCarousel /> : <TeacherWelcomeHero />;
 };
