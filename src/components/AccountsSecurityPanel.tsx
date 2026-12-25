@@ -158,6 +158,7 @@ export const AccountsSecurityPanel: React.FC = () => {
     toggleTeacherCanEnrollStudents,
     importCredentialsList,
     pullCredentialsNow,
+    pushCredentialsNow,
     showToast,
   } = useSchool();
 
@@ -387,8 +388,15 @@ export const AccountsSecurityPanel: React.FC = () => {
     e.preventDefault();
     hideAllSensitive();
     setPwdResult(null);
-    if (newPwd !== confirmPwd) {
+    const trimmedNewPwd = newPwd.trim();
+    const trimmedConfirmPwd = confirmPwd.trim();
+    const trimmedNewPin = newPin.trim();
+    if ((trimmedNewPwd || trimmedConfirmPwd) && newPwd !== confirmPwd) {
       setPwdResult({ok: false, message: 'New password and confirm password do not match.'});
+      return;
+    }
+    if ((trimmedNewPwd || trimmedConfirmPwd) && trimmedNewPwd.length < 8) {
+      setPwdResult({ok: false, message: 'New password must be at least 8 characters.'});
       return;
     }
     const cleanPhone = recoveryPhoneDraft.trim() ? normalizePhone(recoveryPhoneDraft) : '';
@@ -399,17 +407,27 @@ export const AccountsSecurityPanel: React.FC = () => {
       });
       return;
     }
+    if (!trimmedNewPwd && !trimmedNewPin && !recoveryPhoneTouched) {
+      setPwdResult({
+        ok: false,
+        message: 'Enter a new password (min 8 chars) or update your Recovery PIN / Phone.',
+      });
+      return;
+    }
     setPwdBusy(true);
     try {
       const res = await changeCurrentPassword(
         currPwd,
-        newPwd,
-        newPin.trim() || undefined,
+        trimmedNewPwd ? newPwd : '',
+        trimmedNewPin || undefined,
         signOutOtherAfterChange,
-        cleanPhone || undefined,
+        recoveryPhoneTouched ? cleanPhone : undefined,
       );
       setPwdResult(res);
       if (res.ok) {
+        if (isOnline && isWorkerCloudEnabled) {
+          void pushCredentialsNow();
+        }
         setCurrPwd('');
         setNewPwd('');
         setConfirmPwd('');
@@ -443,6 +461,9 @@ export const AccountsSecurityPanel: React.FC = () => {
       });
       setRestoreResult(res);
       if (res.ok) {
+        if (isOnline && isWorkerCloudEnabled) {
+          void pushCredentialsNow();
+        }
         setResetPwd('');
         setResetConfirmPwd('');
         setResetPin('');
@@ -609,6 +630,9 @@ export const AccountsSecurityPanel: React.FC = () => {
                 });
                 setAFeedback({ok: res.ok, message: res.message});
                 if (res.ok) {
+                  if (isOnline && isWorkerCloudEnabled) {
+                    void pushCredentialsNow();
+                  }
                   setAName('');
                   setAUser('');
                   setAPwd('');
@@ -939,6 +963,9 @@ export const AccountsSecurityPanel: React.FC = () => {
                                 );
                                 setAdminDirFeedback(res);
                                 if (res.ok) {
+                                  if (isOnline && isWorkerCloudEnabled) {
+                                    void pushCredentialsNow();
+                                  }
                                   setEditingAdminPhoneId(null);
                                   setEditingAdminPhoneDraft('');
                                 }
@@ -1004,6 +1031,9 @@ export const AccountsSecurityPanel: React.FC = () => {
                                   });
                                   setAdminDirFeedback(res);
                                   if (res.ok) {
+                                    if (isOnline && isWorkerCloudEnabled) {
+                                      void pushCredentialsNow();
+                                    }
                                     setAdminResetId(null);
                                     setAdminResetPwd('');
                                     setAdminResetPin('');
@@ -1613,15 +1643,17 @@ export const AccountsSecurityPanel: React.FC = () => {
           />
           <PasswordInputRow
             id="chg-new-pwd"
-            label="New Password (min 8 chars)"
+            label="New Password (min 8 chars, optional if updating PIN/Phone)"
             value={newPwd}
             onChange={setNewPwd}
             show={showNewPwd}
             onToggleShow={() => setShowNewPwd((p) => !p)}
             onBlurReset={hideAllSensitive}
-            placeholder="Enter new password"
-            minLength={8}
-            required
+            placeholder="Leave blank to update only PIN or Phone"
+            minLength={newPwd.trim() ? 8 : undefined}
+            required={Boolean(
+              newPwd.trim() || confirmPwd.trim() || (!newPin.trim() && !recoveryPhoneTouched),
+            )}
           />
           <PasswordInputRow
             id="chg-confirm-pwd"
@@ -1632,8 +1664,8 @@ export const AccountsSecurityPanel: React.FC = () => {
             onToggleShow={() => setShowConfirmPwd((p) => !p)}
             onBlurReset={hideAllSensitive}
             placeholder="Re-enter new password"
-            minLength={8}
-            required
+            minLength={confirmPwd.trim() ? 8 : undefined}
+            required={Boolean(newPwd.trim() || confirmPwd.trim())}
           />
           <div className="min-w-0 md:col-span-2">
             <label
@@ -1713,7 +1745,13 @@ export const AccountsSecurityPanel: React.FC = () => {
             className="bb-btn-primary min-h-[44px] text-xs inline-flex items-center gap-1.5"
           >
             <KeyRound className="w-3.5 h-3.5 shrink-0" />
-            <span>{pwdBusy ? 'Updating...' : 'Update Password'}</span>
+            <span>
+              {pwdBusy
+                ? 'Updating...'
+                : newPwd.trim()
+                  ? 'Update Password'
+                  : 'Save Recovery Settings'}
+            </span>
           </button>
         </div>
       </form>
@@ -2098,6 +2136,9 @@ export const AccountsSecurityPanel: React.FC = () => {
             });
             setTFeedback({ok: res.ok, message: res.message});
             if (res.ok) {
+              if (isOnline && isWorkerCloudEnabled) {
+                void pushCredentialsNow();
+              }
               setTUser('');
               setTName('');
               setTTeacherId('');

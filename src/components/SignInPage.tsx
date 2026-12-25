@@ -98,6 +98,8 @@ const SIGNIN_COPY: Record<
     signInBtn: string;
     forgotBtn: string;
     offlineRecoveryMsg: string;
+    recoveryPinNotSetMsg: string;
+    recoveryPhoneNotSetMsg: string;
     refreshBtn: string;
     enrollBtn: string;
     enrollSub: string;
@@ -122,6 +124,10 @@ const SIGNIN_COPY: Record<
     forgotBtn: 'Forgot password?',
     offlineRecoveryMsg:
       'Password recovery requires an active internet connection so your Recovery PIN, registered phone number, and single-use reset link can be verified securely with the school cloud.',
+    recoveryPinNotSetMsg:
+      'No Recovery PIN has been set on this account yet. Ask an Administrator to set your Recovery PIN first.',
+    recoveryPhoneNotSetMsg:
+      'No Recovery Phone Number is configured on this Admin account yet. Ask the Master Admin to add your Recovery Phone Number in Settings.',
     refreshBtn: 'Refresh Login Credentials',
     enrollBtn: 'Student Online Registration (New & Returning)',
     enrollSub: 'New Grade 9, Transferred, Promoted & Repeated students',
@@ -167,6 +173,10 @@ const SIGNIN_COPY: Record<
     forgotBtn: 'Jecha icciitii irraanfattee?',
     offlineRecoveryMsg:
       "Deebisaan jecha icciitii interneetii hojjetu barbaada; Koodiin Recovery PIN, lakkoofsi bilbilaa galmaa'eefi liinkiin yeroo tokkoof qofa tajaajilu duumessa mana barumsaa waliin nageenyaan mirkanaa'uu qaba.",
+    recoveryPinNotSetMsg:
+      "Herrega kanaaf Recovery PIN hanga ammaatti hin qindeeffamne. Bulchaan Mana Barumsaa jalqaba Recovery PIN akka siif kaa'u gaafadhu.",
+    recoveryPhoneNotSetMsg:
+      "Herrega Bulchaa kanaaf Lakkoofsi Bilbilaa Deebisaa (Recovery Phone) hin galmaa'ne. Bulchaan Olaanaan Settings keessatti akka dabalu gaafadhu.",
     refreshBtn: 'Ragaa Seensaa Haaromsi',
     enrollBtn: 'Galmee Barattootaa Toora Interneetii (Haaraa & Kan Deebi\'an)',
     enrollSub: 'Barattoota Kutaa 9ffaa, Jijjiirraa, Kan Darban & Kan Irra Deebi\'an',
@@ -212,6 +222,10 @@ const SIGNIN_COPY: Record<
     forgotBtn: 'የይለፍ ቃል ረስተዋል?',
     offlineRecoveryMsg:
       'የይለፍ ቃል መመለስ የማገገሚያ ፒንዎ፣ የተመዘገበው ስልክ ቁጥርዎ እና አንድ ጊዜ ብቻ የሚያገለግለው ሊንክ ከት/ቤቱ ክላውድ ጋር በደህንነት እንዲረጋገጡ ንቁ የኢንተርኔት ግንኙነት ያስፈልገዋል።',
+    recoveryPinNotSetMsg:
+      'ለዚህ አካውንት ገና Recovery PIN አልተዘጋጀም። መጀመሪያ አስተዳዳሪው Recovery PIN እንዲያዘጋጅልዎ ይጠይቁ።',
+    recoveryPhoneNotSetMsg:
+      'ለዚህ የአስተዳዳሪ አካውንት የመመለሻ ስልክ ቁጥር (Recovery Phone) ገና አልተመዘገበም። Master Admin በSettings ውስጥ እንዲያክልዎ ይጠይቁ።',
     refreshBtn: 'የመግቢያ መረጃ አድስ',
     enrollBtn: 'የተማሪ የመስመር ላይ ምዝገባ (አዲስና ነባር)',
     enrollSub: 'አዲስ 9ኛ ክፍል፣ ዝውውር፣ የታለፉ እና የሚደግሙ ተማሪዎች',
@@ -721,6 +735,16 @@ export const SignInPage: React.FC = () => {
           } catch {
             // ignore
           }
+        }
+        if (res.code === 'recovery_pin_not_set') {
+          setError(t.recoveryPinNotSetMsg || res.error || 'Recovery PIN is not configured.');
+          return;
+        }
+        if (res.code === 'recovery_phone_not_set') {
+          setError(
+            t.recoveryPhoneNotSetMsg || res.error || 'Recovery Phone Number is not configured.',
+          );
+          return;
         }
         setError(res.error || 'Could not send password reset link.');
         return;

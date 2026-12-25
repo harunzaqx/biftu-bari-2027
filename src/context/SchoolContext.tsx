@@ -114,6 +114,7 @@ import {
 import {
   createCredentialRecord,
   getOrCreateDeviceId,
+  hashRecoveryPin,
   PBKDF2_ITERATIONS,
   signWithDeviceHmac,
   updateCredentialPassword,
@@ -910,6 +911,9 @@ interface SchoolContextValue {
   pullCredentialsNow: (
     configOverride?: CloudSyncConfig,
   ) => Promise<{ok: boolean; count: number; message: string}>;
+  pushCredentialsNow: (
+    configOverride?: CloudSyncConfig,
+  ) => Promise<{ok: boolean; pushedCount: number; message: string}>;
   reconcileRemoteAdminBootstrap: (
     endpointOverride?: string,
   ) => Promise<{
@@ -2772,7 +2776,12 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       if (!cred || cred.disabled) {
         return {ok: false, message: 'Invalid credentials.'};
       }
-      const ok = await verifyRecoveryPin(codeOrPin, cred.recoveryPinHash);
+      const ok = await verifyRecoveryPin(
+        codeOrPin,
+        cred.recoveryPinHash,
+        cred.passwordSalt,
+        cred.iterations,
+      );
       if (!ok) {
         return {ok: false, message: 'Invalid credentials.'};
       }
@@ -6036,15 +6045,26 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       signOutOtherDevices = false,
       recoveryPhone?: string,
     ) => {
+      const hasNewPassword = newPassword.trim().length > 0;
+      const hasNewPin = Boolean(newRecoveryPin?.trim());
+      const hasRecoveryPhone = typeof recoveryPhone === 'string';
+
+      if (hasNewPassword && newPassword.trim().length < 8) {
+        return {ok: false, message: 'New password must be at least 8 characters.'};
+      }
+      if (!hasNewPassword && !hasNewPin && !hasRecoveryPhone) {
+        return {
+          ok: false,
+          message: 'Enter a new password (min 8 chars) or update your Recovery PIN / Phone.',
+        };
+      }
+
       if (sessionRef.current.role === 'MASTER_ADMIN') {
         if (!navigator.onLine) {
           return {
             ok: false,
-            message: 'Connect to the internet to update this account password.',
+            message: 'Connect to the internet to update this account security settings.',
           };
-        }
-        if (newPassword.trim().length < 8) {
-          return {ok: false, message: 'New password must be at least 8 characters.'};
         }
         const effectiveCfg = resolveEffectiveCloudSyncConfig(snapshotRef.current.settings.cloudSync);
         if (!normalizeEndpoint(effectiveCfg.endpointUrl)) {
@@ -6052,9 +6072,9 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         }
         const res = await changeMasterAdminPassword(effectiveCfg, deviceIdRef.current, {
           currentPassword,
-          newPassword,
+          newPassword: hasNewPassword ? newPassword : '',
           newRecoveryPin: newRecoveryPin?.trim() ? newRecoveryPin.trim() : undefined,
-          recoveryPhone: typeof recoveryPhone === 'string' ? recoveryPhone.trim() : undefined,
+          recoveryPhone: hasRecoveryPhone ? recoveryPhone.trim() : undefined,
           signOutOtherDevices,
         });
         if (!res.ok) {
@@ -6071,11 +6091,12 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           persistSessionMeta(updated);
           return updated;
         });
+        const label = hasNewPassword ? 'Password & recovery settings' : 'Recovery settings';
         return {
           ok: true,
-          message: signOutOtherDevices
-            ? 'Password & recovery settings updated securely on cloud • Other devices signed out.'
-            : 'Password & recovery settings updated securely on cloud.',
+          message: signOutOtherDevices && hasNewPassword
+            ? `${label} updated securely on cloud • Other devices signed out.`
+            : `${label} updated securely on cloud.`,
         };
       }
 
@@ -6086,18 +6107,39 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       if (!(await verifyCredentialPassword(cred, currentPassword))) {
         return {ok: false, message: 'Invalid credentials.'};
       }
-      if (newPassword.trim().length < 8) {
-        return {ok: false, message: 'New password must be at least 8 characters.'};
+
+      let updated: SchoolCredential;
+      if (hasNewPassword) {
+        updated = await updateCredentialPassword(
+          cred,
+          newPassword,
+          deviceIdRef.current,
+          newRecoveryPin?.trim() ? newRecoveryPin.trim() : undefined,
+          {
+            recoveryPhone: hasRecoveryPhone ? recoveryPhone : undefined,
+          },
+        );
+      } else {
+        const now = new Date().toISOString();
+        const nextRecoveryPinHash = hasNewPin
+          ? await hashRecoveryPin(newRecoveryPin!.trim())
+          : cred.recoveryPinHash;
+        const nextRecoveryPhone = hasRecoveryPhone
+          ? recoveryPhone!.trim() || undefined
+          : cred.recoveryPhone;
+        const nextEpoch = signOutOtherDevices
+          ? Math.max(1, Number(cred.sessionEpoch || 1)) + 1
+          : Math.max(1, Number(cred.sessionEpoch || 1));
+        updated = {
+          ...cred,
+          recoveryPinHash: nextRecoveryPinHash,
+          ...(nextRecoveryPhone ? {recoveryPhone: nextRecoveryPhone} : {recoveryPhone: undefined}),
+          sessionEpoch: nextEpoch,
+          updatedAt: now,
+          deviceId: deviceIdRef.current,
+        };
       }
-      const updated = await updateCredentialPassword(
-        cred,
-        newPassword,
-        deviceIdRef.current,
-        newRecoveryPin?.trim() ? newRecoveryPin.trim() : undefined,
-        {
-          recoveryPhone: typeof recoveryPhone === 'string' ? recoveryPhone : undefined,
-        },
-      );
+
       activeAccountEpochRef.current = Math.max(1, Number(updated.sessionEpoch || 1));
       snapshotRef.current = {
         ...snapshotRef.current,
@@ -6134,7 +6176,8 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       } else {
         cloudSuffix = ' • Saved offline (queued for sync)';
       }
-      return {ok: true, message: `Password updated securely${cloudSuffix}.`};
+      const actionLabel = hasNewPassword ? 'Password updated' : 'Recovery settings updated';
+      return {ok: true, message: `${actionLabel} securely${cloudSuffix}.`};
     },
     [flushPendingCredentialOutbox, flushSaveNow, isAdmin, persistSessionMeta, refreshConnectedDevices],
   );
@@ -6454,6 +6497,46 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       );
     },
     [flushPendingCredentialOutbox, flushSaveNow, runSyncWithSingleFlight, showToast],
+  );
+
+  const pushCredentialsNow = useCallback(
+    async (configOverride?: CloudSyncConfig) => {
+      const res = await runSyncWithSingleFlight('creds', async () => {
+        const effectiveCfg = resolveEffectiveCloudSyncConfig(
+          configOverride ?? snapshotRef.current.settings.cloudSync,
+        );
+        const flushRes = await flushPendingCredentialOutbox(effectiveCfg);
+        if (flushRes.banned) {
+          return {
+            ok: false,
+            pushedCount: 0,
+            message: 'This device has been banned by the school Admin.',
+          };
+        }
+        if (!flushRes.attempted) {
+          return {
+            ok: true,
+            pushedCount: 0,
+            message: 'Credentials are up to date with Cloud D1.',
+          };
+        }
+        return {
+          ok: flushRes.ok,
+          pushedCount: flushRes.pushedCount,
+          message: flushRes.ok
+            ? `Pushed ${flushRes.pushedCount} credential update(s) to Cloud D1.`
+            : 'Could not push pending credentials to Cloud D1.',
+        };
+      });
+      return (
+        res ?? {
+          ok: false,
+          pushedCount: 0,
+          message: 'Another sync request is already running.',
+        }
+      );
+    },
+    [flushPendingCredentialOutbox, runSyncWithSingleFlight],
   );
 
   const hasLocalAdmin = useMemo(
@@ -8057,6 +8140,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     lastSyncMessage,
     updateCheck,
     pullCredentialsNow,
+    pushCredentialsNow,
     reconcileRemoteAdminBootstrap,
     createOneTimeBootstrapAdmin,
     uploadAllLocalDataToCloud,

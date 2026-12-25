@@ -329,19 +329,66 @@ export async function hashRecoveryPin(pin: string): Promise<string> {
 export async function verifyRecoveryPin(
   pin: string,
   storedSaltedHash: string,
+  fallbackSalt?: string,
+  fallbackIterations?: number,
 ): Promise<boolean> {
   const trimmed = pin.trim();
-  if (!trimmed) return false;
-  if (!storedSaltedHash || storedSaltedHash === 'NONE') return false;
-  const parts = storedSaltedHash.split(':');
-  if (parts.length !== 2 && parts.length !== 3) return false;
-  const parsedIterations = parts.length === 3 ? Number(parts[2]) : LEGACY_PBKDF2_ITERATIONS;
-  const iterations =
-    Number.isFinite(parsedIterations) && parsedIterations >= 10000
-      ? Math.floor(parsedIterations)
-      : LEGACY_PBKDF2_ITERATIONS;
-  const computed = await derivePbkdf2Hash(trimmed, parts[0], iterations);
-  return constantTimeEqual(computed, parts[1]);
+  const stored = (storedSaltedHash || '').trim();
+  if (!trimmed || !stored || stored.toUpperCase() === 'NONE') return false;
+
+  const parts = stored.split(':').map((p) => p.trim());
+  let salt = '';
+  let expectedHash = '';
+  let primaryIter =
+    typeof fallbackIterations === 'number' &&
+    Number.isFinite(fallbackIterations) &&
+    fallbackIterations >= 10000
+      ? Math.floor(fallbackIterations)
+      : PBKDF2_ITERATIONS;
+
+  if (parts.length === 3) {
+    const p0 = Number(parts[0]);
+    const p2 = Number(parts[2]);
+    if (Number.isFinite(p2) && p2 >= 10000 && /^\d+$/.test(parts[2])) {
+      salt = parts[0];
+      expectedHash = parts[1];
+      primaryIter = Math.floor(p2);
+    } else if (Number.isFinite(p0) && p0 >= 10000 && /^\d+$/.test(parts[0])) {
+      primaryIter = Math.floor(p0);
+      salt = parts[1];
+      expectedHash = parts[2];
+    } else {
+      return false;
+    }
+  } else if (parts.length === 2) {
+    salt = parts[0];
+    expectedHash = parts[1];
+  } else if (parts.length === 1 && fallbackSalt) {
+    salt = fallbackSalt.trim();
+    expectedHash = parts[0];
+  } else {
+    return false;
+  }
+
+  if (!salt || !expectedHash) return false;
+  const candidateIterations = [primaryIter];
+  for (const fallback of [PBKDF2_ITERATIONS, LEGACY_PBKDF2_ITERATIONS]) {
+    if (!candidateIterations.includes(fallback)) {
+      candidateIterations.push(fallback);
+    }
+  }
+
+  for (const iterations of candidateIterations) {
+    try {
+      const computed = await derivePbkdf2Hash(trimmed, salt, iterations);
+      if (constantTimeEqual(computed, expectedHash)) {
+        return true;
+      }
+    } catch {
+      // try alternate iteration count
+    }
+  }
+  return false;
 }
 
 export async function verifyCredentialPasswordWithMatch(

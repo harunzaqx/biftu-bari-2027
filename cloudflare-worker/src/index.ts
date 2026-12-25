@@ -9832,15 +9832,17 @@ function generateUrlSafeResetToken(byteLength = 32): string {
 }
 
 function extractCoreEthiopianPhone(raw: unknown): string {
-  if (typeof raw !== 'string') return '';
-  const digits = raw.replace(/\D/g, '');
+  if (typeof raw !== 'string' && typeof raw !== 'number') return '';
+  let digits = String(raw).replace(/\D/g, '');
   if (!digits) return '';
-  if (digits.startsWith('251') && digits.length >= 12) {
-    const core = digits.slice(3, 12);
-    return core.length === 9 ? core : '';
+  if (digits.startsWith('00')) {
+    digits = digits.slice(2);
   }
-  if (digits.startsWith('0') && digits.length === 10) {
-    return digits.slice(1);
+  if (digits.startsWith('251')) {
+    digits = digits.slice(3);
+  }
+  while (digits.startsWith('0') && digits.length > 9) {
+    digits = digits.slice(1);
   }
   if (digits.length === 9 && (digits.startsWith('9') || digits.startsWith('7'))) {
     return digits;
@@ -9851,15 +9853,47 @@ function extractCoreEthiopianPhone(raw: unknown): string {
 async function verifyRecoveryPinHashServer(
   pin: string,
   storedSaltedHash: string,
+  accountIterations = 100000,
+  accountPasswordSalt = '',
 ): Promise<boolean> {
   const trimmed = pin.trim();
-  if (!trimmed || !storedSaltedHash || storedSaltedHash === 'NONE') return false;
-  const parts = storedSaltedHash.split(':');
-  if (parts.length !== 2 && parts.length !== 3) return false;
-  const parsedIter = parts.length === 3 ? Number(parts[2]) : 100000;
-  const iterations =
-    Number.isFinite(parsedIter) && parsedIter >= 10000 ? Math.floor(parsedIter) : 100000;
-  return await verifyPbkdf2Password(trimmed, parts[0], parts[1], iterations);
+  const stored = (storedSaltedHash || '').trim();
+  if (!trimmed || !stored || stored.toUpperCase() === 'NONE') return false;
+
+  const parts = stored.split(':').map((p) => p.trim());
+  let salt = '';
+  let expectedHash = '';
+  let primaryIter =
+    Number.isFinite(accountIterations) && accountIterations >= 10000
+      ? Math.floor(accountIterations)
+      : 100000;
+
+  if (parts.length === 3) {
+    const p0 = Number(parts[0]);
+    const p2 = Number(parts[2]);
+    if (/^\d+$/.test(parts[2]) && Number.isFinite(p2) && p2 >= 10000) {
+      salt = parts[0];
+      expectedHash = parts[1];
+      primaryIter = Math.floor(p2);
+    } else if (/^\d+$/.test(parts[0]) && Number.isFinite(p0) && p0 >= 10000) {
+      primaryIter = Math.floor(p0);
+      salt = parts[1];
+      expectedHash = parts[2];
+    } else {
+      return false;
+    }
+  } else if (parts.length === 2) {
+    salt = parts[0];
+    expectedHash = parts[1];
+  } else if (parts.length === 1 && accountPasswordSalt.trim()) {
+    salt = accountPasswordSalt.trim();
+    expectedHash = parts[0];
+  } else {
+    return false;
+  }
+
+  if (!salt || !expectedHash) return false;
+  return await verifyPbkdf2Password(trimmed, salt, expectedHash, primaryIter);
 }
 
 async function resolveRegisteredCorePhonesForCredential(
@@ -9872,8 +9906,10 @@ async function resolveRegisteredCorePhonesForCredential(
     if (core) phones.add(core);
   };
 
-  if (cred.role === 'MASTER_ADMIN' || cred.role === 'Admin') {
-    pushPhone(cred.recovery_phone);
+  // Always check credential recovery_phone for all roles first
+  pushPhone(cred.recovery_phone);
+
+  if (cred.role === 'MASTER_ADMIN') {
     if (phones.size === 0) {
       const settingsRow = await env.DB.prepare(
         `SELECT payload_json FROM sync_records
@@ -9894,39 +9930,70 @@ async function resolveRegisteredCorePhonesForCredential(
     return phones;
   }
 
-  if (cred.role === 'Student' && cred.student_id) {
-    const studentRow = await env.DB.prepare(
-      `SELECT payload_json FROM sync_records
-       WHERE collection = 'students' AND record_id = ? AND deleted_at IS NULL
-       LIMIT 1`,
-    )
-      .bind(cred.student_id)
-      .first<{payload_json: string}>();
-    if (studentRow?.payload_json) {
-      try {
-        const obj = JSON.parse(studentRow.payload_json) as Record<string, unknown>;
-        pushPhone(obj.studentPhone);
-        pushPhone(obj.phone);
-        pushPhone(obj.phoneNumber);
-        pushPhone(obj.emergencyContactNumber);
-        pushPhone(obj.emergencyPhone);
-        pushPhone(obj.guardianPhone);
-      } catch {
-        // ignore malformed JSON
+  if (cred.role === 'Admin') {
+    if (phones.size === 0 && cred.teacher_id?.trim()) {
+      const teacherRow = await env.DB.prepare(
+        `SELECT payload_json FROM sync_records
+         WHERE collection = 'teachers' AND LOWER(TRIM(record_id)) = LOWER(TRIM(?)) AND deleted_at IS NULL
+         LIMIT 1`,
+      )
+        .bind(cred.teacher_id.trim())
+        .first<{payload_json: string}>();
+      if (teacherRow?.payload_json) {
+        try {
+          const obj = JSON.parse(teacherRow.payload_json) as Record<string, unknown>;
+          pushPhone(obj.phone);
+          pushPhone(obj.phoneNumber);
+          pushPhone(obj.mobile);
+          pushPhone(obj.contactPhone);
+          pushPhone(obj.emergencyContactNumber);
+          pushPhone(obj.emergencyPhone);
+        } catch {
+          // ignore malformed JSON
+        }
       }
     }
     return phones;
   }
 
-  // Teacher: check credential recovery_phone and linked teachers record
-  pushPhone(cred.recovery_phone);
-  if (cred.teacher_id) {
+  if (cred.role === 'Student') {
+    const studentLookupPrimary = cred.student_id?.trim() || cred.username.trim();
+    const studentLookupAlt = cred.username.trim();
+    if (studentLookupPrimary) {
+      const studentRow = await env.DB.prepare(
+        `SELECT payload_json FROM sync_records
+         WHERE collection = 'students'
+           AND deleted_at IS NULL
+           AND (LOWER(TRIM(record_id)) = LOWER(TRIM(?)) OR LOWER(TRIM(record_id)) = LOWER(TRIM(?)))
+         LIMIT 1`,
+      )
+        .bind(studentLookupPrimary, studentLookupAlt)
+        .first<{payload_json: string}>();
+      if (studentRow?.payload_json) {
+        try {
+          const obj = JSON.parse(studentRow.payload_json) as Record<string, unknown>;
+          pushPhone(obj.studentPhone);
+          pushPhone(obj.phone);
+          pushPhone(obj.phoneNumber);
+          pushPhone(obj.emergencyContactNumber);
+          pushPhone(obj.emergencyPhone);
+          pushPhone(obj.guardianPhone);
+        } catch {
+          // ignore malformed JSON
+        }
+      }
+    }
+    return phones;
+  }
+
+  // Teacher: check linked teachers record in addition to credential recovery_phone
+  if (cred.teacher_id?.trim()) {
     const teacherRow = await env.DB.prepare(
       `SELECT payload_json FROM sync_records
-       WHERE collection = 'teachers' AND record_id = ? AND deleted_at IS NULL
+       WHERE collection = 'teachers' AND LOWER(TRIM(record_id)) = LOWER(TRIM(?)) AND deleted_at IS NULL
        LIMIT 1`,
     )
-      .bind(cred.teacher_id)
+      .bind(cred.teacher_id.trim())
       .first<{payload_json: string}>();
     if (teacherRow?.payload_json) {
       try {
@@ -10035,7 +10102,7 @@ async function handlePostRequestPasswordReset(
   // 5-Minute Resend Cooldown (300s) check per username
   const recentToken = await env.DB.prepare(
     `SELECT next_resend_at FROM password_reset_tokens
-     WHERE username = ?
+     WHERE LOWER(TRIM(username)) = ?
      ORDER BY next_resend_at DESC
      LIMIT 1`,
   )
@@ -10069,14 +10136,18 @@ async function handlePostRequestPasswordReset(
       corsHeaders,
     );
 
-  // Per-username failed verification throttle
+  // Per-username case-insensitive lookup (also matching Student enrollment ID)
   const cred = await env.DB.prepare(
     `SELECT account_id, username, display_name, role, teacher_id, student_id,
             password_salt, password_hash, iterations, recovery_pin_hash, recovery_phone,
             disabled, session_epoch, password_updated_at, device_id, updated_at, deleted_at
      FROM school_credentials
      WHERE deleted_at IS NULL
-       AND (LOWER(username) = ? OR (role = 'Student' AND LOWER(student_id) = ?))
+       AND COALESCE(disabled, 0) = 0
+       AND (
+         LOWER(TRIM(username)) = ?
+         OR (role = 'Student' AND LOWER(TRIM(COALESCE(student_id, ''))) = ?)
+       )
      LIMIT 1`,
   )
     .bind(cleanUser, cleanUser)
@@ -10086,14 +10157,47 @@ async function handlePostRequestPasswordReset(
     return uniformFailure();
   }
 
-  // Two-Factor Gate 1: Constant-time Recovery PIN verification (reject immediately if NONE)
-  const pinValid = await verifyRecoveryPinHashServer(recoveryPin, cred.recovery_pin_hash);
+  // Diagnostic check: explicitly inform user if no Recovery PIN is configured on this account yet
+  const storedPinHash =
+    typeof cred.recovery_pin_hash === 'string' ? cred.recovery_pin_hash.trim() : '';
+  if (!storedPinHash || storedPinHash.toUpperCase() === 'NONE') {
+    return jsonResponse(
+      {
+        ok: false,
+        code: 'recovery_pin_not_set',
+        error:
+          'No Recovery PIN has been set on this account yet. Ask an Administrator to set your Recovery PIN first.',
+      },
+      400,
+      corsHeaders,
+    );
+  }
+
+  // Two-Factor Gate 1: Constant-time Recovery PIN verification across all hash formats & iterations
+  const pinValid = await verifyRecoveryPinHashServer(
+    recoveryPin,
+    storedPinHash,
+    typeof cred.iterations === 'number' ? cred.iterations : Number(cred.iterations || 100000),
+    cred.password_salt,
+  );
   if (!pinValid) {
     return uniformFailure();
   }
 
   // Two-Factor Gate 2: Registered 9-digit Ethiopian core phone match
   const registeredPhones = await resolveRegisteredCorePhonesForCredential(env, cred);
+  if (registeredPhones.size === 0 && cred.role === 'Admin') {
+    return jsonResponse(
+      {
+        ok: false,
+        code: 'recovery_phone_not_set',
+        error:
+          'No Recovery Phone Number is configured on this Admin account yet. Ask the Master Admin to add your Recovery Phone Number in Settings.',
+      },
+      400,
+      corsHeaders,
+    );
+  }
   if (!registeredPhones.has(corePhone)) {
     return uniformFailure();
   }
@@ -10361,7 +10465,12 @@ async function handlePostConfirmPasswordReset(
   }
 
   // Second Recovery PIN verification closes link-interception risk
-  const pinValid = await verifyRecoveryPinHashServer(recoveryPin, cred.recovery_pin_hash);
+  const pinValid = await verifyRecoveryPinHashServer(
+    recoveryPin,
+    cred.recovery_pin_hash,
+    typeof cred.iterations === 'number' ? cred.iterations : Number(cred.iterations || 100000),
+    cred.password_salt,
+  );
   if (!pinValid) {
     return await recordTokenFailure('Invalid Recovery PIN.');
   }
@@ -10915,12 +11024,20 @@ async function handlePostMasterChangePassword(
   const signOutOtherDevices = Boolean(body?.signOutOtherDevices);
   const reqDeviceId = resolveRequestDeviceId(request, body?.deviceId) || 'master-session';
 
+  const isUpdatingPassword = newPassword.trim().length > 0;
   if (!currentPassword || currentPassword.length > 200) {
     return jsonResponse({ok: false, error: 'Invalid credentials.'}, 401, corsHeaders);
   }
-  if (!newPassword || newPassword.trim().length < 8 || newPassword.length > 200) {
+  if (isUpdatingPassword && (newPassword.trim().length < 8 || newPassword.length > 200)) {
     return jsonResponse(
       {ok: false, error: 'New password must be at least 8 characters.'},
+      400,
+      corsHeaders,
+    );
+  }
+  if (!isUpdatingPassword && !newRecoveryPin && !hasRecoveryPhone) {
+    return jsonResponse(
+      {ok: false, error: 'Enter a new password (min 8 characters) or update Recovery PIN / Phone.'},
       400,
       corsHeaders,
     );
@@ -10941,24 +11058,26 @@ async function handlePostMasterChangePassword(
     return jsonResponse({ok: false, error: 'Invalid credentials.'}, 401, corsHeaders);
   }
 
+  const existingIterations =
+    typeof existing.iterations === 'number' && existing.iterations >= 10000
+      ? existing.iterations
+      : 100000;
   const currentValid = await verifyPbkdf2Password(
     currentPassword,
     existing.password_salt,
     existing.password_hash,
-    typeof existing.iterations === 'number' && existing.iterations >= 10000
-      ? existing.iterations
-      : 100000,
+    existingIterations,
   );
   if (!currentValid) {
     return jsonResponse({ok: false, error: 'Invalid credentials.'}, 401, corsHeaders);
   }
 
-  const nextSalt = generateSaltBase64Server(16);
-  const nextHash = await derivePbkdf2HashServer(
-    newPassword,
-    nextSalt,
-    PASSWORD_RESET_PBKDF2_ITERATIONS,
-  );
+  const nextSalt = isUpdatingPassword ? generateSaltBase64Server(16) : existing.password_salt;
+  const nextHash = isUpdatingPassword
+    ? await derivePbkdf2HashServer(newPassword, nextSalt, PASSWORD_RESET_PBKDF2_ITERATIONS)
+    : existing.password_hash;
+  const nextIterations = isUpdatingPassword ? PASSWORD_RESET_PBKDF2_ITERATIONS : existingIterations;
+
   let nextRecoveryPinHash = existing.recovery_pin_hash || 'NONE';
   if (newRecoveryPin) {
     const pinSalt = generateSaltBase64Server(16);
@@ -10973,8 +11092,12 @@ async function handlePostMasterChangePassword(
     ? recoveryPhoneInput || null
     : existing.recovery_phone ?? null;
 
-  const nextEpoch = Math.max(1, Number(existing.session_epoch || 1)) + 1;
+  const nextEpoch =
+    isUpdatingPassword || signOutOtherDevices
+      ? Math.max(1, Number(existing.session_epoch || 1)) + 1
+      : Math.max(1, Number(existing.session_epoch || 1));
   const now = new Date().toISOString();
+  const nextPasswordUpdatedAt = isUpdatingPassword ? now : existing.password_updated_at || now;
 
   await env.DB.prepare(
     `UPDATE school_credentials
@@ -10994,11 +11117,11 @@ async function handlePostMasterChangePassword(
       configuredMasterName.toLowerCase(),
       nextSalt,
       nextHash,
-      PASSWORD_RESET_PBKDF2_ITERATIONS,
+      nextIterations,
       nextRecoveryPinHash,
       nextRecoveryPhone,
       nextEpoch,
-      now,
+      nextPasswordUpdatedAt,
       reqDeviceId,
       now,
       existing.account_id,
