@@ -258,32 +258,66 @@ async function cacheFirstFont(event: SWFetchEvent, request: Request): Promise<Re
   return new Response('', {status: 504, statusText: 'Font unavailable offline'});
 }
 
+function extractTagAttr(attrs: string, attrName: string): string {
+  const re = new RegExp(`\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i');
+  const m = re.exec(attrs);
+  return (m?.[1] ?? m?.[2] ?? m?.[3] ?? '').trim();
+}
+
 function discoverAssetUrlsFromHtml(html: string): {
   sameOriginAssets: string[];
   fontStylesheets: string[];
 } {
   const sameOriginAssets = new Set<string>();
   const fontStylesheets = new Set<string>(DEFAULT_FONT_STYLESHEETS);
-  const attrRegex = /<(?:script|link)\b[^>]*?\b(?:src|href)\s*=\s*["']([^"']+)["']/gi;
-  let match: RegExpExecArray | null;
-  while ((match = attrRegex.exec(html)) !== null) {
-    const raw = match[1]?.trim();
-    if (!raw || raw.startsWith('data:') || raw.startsWith('mailto:') || raw.startsWith('#')) {
-      continue;
+
+  const addResolvedAsset = (rawUrl: string, relLower = ''): void => {
+    if (
+      !rawUrl ||
+      rawUrl.startsWith('data:') ||
+      rawUrl.startsWith('mailto:') ||
+      rawUrl.startsWith('#')
+    ) {
+      return;
     }
     try {
-      const resolved = new URL(raw, sw.location.origin);
+      const resolved = new URL(rawUrl, sw.location.origin);
       if (resolved.origin === sw.location.origin) {
         if (resolved.pathname !== '/sw.js' && resolved.pathname !== '/registerSW.js') {
           sameOriginAssets.add(`${resolved.pathname}${resolved.search}`);
         }
-      } else if (resolved.hostname === 'fonts.googleapis.com') {
+      } else if (
+        resolved.hostname === 'fonts.googleapis.com' &&
+        (relLower.includes('stylesheet') || resolved.pathname.startsWith('/css'))
+      ) {
         fontStylesheets.add(resolved.href);
       }
     } catch {
       // ignore malformed URLs
     }
+  };
+
+  const scriptRegex = /<script\b([^>]*)>/gi;
+  let scriptMatch: RegExpExecArray | null;
+  while ((scriptMatch = scriptRegex.exec(html)) !== null) {
+    const src = extractTagAttr(scriptMatch[1] || '', 'src');
+    if (src) addResolvedAsset(src);
   }
+
+  const linkRegex = /<link\b([^>]*)>/gi;
+  let linkMatch: RegExpExecArray | null;
+  while ((linkMatch = linkRegex.exec(html)) !== null) {
+    const attrs = linkMatch[1] || '';
+    const relLower = extractTagAttr(attrs, 'rel').toLowerCase();
+    if (relLower === 'preconnect' || relLower === 'dns-prefetch' || relLower === 'canonical') {
+      continue;
+    }
+    const href = extractTagAttr(attrs, 'href');
+    if (href) {
+      addResolvedAsset(href, relLower);
+    }
+  }
+
   return {
     sameOriginAssets: Array.from(sameOriginAssets),
     fontStylesheets: Array.from(fontStylesheets),
@@ -304,10 +338,11 @@ async function warmGoogleFonts(fontStylesheets: string[]): Promise<void> {
         await fontCache.put(cssUrl, res);
         if (cloneForText.type !== 'opaque') {
           const cssText = await cloneForText.text();
-          const urlRegex = /url\((["']?)(https:\/\/fonts\.gstatic\.com\/[^)"']+)\1\)/gi;
+          const urlRegex = /url\(\s*(?:(["'])(https:\/\/fonts\.gstatic\.com\/[^)"']+)\1|(https:\/\/fonts\.gstatic\.com\/[^)"'\s]+))\s*\)/gi;
           let m: RegExpExecArray | null;
           while ((m = urlRegex.exec(cssText)) !== null) {
-            if (m[2]) woffUrls.add(m[2]);
+            const foundUrl = m[2] || m[3];
+            if (foundUrl) woffUrls.add(foundUrl);
           }
         }
       } catch {

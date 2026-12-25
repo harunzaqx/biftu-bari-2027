@@ -70,31 +70,57 @@ window.addEventListener('vite:preloadError', (event) => {
   void recoverFromStaleChunk();
 });
 
-// Explicit production Service Worker registration guard.
+// Explicit production Service Worker registration guard (runs immediately on module startup).
 // Never unregisters or clears Cache Storage while offline.
+let offlineToastShown = false;
+function showOfflineReadyToast(): void {
+  if (offlineToastShown || typeof document === 'undefined') return;
+  offlineToastShown = true;
+  try {
+    const existing = document.getElementById('bb-offline-ready-toast');
+    if (existing) existing.remove();
+    const toast = document.createElement('div');
+    toast.id = 'bb-offline-ready-toast';
+    toast.setAttribute('role', 'status');
+    toast.setAttribute('aria-live', 'polite');
+    toast.textContent = 'Offline mode ready';
+    toast.style.cssText =
+      'position:fixed;bottom:18px;left:50%;transform:translateX(-50%);z-index:9998;background:#0B2545;color:#FFFFFF;border:1px solid #D99B26;padding:8px 16px;border-radius:9999px;font-size:12px;font-weight:600;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;box-shadow:0 8px 24px rgba(0,0,0,0.28);pointer-events:none;transition:opacity 250ms ease;';
+    document.body?.appendChild(toast);
+    window.setTimeout(() => {
+      toast.style.opacity = '0';
+      window.setTimeout(() => toast.remove(), 300);
+    }, 3500);
+  } catch {
+    // Ignore DOM toast errors
+  }
+}
+
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {
   const hadInitialController = Boolean(navigator.serviceWorker.controller);
-  window.addEventListener('load', () => {
-    navigator.serviceWorker
-      .register('/sw.js', {scope: '/'})
-      .then((registration) => {
-        registration.addEventListener('updatefound', () => {
-          const installing = registration.installing;
-          if (!installing) return;
-          installing.addEventListener('statechange', () => {
-            if (
-              installing.state === 'installed' &&
-              navigator.serviceWorker.controller
-            ) {
-              installing.postMessage({type: 'SKIP_WAITING'});
-            }
-          });
-        });
-      })
-      .catch(() => {
-        // Keep silent if offline or blocked; never unregister existing SW.
+
+  const watchInstallingWorker = (worker: ServiceWorker | null) => {
+    if (!worker) return;
+    worker.addEventListener('statechange', () => {
+      if (worker.state === 'installed' && navigator.serviceWorker.controller) {
+        worker.postMessage({type: 'SKIP_WAITING'});
+      } else if (worker.state === 'activated') {
+        showOfflineReadyToast();
+      }
+    });
+  };
+
+  navigator.serviceWorker
+    .register('/sw.js', {scope: '/'})
+    .then((registration) => {
+      watchInstallingWorker(registration.installing);
+      registration.addEventListener('updatefound', () => {
+        watchInstallingWorker(registration.installing);
       });
-  });
+    })
+    .catch(() => {
+      // Keep silent if offline or blocked; never unregister existing SW.
+    });
 
   let swRefreshing = false;
   navigator.serviceWorker.addEventListener('controllerchange', () => {
@@ -162,8 +188,43 @@ const OFFLINE_FALLBACK_COPY = {
   },
 } as const;
 
-function renderOfflineOrLoadError(): void {
-  const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+const IMPORT_TIMEOUT_MS = 3500;
+
+class ImportTimeoutError extends Error {
+  constructor() {
+    super('Module import timed out');
+    this.name = 'ImportTimeoutError';
+  }
+}
+
+async function importWithTimeout<T>(
+  loader: () => Promise<T>,
+  timeoutMs = IMPORT_TIMEOUT_MS,
+): Promise<T> {
+  let timerId: number | undefined;
+  try {
+    return await Promise.race<T>([
+      loader(),
+      new Promise<T>((_, reject) => {
+        timerId = window.setTimeout(() => reject(new ImportTimeoutError()), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timerId !== undefined) {
+      window.clearTimeout(timerId);
+    }
+  }
+}
+
+function renderOfflineOrLoadError(preferOfflineCopy = false): void {
+  try {
+    document.getElementById('bb-boot-splash')?.remove();
+  } catch {
+    // ignore splash removal error
+  }
+
+  const isOffline =
+    preferOfflineCopy || (typeof navigator !== 'undefined' && navigator.onLine === false);
   if (isOffline) {
     const lang = detectFallbackLang();
     const primary = OFFLINE_FALLBACK_COPY[lang];
@@ -230,20 +291,30 @@ function renderOfflineOrLoadError(): void {
 
 async function renderLazyPublicPage(loader: () => Promise<{default: React.FC}>): Promise<void> {
   try {
-    const mod = await loader();
+    const mod = await importWithTimeout(loader, IMPORT_TIMEOUT_MS);
     const Comp = mod.default;
     root.render(<Comp />);
-  } catch {
+  } catch (err) {
+    const timedOut = err instanceof ImportTimeoutError;
+    const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
+    if (offline || timedOut) {
+      renderOfflineOrLoadError(true);
+      return;
+    }
     const reloaded = await recoverFromStaleChunk();
     if (reloaded) return;
-    renderOfflineOrLoadError();
+    renderOfflineOrLoadError(false);
   }
 }
 
 async function loadAppWithRetry(attempts = 2): Promise<void> {
-  for (let i = 0; i < attempts; i++) {
+  const isOfflineStart = typeof navigator !== 'undefined' && navigator.onLine === false;
+  const maxAttempts = isOfflineStart ? 1 : attempts;
+  let lastError: unknown = null;
+
+  for (let i = 0; i < maxAttempts; i++) {
     try {
-      const {default: App} = await import('./App');
+      const {default: App} = await importWithTimeout(() => import('./App'), IMPORT_TIMEOUT_MS);
       root.render(<App />);
       try {
         sessionStorage.removeItem(PRELOAD_RELOAD_GUARD_KEY);
@@ -251,17 +322,28 @@ async function loadAppWithRetry(attempts = 2): Promise<void> {
         // ignore storage errors
       }
       return;
-    } catch {
-      if (i < attempts - 1) {
+    } catch (err) {
+      lastError = err;
+      if (err instanceof ImportTimeoutError || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+        break;
+      }
+      if (i < maxAttempts - 1) {
         await new Promise((resolve) => setTimeout(resolve, 250));
       }
     }
   }
 
+  const timedOut = lastError instanceof ImportTimeoutError;
+  const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
+  if (isOfflineNow || timedOut) {
+    renderOfflineOrLoadError(true);
+    return;
+  }
+
   const triggeredReload = await recoverFromStaleChunk();
   if (triggeredReload) return;
 
-  renderOfflineOrLoadError();
+  renderOfflineOrLoadError(false);
 }
 
 if (isPublicVerifySandbox) {
