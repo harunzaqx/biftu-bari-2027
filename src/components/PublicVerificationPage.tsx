@@ -64,7 +64,38 @@ export const PublicVerificationPage: React.FC = () => {
     const idParam = params.get('id')?.trim();
     const parsed = parseVerificationToken(params.get('t'));
 
+    const isValidEnrStructure = (val: string | undefined): boolean =>
+      Boolean(val && /^ENR-\d{4}-[A-Z0-9]{3,8}$/i.test(val.trim()));
+
     if (!parsed || (idParam && idParam !== parsed.id)) {
+      const isOfflineGate = typeof navigator !== 'undefined' && navigator.onLine === false;
+      if (idParam && isValidEnrStructure(idParam) && (isOfflineGate || !params.get('t'))) {
+        const normalizedId = idParam.toUpperCase();
+        const yearMatch = normalizedId.match(/^ENR-(\d{4})-/);
+        setPayload({
+          v: 1,
+          id: normalizedId,
+          name: 'Offline Gate Check',
+          role: 'Student',
+          detail: 'Structural ID format verified offline',
+          year: yearMatch ? yearMatch[1] : '',
+          reg: 'Active',
+          card: 'Active',
+          school: 'Biftu Bari Secondary School',
+        });
+        setBadgeOverride({
+          label: 'OFFLINE GATE MODE',
+          tone: 'warning',
+          valid: true,
+        });
+        setStatusCaption(
+          'Offline Gate Mode — Structural ID Verified (Connect to internet for live D1 status)',
+        );
+        setSourceMode('token');
+        setCheckedAt(new Date().toLocaleString());
+        setRegistryChecked(true);
+        return;
+      }
       setPayload(null);
       setBadgeOverride({label: 'INVALID', tone: 'danger', valid: false});
       setStatusCaption('');
@@ -278,11 +309,23 @@ export const PublicVerificationPage: React.FC = () => {
         return;
       }
 
-      // Offline fallback on external phone without local DB
-      setBadgeOverride(computeVerificationBadge(parsed.reg, parsed.card));
-      setStatusCaption(
-        'Verified offline from signed QR card summary (connect online to confirm live status).',
-      );
+      // Offline fallback on external phone / school gate guard without local DB or weak cellular data
+      const matchesEnrStructure = /^ENR-\d{4}-[A-Z0-9]{3,8}$/i.test(parsed.id.trim());
+      if (matchesEnrStructure) {
+        setBadgeOverride({
+          label: 'OFFLINE GATE MODE',
+          tone: 'warning',
+          valid: true,
+        });
+        setStatusCaption(
+          'Offline Gate Mode — Structural ID Verified (Connect to internet for live D1 status)',
+        );
+      } else {
+        setBadgeOverride(computeVerificationBadge(parsed.reg, parsed.card));
+        setStatusCaption(
+          'Verified offline from signed QR card summary (connect online to confirm live status).',
+        );
+      }
       setSourceMode('token');
       setCheckedAt(new Date().toLocaleString());
       setRegistryChecked(true);
@@ -463,7 +506,11 @@ export const PublicVerificationPage: React.FC = () => {
                   <HardDrive className="w-3.5 h-3.5 shrink-0" />
                 )}
                 <span>
-                  {sourceMode === 'cloud' ? 'Live Cloud Registry' : 'Offline Local Cache'}
+                  {sourceMode === 'cloud'
+                    ? 'Live Cloud Registry'
+                    : badge.label === 'OFFLINE GATE MODE'
+                      ? 'Offline Gate Mode'
+                      : 'Offline Local Cache'}
                 </span>
               </div>
               {statusCaption && (

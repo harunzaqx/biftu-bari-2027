@@ -812,6 +812,8 @@ interface SchoolContextValue {
   clearSyncOutbox: () => Promise<void>;
   setOutboxItemsAutoSyncPaused: (keys: string[], paused: boolean) => Promise<void>;
   cloudSyncStatusLine: string;
+  pendingSyncCount: number;
+  triggerSync: () => Promise<void>;
   checkForUpdateAndSync: () => Promise<void>;
   applyPendingUpdate: () => Promise<void>;
   resolveConflict: (conflictId: string, winner: 'local' | 'remote') => void;
@@ -7042,6 +7044,15 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     snapshot.syncOutbox,
   ]);
 
+  const pendingSyncCount = useMemo(
+    () => dedupeSyncOutbox(snapshot.syncOutbox || []).length,
+    [snapshot.syncOutbox],
+  );
+
+  const triggerSync = useCallback(async () => {
+    await checkForUpdateAndSync();
+  }, [checkForUpdateAndSync]);
+
   // Immediate check-and-upload pass on sign-in / startup unlock (with fresh-device hydration when empty/new)
   useEffect(() => {
     if (!session.isUnlocked) {
@@ -7383,6 +7394,8 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     clearSyncOutbox,
     setOutboxItemsAutoSyncPaused,
     cloudSyncStatusLine,
+    pendingSyncCount,
+    triggerSync,
     checkForUpdateAndSync,
     applyPendingUpdate,
     resolveConflict,

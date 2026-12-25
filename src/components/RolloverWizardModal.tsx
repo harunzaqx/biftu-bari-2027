@@ -1,5 +1,5 @@
 import React, {useMemo, useState} from 'react';
-import {AlertTriangle, ArrowRight, GraduationCap, X} from 'lucide-react';
+import {AlertTriangle, ArrowRight, CheckCircle2, Download, GraduationCap, X} from 'lucide-react';
 import {useSchool} from '../context/SchoolContext';
 import type {RolloverDecision} from '../types/school';
 import {NumericInput} from './NumericInput';
@@ -13,6 +13,8 @@ export const RolloverWizardModal: React.FC<{onClose: () => void}> = ({onClose}) 
   const [grade9SectionCount, setGrade9SectionCount] = useState(1);
   const [busy, setBusy] = useState(false);
   const [resultMsg, setResultMsg] = useState('');
+  const [backupSaved, setBackupSaved] = useState(false);
+  const [backupFilename, setBackupFilename] = useState('');
 
   // Compute default promotion decisions from closing-year marks & passMark
   const initialDecisions = useMemo(() => {
@@ -76,7 +78,52 @@ export const RolloverWizardModal: React.FC<{onClose: () => void}> = ({onClose}) 
     };
   }, [decisions]);
 
+  const handleDownloadSafetyBackup = () => {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const filename = `BiftuBari_PreRollover_Backup_${closingYear}EC_${stamp}.json`;
+    const archivePayload = {
+      backupType: 'PRE_ROLLOVER_SAFETY_BACKUP',
+      exportedAt: new Date().toISOString(),
+      closingAcademicYearEc: closingYear,
+      targetAcademicYearEc: nextYearEc,
+      collections: {
+        students: snapshot.students || [],
+        teachers: snapshot.teachers || [],
+        classFolders: snapshot.classFolders || [],
+        subjects: snapshot.subjects || [],
+        marks: snapshot.marks || [],
+        attendance: snapshot.attendance || [],
+        timetable: snapshot.timetable || [],
+        examSchedules: snapshot.examSchedules || [],
+        teacherAttendance: snapshot.teacherAttendance || [],
+        calendarEvents: snapshot.calendarEvents || [],
+        auditLogs: snapshot.auditLogs || [],
+        directorLogs: snapshot.directorLogs || [],
+        academicArchives: snapshot.academicArchives || [],
+        schoolYearHistory: snapshot.schoolYearHistory || [],
+        previousTranscripts: snapshot.previousTranscripts || [],
+        credentials: snapshot.credentials || [],
+      },
+      ...snapshot,
+      settings,
+    };
+    const blob = new Blob([JSON.stringify(archivePayload, null, 2)], {
+      type: 'application/json',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setBackupFilename(filename);
+    setBackupSaved(true);
+  };
+
   const handleConfirm = async () => {
+    if (!backupSaved) return;
     setBusy(true);
     setResultMsg('');
     try {
@@ -183,6 +230,49 @@ export const RolloverWizardModal: React.FC<{onClose: () => void}> = ({onClose}) 
             <span>
               Snapshots <strong>{closingYear} E.C.</strong> into read-only Academic Archives (section teacher rosters, homerooms, monitors, and student summaries), keeps every permanent <strong>ENR-... / TCH-...</strong> ID and photo, clears active gradebooks/attendance for <strong>{nextYearEc} E.C.</strong>, and opens fresh Grade 9 intake sections ({lettersPreview}).
             </span>
+          </div>
+
+          <div
+            className="p-4 rounded-xl border flex flex-wrap items-center justify-between gap-3"
+            style={{
+              backgroundColor: backupSaved ? 'var(--status-success-bg)' : 'var(--surface-elevated)',
+              borderColor: backupSaved ? 'var(--status-success-border)' : 'var(--border-strong)',
+            }}
+          >
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <div className="text-xs font-bold flex items-center gap-1.5">
+                {backupSaved ? (
+                  <>
+                    <CheckCircle2
+                      className="w-4 h-4 shrink-0"
+                      style={{color: 'var(--status-success-text)'}}
+                    />
+                    <span style={{color: 'var(--status-success-text)'}}>
+                      Safety backup saved
+                    </span>
+                  </>
+                ) : (
+                  <span>Step 1 (Required): Download Pre-Rollover Safety Backup</span>
+                )}
+              </div>
+              <p className="text-[11px] truncate" style={{color: 'var(--text-secondary)'}}>
+                {backupSaved
+                  ? backupFilename
+                  : 'Exports all 14 local collections & current settings to a timestamped .json restore archive.'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleDownloadSafetyBackup}
+              className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs shrink-0"
+            >
+              <Download className="w-4 h-4 shrink-0" />
+              <span>
+                {backupSaved
+                  ? 'Download Backup Again (.json)'
+                  : 'Download Pre-Rollover Safety Backup (.json)'}
+              </span>
+            </button>
           </div>
 
           <div className="flex flex-wrap gap-4 text-xs font-semibold">
@@ -294,11 +384,16 @@ export const RolloverWizardModal: React.FC<{onClose: () => void}> = ({onClose}) 
           </button>
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || !backupSaved}
             onClick={handleConfirm}
-            className="bb-btn-primary inline-flex items-center gap-2"
+            title={
+              !backupSaved
+                ? 'Download Pre-Rollover Safety Backup (.json) first to unlock rollover'
+                : undefined
+            }
+            className="bb-btn-primary inline-flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
           >
-            <span>{busy ? 'Rolling Over...' : `Confirm & Open ${nextYearEc} E.C.`}</span>
+            <span>{busy ? 'Rolling Over...' : 'Execute Academic Year Rollover'}</span>
             <ArrowRight className="w-4 h-4" />
           </button>
         </div>

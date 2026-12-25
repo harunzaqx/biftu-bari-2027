@@ -455,6 +455,8 @@ export const PrintCenterView: React.FC = () => {
   const [previewFaces, setPreviewFaces] = useState<{front: string; back: string} | null>(null);
   const [batchProgress, setBatchProgress] = useState<{done: number; total: number} | null>(null);
   const [cloudSyncProgress, setCloudSyncProgress] = useState<{done: number; total: number} | null>(null);
+  const [cloudSyncFailures, setCloudSyncFailures] = useState<Array<{student: StudentRecord; reason: string}>>([]);
+  const [retryingStudentId, setRetryingStudentId] = useState<string | null>(null);
   const [queuedPdfIds, setQueuedPdfIds] = useState<string[]>([]);
   const autoSyncedKeysRef = useRef<Set<string>>(new Set());
   const [scannerOpen, setScannerOpen] = useState(false);
@@ -817,29 +819,74 @@ export const PrintCenterView: React.FC = () => {
       (s) => !s.deletedAt && (isAdmin || isHomeroomForFolder(s.folderId)),
     );
     if (scope.length === 0 || cloudSyncProgress) return;
+    const BATCH_SIZE = 3;
+    setCloudSyncFailures([]);
     setCloudSyncProgress({done: 0, total: scope.length});
+    let completed = 0;
     let uploaded = 0;
     let queued = 0;
+    const failed: Array<{student: StudentRecord; reason: string}> = [];
+
     try {
-      for (let i = 0; i < scope.length; i++) {
-        const stu = scope[i];
-        try {
-          const {blob} = await buildIsoIdCardPdfBlob({kind: 'Student', student: stu}, snapshot);
-          const result = await syncStudentIdPdfToR2(stu, blob);
-          if (result === 'uploaded') uploaded++;
-          else if (result === 'queued') queued++;
-        } catch {
-          // Continue syncing remaining student cards
-        }
-        setCloudSyncProgress({done: i + 1, total: scope.length});
+      for (let start = 0; start < scope.length; start += BATCH_SIZE) {
+        const chunk = scope.slice(start, start + BATCH_SIZE);
+        await Promise.all(
+          chunk.map(async (stu) => {
+            try {
+              const {blob} = await buildIsoIdCardPdfBlob({kind: 'Student', student: stu}, snapshot);
+              const result = await syncStudentIdPdfToR2(stu, blob);
+              if (result === 'uploaded') {
+                uploaded++;
+              } else if (result === 'queued') {
+                queued++;
+                if (typeof navigator !== 'undefined' && navigator.onLine) {
+                  failed.push({student: stu, reason: 'Upload failed — queued for retry'});
+                }
+              }
+            } catch (err) {
+              failed.push({
+                student: stu,
+                reason: err instanceof Error && err.message ? err.message : 'PDF render/upload error',
+              });
+            } finally {
+              completed++;
+              setCloudSyncProgress({done: completed, total: scope.length});
+            }
+          }),
+        );
       }
-      if (uploaded > 0 && queued === 0) {
+
+      setCloudSyncFailures(failed);
+      if (failed.length > 0) {
+        showToast(
+          `Synced ${uploaded} ID(s); ${failed.length} failed — use Retry below to finish.`,
+        );
+      } else if (uploaded > 0 && queued === 0) {
         showToast(`Synced ${uploaded} official ID PDF(s) to Cloud for @BiftuBariSchoolBot`);
       } else if (queued > 0) {
         showToast(`Uploaded ${uploaded}, queued ${queued} ID PDF(s) offline for sync`);
       }
     } finally {
       setCloudSyncProgress(null);
+    }
+  };
+
+  const handleRetrySingleStudentSync = async (student: StudentRecord) => {
+    if (retryingStudentId || cloudSyncProgress) return;
+    setRetryingStudentId(student.id);
+    try {
+      const {blob} = await buildIsoIdCardPdfBlob({kind: 'Student', student}, snapshot);
+      const result = await syncStudentIdPdfToR2(student, blob, true);
+      if (result === 'uploaded') {
+        setCloudSyncFailures((prev) => prev.filter((item) => item.student.id !== student.id));
+        showToast(`Synced ${student.fullName} (${student.id}) to Cloud`);
+      } else {
+        showToast(`Could not upload ${student.fullName} yet — still queued for retry.`);
+      }
+    } catch {
+      showToast(`Retry failed for ${student.fullName}.`);
+    } finally {
+      setRetryingStudentId(null);
     }
   };
 
@@ -1189,7 +1236,7 @@ export const PrintCenterView: React.FC = () => {
               <div className="space-y-1">
                 <div className="text-xs font-medium tabular-data">
                   {cloudSyncProgress
-                    ? `Uploading Official ID PDF ${cloudSyncProgress.done} / ${cloudSyncProgress.total} to Cloud (R2)...`
+                    ? `Syncing ${cloudSyncProgress.done} / ${cloudSyncProgress.total} Official IDs to Cloud...`
                     : `Generating PDF ${batchProgress?.done} / ${batchProgress?.total}...`}
                 </div>
                 <div className="w-full h-2 rounded-full bg-slate-200 overflow-hidden">
@@ -1198,12 +1245,67 @@ export const PrintCenterView: React.FC = () => {
                     style={{
                       width: `${
                         cloudSyncProgress
-                          ? (cloudSyncProgress.done / cloudSyncProgress.total) * 100
-                          : ((batchProgress?.done || 0) / (batchProgress?.total || 1)) * 100
+                          ? (cloudSyncProgress.done / Math.max(1, cloudSyncProgress.total)) * 100
+                          : ((batchProgress?.done || 0) / Math.max(1, batchProgress?.total || 1)) * 100
                       }%`,
                     }}
                   />
                 </div>
+              </div>
+            )}
+
+            {mode === 'students' && cloudSyncFailures.length > 0 && !cloudSyncProgress && (
+              <div
+                className="rounded-xl border p-3 space-y-2 text-xs"
+                style={{
+                  backgroundColor: 'var(--status-warning-bg)',
+                  borderColor: 'var(--status-warning-border)',
+                  color: 'var(--status-warning-text)',
+                }}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold">
+                    {cloudSyncFailures.length} Official ID upload(s) need retry
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleSyncAllIssuedIdsToCloud(
+                        cloudSyncFailures.map((item) => item.student),
+                      )
+                    }
+                    className="bb-btn-secondary text-[11px] min-h-[32px] px-2.5 inline-flex items-center gap-1"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Retry All Failed</span>
+                  </button>
+                </div>
+                <ul className="divide-y max-h-40 overflow-y-auto" style={{borderColor: 'var(--status-warning-border)'}}>
+                  {cloudSyncFailures.map(({student: failedStu, reason}) => (
+                    <li
+                      key={failedStu.id}
+                      className="py-1.5 flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-semibold truncate">{failedStu.fullName}</div>
+                        <div className="text-[11px] opacity-80 truncate tabular-data">
+                          {failedStu.id} • {reason}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={retryingStudentId === failedStu.id}
+                        onClick={() => void handleRetrySingleStudentSync(failedStu)}
+                        className="shrink-0 bb-btn-secondary text-[11px] min-h-[32px] px-2.5 inline-flex items-center gap-1"
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${retryingStudentId === failedStu.id ? 'animate-spin' : ''}`}
+                        />
+                        <span>Retry</span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
               </div>
             )}
           </div>

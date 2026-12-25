@@ -137,6 +137,8 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
     clearSyncOutbox,
     setOutboxItemsAutoSyncPaused,
     cloudSyncStatusLine,
+    pendingSyncCount,
+    triggerSync,
     checkForUpdateAndSync,
     applyPendingUpdate,
     toastMessage,
@@ -1555,7 +1557,61 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
                 </button>
               )}
 
-              {!isOnline && (
+              {pendingSyncCount > 0 && !isOnline && (
+                <span
+                  role="status"
+                  aria-live="polite"
+                  title={`Offline • ${pendingSyncCount} change(s) saved locally`}
+                  className="inline-flex items-center gap-1.5 text-[11px] sm:text-xs font-semibold px-2.5 py-1 rounded-full border whitespace-nowrap shrink-0 tabular-data"
+                  style={{
+                    backgroundColor: 'var(--status-warning-bg)',
+                    color: 'var(--status-warning-text)',
+                    borderColor: 'var(--status-warning-border)',
+                  }}
+                >
+                  <WifiOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span className="hidden md:inline">
+                    Offline • {pendingSyncCount} change(s) saved locally
+                  </span>
+                  <span className="md:hidden">Offline • {pendingSyncCount}</span>
+                </span>
+              )}
+
+              {pendingSyncCount > 0 && isOnline && (
+                <span
+                  role="status"
+                  aria-live="polite"
+                  className="inline-flex items-center gap-1.5 text-[11px] sm:text-xs font-semibold pl-2.5 pr-1 py-0.5 rounded-full border whitespace-nowrap shrink-0 tabular-data"
+                  style={{
+                    backgroundColor: 'var(--brand-soft)',
+                    color: 'var(--brand-primary)',
+                    borderColor: 'var(--border-strong)',
+                  }}
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 shrink-0 ${isSyncing || isUploading || isAutoSyncRunning ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span className="hidden sm:inline">
+                    Syncing {pendingSyncCount} change(s)...
+                  </span>
+                  <span className="sm:hidden">{pendingSyncCount} pending</span>
+                  <button
+                    type="button"
+                    disabled={isSyncing || isUploading || isAutoSyncRunning}
+                    onClick={() => void triggerSync()}
+                    className="min-h-[28px] px-2.5 rounded-full text-[11px] font-bold transition-opacity hover:opacity-90 disabled:opacity-60"
+                    style={{
+                      backgroundColor: 'var(--brand-primary)',
+                      color: 'var(--text-on-brand)',
+                    }}
+                  >
+                    Sync Now
+                  </button>
+                </span>
+              )}
+
+              {!isOnline && pendingSyncCount === 0 && (
                 <span
                   role="status"
                   aria-live="polite"

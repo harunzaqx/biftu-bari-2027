@@ -564,6 +564,35 @@ function extractEmergencyNumber(obj: Record<string, unknown>): string {
   );
 }
 
+function normalizeOrphanedR2KeyCandidates(rawValue: unknown): string[] {
+  if (typeof rawValue !== 'string') return [];
+  const trimmed = rawValue.trim();
+  if (
+    !trimmed ||
+    trimmed.length > 240 ||
+    trimmed.includes('\0') ||
+    trimmed.includes('..') ||
+    trimmed.startsWith('/') ||
+    trimmed.includes('\\')
+  ) {
+    return [];
+  }
+  const bare = trimmed.startsWith('media/') ? trimmed.slice('media/'.length) : trimmed;
+  if (!bare) return [];
+  const isSafeKnownKey =
+    PRIVATE_ENROLLMENT_MEDIA_RE.test(bare) ||
+    ID_CARD_PDF_KEY_RE.test(bare) ||
+    /^[A-Za-z0-9._/-]{1,180}$/.test(bare);
+  if (!isSafeKnownKey) return [];
+  if (ID_CARD_PDF_KEY_RE.test(bare)) {
+    return [bare];
+  }
+  if (PRIVATE_ENROLLMENT_MEDIA_RE.test(bare)) {
+    return [`media/${bare}`, bare];
+  }
+  return trimmed.startsWith('media/') ? [trimmed, bare] : [bare, `media/${bare}`];
+}
+
 function extractOrphanedR2KeysFromPayload(
   collection: string,
   recordId: string,
@@ -572,35 +601,54 @@ function extractOrphanedR2KeysFromPayload(
   const keys = new Set<string>();
   try {
     const parsed = JSON.parse(payloadJson) as Record<string, unknown>;
-    if (typeof parsed.receiptR2Key === 'string' && PRIVATE_ENROLLMENT_MEDIA_RE.test(parsed.receiptR2Key)) {
-      keys.add(`media/${parsed.receiptR2Key}`);
-    }
-    if (
-      typeof parsed.transcriptR2Key === 'string' &&
-      PRIVATE_ENROLLMENT_MEDIA_RE.test(parsed.transcriptR2Key)
-    ) {
-      keys.add(`media/${parsed.transcriptR2Key}`);
-    }
-    if (
-      typeof parsed.portraitR2Key === 'string' &&
-      PRIVATE_ENROLLMENT_MEDIA_RE.test(parsed.portraitR2Key)
-    ) {
-      keys.add(`media/${parsed.portraitR2Key}`);
-    }
-    if (
-      typeof parsed.ministryCardR2Key === 'string' &&
-      PRIVATE_ENROLLMENT_MEDIA_RE.test(parsed.ministryCardR2Key)
-    ) {
-      keys.add(`media/${parsed.ministryCardR2Key}`);
+    const keyFields = [
+      'portraitR2Key',
+      'portrait_r2_key',
+      'photoR2Key',
+      'photo_r2_key',
+      'receiptR2Key',
+      'receipt_r2_key',
+      'transcriptR2Key',
+      'transcript_r2_key',
+      'ministryCardR2Key',
+      'ministry_card_r2_key',
+      'idCardPdfR2Key',
+      'id_card_pdf_r2_key',
+    ];
+    for (const field of keyFields) {
+      for (const candidate of normalizeOrphanedR2KeyCandidates(parsed[field])) {
+        keys.add(candidate);
+      }
     }
   } catch {
     // ignore malformed JSON
+  }
+  if (collection === 'students' && recordId && /^[A-Za-z0-9_-]{3,40}$/.test(recordId)) {
+    keys.add(`id-cards/${recordId}.pdf`);
   }
   if (collection === 'media' && recordId) {
     const safe = sanitizeAssetKey(recordId);
     if (safe) keys.add(`media/${safe}`);
   }
   return Array.from(keys);
+}
+
+async function deleteOrphanedR2Keys(
+  media: R2Bucket | undefined,
+  keys: Iterable<string>,
+): Promise<number> {
+  if (!media) return 0;
+  const uniqueKeys = Array.from(new Set(Array.from(keys).filter((k) => Boolean(k && k.trim()))));
+  let deleted = 0;
+  for (const key of uniqueKeys) {
+    try {
+      await media.delete(key);
+      deleted += 1;
+    } catch {
+      // non-throwing best-effort R2 cleanup
+    }
+  }
+  return deleted;
 }
 
 async function purgeExpiredRecycleBin(env: Env): Promise<number> {
@@ -642,9 +690,7 @@ async function purgeExpiredRecycleBin(env: Env): Promise<number> {
   }
 
   await runBatchChunked(env.DB, stmts);
-  for (const key of r2Keys) {
-    await env.MEDIA.delete(key).catch(() => {});
-  }
+  await deleteOrphanedR2Keys(env.MEDIA, r2Keys);
   return rows.length;
 }
 
@@ -3102,6 +3148,26 @@ async function handlePostAdminPurgeDemo(
   if (bannedResp) return bannedResp;
 
   const placeholders = OPERATIONAL_PURGE_COLLECTIONS.map(() => '?').join(', ');
+  const referencedR2Keys = new Set<string>();
+  try {
+    const existingRows = await env.DB.prepare(
+      `SELECT collection, record_id, payload_json FROM sync_records WHERE collection IN (${placeholders})`,
+    )
+      .bind(...OPERATIONAL_PURGE_COLLECTIONS)
+      .all<{collection: string; record_id: string; payload_json: string}>();
+    for (const row of existingRows.results || []) {
+      for (const key of extractOrphanedR2KeysFromPayload(
+        row.collection,
+        row.record_id,
+        row.payload_json,
+      )) {
+        referencedR2Keys.add(key);
+      }
+    }
+  } catch {
+    // non-fatal best-effort extraction prior to purge
+  }
+
   const deleteRes = await env.DB.prepare(
     `DELETE FROM sync_records WHERE collection IN (${placeholders})`,
   )
@@ -3110,33 +3176,30 @@ async function handlePostAdminPurgeDemo(
 
   const purgedD1Rows = Number(deleteRes.meta?.changes ?? 0);
 
-  const portraitKeysToDelete: string[] = [];
-  let cursor: string | undefined;
-  let hasMore = true;
+  const portraitKeysToDelete = new Set<string>(referencedR2Keys);
+  try {
+    let cursor: string | undefined;
+    let hasMore = true;
 
-  while (hasMore) {
-    const listing = await env.MEDIA.list({limit: 500, cursor});
-    for (const obj of listing.objects || []) {
-      const rawKey = obj.key || '';
-      const assetName = rawKey.startsWith('media/')
-        ? rawKey.slice('media/'.length)
-        : rawKey;
-      if (assetName.startsWith('identityPhoto')) {
-        portraitKeysToDelete.push(rawKey);
+    while (hasMore) {
+      const listing = await env.MEDIA.list({limit: 500, cursor});
+      for (const obj of listing.objects || []) {
+        const rawKey = obj.key || '';
+        const assetName = rawKey.startsWith('media/')
+          ? rawKey.slice('media/'.length)
+          : rawKey;
+        if (assetName.startsWith('identityPhoto')) {
+          portraitKeysToDelete.add(rawKey);
+        }
       }
+      hasMore = Boolean(listing.truncated && listing.cursor);
+      cursor = listing.cursor;
     }
-    hasMore = Boolean(listing.truncated && listing.cursor);
-    cursor = listing.cursor;
+  } catch {
+    // non-fatal listing failure
   }
 
-  let purgedMediaKeys = 0;
-  for (let i = 0; i < portraitKeysToDelete.length; i += 500) {
-    const batch = portraitKeysToDelete.slice(i, i + 500);
-    if (batch.length > 0) {
-      await env.MEDIA.delete(batch);
-      purgedMediaKeys += batch.length;
-    }
-  }
+  const purgedMediaKeys = await deleteOrphanedR2Keys(env.MEDIA, portraitKeysToDelete);
 
   const purgedAt = new Date().toISOString();
   return jsonResponse(
@@ -3206,13 +3269,9 @@ async function handlePostStudentTrack(
   env: Env,
 ): Promise<Response> {
   const publicCors = buildPublicVerifyCorsHeaders();
-  const clientIp = extractClientIp(request);
-  if (!checkEndpointRateLimit(studentAuthRateLimitMap, clientIp, 12, 60_000, Date.now())) {
-    return jsonResponse(
-      {ok: false, error: 'Too many login attempts. Please wait a minute and try again.'},
-      429,
-      {...publicCors, 'Retry-After': '60'},
-    );
+  const trackLimit = await checkPublicSlidingWindowRateLimit(request, 'student-track', 12, 60_000);
+  if (!trackLimit.allowed) {
+    return buildPublicRateLimitResponse(trackLimit.retryAfterSeconds, publicCors, {ok: false});
   }
   if (isOversizedContentLength(request, 16_384)) {
     return jsonResponse({ok: false, error: 'Request payload too large.'}, 413, publicCors);
@@ -4679,6 +4738,14 @@ async function handleGetPublicVerify(
   env: Env,
 ): Promise<Response> {
   const publicCors = buildPublicVerifyCorsHeaders();
+  const verifyLimit = await checkPublicSlidingWindowRateLimit(request, 'public-verify', 20, 60_000);
+  if (!verifyLimit.allowed) {
+    return buildPublicRateLimitResponse(verifyLimit.retryAfterSeconds, publicCors, {
+      ok: false,
+      verified: false,
+      exists: false,
+    });
+  }
   const url = new URL(request.url);
   const id = (url.searchParams.get('id') || '').trim();
   if (!/^[A-Za-z0-9_-]{3,64}$/.test(id)) {
@@ -5388,16 +5455,18 @@ async function handlePostEnrollCheckField(
   env: Env,
   corsHeaders: Record<string, string>,
 ): Promise<Response> {
-  const clientIp =
-    (request.headers.get('CF-Connecting-IP') || '').trim() ||
-    (request.headers.get('X-Forwarded-For') || '').split(',')[0].trim() ||
-    'unknown';
-  if (!checkEnrollFieldRateLimit(clientIp, Date.now())) {
-    return jsonResponse(
-      {exists: false, source: null, severity: null, error: 'Too many requests.'},
-      429,
-      {...corsHeaders, 'Retry-After': '60'},
-    );
+  const checkFieldLimit = await checkPublicSlidingWindowRateLimit(
+    request,
+    'enroll-check-field',
+    20,
+    60_000,
+  );
+  if (!checkFieldLimit.allowed) {
+    return buildPublicRateLimitResponse(checkFieldLimit.retryAfterSeconds, corsHeaders, {
+      exists: false,
+      source: null,
+      severity: null,
+    });
   }
   if (isOversizedContentLength(request, 8192)) {
     return jsonResponse(
@@ -5737,13 +5806,16 @@ async function handlePostPublicEnroll(
   ctx?: ExecutionContext,
 ): Promise<Response> {
   const publicCors = buildPublicVerifyCorsHeaders();
-  const clientIp = extractClientIp(request);
-  if (!checkEndpointRateLimit(publicEnrollRateLimitMap, clientIp, 10, 5 * 60_000, Date.now())) {
-    return jsonResponse(
-      {ok: false, error: 'Too many registration submissions. Please wait a few minutes and try again.'},
-      429,
-      {...publicCors, 'Retry-After': '300'},
-    );
+  const enrollSubmitLimit = await checkPublicSlidingWindowRateLimit(
+    request,
+    'public-enroll-submit',
+    10,
+    5 * 60_000,
+  );
+  if (!enrollSubmitLimit.allowed) {
+    return buildPublicRateLimitResponse(enrollSubmitLimit.retryAfterSeconds, publicCors, {
+      ok: false,
+    });
   }
   if (isOversizedContentLength(request, 12 * 1024 * 1024)) {
     return jsonResponse({ok: false, error: 'Upload payload exceeds maximum allowed size.'}, 413, publicCors);
@@ -6348,13 +6420,16 @@ async function handleGetPublicEnrollmentStatus(
   env: Env,
 ): Promise<Response> {
   const publicCors = buildPublicVerifyCorsHeaders();
-  const clientIp = extractClientIp(request);
-  if (!checkEndpointRateLimit(enrollmentStatusRateLimitMap, clientIp, 30, 60_000, Date.now())) {
-    return jsonResponse(
-      {found: false, message: 'Too many requests. Please wait a minute and try again.'},
-      429,
-      {...publicCors, 'Retry-After': '60'},
-    );
+  const statusLimit = await checkPublicSlidingWindowRateLimit(
+    request,
+    'public-enrollment-status',
+    20,
+    60_000,
+  );
+  if (!statusLimit.allowed) {
+    return buildPublicRateLimitResponse(statusLimit.retryAfterSeconds, publicCors, {
+      found: false,
+    });
   }
   const url = new URL(request.url);
   const rawCode = (url.searchParams.get('code') || '').trim().toUpperCase();
@@ -6461,6 +6536,74 @@ function isOversizedContentLength(request: Request, maxBytes: number): boolean {
   if (!raw) return false;
   const parsed = Number(raw);
   return Number.isFinite(parsed) && parsed > maxBytes;
+}
+
+const publicSlidingWindowRateLimitMap = new Map<string, number[]>();
+
+async function hashPublicRateLimitKey(request: Request, bucket: string): Promise<string> {
+  const rawIp = extractClientIp(request);
+  const input = new TextEncoder().encode(`${bucket}:${rawIp}`);
+  const digest = await crypto.subtle.digest('SHA-256', input);
+  const bytes = new Uint8Array(digest);
+  let hex = '';
+  for (let i = 0; i < 16; i += 1) {
+    hex += bytes[i].toString(16).padStart(2, '0');
+  }
+  return `${bucket}:${hex}`;
+}
+
+async function checkPublicSlidingWindowRateLimit(
+  request: Request,
+  bucket: string,
+  maxRequests = 20,
+  windowMs = 60_000,
+): Promise<{allowed: boolean; retryAfterSeconds: number}> {
+  const nowMs = Date.now();
+  const cutoff = nowMs - windowMs;
+  const hashedKey = await hashPublicRateLimitKey(request, bucket);
+  const existing = publicSlidingWindowRateLimitMap.get(hashedKey) || [];
+  const recent = existing.filter((t) => t > cutoff);
+  if (recent.length >= maxRequests) {
+    publicSlidingWindowRateLimitMap.set(hashedKey, recent);
+    const oldest = recent[0] ?? nowMs;
+    const retryAfterSeconds = Math.max(1, Math.ceil((oldest + windowMs - nowMs) / 1000));
+    return {allowed: false, retryAfterSeconds};
+  }
+  recent.push(nowMs);
+  publicSlidingWindowRateLimitMap.set(hashedKey, recent);
+  if (publicSlidingWindowRateLimitMap.size > 1000) {
+    const pruneCutoff = nowMs - Math.max(windowMs, 5 * 60_000);
+    for (const [k, list] of publicSlidingWindowRateLimitMap.entries()) {
+      const kept = list.filter((t) => t > pruneCutoff);
+      if (kept.length === 0) publicSlidingWindowRateLimitMap.delete(k);
+      else publicSlidingWindowRateLimitMap.set(k, kept);
+    }
+  }
+  return {allowed: true, retryAfterSeconds: 0};
+}
+
+function buildPublicRateLimitResponse(
+  retryAfterSeconds: number,
+  corsHeaders: Record<string, string>,
+  extraBody: Record<string, unknown> = {},
+): Response {
+  const message =
+    `Too many requests. Please wait ${retryAfterSeconds}s and try again. / ` +
+    `Gaaffiin baay'ate. Maaloo sekondii ${retryAfterSeconds} eegaa irra deebi'aa yaalaa. / ` +
+    `በጣም ብዙ ጥያቄዎች ተልከዋል። እባክዎ ${retryAfterSeconds} ሰከንድ ይጠብቁና እንደገና ይሞክሩ።`;
+  return jsonResponse(
+    {
+      ...extraBody,
+      error: message,
+      message,
+      retryAfterSeconds,
+    },
+    429,
+    {
+      ...corsHeaders,
+      'Retry-After': String(retryAfterSeconds),
+    },
+  );
 }
 
 function checkEndpointRateLimit(
@@ -8283,9 +8426,7 @@ async function handlePostRecycleBinPurge(
 
   if (row?.payload_json) {
     const r2Keys = extractOrphanedR2KeysFromPayload(collection, recordId, row.payload_json);
-    for (const key of r2Keys) {
-      await env.MEDIA.delete(key).catch(() => {});
-    }
+    await deleteOrphanedR2Keys(env.MEDIA, r2Keys);
   }
   const actor = await resolveAuditActor(request, env, null);
   await recordAuditEvent(env, {
@@ -10232,18 +10373,30 @@ async function handlePostMasterCleanupOrphans(
     const activeKeys = new Set<string>();
     for (const r of enrollRows.results || []) {
       for (const k of [r.receipt_r2_key, r.transcript_r2_key, r.ministry_card_r2_key, r.portrait_r2_key]) {
-        if (k) activeKeys.add(k);
-      }
-    }
-    for (const prefix of ['enrollmentReceipt/', 'enrollmentTranscript/', 'enrollmentMinistryCard/', 'enrollmentPortrait/']) {
-      const listed = await env.MEDIA.list({prefix, limit: 500});
-      for (const obj of listed.objects || []) {
-        if (!activeKeys.has(obj.key)) {
-          await env.MEDIA.delete(obj.key).catch(() => {});
-          deletedCount += 1;
+        for (const candidate of normalizeOrphanedR2KeyCandidates(k)) {
+          activeKeys.add(candidate);
         }
       }
     }
+    const orphanKeys: string[] = [];
+    for (const prefix of [
+      'enrollmentReceipt/',
+      'enrollmentTranscript/',
+      'enrollmentMinistryCard/',
+      'enrollmentPortrait/',
+      'media/enrollmentReceipt/',
+      'media/enrollmentTranscript/',
+      'media/enrollmentMinistryCard/',
+      'media/enrollmentPortrait/',
+    ]) {
+      const listed = await env.MEDIA.list({prefix, limit: 500});
+      for (const obj of listed.objects || []) {
+        if (!activeKeys.has(obj.key)) {
+          orphanKeys.push(obj.key);
+        }
+      }
+    }
+    deletedCount = await deleteOrphanedR2Keys(env.MEDIA, orphanKeys);
   } catch {
     // non-fatal
   }
