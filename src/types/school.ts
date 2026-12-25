@@ -809,6 +809,7 @@ export interface PublicVerifyMatch {
   section?: string;
   status?: string;
   cardStatus?: string;
+  hasOebStuCode?: boolean;
 }
 
 export interface SchoolSettings {

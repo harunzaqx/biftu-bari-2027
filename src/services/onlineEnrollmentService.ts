@@ -220,6 +220,7 @@ export async function verifyExistingStudentById(
         section: data.section || '',
         status: data.status || 'Active',
         cardStatus: data.cardStatus || 'Active',
+        hasOebStuCode: Boolean(data.hasOebStuCode),
       },
     };
   } catch (err) {

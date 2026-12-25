@@ -34,7 +34,6 @@ export interface TelegramRegDraft {
     | 'last_grade'
     | 'target_grade'
     | 'target_stream'
-    | 'prev_stream'
     | 'returning_oeb_opt'
     | 'full_name'
     | 'mother_name'
@@ -56,6 +55,7 @@ export interface TelegramRegDraft {
     | 'confirm_preview';
   studentType?: 'New' | 'Promoted' | 'Repeated';
   newAdmissionSubtype?: 'GRADE_9' | 'TRANSFERRED';
+  detectedReturningEnr?: string;
   enrollmentNumber?: string;
   existingFolderId?: string;
   grade?: number;
@@ -273,34 +273,120 @@ export async function hashPortalPasswordWithFreshSalt(
   };
 }
 
-function sniffMagicMime(bytes: Uint8Array, allowed: Set<string>): string | null {
-  let detected: string | null = null;
+const ENROLLMENT_FIREWALL_BLOCK_MESSAGE =
+  'Links, code, SQL syntax, or special script characters are not allowed.';
+
+const DANGEROUS_URL_OR_SCHEME_RE =
+  /(?:https?:\/\/|ftp:\/\/|file:\/\/|javascript:|vbscript:|data:|mailto:|(?:^|[\s(])(?:www\.|t\.me\/|telegram\.me\/|wa\.me\/|bit\.ly\/)|\.(?:com|net|org|io|xyz|edu|gov|info|biz|me|tv|co|app|dev|uk|et|ru|cn|tk|top|site|online|shop|club|vip|ly|gg|link)(?=$|[^a-zA-Z0-9]))/i;
+const DANGEROUS_TAG_OR_HANDLER_RE =
+  /<\/?\s*[a-zA-Z!?]|<|>|\bon(?:error|load|click|mouseover|focus|submit|change|input)\s*=/i;
+const DANGEROUS_CODE_SYNTAX_RE =
+  /[{}\[\];`]|=>|\$\{|\b(?:function|eval|alert|prompt|confirm)\s*\(|\bnew\s+Function\b|\b(?:window|document|process)\s*\./i;
+const DANGEROUS_SQL_RE =
+  /(?:\b(?:SELECT|INSERT|UPDATE|DELETE|DROP|UNION|ALTER|EXEC|TRUNCATE)\b\s+|--|\/\*|\*\/|\b(?:OR|AND)\s+1\s*=\s*1\b)/i;
+
+export const ENROLLMENT_PERSON_NAME_WHITELIST_RE =
+  /^[A-Za-z\u00C0-\u024F\u1200-\u137F\u1380-\u139F\u2D80-\u2DDF\uAB00-\uAB2F\s'’.-]+$/;
+export const ENROLLMENT_SCHOOL_NAME_WHITELIST_RE =
+  /^[A-Za-z0-9\u00C0-\u024F\u1200-\u137F\u1380-\u139F\u2D80-\u2DDF\uAB00-\uAB2F\s'’.-]+$/;
+export const ENROLLMENT_ADDRESS_WHITELIST_RE =
+  /^[A-Za-z0-9\u00C0-\u024F\u1200-\u137F\u1380-\u139F\u2D80-\u2DDF\uAB00-\uAB2F\s,/-]+$/;
+export const ENROLLMENT_PHONE_WHITELIST_RE = /^[0-9+\s-]+$/;
+export const ENROLLMENT_ALNUM_HYPHEN_WHITELIST_RE = /^[A-Za-z0-9-]+$/;
+export const ENROLLMENT_RETURNING_ENR_DETECT_RE = /\bENR-\d{4}-\d{3,5}\b/i;
+
+export function hasDangerousEnrollmentText(rawValue: unknown): boolean {
+  if (typeof rawValue !== 'string' || !rawValue) return false;
+  return (
+    DANGEROUS_URL_OR_SCHEME_RE.test(rawValue) ||
+    DANGEROUS_TAG_OR_HANDLER_RE.test(rawValue) ||
+    DANGEROUS_CODE_SYNTAX_RE.test(rawValue) ||
+    DANGEROUS_SQL_RE.test(rawValue)
+  );
+}
+
+export function hasUnsafePdfActiveContent(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 5) return true;
   if (
-    bytes.length >= 8 &&
-    bytes[0] === 0x89 &&
-    bytes[1] === 0x50 &&
-    bytes[2] === 0x4e &&
-    bytes[3] === 0x47 &&
-    bytes[4] === 0x0d &&
-    bytes[5] === 0x0a &&
-    bytes[6] === 0x1a &&
-    bytes[7] === 0x0a
+    bytes[0] !== 0x25 ||
+    bytes[1] !== 0x50 ||
+    bytes[2] !== 0x44 ||
+    bytes[3] !== 0x46 ||
+    bytes[4] !== 0x2d
   ) {
-    detected = 'image/png';
-  } else if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
-    detected = 'image/jpeg';
-  } else if (
-    bytes.length >= 12 &&
-    bytes[0] === 0x52 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x46 &&
-    bytes[8] === 0x57 &&
-    bytes[9] === 0x45 &&
-    bytes[10] === 0x42 &&
-    bytes[11] === 0x50
-  ) {
-    detected = 'image/webp';
+    return true;
+  }
+  const text = new TextDecoder('latin1').decode(bytes);
+  return /\/(?:JavaScript|JS|OpenAction|Launch)(?=[\s<\[(\/>]|$)/.test(text);
+}
+
+function hasEmbeddedHtmlOrScriptHeader(bytes: Uint8Array): boolean {
+  const limit = Math.min(bytes.byteLength, 512);
+  let head = '';
+  for (let i = 0; i < limit; i += 1) {
+    head += String.fromCharCode(bytes[i]);
+  }
+  const lower = head.trimStart().toLowerCase();
+  return (
+    lower.includes('<script') ||
+    lower.includes('<svg') ||
+    lower.includes('<html') ||
+    lower.includes('<!doctype') ||
+    lower.includes('<?xml')
+  );
+}
+
+export function sniffMagicMime(bytes: Uint8Array, allowed: Set<string>): string | null {
+  let detected: string | null = null;
+  if (bytes.byteLength >= 8) {
+    if (
+      bytes[0] === 0x89 &&
+      bytes[1] === 0x50 &&
+      bytes[2] === 0x4e &&
+      bytes[3] === 0x47 &&
+      bytes[4] === 0x0d &&
+      bytes[5] === 0x0a &&
+      bytes[6] === 0x1a &&
+      bytes[7] === 0x0a
+    ) {
+      detected = 'image/png';
+    } else if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+      detected = 'image/jpeg';
+    } else if (
+      bytes.length >= 12 &&
+      bytes[0] === 0x52 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x46 &&
+      bytes[8] === 0x57 &&
+      bytes[9] === 0x45 &&
+      bytes[10] === 0x42 &&
+      bytes[11] === 0x50
+    ) {
+      detected = 'image/webp';
+    } else if (
+      bytes[0] === 0x47 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x38
+    ) {
+      detected = 'image/gif';
+    } else if (
+      bytes[4] === 0x66 &&
+      bytes[5] === 0x74 &&
+      bytes[6] === 0x79 &&
+      bytes[7] === 0x70
+    ) {
+      detected = 'video/mp4';
+    } else if (
+      bytes[0] === 0x25 &&
+      bytes[1] === 0x50 &&
+      bytes[2] === 0x44 &&
+      bytes[3] === 0x46 &&
+      bytes[4] === 0x2d
+    ) {
+      detected = 'application/pdf';
+    }
   } else if (
     bytes.length >= 5 &&
     bytes[0] === 0x25 &&
@@ -310,8 +396,229 @@ function sniffMagicMime(bytes: Uint8Array, allowed: Set<string>): string | null 
     bytes[4] === 0x2d
   ) {
     detected = 'application/pdf';
+  } else if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    detected = 'image/jpeg';
   }
   return detected && allowed.has(detected) ? detected : null;
+}
+
+export function verifySafeBinaryUpload(
+  bytes: Uint8Array,
+  allowedTypes: Set<string>,
+):
+  | {ok: true; contentType: string}
+  | {ok: false; reason: 'invalid_mime' | 'unsafe_pdf' | 'corrupt_header'} {
+  if (!bytes || bytes.byteLength < 8) {
+    return {ok: false, reason: 'corrupt_header'};
+  }
+  if (hasEmbeddedHtmlOrScriptHeader(bytes)) {
+    return {ok: false, reason: 'invalid_mime'};
+  }
+  const detected = sniffMagicMime(bytes, allowedTypes);
+  if (!detected) {
+    return {ok: false, reason: 'invalid_mime'};
+  }
+  if (detected === 'application/pdf' && hasUnsafePdfActiveContent(bytes)) {
+    return {ok: false, reason: 'unsafe_pdf'};
+  }
+  return {ok: true, contentType: detected};
+}
+
+const SKIP_PAYLOAD_TEXT_KEYS = new Set([
+  'receiptDataUrl',
+  'portraitDataUrl',
+  'transcriptDataUrl',
+  'ministryCardDataUrl',
+  'grade8MinistryCardDataUrl',
+  'portalCredential',
+]);
+
+export function assertCleanEnrollmentPayload(
+  payload: Record<string, unknown>,
+  opts?: {
+    studentType?: 'New' | 'Promoted' | 'Repeated';
+    newAdmissionSubtype?: 'GRADE_9' | 'TRANSFERRED';
+  },
+): {ok: true} | {ok: false; error: string; field?: string} {
+  for (const [key, value] of Object.entries(payload)) {
+    if (SKIP_PAYLOAD_TEXT_KEYS.has(key)) continue;
+    if (typeof value === 'string') {
+      if (hasDangerousEnrollmentText(value)) {
+        return {ok: false, error: ENROLLMENT_FIREWALL_BLOCK_MESSAGE, field: key};
+      }
+    } else if (key === 'addressParts' && value && typeof value === 'object' && !Array.isArray(value)) {
+      for (const [subKey, subVal] of Object.entries(value as Record<string, unknown>)) {
+        if (typeof subVal === 'string') {
+          if (hasDangerousEnrollmentText(subVal)) {
+            return {
+              ok: false,
+              error: ENROLLMENT_FIREWALL_BLOCK_MESSAGE,
+              field: `addressParts.${subKey}`,
+            };
+          }
+          const trimmedSub = subVal.trim();
+          if (trimmedSub && !ENROLLMENT_ADDRESS_WHITELIST_RE.test(trimmedSub)) {
+            return {
+              ok: false,
+              error: ENROLLMENT_FIREWALL_BLOCK_MESSAGE,
+              field: `addressParts.${subKey}`,
+            };
+          }
+        }
+      }
+    }
+  }
+
+  const checkFieldRegex = (field: string, re: RegExp, raw?: unknown): string | null => {
+    if (typeof raw !== 'string') return null;
+    const val = raw.trim();
+    if (!val) return null;
+    return re.test(val) ? null : field;
+  };
+
+  const nameFields = ['fullName', 'motherName', 'emergencyContactName'] as const;
+  for (const f of nameFields) {
+    const bad = checkFieldRegex(f, ENROLLMENT_PERSON_NAME_WHITELIST_RE, payload[f]);
+    if (bad) return {ok: false, error: ENROLLMENT_FIREWALL_BLOCK_MESSAGE, field: bad};
+  }
+
+  const badSchool = checkFieldRegex(
+    'previousSchool',
+    ENROLLMENT_SCHOOL_NAME_WHITELIST_RE,
+    payload.previousSchool,
+  );
+  if (badSchool) return {ok: false, error: ENROLLMENT_FIREWALL_BLOCK_MESSAGE, field: badSchool};
+
+  for (const addrField of ['address', 'originAddress'] as const) {
+    const badAddr = checkFieldRegex(addrField, ENROLLMENT_ADDRESS_WHITELIST_RE, payload[addrField]);
+    if (badAddr) return {ok: false, error: ENROLLMENT_FIREWALL_BLOCK_MESSAGE, field: badAddr};
+  }
+
+  for (const phoneField of ['phone', 'emergencyContactNumber'] as const) {
+    const badPhone = checkFieldRegex(phoneField, ENROLLMENT_PHONE_WHITELIST_RE, payload[phoneField]);
+    if (badPhone) return {ok: false, error: ENROLLMENT_FIREWALL_BLOCK_MESSAGE, field: badPhone};
+  }
+
+  const digitRules: Array<[string, RegExp]> = [
+    ['grade8AdmissionCode', /^\d{7}$/],
+    ['oebStuCode', /^\d{4,20}$/],
+    ['fin', /^\d{12}$/],
+    ['fan', /^\d{16}$/],
+  ];
+  for (const [f, re] of digitRules) {
+    const raw = payload[f];
+    if (typeof raw === 'string' && raw.trim()) {
+      if (!re.test(raw.trim())) {
+        return {
+          ok: false,
+          error: `${f} must contain digits only in the required format.`,
+          field: f,
+        };
+      }
+    }
+  }
+
+  for (const refField of ['transferCertNo', 'paymentTxRef', 'paymentReference'] as const) {
+    const raw = payload[refField];
+    if (typeof raw === 'string' && raw.trim()) {
+      if (!ENROLLMENT_ALNUM_HYPHEN_WHITELIST_RE.test(raw.trim())) {
+        return {
+          ok: false,
+          error: ENROLLMENT_FIREWALL_BLOCK_MESSAGE,
+          field: refField,
+        };
+      }
+    }
+  }
+
+  if (typeof payload.enrollmentNumber === 'string' && payload.enrollmentNumber.trim()) {
+    if (!/^ENR-[A-Za-z0-9-]+$/.test(payload.enrollmentNumber.trim())) {
+      return {
+        ok: false,
+        error: ENROLLMENT_FIREWALL_BLOCK_MESSAGE,
+        field: 'enrollmentNumber',
+      };
+    }
+  }
+
+  if (opts?.studentType === 'New') {
+    const subtype =
+      opts.newAdmissionSubtype ||
+      (payload.newAdmissionSubtype === 'TRANSFERRED' ? 'TRANSFERRED' : 'GRADE_9');
+    const gradeVal = Number(payload.grade);
+    const streamVal = typeof payload.stream === 'string' ? payload.stream.trim() : '';
+    const lastGradeRaw =
+      typeof payload.lastGradeCompleted === 'string'
+        ? payload.lastGradeCompleted.trim()
+        : typeof payload.lastGrade === 'string'
+          ? payload.lastGrade.trim()
+          : '';
+    if (subtype === 'GRADE_9') {
+      if (Number.isFinite(gradeVal) && gradeVal !== 9) {
+        return {ok: false, error: 'Grade 9 admission must target Grade 9.', field: 'grade'};
+      }
+      if (streamVal && streamVal !== 'General') {
+        return {ok: false, error: 'Grade 9 admission must use General stream.', field: 'stream'};
+      }
+    } else if (subtype === 'TRANSFERRED') {
+      const normalizedLast = /^grade\s*8$|^8$/i.test(lastGradeRaw)
+        ? 'Grade 8'
+        : /^grade\s*9$|^9$/i.test(lastGradeRaw)
+          ? 'Grade 9'
+          : /^grade\s*10$|^10$/i.test(lastGradeRaw)
+            ? 'Grade 10'
+            : /^grade\s*11$|^11$/i.test(lastGradeRaw)
+              ? 'Grade 11'
+              : '';
+      if (!normalizedLast) {
+        return {
+          ok: false,
+          error: 'Last grade completed must be Grade 8, Grade 9, Grade 10, or Grade 11.',
+          field: 'lastGradeCompleted',
+        };
+      }
+      if (normalizedLast === 'Grade 8' && (gradeVal !== 9 || (streamVal && streamVal !== 'General'))) {
+        return {
+          ok: false,
+          error: 'Students transferring after Grade 8 must enroll in Grade 9 (General stream).',
+          field: 'grade',
+        };
+      }
+      if (normalizedLast === 'Grade 9' && (gradeVal !== 10 || (streamVal && streamVal !== 'General'))) {
+        return {
+          ok: false,
+          error: 'Students transferring after Grade 9 must enroll in Grade 10 (General stream).',
+          field: 'grade',
+        };
+      }
+      if (
+        normalizedLast === 'Grade 10' &&
+        ((gradeVal !== 11 && gradeVal !== 12) ||
+          (streamVal && streamVal !== 'Natural Science' && streamVal !== 'Social Science'))
+      ) {
+        return {
+          ok: false,
+          error:
+            'Students transferring after Grade 10 must enroll in Grade 11 or 12 (Natural Science or Social Science).',
+          field: 'grade',
+        };
+      }
+      if (
+        normalizedLast === 'Grade 11' &&
+        (gradeVal !== 12 ||
+          (streamVal && streamVal !== 'Natural Science' && streamVal !== 'Social Science'))
+      ) {
+        return {
+          ok: false,
+          error:
+            'Students transferring after Grade 11 must enroll in Grade 12 (Natural Science or Social Science).',
+          field: 'grade',
+        };
+      }
+    }
+  }
+
+  return {ok: true};
 }
 
 function validateImageQualityAndHeaders(
@@ -430,7 +737,6 @@ function mapRegStepToCardSlot(draft: TelegramRegDraft): TelegramCardSlot {
     case 'last_grade':
     case 'target_grade':
     case 'target_stream':
-    case 'prev_stream':
     case 'returning_oeb_opt':
       return 'register_step2_codes';
     case 'full_name':
@@ -673,23 +979,23 @@ const REG_COPY = {
     askPrevStream:
       '🧭 <b>Tarkaanfii 2.5.1/4 • Stream Mana Barumsaa Duraanii</b>\nKutaa 11–12 irraa kan jijjiiramtan yoo ta’e, Stream mana barumsaa duraanii itti barachaa turtan filadhaa:',
     btnStreamNat: '🔬 Natural Science',
-    btnStreamSoc: '⚖️ Social Science',
+    btnStreamSoc: '⚖ Social Science',
     btnStreamGen: '📚 General',
     askReturningOebOpt:
       '🆔 <b>Tarkaanfii 1.2/4 • ID Barataa OEB / STU (Dirqama Miti)</b>\nYoo ID OEB/STU haaromsitan ykn galchuu barbaaddan lakkoofsa 4–20 qofa ergaa, ykn tuqaa itti fufaa.',
     btnKeepOeb: '✅ Isa Duraanii Eegi',
     askLastGrade:
-      '🎓 <b>Tarkaanfii 2.3/4 • Kutaa Xumurame</b>\nKutaa itti aanutti sirriitti isin ramaduuf kutaa xumurtanii fi Stream yoo jiraate barreessaa.\n<i>Fakkeenya:</i> Grade 10 ykn Grade 11 Natural Science',
+      '🎓 <b>Tarkaanfii 2.3/4 • Kutaa Xumurame</b>\nKutaa itti aanutti sirriitti isin ramaduuf kutaa xumurtan armaan gaditti filadhaa:',
     askTargetGrade: 'Kutaa galmaa’uu barbaaddan filadhaa:',
     askTargetStream: 'Stream (Kutaa 11–12) filadhaa:',
     askFullName:
       '👤 <b>Tarkaanfii 3/4 • Maqaa Guutuu Barataa</b>\nGalmee fi kaardii eenyummaa irratti akka bahuuf maqaa guutuu barataa (Maqaa, Abbaa, Akaakayyuu) barreessaa.\n<i>Fakkeenya:</i> Tolaa Gammachuu Bultuu',
     invalidFullName:
-      '⚠️ <b>Maqaan Guutuu Miti</b>\nMaaloo maqaa guutuu barataa (yoo xiqqaate maqaa 2–3) sirriitti barreessaa.',
+      '⚠️ <b>Maqaan Guutuu Miti</b>\nMaaloo maqaa guutuu barataa (yoo xiqqaate maqaa 2–3, qubee qofa) sirriitti barreessaa.',
     askMotherName:
       '👩 <b>Tarkaanfii 3/4 • Maqaa Guutuu Haadhaa (Dirqama)</b>\nGalmee fi duuba kaardii eenyummaa irratti akka bahuuf maqaa guutuu haadhaa (yoo xiqqaate maqaa 2) barreessaa.\n<i>Fakkeenya:</i> Caaltuu Baqqalaa Tolaa',
     invalidMotherName:
-      '⚠️ <b>Maqaan Haadhaa Guutuu Miti</b>\nMaaloo maqaa guutuu haadhaa (yoo xiqqaate maqaa 2) sirriitti barreessaa.',
+      '⚠️ <b>Maqaan Haadhaa Guutuu Miti</b>\nMaaloo maqaa guutuu haadhaa (yoo xiqqaate maqaa 2, qubee qofa) sirriitti barreessaa.',
     askGender:
       '⚧️ <b>Tarkaanfii 3/4 • Saala (Gender)</b>\nGalmee barataa guutuuf saala barataa armaan gaditti filadhaa.',
     btnMale: '👨 Dhiira (Male)',
@@ -742,7 +1048,13 @@ const REG_COPY = {
     askTranscript:
       '📄 <b>Tarkaanfii 4.2/4 • Tiraansikriiptii Duraanii (Dirqama)</b>\nKutaa itti aanu mirkaneessuuf suuraa ifaa ykn PDF tiraansikriiptii mana barumsaa duraanii (hanga 3 MB) ergaa.\n<i>Fakkeenya:</i> Suuraa waraqaa ykn faayilii PDF qulqulluu.',
     invalidDoc:
-      '⚠️ <b>Faayiliin Hin Fudhatamne</b>\nMaaloo suuraa (PNG / JPEG / WebP) ykn PDF hanga 3 MB ergaa.',
+      '⚠️ <b>Faayiliin Hin Fudhatamne</b>\nMaaloo suuraa (PNG / JPEG / WebP) ykn PDF qulqulluu hanga 3 MB ergaa.',
+    unsafePdfBlocked:
+      '🚫 <b>PDF Nageenya Hin Qabne Dhorkame</b>\nFaayiliin PDF kun koodii/iskiriipitii keessaa (/JavaScript ykn /Launch) qaba. Maaloo PDF qulqulluu ykn suuraa kaardii ergaa.',
+    firewallBlocked:
+      '🚫 <b>Galchiin Kun Hin Eeyyamamu</b>\nLiinkiin (URL), koodiin, ykn mallattooleen addaa hin eeyyamaman. Maaloo barreeffama ykn lakkoofsa qulqulluu qofa galchaa.',
+    smartEnrDetected:
+      '🔄 <b>ID Barataa Deebi’aa Argaman ({enr})</b>\nIsin barataa duraanii Biiftuu Barii fakkaattu. Galmee barataa haaraa dhiisanii gara <b>Barataa Deebi’aa</b> jijjiiruu barbaadduu?',
     askTxRefPrefix: '🧾 <b>Tarkaanfii 4.3/4 • Koodii Kaffaltii CBE (FT...)</b>',
     askTxRefPrompt:
       'Kaffaltii keessan dafanii mirkaneessuuf koodii baankii FT... barreessaa, ykn <b>Irra Darbi</b> tuqaa.\n<i>Fakkeenya:</i> <code>FT2601234567</code>',
@@ -825,23 +1137,23 @@ const REG_COPY = {
     askPrevStream:
       '🧭 <b>ደረጃ 2.5.1/4 • የቀድሞ ትምህርት ቤት Stream</b>\nከ11–12ኛ ክፍል የመጡ ከሆኑ፣ በቀድሞ ትምህርት ቤትዎ የተማሩትን Stream ይምረጡ:',
     btnStreamNat: '🔬 Natural Science',
-    btnStreamSoc: '⚖️ Social Science',
+    btnStreamSoc: '⚖ Social Science',
     btnStreamGen: '📚 General',
     askReturningOebOpt:
       '🆔 <b>ደረጃ 1.2/4 • የOEB / STU መለያ (አማራጭ)</b>\nየOEB/STU ቁጥርዎን ለማረጋገጥ ወይም ለማዘመን 4–20 አሃዞችን ያስገቡ፣ ወይም ቀጣዩን ይንኩ።',
     btnKeepOeb: '✅ ያለውን አቆይ',
     askLastGrade:
-      '🎓 <b>ደረጃ 2.3/4 • ያጠናቀቁት ክፍል</b>\nበትክክለኛው ክፍል ለመመደብ ያጠናቀቁትን ክፍልና Stream ካለ ያስገቡ።\n<i>ምሳሌ:</i> Grade 10 ወይም Grade 11 Natural Science',
+      '🎓 <b>ደረጃ 2.3/4 • ያጠናቀቁት ክፍል</b>\nበትክክለኛው ክፍል ለመመደብ ያጠናቀቁትን ክፍል ከታች ይምረጡ:',
     askTargetGrade: 'የሚመዘገቡበትን ክፍል ይምረጡ:',
     askTargetStream: 'Stream (ለ11–12ኛ ክፍል) ይምረጡ:',
     askFullName:
       '👤 <b>ደረጃ 3/4 • የተማሪው ሙሉ ስም</b>\nበመዝገብና በመታወቂያ ካርድ ላይ እንዲወጣ ሙሉ ስም (ስም፣ የአባት ስም፣ የአያት ስም) ያስገቡ።\n<i>ምሳሌ:</i> ቶላ ገመቹ ቡልቱ',
     invalidFullName:
-      '⚠️ <b>ሙሉ ስም አልተሟላም</b>\nእባክዎ ሙሉ ስም (ቢያንስ 2–3 ስሞች) በትክክል ያስገቡ።',
+      '⚠️ <b>ሙሉ ስም አልተሟላም</b>\nእባክዎ ሙሉ ስም (ቢያንስ 2–3 ስሞች፣ ፊደሎች ብቻ) በትክክል ያስገቡ።',
     askMotherName:
       '👩 <b>ደረጃ 3/4 • የእናት ሙሉ ስም (ግዴታ)</b>\nበመዝገብና በመታወቂያ ካርድ ጀርባ ላይ እንዲወጣ የእናት ሙሉ ስም (ቢያንስ 2 ስሞች) ያስገቡ።\n<i>ምሳሌ:</i> ጫልቱ በቀለ ቶላ',
     invalidMotherName:
-      '⚠️ <b>የእናት ሙሉ ስም አልተሟላም</b>\nእባክዎ የእናት ሙሉ ስም (ቢያንስ 2 ስሞች) ያስገቡ።',
+      '⚠️ <b>የእናት ሙሉ ስም አልተሟላም</b>\nእባክዎ የእናት ሙሉ ስም (ቢያንስ 2 ስሞች፣ ፊደሎች ብቻ) ያስገቡ።',
     askGender:
       '⚧️ <b>ደረጃ 3/4 • ጾታ (Gender)</b>\nየተማሪውን መረጃ ለማሟላት ከታች ጾታ ይምረጡ።',
     btnMale: '👨 ወንድ (Male)',
@@ -894,7 +1206,13 @@ const REG_COPY = {
     askTranscript:
       '📄 <b>ደረጃ 4.2/4 • የቀድሞ ትምህርት ቤት ትራንስክሪፕት (ግዴታ)</b>\nክፍልዎን ለማረጋገጥ የትራንስክሪፕት ግልጽ ፎቶ ወይም PDF (እስከ 3 MB) ይላኩ።\n<i>ምሳሌ:</i> የተጠራ የሰነድ ፎቶ ወይም PDF።',
     invalidDoc:
-      '⚠️ <b>ፋይሉ ተቀባይነት የለውም</b>\nእባክዎ ፎቶ (PNG / JPEG / WebP) ወይም PDF እስከ 3 MB ይላኩ።',
+      '⚠️ <b>ፋይሉ ተቀባይነት የለውም</b>\nእባክዎ ንጹህ ፎቶ (PNG / JPEG / WebP) ወይም PDF እስከ 3 MB ይላኩ።',
+    unsafePdfBlocked:
+      '🚫 <b>ደህንነቱ ያልተጠበቀ PDF ታግዷል</b>\nይህ PDF የስክሪፕት ትዕዛዝ (/JavaScript ወይም /Launch) ይዟል። እባክዎ ንጹህ PDF ወይም ፎቶ ይላኩ።',
+    firewallBlocked:
+      '🚫 <b>ይህ ግብዓት አይፈቀድም</b>\nሊንኮች (URL)፣ ኮድ ወይም የስክሪፕት ምልክቶች አይፈቀዱም። እባክዎ ትክክለኛ ጽሑፍ ወይም ቁጥር ብቻ ያስገቡ።',
+    smartEnrDetected:
+      '🔄 <b>የነባር ተማሪ መለያ ({enr}) ተገኝቷል</b>\nቀደም ሲል የቢፍቱ ባሪ ተማሪ ይመስላሉ። ወደ <b>ነባር ተማሪ (ያለፈ/ደጋሚ)</b> መቀየር ይፈልጋሉ?',
     askTxRefPrefix: '🧾 <b>ደረጃ 4.3/4 • የCBE ክፍያ መለያ (FT...)</b>',
     askTxRefPrompt:
       'ክፍያዎ ፈጥኖ እንዲረጋገጥ የባንክ FT... ኮድ ይላኩ፣ ወይም <b>እለፍ</b> ይንኩ።\n<i>ምሳሌ:</i> <code>FT2601234567</code>',
@@ -977,23 +1295,23 @@ const REG_COPY = {
     askPrevStream:
       '🧭 <b>Step 2.5.1 of 4 • Previous School Stream</b>\nSelect the academic stream you studied at your previous school (Grades 11–12):',
     btnStreamNat: '🔬 Natural Science',
-    btnStreamSoc: '⚖️ Social Science',
+    btnStreamSoc: '⚖ Social Science',
     btnStreamGen: '📚 General',
     askReturningOebOpt:
       '🆔 <b>Step 1.2 of 4 • OEB / STU Student ID (Optional)</b>\nEnter 4–20 digits to provide or update your OEB STU ID, or tap the button below to continue.',
     btnKeepOeb: '✅ Keep Current ID',
     askLastGrade:
-      '🎓 <b>Step 2.3 of 4 • Last Grade Completed</b>\nEnter the last grade (and stream if applicable) you completed so we can place you accurately.\n<i>Example:</i> Grade 10 or Grade 11 Natural Science',
+      '🎓 <b>Step 2.3 of 4 • Last Grade Completed</b>\nSelect the last grade you completed below so we can place you accurately:',
     askTargetGrade: 'Select the grade you are enrolling in:',
     askTargetStream: 'Select your academic stream (Grades 11–12):',
     askFullName:
       '👤 <b>Step 3 of 4 • Student Full Name</b>\nEnter the student’s full name (First, Father’s, and Grandfather’s name) exactly as it should appear on official records and ID cards.\n<i>Example:</i> Tola Gemechu Bultu',
     invalidFullName:
-      '⚠️ <b>Full Name Required</b>\nPlease enter at least 2–3 names cleanly.',
+      '⚠️ <b>Full Name Required</b>\nPlease enter at least 2–3 names using clean letters only.',
     askMotherName:
       '👩 <b>Step 3 of 4 • Mother’s Full Name (Mandatory)</b>\nEnter the mother’s full name (at least 2 names) for official school records and the back of the ID card.\n<i>Example:</i> Chaltu Bekele Tola',
     invalidMotherName:
-      '⚠️ <b>Mother’s Full Name Required</b>\nPlease enter at least 2 names for the mother’s full name.',
+      '⚠️ <b>Mother’s Full Name Required</b>\nPlease enter at least 2 names using clean letters only.',
     askGender:
       '⚧️ <b>Step 3 of 4 • Gender</b>\nSelect the student’s gender to complete their official profile.',
     btnMale: '👨 Male',
@@ -1046,7 +1364,13 @@ const REG_COPY = {
     askTranscript:
       '📄 <b>Step 4.2 of 4 • Previous School Transcript (Mandatory)</b>\nUpload a clear photo or PDF of your previous school transcript (up to 3 MB) so we can verify your grade placement.\n<i>Example:</i> A sharp photo or PDF scan of your official transcript.',
     invalidDoc:
-      '⚠️ <b>Unsupported or Oversized File</b>\nPlease send a PNG, JPEG, WebP photo or PDF file up to 3 MB.',
+      '⚠️ <b>Unsupported or Oversized File</b>\nPlease send a clean PNG, JPEG, WebP photo or flat PDF file up to 3 MB.',
+    unsafePdfBlocked:
+      '🚫 <b>Unsafe PDF Blocked</b>\nThis PDF contains active scripts or launch actions (/JavaScript, /JS, /OpenAction, or /Launch). Please upload a clean flat PDF or photo.',
+    firewallBlocked:
+      '🚫 <b>Unsafe Input Blocked</b>\nLinks, code, SQL syntax, or script characters are not allowed. Please enter clean text or numbers only.',
+    smartEnrDetected:
+      '🔄 <b>Returning Student ID Detected ({enr})</b>\nIt looks like you entered an existing Biftu Bari Student ID. Already studying here? Tap below to switch to Returning Student.',
     askTxRefPrefix: '🧾 <b>Step 4.3 of 4 • CBE Transaction Reference (Optional)</b>',
     askTxRefPrompt:
       'Typing your bank FT... reference helps our office verify your payment faster, or tap <b>Skip</b>.\n<i>Example:</i> <code>FT2601234567</code>',
@@ -1081,7 +1405,7 @@ const REG_COPY = {
       '⚠️ <b>Mother’s Name Matches an Existing Record</b>\nThis name was found in {source} (e.g., a sibling). You may change it or continue.',
     dupWarnPhone:
       '⚠️ <b>Phone Number Matches an Existing Record</b>\nThis phone number was found in {source} (e.g., a shared family phone). You may change it or continue.',
-    btnSwitchReturning: '🔄 Switch to Returning (Promoted/Repeated)',
+    btnSwitchReturning: '🔄 Switch to Returning Student',
     btnChangeInput: '✏️ Change Input',
     btnContinueAnyway: '✅ Continue Anyway (Different Person / Sibling)',
     switchReturningPrompt:
@@ -1107,6 +1431,45 @@ function errorActionRows(lang: TelegramLang, ...extraRows: InlineBtn[][]): Inlin
       {text: REG_COPY[lang].btnCancelReg, callback_data: 'reg:cancel'},
     ],
     mainMenuButtonRow(lang),
+  ];
+}
+
+function lastGradeInlineKeyboard(lang: TelegramLang): InlineBtn[][] {
+  return [
+    [
+      {text: '🎓 Grade 8', callback_data: 'reg:last_grade:8'},
+      {text: '🎓 Grade 9', callback_data: 'reg:last_grade:9'},
+    ],
+    [
+      {text: '🎓 Grade 10', callback_data: 'reg:last_grade:10'},
+      {text: '🎓 Grade 11', callback_data: 'reg:last_grade:11'},
+    ],
+    cancelButtonRow(lang),
+  ];
+}
+
+function targetGradeInlineKeyboard(lang: TelegramLang, grades: number[]): InlineBtn[][] {
+  const rows: InlineBtn[][] = [];
+  for (let i = 0; i < grades.length; i += 2) {
+    rows.push(
+      grades.slice(i, i + 2).map((g) => ({
+        text: `🎓 Grade ${g}`,
+        callback_data: `reg:grade:${g}`,
+      })),
+    );
+  }
+  rows.push(cancelButtonRow(lang));
+  return rows;
+}
+
+function targetStreamInlineKeyboard(lang: TelegramLang): InlineBtn[][] {
+  const c = REG_COPY[lang];
+  return [
+    [
+      {text: c.btnStreamNat, callback_data: 'reg:stream:Natural Science'},
+      {text: c.btnStreamSoc, callback_data: 'reg:stream:Social Science'},
+    ],
+    cancelButtonRow(lang),
   ];
 }
 
@@ -1265,6 +1628,26 @@ async function downloadTelegramMediaToDraftR2(
     if (typeof msg.document.file_size === 'number' && msg.document.file_size > MAX_DOCUMENT_BYTES) {
       return {ok: false, reason: 'too_large'};
     }
+    const docMime = (msg.document.mime_type || '').trim().toLowerCase();
+    const docName = (msg.document.file_name || '').trim().toLowerCase();
+    if (
+      docMime &&
+      (docMime.includes('svg') ||
+        docMime.includes('html') ||
+        docMime.includes('javascript') ||
+        docMime.includes('json') ||
+        !ALLOWED_DOC_TYPES.has(docMime))
+    ) {
+      return {ok: false, reason: 'invalid_mime'};
+    }
+    if (
+      docName &&
+      /\.(?:html?|svg|js|mjs|ts|tsx|jsx|json|xml|exe|bat|cmd|sh|ps1|php|py|rb|pl|jar|apk|zip|rar|7z|iso|dll)$/i.test(
+        docName,
+      )
+    ) {
+      return {ok: false, reason: 'invalid_mime'};
+    }
     fileId = msg.document.file_id;
     kind = 'document';
   } else {
@@ -1296,10 +1679,14 @@ async function downloadTelegramMediaToDraftR2(
   }
 
   const allowedSet = options.portraitOnly ? ALLOWED_IMAGE_TYPES : ALLOWED_DOC_TYPES;
-  const contentType = sniffMagicMime(bytes, allowedSet);
-  if (!contentType) {
+  const verified = verifySafeBinaryUpload(bytes, allowedSet);
+  if (!verified.ok) {
+    if (verified.reason === 'unsafe_pdf') {
+      return {ok: false, reason: 'unsafe_pdf'};
+    }
     return {ok: false, reason: options.portraitOnly ? 'blank_or_corrupt' : 'invalid_mime'};
   }
+  const contentType = verified.contentType;
 
   if (options.portraitOnly) {
     const validPortrait = validateImageQualityAndHeaders(
@@ -1397,9 +1784,6 @@ async function sendLivePreviewAndConfirm(
       : '',
     draft.lastGradeCompleted
       ? `🎓 <b>Last Grade Completed:</b> ${escapeHtml(draft.lastGradeCompleted)}`
-      : '',
-    draft.previousStream
-      ? `🧭 <b>Previous Stream:</b> ${escapeHtml(draft.previousStream)}`
       : '',
     draft.phone ? `📱 <b>Student Phone:</b> <code>${escapeHtml(draft.phone)}</code>` : '',
     draft.fin || draft.fan
@@ -1576,70 +1960,67 @@ async function finalizeAndSubmitTelegramEnrollment(
     return;
   }
 
-  const applicationCode = await generateEcApplicationCode(env.DB, cfg.academicYear);
-  const receiptKey = `enrollmentReceipt/${applicationCode}`;
-  const portraitKey = `enrollmentPortrait/${applicationCode}`;
-  const ministryCardKey = ministryObj ? `enrollmentMinistryCard/${applicationCode}` : null;
-  const transcriptKey = transcriptObj ? `enrollmentTranscript/${applicationCode}` : null;
-  const now = new Date().toISOString();
+  const [receiptBuf, portraitBuf, ministryBuf, transcriptBuf] = await Promise.all([
+    receiptObj.arrayBuffer(),
+    portraitObj.arrayBuffer(),
+    ministryObj ? ministryObj.arrayBuffer() : Promise.resolve(null),
+    transcriptObj ? transcriptObj.arrayBuffer() : Promise.resolve(null),
+  ]);
 
-  await env.MEDIA.put(`media/${receiptKey}`, await receiptObj.arrayBuffer(), {
-    httpMetadata: {
-      contentType: draft.receiptFile.contentType,
-      cacheControl: 'private, no-store',
-    },
-    customMetadata: {
-      applicationCode,
-      kind: 'enrollmentReceipt',
-      uploadedAt: now,
-    },
-  });
+  const receiptCheck = verifySafeBinaryUpload(new Uint8Array(receiptBuf), ALLOWED_DOC_TYPES);
+  const portraitCheck = verifySafeBinaryUpload(new Uint8Array(portraitBuf), ALLOWED_IMAGE_TYPES);
+  const ministryCheck = ministryBuf
+    ? verifySafeBinaryUpload(new Uint8Array(ministryBuf), ALLOWED_DOC_TYPES)
+    : null;
+  const transcriptCheck = transcriptBuf
+    ? verifySafeBinaryUpload(new Uint8Array(transcriptBuf), ALLOWED_DOC_TYPES)
+    : null;
 
-  await env.MEDIA.put(`media/${portraitKey}`, await portraitObj.arrayBuffer(), {
-    httpMetadata: {
-      contentType: draft.portraitFile.contentType,
-      cacheControl: 'private, no-store',
-    },
-    customMetadata: {
-      applicationCode,
-      kind: 'enrollmentPortrait',
-      uploadedAt: now,
-    },
-  });
-
-  if (ministryObj && ministryCardKey && draft.ministryCardFile) {
-    await env.MEDIA.put(`media/${ministryCardKey}`, await ministryObj.arrayBuffer(), {
-      httpMetadata: {
-        contentType: draft.ministryCardFile.contentType,
-        cacheControl: 'private, no-store',
-      },
-      customMetadata: {
-        applicationCode,
-        kind: 'enrollmentMinistryCard',
-        uploadedAt: now,
-      },
-    });
-  }
-
-  if (transcriptObj && transcriptKey && draft.transcriptFile) {
-    await env.MEDIA.put(`media/${transcriptKey}`, await transcriptObj.arrayBuffer(), {
-      httpMetadata: {
-        contentType: draft.transcriptFile.contentType,
-        cacheControl: 'private, no-store',
-      },
-      customMetadata: {
-        applicationCode,
-        kind: 'enrollmentTranscript',
-        uploadedAt: now,
-      },
-    });
+  if (
+    !receiptCheck.ok ||
+    !portraitCheck.ok ||
+    (ministryCheck && !ministryCheck.ok) ||
+    (transcriptCheck && !transcriptCheck.ok)
+  ) {
+    const hasUnsafePdf =
+      (!receiptCheck.ok && receiptCheck.reason === 'unsafe_pdf') ||
+      (ministryCheck && !ministryCheck.ok && ministryCheck.reason === 'unsafe_pdf') ||
+      (transcriptCheck && !transcriptCheck.ok && transcriptCheck.reason === 'unsafe_pdf');
+    await deps.sendTelegramMessage(
+      botToken,
+      chatId,
+      hasUnsafePdf ? c.unsafePdfBlocked : c.invalidDoc,
+      [[{text: c.btnRestart, callback_data: 'reg:restart'}], mainMenuButtonRow(lang)],
+    );
+    return;
   }
 
   const studentType = draft.studentType || 'New';
   const subtype = studentType === 'New' ? draft.newAdmissionSubtype || 'GRADE_9' : null;
-  const grade = Number(draft.grade || 9);
-  const stream =
+  let grade = Number(draft.grade || 9);
+  let lastGradeCompleted = draft.lastGradeCompleted;
+  let stream: 'General' | 'Natural Science' | 'Social Science' =
     grade <= 10 ? 'General' : draft.stream === 'Social Science' ? 'Social Science' : 'Natural Science';
+
+  if (studentType === 'New' && subtype === 'GRADE_9') {
+    lastGradeCompleted = 'Grade 8';
+    grade = 9;
+    stream = 'General';
+  } else if (studentType === 'New' && subtype === 'TRANSFERRED') {
+    if (lastGradeCompleted === 'Grade 8') {
+      grade = 9;
+      stream = 'General';
+    } else if (lastGradeCompleted === 'Grade 9') {
+      grade = 10;
+      stream = 'General';
+    } else if (lastGradeCompleted === 'Grade 10') {
+      grade = grade === 12 ? 12 : 11;
+      stream = draft.stream === 'Social Science' ? 'Social Science' : 'Natural Science';
+    } else if (lastGradeCompleted === 'Grade 11') {
+      grade = 12;
+      stream = draft.stream === 'Social Science' ? 'Social Science' : 'Natural Science';
+    }
+  }
 
   const applicantProfile: Record<string, unknown> = {
     ...(subtype ? {newAdmissionSubtype: subtype} : {}),
@@ -1652,7 +2033,6 @@ async function finalizeAndSubmitTelegramEnrollment(
     grade,
     section: draft.section || 'A',
     stream,
-    ...(draft.previousStream ? {previousStream: draft.previousStream} : {}),
     ...(draft.phone ? {phone: draft.phone} : {}),
     ...(draft.fin ? {fin: draft.fin} : {}),
     ...(draft.fan ? {fan: draft.fan} : {}),
@@ -1664,12 +2044,83 @@ async function finalizeAndSubmitTelegramEnrollment(
     ...(draft.grade8AdmissionCode ? {grade8AdmissionCode: draft.grade8AdmissionCode} : {}),
     ...(draft.previousSchool ? {previousSchool: draft.previousSchool} : {}),
     ...(draft.transferCertNo ? {transferCertNo: draft.transferCertNo} : {}),
-    ...(draft.lastGradeCompleted
-      ? {lastGrade: draft.lastGradeCompleted, lastGradeCompleted: draft.lastGradeCompleted}
+    ...(lastGradeCompleted
+      ? {lastGrade: lastGradeCompleted, lastGradeCompleted}
       : {}),
     paymentTxRef: draft.paymentTxRef || '',
     submittedVia: 'TELEGRAM_BOT',
   };
+
+  const firewallResult = assertCleanEnrollmentPayload(applicantProfile, {
+    studentType,
+    ...(subtype ? {newAdmissionSubtype: subtype} : {}),
+  });
+  if (!firewallResult.ok) {
+    await deps.sendTelegramMessage(botToken, chatId, c.firewallBlocked, [
+      [{text: c.btnRestart, callback_data: 'reg:restart'}],
+      mainMenuButtonRow(lang),
+    ]);
+    return;
+  }
+
+  const applicationCode = await generateEcApplicationCode(env.DB, cfg.academicYear);
+  const receiptKey = `enrollmentReceipt/${applicationCode}`;
+  const portraitKey = `enrollmentPortrait/${applicationCode}`;
+  const ministryCardKey = ministryBuf ? `enrollmentMinistryCard/${applicationCode}` : null;
+  const transcriptKey = transcriptBuf ? `enrollmentTranscript/${applicationCode}` : null;
+  const now = new Date().toISOString();
+
+  await env.MEDIA.put(`media/${receiptKey}`, receiptBuf, {
+    httpMetadata: {
+      contentType: receiptCheck.contentType,
+      cacheControl: 'private, no-store',
+    },
+    customMetadata: {
+      applicationCode,
+      kind: 'enrollmentReceipt',
+      uploadedAt: now,
+    },
+  });
+
+  await env.MEDIA.put(`media/${portraitKey}`, portraitBuf, {
+    httpMetadata: {
+      contentType: portraitCheck.contentType,
+      cacheControl: 'private, no-store',
+    },
+    customMetadata: {
+      applicationCode,
+      kind: 'enrollmentPortrait',
+      uploadedAt: now,
+    },
+  });
+
+  if (ministryBuf && ministryCheck?.ok && ministryCardKey) {
+    await env.MEDIA.put(`media/${ministryCardKey}`, ministryBuf, {
+      httpMetadata: {
+        contentType: ministryCheck.contentType,
+        cacheControl: 'private, no-store',
+      },
+      customMetadata: {
+        applicationCode,
+        kind: 'enrollmentMinistryCard',
+        uploadedAt: now,
+      },
+    });
+  }
+
+  if (transcriptBuf && transcriptCheck?.ok && transcriptKey) {
+    await env.MEDIA.put(`media/${transcriptKey}`, transcriptBuf, {
+      httpMetadata: {
+        contentType: transcriptCheck.contentType,
+        cacheControl: 'private, no-store',
+      },
+      customMetadata: {
+        applicationCode,
+        kind: 'enrollmentTranscript',
+        uploadedAt: now,
+      },
+    });
+  }
 
   try {
     await env.DB.prepare(
@@ -1883,6 +2334,12 @@ export async function handleRegistrationCallback(
       return true;
     }
     if (s === 'target_grade') {
+      const allowedGrades =
+        draft.studentType === 'New' &&
+        draft.newAdmissionSubtype === 'TRANSFERRED' &&
+        draft.lastGradeCompleted === 'Grade 10'
+          ? [11, 12]
+          : [9, 10, 11, 12];
       await sendWizardPrompt(
         botToken,
         chatId,
@@ -1890,33 +2347,41 @@ export async function handleRegistrationCallback(
         deps,
         persistDraft,
         `🎓 <b>${escapeHtml(c.stepPrefix)} · Target Grade</b>\n${c.askTargetGrade}`,
-        [
-          [
-            {text: 'Grade 9', callback_data: 'reg:grade:9'},
-            {text: 'Grade 10', callback_data: 'reg:grade:10'},
-          ],
-          [
-            {text: 'Grade 11', callback_data: 'reg:grade:11'},
-            {text: 'Grade 12', callback_data: 'reg:grade:12'},
-          ],
-          cancelButtonRow(lang),
-        ],
+        targetGradeInlineKeyboard(lang, allowedGrades),
       );
       return true;
     }
     if (s === 'target_stream') {
-      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askTargetStream, [
-        [{text: c.btnStreamNat, callback_data: 'reg:stream:Natural Science'}],
-        [{text: c.btnStreamSoc, callback_data: 'reg:stream:Social Science'}],
-        cancelButtonRow(lang),
-      ]);
+      await sendWizardPrompt(
+        botToken,
+        chatId,
+        draft,
+        deps,
+        persistDraft,
+        c.askTargetStream,
+        targetStreamInlineKeyboard(lang),
+      );
       return true;
     }
-    if (s === 'prev_stream') {
-      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askPrevStream, [
-        [{text: c.btnStreamNat, callback_data: 'reg:prev_stream:Natural Science'}],
-        [{text: c.btnStreamSoc, callback_data: 'reg:prev_stream:Social Science'}],
-        [{text: c.btnStreamGen, callback_data: 'reg:prev_stream:General'}],
+    if (s === 'last_grade') {
+      await sendWizardPrompt(
+        botToken,
+        chatId,
+        draft,
+        deps,
+        persistDraft,
+        c.askLastGrade,
+        lastGradeInlineKeyboard(lang),
+      );
+      return true;
+    }
+    if (s === 'oeb_id_opt' && draft.studentType === 'New' && draft.newAdmissionSubtype === 'GRADE_9') {
+      draft.lastGradeCompleted = 'Grade 8';
+      draft.grade = 9;
+      draft.stream = 'General';
+      draft.oebStuCode = undefined;
+      draft.step = 'full_name';
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askFullName, [
         cancelButtonRow(lang),
       ]);
       return true;
@@ -1945,7 +2410,6 @@ export async function handleRegistrationCallback(
       oeb_id_req: {msg: c.askOebReq},
       prev_school: {msg: c.askPrevSchool},
       transfer_cert_no: {msg: c.askTransferCertNo, skip: 'reg:skip_tcert'},
-      last_grade: {msg: c.askLastGrade},
       full_name: {msg: c.askFullName},
       mother_name: {msg: c.askMotherName},
       dob_ec: {msg: c.askDob},
@@ -1975,6 +2439,7 @@ export async function handleRegistrationCallback(
   }
 
   if (data === 'reg:warn_switch_returning') {
+    const savedDetectedEnr = draft.detectedReturningEnr;
     draft.pendingWarn = undefined;
     draft.studentType = undefined;
     draft.newAdmissionSubtype = undefined;
@@ -1983,8 +2448,10 @@ export async function handleRegistrationCallback(
     draft.previousSchool = undefined;
     draft.transferCertNo = undefined;
     draft.lastGradeCompleted = undefined;
+    draft.previousStream = undefined;
     draft.fin = undefined;
     draft.fan = undefined;
+    draft.detectedReturningEnr = savedDetectedEnr;
     draft.step = 'choose_category';
     const cfg = await deps.readPublicEnrollmentConfig(env.DB);
     await sendWizardPrompt(
@@ -2106,6 +2573,7 @@ export async function handleRegistrationCallback(
     const cat = data.slice('reg:cat:'.length);
     const cfg = await deps.readPublicEnrollmentConfig(env.DB);
     if (cat === 'New') {
+      draft.detectedReturningEnr = undefined;
       draft.studentType = 'New';
       draft.step = 'choose_new_subtype';
       await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.chooseSubtypePrompt, [
@@ -2128,6 +2596,21 @@ export async function handleRegistrationCallback(
 
     if (cat === 'Promoted' || cat === 'Repeated') {
       draft.studentType = cat;
+      const prefilledEnr = draft.detectedReturningEnr;
+      draft.detectedReturningEnr = undefined;
+      if (prefilledEnr && /^ENR-[A-Z0-9-]{3,48}$/.test(prefilledEnr)) {
+        const matched = await lookupReturningEnrAndAdvance(
+          prefilledEnr,
+          botToken,
+          chatId,
+          lang,
+          draft,
+          env,
+          deps,
+          persistDraft,
+        );
+        if (matched) return true;
+      }
       draft.step = 'enr_id';
       const fee = cat === 'Promoted' ? cfg.promotedFeeEtb : cfg.repeatedFeeEtb;
       await sendWizardPrompt(
@@ -2147,8 +2630,12 @@ export async function handleRegistrationCallback(
     const sub = data.slice('reg:sub:'.length);
     if (sub === 'GRADE_9') {
       draft.newAdmissionSubtype = 'GRADE_9';
+      draft.lastGradeCompleted = 'Grade 8';
       draft.grade = 9;
       draft.stream = 'General';
+      draft.oebStuCode = undefined;
+      draft.previousSchool = undefined;
+      draft.previousStream = undefined;
       draft.step = 'g8_code';
       await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askG8Code, [
         cancelButtonRow(lang),
@@ -2157,6 +2644,7 @@ export async function handleRegistrationCallback(
     }
     if (sub === 'TRANSFERRED') {
       draft.newAdmissionSubtype = 'TRANSFERRED';
+      draft.previousStream = undefined;
       draft.step = 'oeb_id_req';
       await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askOebReq, [
         cancelButtonRow(lang),
@@ -2196,17 +2684,7 @@ export async function handleRegistrationCallback(
       }\nRecommended: Grade ${escapeHtml(suggestedGrade)}\n\n🎓 <b>${escapeHtml(
         c.stepPrefix,
       )} 2.1/4 · Target Grade</b>\n${c.askTargetGrade}`,
-      [
-        [
-          {text: 'Grade 9', callback_data: 'reg:grade:9'},
-          {text: 'Grade 10', callback_data: 'reg:grade:10'},
-        ],
-        [
-          {text: 'Grade 11', callback_data: 'reg:grade:11'},
-          {text: 'Grade 12', callback_data: 'reg:grade:12'},
-        ],
-        cancelButtonRow(lang),
-      ],
+      targetGradeInlineKeyboard(lang, [9, 10, 11, 12]),
     );
     return true;
   }
@@ -2214,14 +2692,93 @@ export async function handleRegistrationCallback(
   if (data === 'reg:skip_tcert' && draft.step === 'transfer_cert_no') {
     draft.transferCertNo = undefined;
     draft.step = 'last_grade';
-    await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askLastGrade, [
-      cancelButtonRow(lang),
-    ]);
+    await sendWizardPrompt(
+      botToken,
+      chatId,
+      draft,
+      deps,
+      persistDraft,
+      c.askLastGrade,
+      lastGradeInlineKeyboard(lang),
+    );
+    return true;
+  }
+
+  if (data.startsWith('reg:last_grade:') && draft.step === 'last_grade') {
+    const selectedLast = data.slice('reg:last_grade:'.length).trim();
+    if (selectedLast === '8') {
+      draft.lastGradeCompleted = 'Grade 8';
+      draft.grade = 9;
+      draft.stream = 'General';
+      draft.step = 'full_name';
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askFullName, [
+        cancelButtonRow(lang),
+      ]);
+      return true;
+    }
+    if (selectedLast === '9') {
+      draft.lastGradeCompleted = 'Grade 9';
+      draft.grade = 10;
+      draft.stream = 'General';
+      draft.step = 'full_name';
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askFullName, [
+        cancelButtonRow(lang),
+      ]);
+      return true;
+    }
+    if (selectedLast === '10') {
+      draft.lastGradeCompleted = 'Grade 10';
+      draft.grade = undefined;
+      draft.stream = undefined;
+      draft.step = 'target_grade';
+      await sendWizardPrompt(
+        botToken,
+        chatId,
+        draft,
+        deps,
+        persistDraft,
+        `🎓 <b>${escapeHtml(c.stepPrefix)} 2.4/4 · Target Grade</b>\n${c.askTargetGrade}`,
+        targetGradeInlineKeyboard(lang, [11, 12]),
+      );
+      return true;
+    }
+    if (selectedLast === '11') {
+      draft.lastGradeCompleted = 'Grade 11';
+      draft.grade = 12;
+      draft.stream = undefined;
+      draft.step = 'target_stream';
+      await sendWizardPrompt(
+        botToken,
+        chatId,
+        draft,
+        deps,
+        persistDraft,
+        `🎓 <b>${escapeHtml(c.stepPrefix)} 2.5/4 · Stream (Grade 12)</b>\n${c.askTargetStream}`,
+        targetStreamInlineKeyboard(lang),
+      );
+      return true;
+    }
     return true;
   }
 
   if (data.startsWith('reg:grade:') && draft.step === 'target_grade') {
     const g = Number(data.slice('reg:grade:'.length));
+    const isTransferredGrade10 =
+      draft.studentType === 'New' &&
+      draft.newAdmissionSubtype === 'TRANSFERRED' &&
+      draft.lastGradeCompleted === 'Grade 10';
+    if (isTransferredGrade10 && g !== 11 && g !== 12) {
+      await sendWizardPrompt(
+        botToken,
+        chatId,
+        draft,
+        deps,
+        persistDraft,
+        `🎓 <b>${escapeHtml(c.stepPrefix)} 2.4/4 · Target Grade</b>\n${c.askTargetGrade}`,
+        targetGradeInlineKeyboard(lang, [11, 12]),
+      );
+      return true;
+    }
     if (Number.isInteger(g) && g >= 9 && g <= 12) {
       draft.grade = g;
       if (g >= 11) {
@@ -2234,13 +2791,7 @@ export async function handleRegistrationCallback(
           deps,
           persistDraft,
           `🎓 <b>${escapeHtml(c.stepPrefix)} ${streamCounter} · Stream</b>\n${c.askTargetStream}`,
-          [
-            [
-              {text: c.btnStreamNat, callback_data: 'reg:stream:Natural Science'},
-              {text: c.btnStreamSoc, callback_data: 'reg:stream:Social Science'},
-            ],
-            cancelButtonRow(lang),
-          ],
+          targetStreamInlineKeyboard(lang),
         );
       } else {
         draft.stream = 'General';
@@ -2278,18 +2829,6 @@ export async function handleRegistrationCallback(
     const s = data.slice('reg:stream:'.length);
     draft.stream = s === 'Social Science' ? 'Social Science' : 'Natural Science';
     if (draft.studentType === 'New') {
-      if (draft.newAdmissionSubtype === 'TRANSFERRED' && (draft.grade ?? 0) >= 11) {
-        draft.step = 'prev_stream';
-        await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askPrevStream, [
-          [
-            {text: c.btnStreamNat, callback_data: 'reg:prev_stream:Natural Science'},
-            {text: c.btnStreamSoc, callback_data: 'reg:prev_stream:Social Science'},
-          ],
-          [{text: c.btnStreamGen, callback_data: 'reg:prev_stream:General'}],
-          cancelButtonRow(lang),
-        ]);
-        return true;
-      }
       draft.step = 'full_name';
       await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askFullName, [
         cancelButtonRow(lang),
@@ -2314,21 +2853,6 @@ export async function handleRegistrationCallback(
             : [cancelButtonRow(lang)],
       );
     }
-    return true;
-  }
-
-  if (data.startsWith('reg:prev_stream:') && draft.step === 'prev_stream') {
-    const ps = data.slice('reg:prev_stream:'.length);
-    draft.previousStream =
-      ps === 'Social Science'
-        ? 'Social Science'
-        : ps === 'General'
-          ? 'General'
-          : 'Natural Science';
-    draft.step = 'full_name';
-    await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askFullName, [
-      cancelButtonRow(lang),
-    ]);
     return true;
   }
 
@@ -2446,6 +2970,133 @@ export async function handleRegistrationCallback(
   return true;
 }
 
+const ENROLLMENT_MEDIA_UPLOAD_STEPS = new Set<TelegramRegDraft['step']>([
+  'STEP_4_PORTRAIT',
+  'upload_portrait',
+  'upload_ministry_card',
+  'upload_transcript',
+  'upload_receipt',
+]);
+
+async function lookupReturningEnrAndAdvance(
+  rawEnr: string,
+  botToken: string,
+  chatId: string,
+  lang: TelegramLang,
+  draft: TelegramRegDraft,
+  env: TelegramEnrollmentEnv,
+  deps: EnrollmentWizardDeps,
+  persistDraft: (next?: TelegramRegDraft) => Promise<void>,
+): Promise<boolean> {
+  const c = REG_COPY[lang];
+  const enr = rawEnr.trim().toUpperCase();
+  if (!/^ENR-[A-Z0-9-]{3,48}$/.test(enr)) {
+    return false;
+  }
+
+  const row = await env.DB.prepare(
+    `SELECT record_id, payload_json
+     FROM sync_records
+     WHERE collection = 'students' AND UPPER(record_id) = ? AND deleted_at IS NULL
+     LIMIT 1`,
+  )
+    .bind(enr)
+    .first<{record_id: string; payload_json: string}>();
+
+  let payload: Record<string, unknown> | null = null;
+  if (row?.payload_json) {
+    try {
+      payload = JSON.parse(row.payload_json) as Record<string, unknown>;
+    } catch {
+      payload = null;
+    }
+  }
+  if (!row || !payload || payload.deletedAt || payload.registrationStatus === 'Withdrawn') {
+    return false;
+  }
+
+  const existingGrade = Number(payload.grade || 9);
+  draft.enrollmentNumber = row.record_id.toUpperCase();
+  draft.existingFolderId =
+    typeof payload.folderId === 'string' ? payload.folderId : undefined;
+  draft.fullName =
+    typeof payload.fullName === 'string' && payload.fullName.trim()
+      ? payload.fullName.trim()
+      : row.record_id;
+  draft.gender = payload.gender === 'Female' ? 'Female' : 'Male';
+  draft.dateOfBirthIso =
+    typeof payload.dateOfBirth === 'string' && payload.dateOfBirth.trim()
+      ? payload.dateOfBirth.trim()
+      : '2010-01-01';
+  draft.dateOfBirthDisplay = draft.dateOfBirthIso;
+  draft.section =
+    typeof payload.section === 'string' && payload.section.trim()
+      ? payload.section.trim().toUpperCase().slice(0, 12)
+      : 'A';
+  draft.address = typeof payload.address === 'string' ? payload.address.trim() : '';
+  if (payload.addressParts && typeof payload.addressParts === 'object') {
+    const ap = payload.addressParts as Record<string, unknown>;
+    draft.addressParts = {
+      region: typeof ap.region === 'string' ? ap.region : '',
+      zone: typeof ap.zone === 'string' ? ap.zone : '',
+      woreda: typeof ap.woreda === 'string' ? ap.woreda : '',
+      town: typeof ap.town === 'string' ? ap.town : '',
+      kebele: typeof ap.kebele === 'string' ? ap.kebele : '',
+    };
+  }
+  draft.motherName =
+    typeof payload.motherName === 'string' && payload.motherName.trim()
+      ? payload.motherName.trim()
+      : undefined;
+  draft.phone =
+    typeof payload.phone === 'string' && payload.phone.trim()
+      ? payload.phone.trim()
+      : undefined;
+  draft.fin =
+    typeof payload.fin === 'string' && /^\d{12}$/.test(payload.fin.replace(/\D/g, ''))
+      ? payload.fin.replace(/\D/g, '')
+      : undefined;
+  draft.fan =
+    typeof payload.fan === 'string' && /^\d{16}$/.test(payload.fan.replace(/\D/g, ''))
+      ? payload.fan.replace(/\D/g, '')
+      : undefined;
+  draft.emergencyContactName = deps.extractEmergencyName(payload);
+  draft.emergencyContactNumber = deps.extractEmergencyNumber(payload);
+  draft.oebStuCode =
+    typeof payload.oebStuCode === 'string' && /^\d{4,20}$/.test(payload.oebStuCode.trim())
+      ? payload.oebStuCode.trim()
+      : undefined;
+  const suggestedGrade =
+    draft.studentType === 'Promoted' ? Math.min(12, existingGrade + 1) : existingGrade;
+  draft.grade = suggestedGrade;
+  draft.step = 'returning_oeb_opt';
+
+  const currentOebLine = draft.oebStuCode
+    ? `\nCurrent OEB STU ID: <code>${escapeHtml(draft.oebStuCode)}</code>`
+    : '\nNo OEB STU ID on file yet.';
+  const actionRow: InlineBtn[] = draft.oebStuCode
+    ? [
+        {text: c.btnKeepOeb, callback_data: 'reg:keep_returning_oeb'},
+        {text: c.btnSkip, callback_data: 'reg:skip_returning_oeb'},
+      ]
+    : [{text: c.btnSkip, callback_data: 'reg:skip_returning_oeb'}];
+
+  await sendWizardPrompt(
+    botToken,
+    chatId,
+    draft,
+    deps,
+    persistDraft,
+    `✅ <b>${escapeHtml(draft.fullName)}</b> (<code>${escapeHtml(
+      draft.enrollmentNumber,
+    )}</code>)\nCurrent: Grade ${escapeHtml(existingGrade)}${escapeHtml(
+      draft.section,
+    )} · Recommended: Grade ${escapeHtml(suggestedGrade)}${currentOebLine}\n\n${c.askReturningOebOpt}`,
+    [actionRow, cancelButtonRow(lang)],
+  );
+  return true;
+}
+
 export async function handleRegistrationMessage(
   msg: TelegramMessageMediaInput & {message_id?: number; text?: string},
   botToken: string,
@@ -2459,138 +3110,100 @@ export async function handleRegistrationMessage(
 ): Promise<void> {
   const c = REG_COPY[lang];
   const text = typeof msg.text === 'string' ? msg.text.trim() : '';
-  const hasMedia = Boolean(
-    (Array.isArray(msg.photo) && msg.photo.length > 0) || msg.document?.file_id,
+  const hasAnyMedia = Boolean(
+    (Array.isArray(msg.photo) && msg.photo.length > 0) ||
+      msg.document?.file_id ||
+      msg.sticker?.file_id ||
+      msg.voice?.file_id ||
+      msg.audio?.file_id ||
+      msg.video?.file_id ||
+      msg.video_note?.file_id ||
+      msg.animation?.file_id,
   );
-  // Private chats only: delete user's transient text input immediately (isolated try/catch); keep activeWizardMessageId for in-place editing
-  if (isPrivateChat && !hasMedia && msg.message_id) {
+  const isMediaStep = ENROLLMENT_MEDIA_UPLOAD_STEPS.has(draft.step);
+
+  // Private chats only: delete user's incoming message cleanly while keeping activeWizardMessageId intact for in-place editing
+  if (isPrivateChat && msg.message_id && (!hasAnyMedia || !isMediaStep)) {
     await cleanTrackedMessages(botToken, chatId, deps.deleteTelegramMessage, [msg.message_id]);
   }
 
-  if (draft.step === 'enr_id') {
-    const enr = text.toUpperCase();
-    if (!/^ENR-[A-Z0-9-]{3,48}$/.test(enr)) {
+  // Smart ENR detector on ANY New Student text step (excluding upload steps and password step)
+  if (
+    draft.studentType === 'New' &&
+    !isMediaStep &&
+    draft.step !== 'portal_password' &&
+    text
+  ) {
+    const enrMatch = ENROLLMENT_RETURNING_ENR_DETECT_RE.exec(text);
+    if (enrMatch) {
+      const detectedEnr = enrMatch[0].toUpperCase();
+      draft.detectedReturningEnr = detectedEnr;
       await sendWizardPrompt(
         botToken,
         chatId,
         draft,
         deps,
         persistDraft,
-        c.enrNotFound,
-        errorActionRows(lang, [{text: c.btnForgotEnr, callback_data: 'menu:findid'}]),
+        c.smartEnrDetected.replace('{enr}', escapeHtml(detectedEnr)),
+        errorActionRows(lang, [
+          {text: c.btnSwitchReturning, callback_data: 'reg:warn_switch_returning'},
+        ]),
       );
       return;
     }
+  }
 
-    const row = await env.DB.prepare(
-      `SELECT record_id, payload_json
-       FROM sync_records
-       WHERE collection = 'students' AND UPPER(record_id) = ? AND deleted_at IS NULL
-       LIMIT 1`,
-    )
-      .bind(enr)
-      .first<{record_id: string; payload_json: string}>();
-
-    let payload: Record<string, unknown> | null = null;
-    if (row?.payload_json) {
-      try {
-        payload = JSON.parse(row.payload_json) as Record<string, unknown>;
-      } catch {
-        payload = null;
+  // Server-side text firewall before per-step parsing
+  if (!isMediaStep && text) {
+    if (draft.step === 'portal_password') {
+      if (/(?:https?:\/\/|javascript:|vbscript:|data:|<|>)/i.test(text)) {
+        await sendWizardPrompt(
+          botToken,
+          chatId,
+          draft,
+          deps,
+          persistDraft,
+          c.firewallBlocked,
+          errorActionRows(lang, [{text: c.btnSkip, callback_data: 'reg:skip_pwd'}]),
+        );
+        return;
       }
-    }
-    if (!row || !payload || payload.deletedAt || payload.registrationStatus === 'Withdrawn') {
+    } else if (hasDangerousEnrollmentText(text)) {
       await sendWizardPrompt(
         botToken,
         chatId,
         draft,
         deps,
         persistDraft,
-        c.enrNotFound,
-        errorActionRows(lang, [{text: c.btnForgotEnr, callback_data: 'menu:findid'}]),
+        c.firewallBlocked,
+        errorActionRows(lang),
       );
       return;
     }
+  }
 
-    const existingGrade = Number(payload.grade || 9);
-    draft.enrollmentNumber = row.record_id.toUpperCase();
-    draft.existingFolderId =
-      typeof payload.folderId === 'string' ? payload.folderId : undefined;
-    draft.fullName =
-      typeof payload.fullName === 'string' && payload.fullName.trim()
-        ? payload.fullName.trim()
-        : row.record_id;
-    draft.gender = payload.gender === 'Female' ? 'Female' : 'Male';
-    draft.dateOfBirthIso =
-      typeof payload.dateOfBirth === 'string' && payload.dateOfBirth.trim()
-        ? payload.dateOfBirth.trim()
-        : '2010-01-01';
-    draft.dateOfBirthDisplay = draft.dateOfBirthIso;
-    draft.section =
-      typeof payload.section === 'string' && payload.section.trim()
-        ? payload.section.trim().toUpperCase().slice(0, 12)
-        : 'A';
-    draft.address = typeof payload.address === 'string' ? payload.address.trim() : '';
-    if (payload.addressParts && typeof payload.addressParts === 'object') {
-      const ap = payload.addressParts as Record<string, unknown>;
-      draft.addressParts = {
-        region: typeof ap.region === 'string' ? ap.region : '',
-        zone: typeof ap.zone === 'string' ? ap.zone : '',
-        woreda: typeof ap.woreda === 'string' ? ap.woreda : '',
-        town: typeof ap.town === 'string' ? ap.town : '',
-        kebele: typeof ap.kebele === 'string' ? ap.kebele : '',
-      };
-    }
-    draft.motherName =
-      typeof payload.motherName === 'string' && payload.motherName.trim()
-        ? payload.motherName.trim()
-        : undefined;
-    draft.phone =
-      typeof payload.phone === 'string' && payload.phone.trim()
-        ? payload.phone.trim()
-        : undefined;
-    draft.fin =
-      typeof payload.fin === 'string' && /^\d{12}$/.test(payload.fin.replace(/\D/g, ''))
-        ? payload.fin.replace(/\D/g, '')
-        : undefined;
-    draft.fan =
-      typeof payload.fan === 'string' && /^\d{16}$/.test(payload.fan.replace(/\D/g, ''))
-        ? payload.fan.replace(/\D/g, '')
-        : undefined;
-    draft.emergencyContactName = deps.extractEmergencyName(payload);
-    draft.emergencyContactNumber = deps.extractEmergencyNumber(payload);
-    draft.oebStuCode =
-      typeof payload.oebStuCode === 'string' && /^\d{4,20}$/.test(payload.oebStuCode.trim())
-        ? payload.oebStuCode.trim()
-        : undefined;
-    const suggestedGrade =
-      draft.studentType === 'Promoted' ? Math.min(12, existingGrade + 1) : existingGrade;
-    draft.grade = suggestedGrade;
-    draft.step = 'returning_oeb_opt';
-
-    const currentOebLine = draft.oebStuCode
-      ? `\nCurrent OEB STU ID: <code>${escapeHtml(draft.oebStuCode)}</code>`
-      : '\nNo OEB STU ID on file yet.';
-    const actionRow: InlineBtn[] = draft.oebStuCode
-      ? [
-          {text: c.btnKeepOeb, callback_data: 'reg:keep_returning_oeb'},
-          {text: c.btnSkip, callback_data: 'reg:skip_returning_oeb'},
-        ]
-      : [{text: c.btnSkip, callback_data: 'reg:skip_returning_oeb'}];
-
-    await sendWizardPrompt(
+  if (draft.step === 'enr_id') {
+    const matched = await lookupReturningEnrAndAdvance(
+      text,
       botToken,
       chatId,
+      lang,
       draft,
+      env,
       deps,
       persistDraft,
-      `✅ <b>${escapeHtml(draft.fullName)}</b> (<code>${escapeHtml(
-        draft.enrollmentNumber,
-      )}</code>)\nCurrent: Grade ${escapeHtml(existingGrade)}${escapeHtml(
-        draft.section,
-      )} · Recommended: Grade ${escapeHtml(suggestedGrade)}${currentOebLine}\n\n${c.askReturningOebOpt}`,
-      [actionRow, cancelButtonRow(lang)],
     );
+    if (!matched) {
+      await sendWizardPrompt(
+        botToken,
+        chatId,
+        draft,
+        deps,
+        persistDraft,
+        c.enrNotFound,
+        errorActionRows(lang, [{text: c.btnForgotEnr, callback_data: 'menu:findid'}]),
+      );
+    }
     return;
   }
 
@@ -2653,17 +3266,7 @@ export async function handleRegistrationMessage(
       )}</code>)\nOEB STU ID: <code>${escapeHtml(draft.oebStuCode)}</code>\n\n🎓 <b>${escapeHtml(
         c.stepPrefix,
       )} 2.1/4 · Target Grade</b>\n${c.askTargetGrade}`,
-      [
-        [
-          {text: 'Grade 9', callback_data: 'reg:grade:9'},
-          {text: 'Grade 10', callback_data: 'reg:grade:10'},
-        ],
-        [
-          {text: 'Grade 11', callback_data: 'reg:grade:11'},
-          {text: 'Grade 12', callback_data: 'reg:grade:12'},
-        ],
-        cancelButtonRow(lang),
-      ],
+      targetGradeInlineKeyboard(lang, [9, 10, 11, 12]),
     );
     return;
   }
@@ -2701,9 +3304,14 @@ export async function handleRegistrationMessage(
     }
     draft.pendingWarn = undefined;
     draft.grade8AdmissionCode = text;
-    draft.step = 'oeb_id_opt';
-    await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askOebOpt, [
-      [{text: c.btnSkip, callback_data: 'reg:skip_oeb'}],
+    draft.lastGradeCompleted = 'Grade 8';
+    draft.grade = 9;
+    draft.stream = 'General';
+    draft.oebStuCode = undefined;
+    draft.previousSchool = undefined;
+    draft.previousStream = undefined;
+    draft.step = 'full_name';
+    await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askFullName, [
       cancelButtonRow(lang),
     ]);
     return;
@@ -2790,14 +3398,14 @@ export async function handleRegistrationMessage(
   }
 
   if (draft.step === 'prev_school') {
-    if (text.length < 2) {
+    if (text.length < 2 || !ENROLLMENT_SCHOOL_NAME_WHITELIST_RE.test(text)) {
       await sendWizardPrompt(
         botToken,
         chatId,
         draft,
         deps,
         persistDraft,
-        c.askPrevSchool,
+        text.length >= 2 ? c.firewallBlocked : c.askPrevSchool,
         errorActionRows(lang),
       );
       return;
@@ -2812,6 +3420,18 @@ export async function handleRegistrationMessage(
   }
 
   if (draft.step === 'transfer_cert_no') {
+    if (!text || !ENROLLMENT_ALNUM_HYPHEN_WHITELIST_RE.test(text)) {
+      await sendWizardPrompt(
+        botToken,
+        chatId,
+        draft,
+        deps,
+        persistDraft,
+        c.firewallBlocked,
+        errorActionRows(lang, [{text: c.btnSkip, callback_data: 'reg:skip_tcert'}]),
+      );
+      return;
+    }
     const cleanedCert = text.slice(0, 64);
     if (cleanedCert && deps.checkEnrollmentFieldDuplicate) {
       const dup = await deps
@@ -2834,52 +3454,34 @@ export async function handleRegistrationMessage(
     draft.pendingWarn = undefined;
     draft.transferCertNo = cleanedCert || undefined;
     draft.step = 'last_grade';
-    await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askLastGrade, [
-      cancelButtonRow(lang),
-    ]);
-    return;
-  }
-
-  if (draft.step === 'last_grade') {
-    if (!text) {
-      await sendWizardPrompt(
-        botToken,
-        chatId,
-        draft,
-        deps,
-        persistDraft,
-        c.askLastGrade,
-        errorActionRows(lang),
-      );
-      return;
-    }
-    draft.lastGradeCompleted = text.slice(0, 40);
-    draft.step = 'target_grade';
     await sendWizardPrompt(
       botToken,
       chatId,
       draft,
       deps,
       persistDraft,
-      `🎓 <b>${escapeHtml(c.stepPrefix)} 2.4/4 · Target Grade</b>\n${c.askTargetGrade}`,
-      [
-        [
-          {text: 'Grade 9', callback_data: 'reg:grade:9'},
-          {text: 'Grade 10', callback_data: 'reg:grade:10'},
-        ],
-        [
-          {text: 'Grade 11', callback_data: 'reg:grade:11'},
-          {text: 'Grade 12', callback_data: 'reg:grade:12'},
-        ],
-        cancelButtonRow(lang),
-      ],
+      c.askLastGrade,
+      lastGradeInlineKeyboard(lang),
+    );
+    return;
+  }
+
+  if (draft.step === 'last_grade') {
+    await sendWizardPrompt(
+      botToken,
+      chatId,
+      draft,
+      deps,
+      persistDraft,
+      c.askLastGrade,
+      lastGradeInlineKeyboard(lang),
     );
     return;
   }
 
   if (draft.step === 'full_name') {
     const words = text.split(/\s+/).filter(Boolean);
-    if (text.length < 5 || words.length < 2) {
+    if (text.length < 5 || words.length < 2 || !ENROLLMENT_PERSON_NAME_WHITELIST_RE.test(text)) {
       await sendWizardPrompt(
         botToken,
         chatId,
@@ -2928,7 +3530,7 @@ export async function handleRegistrationMessage(
 
   if (draft.step === 'mother_name') {
     const words = text.split(/\s+/).filter(Boolean);
-    if (text.length < 4 || words.length < 2) {
+    if (text.length < 4 || words.length < 2 || !ENROLLMENT_PERSON_NAME_WHITELIST_RE.test(text)) {
       await sendWizardPrompt(
         botToken,
         chatId,
@@ -3000,7 +3602,7 @@ export async function handleRegistrationMessage(
   }
 
   if (draft.step === 'student_phone') {
-    if (deps.normalizePhoneComparable(text).length < 9) {
+    if (!ENROLLMENT_PHONE_WHITELIST_RE.test(text) || deps.normalizePhoneComparable(text).length < 9) {
       await sendWizardPrompt(
         botToken,
         chatId,
@@ -3062,8 +3664,7 @@ export async function handleRegistrationMessage(
   }
 
   if (draft.step === 'fin_opt') {
-    const digits = text.replace(/\D/g, '');
-    if (!/^\d{12}$/.test(digits)) {
+    if (!/^\d{12}$/.test(text)) {
       await sendWizardPrompt(
         botToken,
         chatId,
@@ -3077,7 +3678,7 @@ export async function handleRegistrationMessage(
     }
     if (deps.checkEnrollmentFieldDuplicate) {
       const dup = await deps
-        .checkEnrollmentFieldDuplicate(env, 'fin', digits)
+        .checkEnrollmentFieldDuplicate(env, 'fin', text)
         .catch(() => ({exists: false, source: null, severity: null} as DuplicateCheckResult));
       if (dup.exists && dup.severity === 'BLOCK') {
         const src = dup.source === 'STUDENT_ROSTER' ? c.dupSourceRoster : c.dupSourcePending;
@@ -3094,7 +3695,7 @@ export async function handleRegistrationMessage(
       }
     }
     draft.pendingWarn = undefined;
-    draft.fin = digits;
+    draft.fin = text;
     draft.step = 'fan_opt';
     await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askFanOpt, [
       [{text: c.btnSkip, callback_data: 'reg:skip_fan'}],
@@ -3104,8 +3705,7 @@ export async function handleRegistrationMessage(
   }
 
   if (draft.step === 'fan_opt') {
-    const digits = text.replace(/\D/g, '');
-    if (!/^\d{16}$/.test(digits)) {
+    if (!/^\d{16}$/.test(text)) {
       await sendWizardPrompt(
         botToken,
         chatId,
@@ -3119,7 +3719,7 @@ export async function handleRegistrationMessage(
     }
     if (deps.checkEnrollmentFieldDuplicate) {
       const dup = await deps
-        .checkEnrollmentFieldDuplicate(env, 'fan', digits)
+        .checkEnrollmentFieldDuplicate(env, 'fan', text)
         .catch(() => ({exists: false, source: null, severity: null} as DuplicateCheckResult));
       if (dup.exists && dup.severity === 'BLOCK') {
         const src = dup.source === 'STUDENT_ROSTER' ? c.dupSourceRoster : c.dupSourcePending;
@@ -3136,7 +3736,7 @@ export async function handleRegistrationMessage(
       }
     }
     draft.pendingWarn = undefined;
-    draft.fan = digits;
+    draft.fan = text;
     draft.step = 'address';
     await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askAddress, [
       cancelButtonRow(lang),
@@ -3145,6 +3745,18 @@ export async function handleRegistrationMessage(
   }
 
   if (draft.step === 'address') {
+    if (!ENROLLMENT_ADDRESS_WHITELIST_RE.test(text)) {
+      await sendWizardPrompt(
+        botToken,
+        chatId,
+        draft,
+        deps,
+        persistDraft,
+        c.firewallBlocked,
+        errorActionRows(lang),
+      );
+      return;
+    }
     const parsedAddr = parseAddressPartsInput(text);
     if (!parsedAddr) {
       await sendWizardPrompt(
@@ -3176,14 +3788,14 @@ export async function handleRegistrationMessage(
   }
 
   if (draft.step === 'emergency_name') {
-    if (text.length < 2) {
+    if (text.length < 2 || !ENROLLMENT_PERSON_NAME_WHITELIST_RE.test(text)) {
       await sendWizardPrompt(
         botToken,
         chatId,
         draft,
         deps,
         persistDraft,
-        c.askEmName,
+        text.length >= 2 ? c.firewallBlocked : c.askEmName,
         errorActionRows(lang),
       );
       return;
@@ -3197,7 +3809,7 @@ export async function handleRegistrationMessage(
   }
 
   if (draft.step === 'emergency_phone') {
-    if (deps.normalizePhoneComparable(text).length < 9) {
+    if (!ENROLLMENT_PHONE_WHITELIST_RE.test(text) || deps.normalizePhoneComparable(text).length < 9) {
       await sendWizardPrompt(
         botToken,
         chatId,
@@ -3342,7 +3954,7 @@ export async function handleRegistrationMessage(
         draft,
         deps,
         persistDraft,
-        c.invalidDoc,
+        res.reason === 'unsafe_pdf' ? c.unsafePdfBlocked : c.invalidDoc,
         errorActionRows(lang),
       );
       return;
@@ -3367,7 +3979,7 @@ export async function handleRegistrationMessage(
         draft,
         deps,
         persistDraft,
-        c.invalidDoc,
+        res.reason === 'unsafe_pdf' ? c.unsafePdfBlocked : c.invalidDoc,
         errorActionRows(lang),
       );
       return;
@@ -3378,7 +3990,19 @@ export async function handleRegistrationMessage(
   }
 
   if (draft.step === 'tx_ref') {
-    const cleanedRef = text.toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 64);
+    if (!text || !ENROLLMENT_ALNUM_HYPHEN_WHITELIST_RE.test(text)) {
+      await sendWizardPrompt(
+        botToken,
+        chatId,
+        draft,
+        deps,
+        persistDraft,
+        c.firewallBlocked,
+        errorActionRows(lang, [{text: c.btnSkip, callback_data: 'reg:skip_txref'}]),
+      );
+      return;
+    }
+    const cleanedRef = text.toUpperCase().slice(0, 64);
     if (cleanedRef && deps.checkEnrollmentFieldDuplicate) {
       const dup = await deps
         .checkEnrollmentFieldDuplicate(env, 'paymentTxRef', cleanedRef, {
@@ -3423,7 +4047,7 @@ export async function handleRegistrationMessage(
         draft,
         deps,
         persistDraft,
-        c.invalidDoc,
+        res.reason === 'unsafe_pdf' ? c.unsafePdfBlocked : c.invalidDoc,
         errorActionRows(lang),
       );
       return;

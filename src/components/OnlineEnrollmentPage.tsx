@@ -72,9 +72,12 @@ import {
   gcToEc,
 } from '../utils/ethiopianDate';
 import {
+  ENROLLMENT_FIREWALL_BLOCK_MESSAGE,
+  detectEnrollmentInputAnomaly,
   formatAddressParts,
   formatFanGrouped,
   formatFinGrouped,
+  inspectAndValidateUploadFile,
   isValidGrade8AdmissionCode,
   isValidOebStuCode,
   normalizeFan,
@@ -83,6 +86,10 @@ import {
   normalizeOebStuCode,
   normalizePhone,
   parsePastedAddress,
+  validateSafeEnrollmentInput,
+  type EnrollmentAnomalyFieldKey,
+  type EnrollmentFirewallFieldKind,
+  type EnrollmentInputAnomaly,
 } from '../utils/identity';
 import {
   compressImageForUpload,
@@ -822,12 +829,113 @@ export const OnlineEnrollmentPage: React.FC = () => {
   const [stream, setStream] = useState<StreamType>('General');
   const [previousSchool, setPreviousSchool] = useState('');
   const [transferCertNo, setTransferCertNo] = useState('');
-  const [lastGradeCompleted, setLastGradeCompleted] = useState('');
-  const [previousStream, setPreviousStream] = useState('General');
-  const [pasteBox, setPasteBox] = useState('');
+  const [lastGradeCompleted, setLastGradeCompleted] = useState('Grade 8');
   const [addressParts, setAddressParts] = useState<AddressInfo>(EMPTY_ADDR);
+  const [addressAutoSplitNote, setAddressAutoSplitNote] = useState('');
   const [emergencyContactName, setEmergencyContactName] = useState('');
   const [emergencyContactNumber, setEmergencyContactNumber] = useState('');
+
+  type FirewallFieldKey =
+    | EnrollmentAnomalyFieldKey
+    | 'enrInput'
+    | 'trackCode'
+    | 'findFullName'
+    | 'findEmergencyPhone';
+
+  const [firewallErrors, setFirewallErrors] = useState<
+    Partial<Record<FirewallFieldKey, string>>
+  >({});
+  const [inputAnomalies, setInputAnomalies] = useState<
+    Partial<Record<FirewallFieldKey, EnrollmentInputAnomaly>>
+  >({});
+
+  const setFirewallError = useCallback(
+    (key: FirewallFieldKey, message?: string) => {
+      setFirewallErrors((prev) => {
+        if (!message) {
+          if (!prev[key]) return prev;
+          const next = {...prev};
+          delete next[key];
+          return next;
+        }
+        if (prev[key] === message) return prev;
+        return {...prev, [key]: message};
+      });
+    },
+    [],
+  );
+
+  const setInputAnomaly = useCallback(
+    (key: FirewallFieldKey, anomaly: EnrollmentInputAnomaly | null) => {
+      setInputAnomalies((prev) => {
+        if (!anomaly) {
+          if (!prev[key]) return prev;
+          const next = {...prev};
+          delete next[key];
+          return next;
+        }
+        return {...prev, [key]: anomaly};
+      });
+    },
+    [],
+  );
+
+  const hasStepFirewallError = useCallback(
+    (stepIdx: number): boolean => {
+      const keysByStep: FirewallFieldKey[][] = [
+        [
+          'fullName',
+          'motherName',
+          'phone',
+          'fin',
+          'fan',
+          ...(newAdmissionSubtype === 'TRANSFERRED'
+            ? (['oebStuCode'] as FirewallFieldKey[])
+            : []),
+        ],
+        newAdmissionSubtype === 'GRADE_9'
+          ? ['grade8AdmissionCode']
+          : ['previousSchool', 'transferCertNo'],
+        [
+          'region',
+          'zone',
+          'woreda',
+          'town',
+          'kebele',
+          'emergencyContactName',
+          'emergencyContactNumber',
+        ],
+        ['paymentReference'],
+      ];
+      return (keysByStep[stepIdx] || []).some((k) => Boolean(firewallErrors[k]));
+    },
+    [firewallErrors, newAdmissionSubtype],
+  );
+
+  const currentStepHasFirewallError = useMemo(
+    () => hasStepFirewallError(newStep),
+    [hasStepFirewallError, newStep],
+  );
+
+  const anyNewFirewallError = useMemo(
+    () =>
+      [0, 1, 2, 3].some((idx) => hasStepFirewallError(idx)),
+    [hasStepFirewallError],
+  );
+
+  const hasReturningFirewallError = useMemo(
+    () =>
+      Boolean(
+        firewallErrors.enrInput ||
+          firewallErrors.returningOebStuCode ||
+          firewallErrors.paymentReference,
+      ),
+    [
+      firewallErrors.enrInput,
+      firewallErrors.paymentReference,
+      firewallErrors.returningOebStuCode,
+    ],
+  );
 
   // Required Previous Transcript upload (Transferred students: image <= 450 KB or PDF <= 2.5 MB)
   const [transcriptDataUrl, setTranscriptDataUrl] = useState('');
@@ -959,12 +1067,30 @@ export const OnlineEnrollmentPage: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (grade <= 10) {
-      setStream('General');
-    } else if (stream === 'General') {
-      setStream('Natural Science');
+    if (newAdmissionSubtype === 'GRADE_9') {
+      if (lastGradeCompleted !== 'Grade 8') setLastGradeCompleted('Grade 8');
+      if (grade !== 9) setGrade(9);
+      if (stream !== 'General') setStream('General');
+      return;
     }
-  }, [grade, stream]);
+
+    // TRANSFERRED strict academic progression rules
+    if (lastGradeCompleted === 'Grade 8') {
+      if (grade !== 9) setGrade(9);
+      if (stream !== 'General') setStream('General');
+    } else if (lastGradeCompleted === 'Grade 9') {
+      if (grade !== 10) setGrade(10);
+      if (stream !== 'General') setStream('General');
+    } else if (lastGradeCompleted === 'Grade 10') {
+      if (grade !== 11 && grade !== 12) setGrade(11);
+      if (stream === 'General') setStream('Natural Science');
+    } else if (lastGradeCompleted === 'Grade 11') {
+      if (grade !== 12) setGrade(12);
+      if (stream === 'General') setStream('Natural Science');
+    } else {
+      setLastGradeCompleted('Grade 8');
+    }
+  }, [newAdmissionSubtype, lastGradeCompleted, grade, stream]);
 
   const copyText = async (value: string, key: 'account' | 'code' | 'enr') => {
     if (!value) return;
@@ -990,6 +1116,13 @@ export const OnlineEnrollmentPage: React.FC = () => {
       setVerifyError('Enter or scan your Enrollment Number (e.g., ENR-2026-0001).');
       return;
     }
+    const fw = validateSafeEnrollmentInput('referenceId', clean);
+    if (!fw.ok) {
+      setFirewallError('enrInput', fw.error || ENROLLMENT_FIREWALL_BLOCK_MESSAGE);
+      setVerifyError(fw.error || ENROLLMENT_FIREWALL_BLOCK_MESSAGE);
+      return;
+    }
+    setFirewallError('enrInput');
     setEnrInput(clean);
     setVerifyBusy(true);
     const res = await verifyExistingStudentById(clean);
@@ -1000,7 +1133,172 @@ export const OnlineEnrollmentPage: React.FC = () => {
       return;
     }
     setVerifiedMatch(res.match);
-  }, []);
+    if (res.match.hasOebStuCode) {
+      setReturningOebStuCode('');
+      clearFieldCheck('returningOebStuCode');
+      setFirewallError('returningOebStuCode');
+      setInputAnomaly('returningOebStuCode', null);
+    }
+  }, [clearFieldCheck, setFirewallError, setInputAnomaly]);
+
+  const switchToReturningStudent = useCallback(
+    (detectedEnrId?: string) => {
+      stopCamera();
+      setStudentType('Promoted');
+      setNewStep(0);
+      setSubmitError('');
+      setVerifyError('');
+      setFirewallErrors({});
+      setInputAnomalies({});
+      if (detectedEnrId) {
+        setEnrInput(detectedEnrId);
+        void handleVerifyEnr(detectedEnrId);
+      }
+    },
+    [handleVerifyEnr, stopCamera],
+  );
+
+  const handleGuardedTextChange = useCallback(
+    (
+      key: FirewallFieldKey,
+      fieldKind: EnrollmentFirewallFieldKind,
+      rawValue: string,
+      setter: (val: string) => void,
+      options?: {uppercase?: boolean; detectAnomaly?: boolean},
+    ): string | null => {
+      const candidate = options?.uppercase ? rawValue.toUpperCase() : rawValue;
+      const fw = validateSafeEnrollmentInput(fieldKind, candidate);
+      if (!fw.ok) {
+        setFirewallError(key, fw.error || ENROLLMENT_FIREWALL_BLOCK_MESSAGE);
+        setInputAnomaly(key, null);
+        return null;
+      }
+      setFirewallError(key);
+      if (options?.detectAnomaly !== false) {
+        const anomaly = detectEnrollmentInputAnomaly(
+          key as EnrollmentAnomalyFieldKey,
+          candidate,
+        );
+        setInputAnomaly(key, anomaly);
+      } else {
+        setInputAnomaly(key, null);
+      }
+      setter(candidate);
+      return candidate;
+    },
+    [setFirewallError, setInputAnomaly],
+  );
+
+  const handleGuardedNumericChange = useCallback(
+    (
+      key: EnrollmentAnomalyFieldKey,
+      normalizer: (val: string) => string,
+      rawValue: string,
+      setter: (val: string) => void,
+    ): string | null => {
+      const fwCheck = validateSafeEnrollmentInput('numericCode', rawValue);
+      if (fwCheck.ok) {
+        setFirewallError(key);
+        setInputAnomaly(key, null);
+        const clean = normalizer(rawValue);
+        setter(clean);
+        return clean;
+      }
+
+      const anomaly = detectEnrollmentInputAnomaly(key, rawValue);
+      if (anomaly?.kind === 'returning_enr_id') {
+        setFirewallError(key);
+        setInputAnomaly(key, anomaly);
+        return null;
+      }
+      if (
+        (anomaly?.kind === 'cleaned_stu_prefix' || anomaly?.kind === 'cleaned_digits') &&
+        typeof anomaly.cleanedValue === 'string' &&
+        validateSafeEnrollmentInput('numericCode', anomaly.cleanedValue).ok
+      ) {
+        setFirewallError(key);
+        setInputAnomaly(key, anomaly);
+        setter(anomaly.cleanedValue);
+        return anomaly.cleanedValue;
+      }
+
+      setFirewallError(key, fwCheck.error || ENROLLMENT_FIREWALL_BLOCK_MESSAGE);
+      setInputAnomaly(key, null);
+      return null;
+    },
+    [setFirewallError, setInputAnomaly],
+  );
+
+  const renderInputGuards = (key: FirewallFieldKey) => {
+    const fwErr = firewallErrors[key];
+    const anomaly = inputAnomalies[key];
+    return (
+      <>
+        {fwErr && (
+          <div
+            role="alert"
+            className="mt-1.5 p-2.5 rounded-lg border text-[11px] sm:text-xs font-semibold flex items-center justify-between gap-2"
+            style={{
+              backgroundColor: 'var(--status-danger-bg)',
+              borderColor: 'var(--status-danger-border)',
+              color: 'var(--status-danger-text)',
+            }}
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <XCircle className="w-4 h-4 shrink-0" />
+              <span>{fwErr}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setFirewallError(key)}
+              className="text-[11px] font-bold underline shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+        {!fwErr && anomaly && (
+          <div
+            role="status"
+            className="mt-1.5 p-2.5 rounded-lg border text-[11px] sm:text-xs font-medium space-y-2"
+            style={
+              anomaly.tone === 'green'
+                ? {
+                    backgroundColor: 'var(--status-success-bg)',
+                    borderColor: 'var(--status-success-border)',
+                    color: 'var(--status-success-text)',
+                  }
+                : {
+                    backgroundColor: 'rgba(245, 158, 11, 0.12)',
+                    borderColor: 'rgba(217, 119, 6, 0.45)',
+                    color: '#92400e',
+                  }
+            }
+          >
+            <div className="flex items-start gap-2">
+              {anomaly.tone === 'green' ? (
+                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+              ) : (
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              )}
+              <span>{anomaly.message}</span>
+            </div>
+            {anomaly.kind === 'returning_enr_id' && (
+              <button
+                type="button"
+                onClick={() => switchToReturningStudent(anomaly.detectedEnrId)}
+                className="min-h-[36px] px-3 rounded-lg text-[11px] font-bold text-white inline-flex items-center gap-1.5"
+                style={{backgroundColor: '#0B2545'}}
+              >
+                <UserCheck className="w-3.5 h-3.5" />
+                <span>Switch to Returning Student (Promoted / Repeated)</span>
+              </button>
+            )}
+          </div>
+        )}
+      </>
+    );
+  };
 
   const handleDecodedQr = useCallback(
     (rawText: string) => {
@@ -1089,12 +1387,22 @@ export const OnlineEnrollmentPage: React.FC = () => {
     }
   };
 
-  const handleQrPhotoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleQrPhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
     setVerifyError('');
     setQrDecodeBusy(true);
+    const fw = await inspectAndValidateUploadFile(file, {
+      allowPdf: false,
+      label: 'QR photo',
+    });
+    if (!isMountedRef.current) return;
+    if (!fw.ok) {
+      setQrDecodeBusy(false);
+      setVerifyError(fw.error || 'Unsafe file blocked.');
+      return;
+    }
     const reader = new FileReader();
     reader.onload = () => {
       const img = new Image();
@@ -1150,6 +1458,15 @@ export const OnlineEnrollmentPage: React.FC = () => {
     if (kind === 'receipt') {
       setReceiptBusy(true);
       try {
+        const fw = await inspectAndValidateUploadFile(file, {
+          allowPdf: false,
+          label: 'payment receipt',
+        });
+        if (!isMountedRef.current) return;
+        if (!fw.ok) {
+          setSubmitError(fw.error || 'Unsafe file blocked.');
+          return;
+        }
         const result = await compressImageForUpload(file, {
           kind: 'receipt',
           preserveAlpha: false,
@@ -1172,6 +1489,15 @@ export const OnlineEnrollmentPage: React.FC = () => {
     setPortraitError('');
     setPortraitBusy(true);
     try {
+      const fw = await inspectAndValidateUploadFile(file, {
+        allowPdf: false,
+        label: 'student portrait',
+      });
+      if (!isMountedRef.current) return;
+      if (!fw.ok) {
+        setPortraitError(fw.error || 'Unsafe file blocked.');
+        return;
+      }
       const analysis = await processUploadedPortrait(file, '3:4');
       if (!isMountedRef.current) return;
       if (!analysis.ok || !analysis.sourceDataUrl) {
@@ -1200,8 +1526,16 @@ export const OnlineEnrollmentPage: React.FC = () => {
     setSubmitError('');
     setTranscriptBusy(true);
     try {
-      const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
-      if (isPdf) {
+      const fw = await inspectAndValidateUploadFile(file, {
+        allowPdf: true,
+        label: 'previous school transcript',
+      });
+      if (!isMountedRef.current) return;
+      if (!fw.ok) {
+        setSubmitError(fw.error || 'Unsafe transcript file blocked.');
+        return;
+      }
+      if (fw.detectedType === 'application/pdf') {
         const prepared = prepareTranscriptPdfForUpload(file);
         if (!isMountedRef.current) return;
         setTranscriptBlob(prepared.blob);
@@ -1237,8 +1571,16 @@ export const OnlineEnrollmentPage: React.FC = () => {
     setSubmitError('');
     setMinistryCardBusy(true);
     try {
-      const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
-      if (isPdf) {
+      const fw = await inspectAndValidateUploadFile(file, {
+        allowPdf: true,
+        label: 'Grade 8 Ministry Card',
+      });
+      if (!isMountedRef.current) return;
+      if (!fw.ok) {
+        setSubmitError(fw.error || 'Unsafe Ministry Card file blocked.');
+        return;
+      }
+      if (fw.detectedType === 'application/pdf') {
         const prepared = prepareTranscriptPdfForUpload(file);
         if (!isMountedRef.current) return;
         setMinistryCardBlob(prepared.blob);
@@ -1274,6 +1616,15 @@ export const OnlineEnrollmentPage: React.FC = () => {
     const cleanName = findFullName.trim();
     const cleanPhone = findEmergencyPhone.trim();
     const dobMatch = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(findDobEc.trim());
+    if (
+      firewallErrors.findFullName ||
+      firewallErrors.findEmergencyPhone ||
+      !validateSafeEnrollmentInput('personName', cleanName).ok ||
+      !validateSafeEnrollmentInput('phone', cleanPhone).ok
+    ) {
+      setFindError(ENROLLMENT_FIREWALL_BLOCK_MESSAGE);
+      return;
+    }
     if (cleanName.length < 3) {
       setFindError('Enter your exact full name as shown on your school record.');
       return;
@@ -1320,10 +1671,26 @@ export const OnlineEnrollmentPage: React.FC = () => {
 
   const validateNewStudentStep = (stepIdx: number): boolean => {
     setSubmitError('');
+    if (hasStepFirewallError(stepIdx)) {
+      setSubmitError(ENROLLMENT_FIREWALL_BLOCK_MESSAGE);
+      return false;
+    }
     if (stepIdx === 0) {
       if (!portraitBlob && !portraitDataUrl) {
         setSubmitError('Please upload a clear front-facing Student Portrait photo before continuing.');
         setPortraitError(INVALID_PORTRAIT_MESSAGE);
+        return false;
+      }
+      if (
+        !validateSafeEnrollmentInput('personName', fullName).ok ||
+        !validateSafeEnrollmentInput('personName', motherName).ok ||
+        !validateSafeEnrollmentInput('phone', phone).ok ||
+        !validateSafeEnrollmentInput('numericCode', fin).ok ||
+        !validateSafeEnrollmentInput('numericCode', fan).ok ||
+        (newAdmissionSubtype === 'TRANSFERRED' &&
+          !validateSafeEnrollmentInput('numericCode', oebStuCode).ok)
+      ) {
+        setSubmitError(ENROLLMENT_FIREWALL_BLOCK_MESSAGE);
         return false;
       }
       if (fullName.trim().length < 2) {
@@ -1340,9 +1707,6 @@ export const OnlineEnrollmentPage: React.FC = () => {
           setSubmitError('OEB Student ID (STU Number) is required for Transferred students (4–20 digits only, no letters).');
           return false;
         }
-      } else if (oebStuCode && !isValidOebStuCode(oebStuCode)) {
-        setSubmitError('OEB Student ID (STU Number) must be 4–20 digits only, with no letters.');
-        return false;
       }
       if (fin && fin.length !== 12) {
         setSubmitError('FIN must be exactly 12 digits (or leave blank).');
@@ -1360,6 +1724,10 @@ export const OnlineEnrollmentPage: React.FC = () => {
     }
     if (stepIdx === 1) {
       if (newAdmissionSubtype === 'GRADE_9') {
+        if (!validateSafeEnrollmentInput('numericCode', grade8AdmissionCode).ok) {
+          setSubmitError(ENROLLMENT_FIREWALL_BLOCK_MESSAGE);
+          return false;
+        }
         const cleanG8 = normalizeGrade8AdmissionCode(grade8AdmissionCode);
         if (!isValidGrade8AdmissionCode(cleanG8)) {
           setSubmitError('Please enter your exact 7-digit Grade 8 Ministry admission code (including leading zeros).');
@@ -1370,12 +1738,31 @@ export const OnlineEnrollmentPage: React.FC = () => {
           return false;
         }
       } else {
+        if (
+          !validateSafeEnrollmentInput('schoolName', previousSchool).ok ||
+          !validateSafeEnrollmentInput('referenceId', transferCertNo).ok
+        ) {
+          setSubmitError(ENROLLMENT_FIREWALL_BLOCK_MESSAGE);
+          return false;
+        }
         if (!previousSchool.trim()) {
           setSubmitError('Please enter your Previous School Name.');
           return false;
         }
-        if (!lastGradeCompleted.trim()) {
-          setSubmitError('Please enter your Last Grade Completed.');
+        if (
+          !['Grade 8', 'Grade 9', 'Grade 10', 'Grade 11'].includes(lastGradeCompleted)
+        ) {
+          setSubmitError('Please choose Last Grade Completed (Grade 8, 9, 10, or 11).');
+          return false;
+        }
+        if (
+          (lastGradeCompleted === 'Grade 8' && (grade !== 9 || stream !== 'General')) ||
+          (lastGradeCompleted === 'Grade 9' && (grade !== 10 || stream !== 'General')) ||
+          (lastGradeCompleted === 'Grade 10' &&
+            ((grade !== 11 && grade !== 12) || stream === 'General')) ||
+          (lastGradeCompleted === 'Grade 11' && (grade !== 12 || stream === 'General'))
+        ) {
+          setSubmitError('Target grade and stream must follow the official Ethiopian secondary progression rules.');
           return false;
         }
         if (!transcriptBlob && !transcriptDataUrl) {
@@ -1390,6 +1777,18 @@ export const OnlineEnrollmentPage: React.FC = () => {
       }
     }
     if (stepIdx === 2) {
+      if (
+        !validateSafeEnrollmentInput('addressField', addressParts.region).ok ||
+        !validateSafeEnrollmentInput('addressField', addressParts.zone).ok ||
+        !validateSafeEnrollmentInput('addressField', addressParts.woreda).ok ||
+        !validateSafeEnrollmentInput('addressField', addressParts.town).ok ||
+        !validateSafeEnrollmentInput('addressField', addressParts.kebele).ok ||
+        !validateSafeEnrollmentInput('personName', emergencyContactName).ok ||
+        !validateSafeEnrollmentInput('phone', emergencyContactNumber).ok
+      ) {
+        setSubmitError(ENROLLMENT_FIREWALL_BLOCK_MESSAGE);
+        return false;
+      }
       if (!addressParts.region.trim() || !addressParts.zone.trim() || !addressParts.woreda.trim() || !addressParts.kebele.trim()) {
         setSubmitError('Please fill in Region, Zone, Woreda, and Kebele.');
         return false;
@@ -1404,6 +1803,10 @@ export const OnlineEnrollmentPage: React.FC = () => {
       }
     }
     if (stepIdx === 3) {
+      if (!validateSafeEnrollmentInput('referenceId', paymentReference).ok) {
+        setSubmitError(ENROLLMENT_FIREWALL_BLOCK_MESSAGE);
+        return false;
+      }
       const block3 = hasBlockConflictForStep(3);
       if (block3) {
         setSubmitError(block3);
@@ -1424,14 +1827,29 @@ export const OnlineEnrollmentPage: React.FC = () => {
     }
 
     const cleanTxRef = paymentReference.trim().toUpperCase();
+    if (!validateSafeEnrollmentInput('referenceId', cleanTxRef).ok) {
+      setSubmitError(ENROLLMENT_FIREWALL_BLOCK_MESSAGE);
+      return;
+    }
 
     if (studentType === 'Promoted' || studentType === 'Repeated') {
+      if (hasReturningFirewallError) {
+        setSubmitError(ENROLLMENT_FIREWALL_BLOCK_MESSAGE);
+        return;
+      }
       if (!verifiedMatch?.id) {
         setSubmitError('Please verify your existing Enrollment Number first.');
         return;
       }
-      const cleanReturningStu = normalizeOebStuCode(returningOebStuCode);
-      if (returningOebStuCode && !isValidOebStuCode(cleanReturningStu)) {
+      const cleanReturningStu = verifiedMatch.hasOebStuCode
+        ? ''
+        : normalizeOebStuCode(returningOebStuCode);
+      if (
+        !verifiedMatch.hasOebStuCode &&
+        returningOebStuCode &&
+        (!validateSafeEnrollmentInput('numericCode', returningOebStuCode).ok ||
+          !isValidOebStuCode(cleanReturningStu))
+      ) {
         setSubmitError('OEB Student ID (STU Number) must be 4–20 digits only, with no letters.');
         return;
       }
@@ -1486,7 +1904,11 @@ export const OnlineEnrollmentPage: React.FC = () => {
       return;
     }
 
-    // New student submission — validate all steps
+    // New student submission — validate firewall + all steps
+    if (anyNewFirewallError) {
+      setSubmitError(ENROLLMENT_FIREWALL_BLOCK_MESSAGE);
+      return;
+    }
     if (!validateNewStudentStep(0)) {
       setNewStep(0);
       return;
@@ -1522,17 +1944,30 @@ export const OnlineEnrollmentPage: React.FC = () => {
       }
 
       const formattedAddr = formatAddressParts(addressParts);
-      const cleanStu = normalizeOebStuCode(oebStuCode);
+      const cleanStu =
+        newAdmissionSubtype === 'TRANSFERRED'
+          ? normalizeOebStuCode(oebStuCode)
+          : '';
       const cleanG8 = normalizeGrade8AdmissionCode(grade8AdmissionCode);
+      const resolvedGrade = newAdmissionSubtype === 'GRADE_9' ? 9 : grade;
+      const resolvedStream: StreamType =
+        newAdmissionSubtype === 'GRADE_9' || resolvedGrade <= 10
+          ? 'General'
+          : stream;
+      const resolvedLastGrade =
+        newAdmissionSubtype === 'GRADE_9'
+          ? 'Grade 8'
+          : lastGradeCompleted.trim();
+
       const res = await submitPublicEnrollment({
         studentType: 'New',
         newAdmissionSubtype,
         fullName: fullName.trim(),
         gender,
         dateOfBirth,
-        grade: newAdmissionSubtype === 'GRADE_9' ? 9 : grade,
+        grade: resolvedGrade,
         section,
-        stream: newAdmissionSubtype === 'GRADE_9' || grade <= 10 ? 'General' : stream,
+        stream: resolvedStream,
         motherName: motherName.trim(),
         phone: normalizePhone(phone),
         emergencyContactName: emergencyContactName.trim(),
@@ -1541,10 +1976,13 @@ export const OnlineEnrollmentPage: React.FC = () => {
         fan: normalizeFan(fan),
         ...(cleanStu ? {oebStuCode: cleanStu} : {}),
         ...(newAdmissionSubtype === 'GRADE_9' && cleanG8 ? {grade8AdmissionCode: cleanG8} : {}),
-        previousSchool: previousSchool.trim(),
-        transferCertNo: transferCertNo.trim(),
-        lastGradeCompleted: lastGradeCompleted.trim(),
-        previousStream: previousStream.trim(),
+        previousSchool:
+          newAdmissionSubtype === 'TRANSFERRED' ? previousSchool.trim() : '',
+        transferCertNo:
+          newAdmissionSubtype === 'TRANSFERRED' ? transferCertNo.trim() : '',
+        lastGradeCompleted: resolvedLastGrade,
+        previousStream:
+          newAdmissionSubtype === 'TRANSFERRED' ? resolvedStream : '',
         address: formattedAddr,
         addressParts,
         paymentReference: cleanTxRef,
@@ -1609,6 +2047,11 @@ export const OnlineEnrollmentPage: React.FC = () => {
       setTrackError('Enter your Enrollment Number (e.g., ENR-2026-0001) or Application Code (e.g., APP-2026-0001).');
       return;
     }
+    if (!validateSafeEnrollmentInput('referenceId', trackCode).ok) {
+      setFirewallError('trackCode', ENROLLMENT_FIREWALL_BLOCK_MESSAGE);
+      setTrackError(ENROLLMENT_FIREWALL_BLOCK_MESSAGE);
+      return;
+    }
     setTrackBusy(true);
     const res = await fetchPublicEnrollmentStatus(trackCode);
     if (!isMountedRef.current) return;
@@ -1642,7 +2085,11 @@ export const OnlineEnrollmentPage: React.FC = () => {
           ? 'Submitting...'
           : 'Submit Application',
     loading: submitting,
-    disabled: submitting,
+    disabled:
+      submitting ||
+      (newStep < 3
+        ? currentStepHasBlock || currentStepHasFirewallError
+        : anyNewFormBlock || anyNewFirewallError),
     color: '#D99B26',
     textColor: '#0B2545',
     onClick: () => {
@@ -1770,14 +2217,21 @@ export const OnlineEnrollmentPage: React.FC = () => {
           type="text"
           value={paymentReference}
           onChange={(e) => {
-            const nextVal = e.target.value.toUpperCase();
-            setPaymentReference(nextVal);
-            scheduleFieldCheck(
+            const clean = handleGuardedTextChange(
               'paymentReference',
-              'paymentTxRef',
-              nextVal,
-              studentType !== 'New' ? verifiedMatch?.id : undefined,
+              'referenceId',
+              e.target.value,
+              setPaymentReference,
+              {uppercase: true},
             );
+            if (clean !== null) {
+              scheduleFieldCheck(
+                'paymentReference',
+                'paymentTxRef',
+                clean,
+                studentType !== 'New' ? verifiedMatch?.id : undefined,
+              );
+            }
           }}
           onBlur={() =>
             triggerFieldCheckNow(
@@ -1792,6 +2246,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
           spellCheck={false}
           className="bb-input w-full text-[16px] font-mono placeholder:italic placeholder:font-sans placeholder:text-[var(--text-muted)]"
         />
+        {renderInputGuards('paymentReference')}
         {renderFieldCheckStatus('paymentReference', {
           blockText:
             'This transaction reference has already been submitted in school records. Please enter a different valid receipt reference.',
@@ -2196,6 +2651,9 @@ export const OnlineEnrollmentPage: React.FC = () => {
                     setNewStep(0);
                     setSubmitError('');
                     setFieldChecks({});
+                    setFirewallErrors({});
+                    setInputAnomalies({});
+                    setAddressAutoSplitNote('');
                   }}
                   className="w-full sm:w-auto bb-btn-secondary min-h-[44px] px-5 text-sm font-semibold"
                 >
@@ -2316,8 +2774,16 @@ export const OnlineEnrollmentPage: React.FC = () => {
                         type="button"
                         onClick={() => {
                           setNewAdmissionSubtype('GRADE_9');
+                          setLastGradeCompleted('Grade 8');
                           setGrade(9);
                           setStream('General');
+                          setOebStuCode('');
+                          setPreviousSchool('');
+                          clearFieldCheck('oebStuCode');
+                          setFirewallError('oebStuCode');
+                          setFirewallError('previousSchool');
+                          setInputAnomaly('oebStuCode', null);
+                          setInputAnomaly('previousSchool', null);
                           setSubmitError('');
                         }}
                         className="min-h-[82px] p-3.5 rounded-xl border text-left transition-all flex flex-col justify-between gap-1.5"
@@ -2358,6 +2824,11 @@ export const OnlineEnrollmentPage: React.FC = () => {
                         type="button"
                         onClick={() => {
                           setNewAdmissionSubtype('TRANSFERRED');
+                          if (!['Grade 8', 'Grade 9', 'Grade 10', 'Grade 11'].includes(lastGradeCompleted)) {
+                            setLastGradeCompleted('Grade 8');
+                            setGrade(9);
+                            setStream('General');
+                          }
                           setSubmitError('');
                         }}
                         className="min-h-[82px] p-3.5 rounded-xl border text-left transition-all flex flex-col justify-between gap-1.5"
@@ -2416,31 +2887,42 @@ export const OnlineEnrollmentPage: React.FC = () => {
                       </p>
                     </div>
 
-                    <div className="flex flex-col sm:flex-row gap-2">
-                      <input
-                        type="text"
-                        value={enrInput}
-                        onChange={(e) => {
-                          setEnrInput(e.target.value.toUpperCase());
-                          setVerifiedMatch(null);
-                          setVerifyError('');
-                        }}
-                        placeholder="e.g., ENR-2026-0001"
-                        className="bb-input flex-1 text-[16px] font-mono placeholder:italic placeholder:font-sans placeholder:text-[var(--text-muted)]"
-                        autoCapitalize="characters"
-                        autoCorrect="off"
-                        spellCheck={false}
-                      />
-                      <button
-                        type="button"
-                        onClick={() => void handleVerifyEnr(enrInput)}
-                        disabled={verifyBusy}
-                        className="min-h-[46px] px-5 rounded-xl text-sm font-bold text-white inline-flex items-center justify-center gap-2 shrink-0 disabled:opacity-60"
-                        style={{backgroundColor: '#0B2545'}}
-                      >
-                        {verifyBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
-                        <span>Verify ID</span>
-                      </button>
+                    <div className="space-y-1.5">
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          type="text"
+                          value={enrInput}
+                          onChange={(e) => {
+                            const clean = handleGuardedTextChange(
+                              'enrInput',
+                              'referenceId',
+                              e.target.value,
+                              setEnrInput,
+                              {uppercase: true, detectAnomaly: false},
+                            );
+                            if (clean !== null) {
+                              setVerifiedMatch(null);
+                              setVerifyError('');
+                            }
+                          }}
+                          placeholder="e.g., ENR-2026-0001"
+                          className="bb-input flex-1 text-[16px] font-mono placeholder:italic placeholder:font-sans placeholder:text-[var(--text-muted)]"
+                          autoCapitalize="characters"
+                          autoCorrect="off"
+                          spellCheck={false}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void handleVerifyEnr(enrInput)}
+                          disabled={verifyBusy || Boolean(firewallErrors.enrInput)}
+                          className="min-h-[46px] px-5 rounded-xl text-sm font-bold text-white inline-flex items-center justify-center gap-2 shrink-0 disabled:opacity-60"
+                          style={{backgroundColor: '#0B2545'}}
+                        >
+                          {verifyBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
+                          <span>Verify ID</span>
+                        </button>
+                      </div>
+                      {renderInputGuards('enrInput')}
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -2552,45 +3034,59 @@ export const OnlineEnrollmentPage: React.FC = () => {
                       </div>
                     )}
 
-                    <div className="pt-2 border-t space-y-1.5" style={{borderColor: 'var(--border-subtle)'}}>
-                      <label htmlFor="returning-oeb-stu" className="block text-xs font-semibold">
-                        OEB Student ID (STU Number) (optional)
-                      </label>
-                      <input
-                        id="returning-oeb-stu"
-                        type="text"
-                        inputMode="numeric"
-                        maxLength={20}
-                        value={returningOebStuCode}
-                        onChange={(e) => {
-                          const nextVal = normalizeOebStuCode(e.target.value);
-                          setReturningOebStuCode(nextVal);
-                          scheduleFieldCheck(
-                            'returningOebStuCode',
-                            'oebStuCode',
-                            nextVal,
-                            verifiedMatch?.id,
-                          );
-                        }}
-                        onBlur={() =>
-                          triggerFieldCheckNow(
-                            'returningOebStuCode',
-                            'oebStuCode',
-                            returningOebStuCode,
-                            verifiedMatch?.id,
-                          )
-                        }
-                        placeholder="e.g., 104829537"
-                        className="bb-input w-full sm:max-w-xs text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
-                      />
-                      {renderFieldCheckStatus('returningOebStuCode', {
-                        blockText:
-                          'This OEB Student ID (STU Number) is already registered to another student record. Please verify your STU number or leave it blank.',
-                      })}
-                      <p className="text-[11px]" style={{color: 'var(--text-muted)'}}>
-                        Digits only (no letters or STU- prefix). Enter if you have your permanent Oromia Education Bureau STU ID.
+                    {verifiedMatch && !verifiedMatch.hasOebStuCode && (
+                      <div className="pt-2 border-t space-y-1.5" style={{borderColor: 'var(--border-subtle)'}}>
+                        <label htmlFor="returning-oeb-stu" className="block text-xs font-semibold">
+                          OEB Student ID (STU Number) (optional)
+                        </label>
+                        <input
+                          id="returning-oeb-stu"
+                          type="text"
+                          inputMode="numeric"
+                          maxLength={32}
+                          value={returningOebStuCode}
+                          onChange={(e) => {
+                            const nextVal = handleGuardedNumericChange(
+                              'returningOebStuCode',
+                              normalizeOebStuCode,
+                              e.target.value,
+                              setReturningOebStuCode,
+                            );
+                            if (nextVal !== null) {
+                              scheduleFieldCheck(
+                                'returningOebStuCode',
+                                'oebStuCode',
+                                nextVal,
+                                verifiedMatch?.id,
+                              );
+                            }
+                          }}
+                          onBlur={() =>
+                            triggerFieldCheckNow(
+                              'returningOebStuCode',
+                              'oebStuCode',
+                              returningOebStuCode,
+                              verifiedMatch?.id,
+                            )
+                          }
+                          placeholder="e.g., 104829537"
+                          className="bb-input w-full sm:max-w-xs text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
+                        />
+                        {renderInputGuards('returningOebStuCode')}
+                        {renderFieldCheckStatus('returningOebStuCode', {
+                          blockText:
+                            'This OEB Student ID (STU Number) is already registered to another student record. Please verify your STU number or leave it blank.',
+                        })}
+                        <p className="text-[11px]" style={{color: 'var(--text-muted)'}}>
+                          Digits only (no letters or STU- prefix). Enter if you have your permanent Oromia Education Bureau STU ID.
+                        </p>
+                      </div>
+                    )}
+                    {verifiedMatch && verifiedMatch.hasOebStuCode && (
+                      <p className="text-xs font-semibold text-emerald-700 pt-1">
+                        Permanent OEB Student ID (STU Number) is already on file for this record.
                       </p>
-                    </div>
+                    )}
                   </section>
 
                   <section
@@ -2620,7 +3116,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
 
                   <button
                     type="submit"
-                    disabled={submitting || !verifiedMatch || hasReturningBlockConflict}
+                    disabled={submitting || !verifiedMatch || hasReturningBlockConflict || hasReturningFirewallError}
                     className="w-full min-h-[50px] px-5 rounded-xl text-sm font-bold text-white inline-flex items-center justify-center gap-2 disabled:opacity-60"
                     style={{backgroundColor: '#0B2545'}}
                   >
@@ -2795,14 +3291,21 @@ export const OnlineEnrollmentPage: React.FC = () => {
                             required
                             value={fullName}
                             onChange={(e) => {
-                              const nextVal = e.target.value;
-                              setFullName(nextVal);
-                              scheduleFieldCheck('fullName', 'fullName', nextVal);
+                              const nextVal = handleGuardedTextChange(
+                                'fullName',
+                                'personName',
+                                e.target.value,
+                                setFullName,
+                              );
+                              if (nextVal !== null) {
+                                scheduleFieldCheck('fullName', 'fullName', nextVal);
+                              }
                             }}
                             onBlur={() => triggerFieldCheckNow('fullName', 'fullName', fullName)}
                             placeholder="e.g., Chaltu Gemechu Tadesse"
                             className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
                           />
+                          {renderInputGuards('fullName')}
                           {renderFieldCheckStatus('fullName', {
                             warnText:
                               'This exact name already exists in Biftu Bari Secondary School records. If you are already a student here, please switch to Returning Student (Promoted / Repeated).',
@@ -2816,9 +3319,15 @@ export const OnlineEnrollmentPage: React.FC = () => {
                             type="text"
                             value={motherName}
                             onChange={(e) => {
-                              const nextVal = e.target.value;
-                              setMotherName(nextVal);
-                              scheduleFieldCheck('motherName', 'motherName', nextVal);
+                              const nextVal = handleGuardedTextChange(
+                                'motherName',
+                                'personName',
+                                e.target.value,
+                                setMotherName,
+                              );
+                              if (nextVal !== null) {
+                                scheduleFieldCheck('motherName', 'motherName', nextVal);
+                              }
                             }}
                             onBlur={() =>
                               triggerFieldCheckNow('motherName', 'motherName', motherName)
@@ -2826,6 +3335,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
                             placeholder="e.g., Aster Bekele"
                             className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
                           />
+                          {renderInputGuards('motherName')}
                           {renderFieldCheckStatus('motherName', {
                             warnText:
                               'This mother’s name already appears in Biftu Bari Secondary School records (for example, a sibling). You may continue if registering a different student.',
@@ -2850,14 +3360,21 @@ export const OnlineEnrollmentPage: React.FC = () => {
                             type="tel"
                             value={phone}
                             onChange={(e) => {
-                              const nextVal = e.target.value;
-                              setPhone(nextVal);
-                              scheduleFieldCheck('phone', 'phone', nextVal);
+                              const nextVal = handleGuardedTextChange(
+                                'phone',
+                                'phone',
+                                e.target.value,
+                                setPhone,
+                              );
+                              if (nextVal !== null) {
+                                scheduleFieldCheck('phone', 'phone', nextVal);
+                              }
                             }}
                             onBlur={() => triggerFieldCheckNow('phone', 'phone', phone)}
                             placeholder="e.g., 0911223344"
                             className="bb-input w-full text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
                           />
+                          {renderInputGuards('phone')}
                           {renderFieldCheckStatus('phone', {
                             warnText:
                               'This phone number already exists in Biftu Bari Secondary School records (e.g., a shared family phone). You may edit it or continue.',
@@ -2876,12 +3393,18 @@ export const OnlineEnrollmentPage: React.FC = () => {
                           <input
                             type="text"
                             inputMode="numeric"
-                            maxLength={12}
+                            maxLength={28}
                             value={fin}
                             onChange={(e) => {
-                              const nextVal = normalizeFin(e.target.value);
-                              setFin(nextVal);
-                              scheduleFieldCheck('fin', 'fin', nextVal);
+                              const nextVal = handleGuardedNumericChange(
+                                'fin',
+                                normalizeFin,
+                                e.target.value,
+                                setFin,
+                              );
+                              if (nextVal !== null) {
+                                scheduleFieldCheck('fin', 'fin', nextVal);
+                              }
                             }}
                             onBlur={() => triggerFieldCheckNow('fin', 'fin', fin)}
                             placeholder="e.g., 12 digits"
@@ -2890,6 +3413,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
                           <div className="mt-1 px-2.5 py-1 rounded-lg border text-[11px] font-semibold tabular-data" style={{backgroundColor: 'var(--surface-elevated)', borderColor: 'var(--border-subtle)', color: fin ? 'var(--brand-primary)' : 'var(--text-muted)'}}>
                             {fin ? formatFinGrouped(fin) : 'XXXX XXXX XXXX'}
                           </div>
+                          {renderInputGuards('fin')}
                           {renderFieldCheckStatus('fin', {
                             blockText:
                               'This 12-digit FIN is already registered in school records. Please enter a different valid FIN or leave it blank.',
@@ -2906,12 +3430,18 @@ export const OnlineEnrollmentPage: React.FC = () => {
                           <input
                             type="text"
                             inputMode="numeric"
-                            maxLength={16}
+                            maxLength={32}
                             value={fan}
                             onChange={(e) => {
-                              const nextVal = normalizeFan(e.target.value);
-                              setFan(nextVal);
-                              scheduleFieldCheck('fan', 'fan', nextVal);
+                              const nextVal = handleGuardedNumericChange(
+                                'fan',
+                                normalizeFan,
+                                e.target.value,
+                                setFan,
+                              );
+                              if (nextVal !== null) {
+                                scheduleFieldCheck('fan', 'fan', nextVal);
+                              }
                             }}
                             onBlur={() => triggerFieldCheckNow('fan', 'fan', fan)}
                             placeholder="e.g., 16 digits"
@@ -2920,46 +3450,52 @@ export const OnlineEnrollmentPage: React.FC = () => {
                           <div className="mt-1 px-2.5 py-1 rounded-lg border text-[11px] font-semibold tabular-data" style={{backgroundColor: 'var(--surface-elevated)', borderColor: 'var(--border-subtle)', color: fan ? 'var(--brand-primary)' : 'var(--text-muted)'}}>
                             {fan ? formatFanGrouped(fan) : 'XXXX XXXX XXXX XXXX'}
                           </div>
+                          {renderInputGuards('fan')}
                           {renderFieldCheckStatus('fan', {
                             blockText:
                               'This 16-digit FAN is already registered in school records. Please enter a different valid FAN or leave it blank.',
                           })}
                         </div>
-                        <div className="sm:col-span-2">
-                          <label className="block text-xs font-semibold mb-1">
-                            OEB Student ID (STU Number){' '}
-                            {newAdmissionSubtype === 'TRANSFERRED' ? (
-                              <span className="text-red-600">*</span>
-                            ) : (
-                              <span className="font-normal" style={{color: 'var(--text-muted)'}}>(optional)</span>
-                            )}
-                          </label>
-                          <input
-                            type="text"
-                            inputMode="numeric"
-                            maxLength={20}
-                            required={newAdmissionSubtype === 'TRANSFERRED'}
-                            value={oebStuCode}
-                            onChange={(e) => {
-                              const nextVal = normalizeOebStuCode(e.target.value);
-                              setOebStuCode(nextVal);
-                              scheduleFieldCheck('oebStuCode', 'oebStuCode', nextVal);
-                            }}
-                            onBlur={() =>
-                              triggerFieldCheckNow('oebStuCode', 'oebStuCode', oebStuCode)
-                            }
-                            placeholder="e.g., 104829537"
-                            className="bb-input w-full text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
-                          />
-                          {renderFieldCheckStatus('oebStuCode', {
-                            blockText:
-                              'This OEB Student ID (STU Number) is already registered in school records. Please change it or switch to Returning Student.',
-                            allowSwitchToReturning: true,
-                          })}
-                          <p className="mt-1 text-[11px]" style={{color: 'var(--text-muted)'}}>
-                            Enter your permanent Oromia Education Bureau numeric STU ID (digits only, no letters or STU- prefix).
-                          </p>
-                        </div>
+
+                        {newAdmissionSubtype === 'TRANSFERRED' && (
+                          <div className="sm:col-span-2">
+                            <label className="block text-xs font-semibold mb-1">
+                              OEB Student ID (STU Number) <span className="text-red-600">*</span>
+                            </label>
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              maxLength={32}
+                              required
+                              value={oebStuCode}
+                              onChange={(e) => {
+                                const nextVal = handleGuardedNumericChange(
+                                  'oebStuCode',
+                                  normalizeOebStuCode,
+                                  e.target.value,
+                                  setOebStuCode,
+                                );
+                                if (nextVal !== null) {
+                                  scheduleFieldCheck('oebStuCode', 'oebStuCode', nextVal);
+                                }
+                              }}
+                              onBlur={() =>
+                                triggerFieldCheckNow('oebStuCode', 'oebStuCode', oebStuCode)
+                              }
+                              placeholder="e.g., 104829537"
+                              className="bb-input w-full text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
+                            />
+                            {renderInputGuards('oebStuCode')}
+                            {renderFieldCheckStatus('oebStuCode', {
+                              blockText:
+                                'This OEB Student ID (STU Number) is already registered in school records. Please change it or switch to Returning Student.',
+                              allowSwitchToReturning: true,
+                            })}
+                            <p className="mt-1 text-[11px]" style={{color: 'var(--text-muted)'}}>
+                              Enter your permanent Oromia Education Bureau numeric STU ID (digits only, no letters or STU- prefix).
+                            </p>
+                          </div>
+                        )}
                       </div>
                     </div>
                   )}
@@ -2970,111 +3506,87 @@ export const OnlineEnrollmentPage: React.FC = () => {
                       <h2 className="text-base font-bold" style={{color: 'var(--brand-primary)'}}>
                         3. {newAdmissionSubtype === 'GRADE_9' ? 'Grade 9 Placement & Ministry Card' : 'Transfer Placement & Transcript'}
                       </h2>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                        <div>
-                          <label className="block text-xs font-semibold mb-1">Grade Level</label>
-                          <select
-                            value={newAdmissionSubtype === 'GRADE_9' ? 9 : grade}
-                            disabled={newAdmissionSubtype === 'GRADE_9'}
-                            onChange={(e) => setGrade(Number(e.target.value))}
-                            className="bb-input w-full text-[16px] disabled:opacity-75"
-                          >
-                            {newAdmissionSubtype === 'GRADE_9' ? (
-                              <option value={9}>Grade 9</option>
-                            ) : (
-                              [9, 10, 11, 12].map((g) => (
-                                <option key={g} value={g}>Grade {g}</option>
-                              ))
-                            )}
-                          </select>
-                        </div>
 
-                        <div>
-                          <label className="block text-xs font-semibold mb-1">Preferred Section</label>
-                          <select
-                            value={section}
-                            onChange={(e) => setSection(e.target.value)}
-                            className="bb-input w-full text-[16px]"
+                      {newAdmissionSubtype === 'GRADE_9' ? (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                          <div
+                            className="sm:col-span-2 rounded-xl border px-3.5 py-2.5 flex items-center gap-2 text-xs sm:text-sm font-bold"
+                            style={{
+                              backgroundColor: 'var(--brand-soft)',
+                              borderColor: 'rgba(11, 37, 69, 0.25)',
+                              color: '#0B2545',
+                            }}
                           >
-                            {SECTIONS.map((s) => (
-                              <option key={s} value={s}>Section {s}</option>
-                            ))}
-                          </select>
-                        </div>
+                            <GraduationCap className="w-4 h-4 shrink-0" />
+                            <span>Target Placement: Grade 9 • General Stream (From Grade 8)</span>
+                          </div>
 
-                        {newAdmissionSubtype === 'TRANSFERRED' && grade >= 11 && (
                           <div className="sm:col-span-2">
-                            <label className="block text-xs font-semibold mb-1">Stream</label>
+                            <label className="block text-xs font-semibold mb-1">Preferred Section</label>
                             <select
-                              value={stream}
-                              onChange={(e) => setStream(e.target.value as StreamType)}
+                              value={section}
+                              onChange={(e) => setSection(e.target.value)}
                               className="bb-input w-full text-[16px]"
                             >
-                              <option value="Natural Science">Natural Science</option>
-                              <option value="Social Science">Social Science</option>
+                              {SECTIONS.map((s) => (
+                                <option key={s} value={s}>Section {s}</option>
+                              ))}
                             </select>
                           </div>
-                        )}
 
-                        {newAdmissionSubtype === 'GRADE_9' ? (
-                          <>
-                            <div className="sm:col-span-2">
-                              <div className="flex items-center justify-between mb-1">
-                                <label className="text-xs font-semibold">
-                                  Grade 8 Ministry Admission Code <span className="text-red-600">*</span>
-                                </label>
-                                <span
-                                  className="text-[11px] font-bold tabular-data"
-                                  style={{color: grade8AdmissionCode.length === 7 ? 'var(--status-success-text)' : 'var(--text-muted)'}}
-                                >
-                                  {grade8AdmissionCode.length}/7
-                                </span>
-                              </div>
-                              <input
-                                type="text"
-                                inputMode="numeric"
-                                maxLength={7}
-                                required
-                                value={grade8AdmissionCode}
-                                onChange={(e) => {
-                                  const nextVal = normalizeGrade8AdmissionCode(e.target.value);
-                                  setGrade8AdmissionCode(nextVal);
+                          <div className="sm:col-span-2">
+                            <div className="flex items-center justify-between mb-1">
+                              <label className="text-xs font-semibold">
+                                Grade 8 Ministry Admission Code <span className="text-red-600">*</span>
+                              </label>
+                              <span
+                                className="text-[11px] font-bold tabular-data"
+                                style={{color: grade8AdmissionCode.length === 7 ? 'var(--status-success-text)' : 'var(--text-muted)'}}
+                              >
+                                {grade8AdmissionCode.length}/7
+                              </span>
+                            </div>
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              maxLength={24}
+                              required
+                              value={grade8AdmissionCode}
+                              onChange={(e) => {
+                                const nextVal = handleGuardedNumericChange(
+                                  'grade8AdmissionCode',
+                                  normalizeGrade8AdmissionCode,
+                                  e.target.value,
+                                  setGrade8AdmissionCode,
+                                );
+                                if (nextVal !== null) {
                                   scheduleFieldCheck(
                                     'grade8AdmissionCode',
                                     'grade8AdmissionCode',
                                     nextVal,
                                   );
-                                }}
-                                onBlur={() =>
-                                  triggerFieldCheckNow(
-                                    'grade8AdmissionCode',
-                                    'grade8AdmissionCode',
-                                    grade8AdmissionCode,
-                                  )
                                 }
-                                placeholder="e.g., 0054391"
-                                className="bb-input w-full text-[16px] tabular-data font-mono placeholder:italic placeholder:font-sans placeholder:text-[var(--text-muted)]"
-                              />
-                              {renderFieldCheckStatus('grade8AdmissionCode', {
-                                blockText:
-                                  'This Grade 8 Ministry admission code is already registered in school records. Please verify your code or switch to Returning Student.',
-                                allowSwitchToReturning: true,
-                              })}
-                              <p className="mt-1 text-[11px]" style={{color: 'var(--text-muted)'}}>
-                                Enter your 7-digit Grade 8 Ministry admission number including leading zeros.
-                              </p>
-                            </div>
-
-                            <div className="sm:col-span-2">
-                              <label className="block text-xs font-semibold mb-1">Previous School Name (optional)</label>
-                              <input
-                                type="text"
-                                value={previousSchool}
-                                onChange={(e) => setPreviousSchool(e.target.value)}
-                                placeholder="e.g., Kore Primary School"
-                                className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
-                              />
-                            </div>
+                              }}
+                              onBlur={() =>
+                                triggerFieldCheckNow(
+                                  'grade8AdmissionCode',
+                                  'grade8AdmissionCode',
+                                  grade8AdmissionCode,
+                                )
+                              }
+                              placeholder="e.g., 0054391"
+                              className="bb-input w-full text-[16px] tabular-data font-mono placeholder:italic placeholder:font-sans placeholder:text-[var(--text-muted)]"
+                            />
+                            {renderInputGuards('grade8AdmissionCode')}
+                            {renderFieldCheckStatus('grade8AdmissionCode', {
+                              blockText:
+                                'This Grade 8 Ministry admission code is already registered in school records. Please verify your code or switch to Returning Student.',
+                              allowSwitchToReturning: true,
+                            })}
+                            <p className="mt-1 text-[11px]" style={{color: 'var(--text-muted)'}}>
+                              Enter your 7-digit Grade 8 Ministry admission number including leading zeros.
+                            </p>
+                          </div>
 
                             <div
                               className="sm:col-span-2 rounded-xl p-3.5 border space-y-2.5"
@@ -3163,165 +3675,254 @@ export const OnlineEnrollmentPage: React.FC = () => {
                                 </label>
                               )}
                             </div>
-                          </>
-                        ) : (
-                          <>
-                            <div className="sm:col-span-2">
-                              <label className="block text-xs font-semibold mb-1">
-                                Previous School Name <span className="text-red-600">*</span>
-                              </label>
-                              <input
-                                type="text"
-                                required
-                                value={previousSchool}
-                                onChange={(e) => setPreviousSchool(e.target.value)}
-                                placeholder="e.g., Kore Secondary School"
-                                className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
-                              />
-                            </div>
-
-                            <div>
-                              <label className="block text-xs font-semibold mb-1">Transfer Cert No (optional)</label>
-                              <input
-                                type="text"
-                                value={transferCertNo}
-                                onChange={(e) => {
-                                  const nextVal = e.target.value;
-                                  setTransferCertNo(nextVal);
-                                  scheduleFieldCheck('transferCertNo', 'transferCertNo', nextVal);
-                                }}
-                                onBlur={() =>
-                                  triggerFieldCheckNow(
-                                    'transferCertNo',
-                                    'transferCertNo',
-                                    transferCertNo,
-                                  )
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                          <div>
+                            <label className="block text-xs font-semibold mb-1">
+                              Last Grade Completed <span className="text-red-600">*</span>
+                            </label>
+                            <select
+                              value={lastGradeCompleted}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setLastGradeCompleted(val);
+                                if (val === 'Grade 8') {
+                                  setGrade(9);
+                                  setStream('General');
+                                } else if (val === 'Grade 9') {
+                                  setGrade(10);
+                                  setStream('General');
+                                } else if (val === 'Grade 10') {
+                                  setGrade(11);
+                                  setStream(stream === 'Social Science' ? 'Social Science' : 'Natural Science');
+                                } else if (val === 'Grade 11') {
+                                  setGrade(12);
+                                  setStream(stream === 'Social Science' ? 'Social Science' : 'Natural Science');
                                 }
-                                placeholder="e.g., TR-2018-042"
-                                className="bb-input w-full text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
-                              />
-                              {renderFieldCheckStatus('transferCertNo', {
-                                blockText:
-                                  'This Transfer Certificate number already exists in school records. Please enter a different number or leave it blank.',
-                              })}
-                            </div>
-
-                            <div>
-                              <label className="block text-xs font-semibold mb-1">
-                                Last Grade Completed <span className="text-red-600">*</span>
-                              </label>
-                              <input
-                                type="text"
-                                inputMode="numeric"
-                                required
-                                value={lastGradeCompleted}
-                                onChange={(e) => setLastGradeCompleted(e.target.value.replace(/\D/g, '').slice(0, 2))}
-                                placeholder="e.g., 9"
-                                className="bb-input w-full text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
-                              />
-                            </div>
-
-                            <div className="sm:col-span-2">
-                              <label className="block text-xs font-semibold mb-1">Previous Stream</label>
-                              <input
-                                type="text"
-                                value={previousStream}
-                                onChange={(e) => setPreviousStream(e.target.value)}
-                                placeholder="e.g., General"
-                                className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
-                              />
-                            </div>
-
-                            <div
-                              className="sm:col-span-2 rounded-xl p-3.5 border space-y-2.5"
-                              style={{
-                                backgroundColor: 'var(--surface-elevated)',
-                                borderColor: transcriptBlob || transcriptDataUrl
-                                  ? 'var(--status-success-border)'
-                                  : 'var(--border-strong)',
                               }}
+                              className="bb-input w-full text-[16px]"
                             >
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="text-xs font-bold">
-                                  Previous School Transcript <span className="text-red-600">*</span>
+                              <option value="Grade 8">Grade 8</option>
+                              <option value="Grade 9">Grade 9</option>
+                              <option value="Grade 10">Grade 10</option>
+                              <option value="Grade 11">Grade 11</option>
+                            </select>
+                          </div>
+
+                          <div>
+                            <label className="block text-xs font-semibold mb-1">Target Grade Level</label>
+                            {lastGradeCompleted === 'Grade 10' ? (
+                              <select
+                                value={grade === 12 ? 12 : 11}
+                                onChange={(e) => setGrade(Number(e.target.value))}
+                                className="bb-input w-full text-[16px]"
+                              >
+                                <option value={11}>Grade 11</option>
+                                <option value={12}>Grade 12</option>
+                              </select>
+                            ) : (
+                              <div
+                                className="bb-input w-full text-[15px] font-bold flex items-center justify-between opacity-90"
+                                aria-readonly="true"
+                              >
+                                <span>
+                                  Grade{' '}
+                                  {lastGradeCompleted === 'Grade 8'
+                                    ? 9
+                                    : lastGradeCompleted === 'Grade 9'
+                                      ? 10
+                                      : 12}
+                                </span>
+                                <span className="text-[11px] font-semibold" style={{color: 'var(--text-muted)'}}>
+                                  Locked
                                 </span>
                               </div>
-                              {transcriptBlob || transcriptDataUrl ? (
-                                <div className="space-y-2">
-                                  {transcriptDataUrl && transcriptMimeType !== 'application/pdf' ? (
-                                    <img
-                                      src={transcriptDataUrl}
-                                      alt="Previous transcript preview"
-                                      loading="lazy"
-                                      decoding="async"
-                                      className="w-full h-36 object-contain rounded-lg bg-black/5 border"
-                                      style={{borderColor: 'var(--border-subtle)'}}
-                                    />
-                                  ) : (
-                                    <div
-                                      className="rounded-lg border p-3 flex items-center gap-2.5 bg-white/70"
-                                      style={{borderColor: 'var(--border-subtle)'}}
-                                    >
-                                      <FileText className="w-5 h-5 shrink-0" style={{color: 'var(--brand-primary)'}} />
-                                      <span className="text-xs font-semibold">PDF Document Ready for Upload</span>
-                                    </div>
-                                  )}
-                                  <div className="flex items-center justify-between gap-3 text-[11px]">
-                                    <div className="min-w-0">
-                                      <span className="block font-medium truncate" style={{color: 'var(--text-primary)'}}>
-                                        {transcriptFileName || 'transcript.webp'}
-                                      </span>
-                                      {transcriptSizeNote && (
-                                        <span className="block font-semibold text-emerald-700">
-                                          {transcriptSizeNote}
-                                        </span>
-                                      )}
-                                    </div>
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setTranscriptBlob(null);
-                                        setTranscriptDataUrl('');
-                                        setTranscriptMimeType('');
-                                        setTranscriptFileName('');
-                                        setTranscriptSizeNote('');
-                                      }}
-                                      className="min-h-[36px] px-2 font-semibold text-red-600 shrink-0"
-                                    >
-                                      Remove
-                                    </button>
-                                  </div>
-                                </div>
-                              ) : (
-                                <label
-                                  className="min-h-[82px] rounded-xl border-2 border-dashed flex flex-col items-center justify-center gap-1 p-3 cursor-pointer text-center hover:bg-black/5 transition-colors"
-                                  style={{borderColor: 'var(--border-strong)'}}
-                                >
-                                  {transcriptBusy ? (
-                                    <Loader2 className="w-5 h-5 animate-spin" />
-                                  ) : (
-                                    <Upload className="w-5 h-5" style={{color: 'var(--brand-accent)'}} />
-                                  )}
-                                  <span className="text-xs font-semibold">
-                                    {transcriptBusy
-                                      ? 'Processing transcript...'
-                                      : 'Upload Previous Transcript (Required for Transferred Students)'}
-                                  </span>
-                                  <span className="text-[11px]" style={{color: 'var(--text-muted)'}}>
-                                    PNG, JPEG, WebP (auto-compressed under 450 KB) or PDF (up to 2.5 MB)
-                                  </span>
-                                  <input
-                                    type="file"
-                                    accept="image/png,image/jpeg,image/webp,application/pdf"
-                                    onChange={(e) => void handleTranscriptSelect(e)}
-                                    className="hidden"
-                                  />
-                                </label>
-                              )}
+                            )}
+                          </div>
+
+                          <div>
+                            <label className="block text-xs font-semibold mb-1">Academic Stream</label>
+                            {lastGradeCompleted === 'Grade 10' || lastGradeCompleted === 'Grade 11' ? (
+                              <select
+                                value={stream === 'Social Science' ? 'Social Science' : 'Natural Science'}
+                                onChange={(e) => setStream(e.target.value as StreamType)}
+                                className="bb-input w-full text-[16px]"
+                              >
+                                <option value="Natural Science">Natural Science</option>
+                                <option value="Social Science">Social Science</option>
+                              </select>
+                            ) : (
+                              <div
+                                className="bb-input w-full text-[15px] font-bold flex items-center justify-between opacity-90"
+                                aria-readonly="true"
+                              >
+                                <span>General</span>
+                                <span className="text-[11px] font-semibold" style={{color: 'var(--text-muted)'}}>
+                                  Locked
+                                </span>
+                              </div>
+                            )}
+                          </div>
+
+                          <div>
+                            <label className="block text-xs font-semibold mb-1">Preferred Section</label>
+                            <select
+                              value={section}
+                              onChange={(e) => setSection(e.target.value)}
+                              className="bb-input w-full text-[16px]"
+                            >
+                              {SECTIONS.map((s) => (
+                                <option key={s} value={s}>Section {s}</option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div className="sm:col-span-2">
+                            <label className="block text-xs font-semibold mb-1">
+                              Previous School Name <span className="text-red-600">*</span>
+                            </label>
+                            <input
+                              type="text"
+                              required
+                              value={previousSchool}
+                              onChange={(e) =>
+                                handleGuardedTextChange(
+                                  'previousSchool',
+                                  'schoolName',
+                                  e.target.value,
+                                  setPreviousSchool,
+                                )
+                              }
+                              placeholder="e.g., Kore Secondary School"
+                              className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
+                            />
+                            {renderInputGuards('previousSchool')}
+                          </div>
+
+                          <div className="sm:col-span-2">
+                            <label className="block text-xs font-semibold mb-1">Transfer Cert No (optional)</label>
+                            <input
+                              type="text"
+                              value={transferCertNo}
+                              onChange={(e) => {
+                                const nextVal = handleGuardedTextChange(
+                                  'transferCertNo',
+                                  'referenceId',
+                                  e.target.value,
+                                  setTransferCertNo,
+                                  {uppercase: true},
+                                );
+                                if (nextVal !== null) {
+                                  scheduleFieldCheck('transferCertNo', 'transferCertNo', nextVal);
+                                }
+                              }}
+                              onBlur={() =>
+                                triggerFieldCheckNow(
+                                  'transferCertNo',
+                                  'transferCertNo',
+                                  transferCertNo,
+                                )
+                              }
+                              placeholder="e.g., TR-2018-042"
+                              className="bb-input w-full text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
+                            />
+                            {renderInputGuards('transferCertNo')}
+                            {renderFieldCheckStatus('transferCertNo', {
+                              blockText:
+                                'This Transfer Certificate number already exists in school records. Please enter a different number or leave it blank.',
+                            })}
+                          </div>
+
+                          <div
+                            className="sm:col-span-2 rounded-xl p-3.5 border space-y-2.5"
+                            style={{
+                              backgroundColor: 'var(--surface-elevated)',
+                              borderColor: transcriptBlob || transcriptDataUrl
+                                ? 'var(--status-success-border)'
+                                : 'var(--border-strong)',
+                            }}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-bold">
+                                Previous School Transcript <span className="text-red-600">*</span>
+                              </span>
                             </div>
-                          </>
-                        )}
-                      </div>
+                            {transcriptBlob || transcriptDataUrl ? (
+                              <div className="space-y-2">
+                                {transcriptDataUrl && transcriptMimeType !== 'application/pdf' ? (
+                                  <img
+                                    src={transcriptDataUrl}
+                                    alt="Previous transcript preview"
+                                    loading="lazy"
+                                    decoding="async"
+                                    className="w-full h-36 object-contain rounded-lg bg-black/5 border"
+                                    style={{borderColor: 'var(--border-subtle)'}}
+                                  />
+                                ) : (
+                                  <div
+                                    className="rounded-lg border p-3 flex items-center gap-2.5 bg-white/70"
+                                    style={{borderColor: 'var(--border-subtle)'}}
+                                  >
+                                    <FileText className="w-5 h-5 shrink-0" style={{color: 'var(--brand-primary)'}} />
+                                    <span className="text-xs font-semibold">PDF Document Ready for Upload</span>
+                                  </div>
+                                )}
+                                <div className="flex items-center justify-between gap-3 text-[11px]">
+                                  <div className="min-w-0">
+                                    <span className="block font-medium truncate" style={{color: 'var(--text-primary)'}}>
+                                      {transcriptFileName || 'transcript.webp'}
+                                    </span>
+                                    {transcriptSizeNote && (
+                                      <span className="block font-semibold text-emerald-700">
+                                        {transcriptSizeNote}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setTranscriptBlob(null);
+                                      setTranscriptDataUrl('');
+                                      setTranscriptMimeType('');
+                                      setTranscriptFileName('');
+                                      setTranscriptSizeNote('');
+                                    }}
+                                    className="min-h-[36px] px-2 font-semibold text-red-600 shrink-0"
+                                  >
+                                    Remove
+                                  </button>
+                                </div>
+                              </div>
+                            ) : (
+                              <label
+                                className="min-h-[82px] rounded-xl border-2 border-dashed flex flex-col items-center justify-center gap-1 p-3 cursor-pointer text-center hover:bg-black/5 transition-colors"
+                                style={{borderColor: 'var(--border-strong)'}}
+                              >
+                                {transcriptBusy ? (
+                                  <Loader2 className="w-5 h-5 animate-spin" />
+                                ) : (
+                                  <Upload className="w-5 h-5" style={{color: 'var(--brand-accent)'}} />
+                                )}
+                                <span className="text-xs font-semibold">
+                                  {transcriptBusy
+                                    ? 'Processing transcript...'
+                                    : 'Upload Previous Transcript (Required for Transferred Students)'}
+                                </span>
+                                <span className="text-[11px]" style={{color: 'var(--text-muted)'}}>
+                                  PNG, JPEG, WebP (auto-compressed under 450 KB) or PDF (up to 2.5 MB)
+                                </span>
+                                <input
+                                  type="file"
+                                  accept="image/png,image/jpeg,image/webp,application/pdf"
+                                  onChange={(e) => void handleTranscriptSelect(e)}
+                                  className="hidden"
+                                />
+                              </label>
+                            )}
+                          </div>
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -3336,32 +3937,19 @@ export const OnlineEnrollmentPage: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => {
-                            setPasteBox(LOCAL_PRESET);
                             setAddressParts(parsePastedAddress(LOCAL_PRESET));
+                            setFirewallError('region');
+                            setFirewallError('zone');
+                            setFirewallError('woreda');
+                            setFirewallError('town');
+                            setFirewallError('kebele');
+                            setAddressAutoSplitNote('Preset filled: Region, Zone, Woreda, Town & Kebele.');
                           }}
                           className="min-h-[36px] px-2.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1 border"
                           style={{borderColor: 'var(--border-subtle)', color: 'var(--brand-accent)'}}
                         >
                           <Sparkles className="w-3.5 h-3.5" />
                           <span>Preset: Kore, West Arsi</span>
-                        </button>
-                      </div>
-
-                      <div className="space-y-2">
-                        <label className="block text-xs font-semibold">Full Address Paste Box (optional)</label>
-                        <textarea
-                          rows={2}
-                          value={pasteBox}
-                          onChange={(e) => setPasteBox(e.target.value)}
-                          placeholder={`e.g., ${LOCAL_PRESET}`}
-                          className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => pasteBox.trim() && setAddressParts(parsePastedAddress(pasteBox))}
-                          className="bb-btn-secondary min-h-[40px] px-4 text-xs font-semibold"
-                        >
-                          Fill Address Fields
                         </button>
                       </div>
 
@@ -3374,10 +3962,63 @@ export const OnlineEnrollmentPage: React.FC = () => {
                             type="text"
                             required
                             value={addressParts.region}
-                            onChange={(e) => setAddressParts({...addressParts, region: e.target.value})}
-                            placeholder="e.g., Oromia"
+                            onPaste={(e) => {
+                              const pasted = e.clipboardData?.getData('text') || '';
+                              if (!pasted) return;
+                              const fw = validateSafeEnrollmentInput('addressField', pasted);
+                              if (!fw.ok) {
+                                e.preventDefault();
+                                setFirewallError('region', fw.error || ENROLLMENT_FIREWALL_BLOCK_MESSAGE);
+                                return;
+                              }
+                              const anomaly = detectEnrollmentInputAnomaly('region', pasted);
+                              setInputAnomaly('region', anomaly);
+                              if (/[,/]/.test(pasted) && pasted.split(/[,/]+/).filter(Boolean).length >= 2) {
+                                e.preventDefault();
+                                const parsed = parsePastedAddress(pasted);
+                                setAddressParts(parsed);
+                                setFirewallError('region');
+                                setFirewallError('zone');
+                                setFirewallError('woreda');
+                                setFirewallError('town');
+                                setFirewallError('kebele');
+                                setAddressAutoSplitNote(
+                                  'Auto-split pasted address into Region, Zone, Woreda, Town & Kebele.',
+                                );
+                              }
+                            }}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              const fw = validateSafeEnrollmentInput('addressField', val);
+                              if (!fw.ok) {
+                                setFirewallError('region', fw.error || ENROLLMENT_FIREWALL_BLOCK_MESSAGE);
+                                return;
+                              }
+                              setFirewallError('region');
+                              setInputAnomaly('region', detectEnrollmentInputAnomaly('region', val));
+                              if (/[,/]/.test(val) && val.split(/[,/]+/).filter((s) => s.trim()).length >= 3) {
+                                setAddressParts(parsePastedAddress(val));
+                                setFirewallError('zone');
+                                setFirewallError('woreda');
+                                setFirewallError('town');
+                                setFirewallError('kebele');
+                                setAddressAutoSplitNote(
+                                  'Auto-split address into Region, Zone, Woreda, Town & Kebele.',
+                                );
+                              } else {
+                                setAddressAutoSplitNote('');
+                                setAddressParts({...addressParts, region: val});
+                              }
+                            }}
+                            placeholder="e.g., Oromia (or paste full address)"
                             className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
                           />
+                          {renderInputGuards('region')}
+                          {addressAutoSplitNote && (
+                            <p className="mt-1 text-[11px] font-semibold text-emerald-700">
+                              {addressAutoSplitNote}
+                            </p>
+                          )}
                         </div>
                         <div>
                           <label className="block text-xs font-semibold mb-1">
@@ -3387,10 +4028,15 @@ export const OnlineEnrollmentPage: React.FC = () => {
                             type="text"
                             required
                             value={addressParts.zone}
-                            onChange={(e) => setAddressParts({...addressParts, zone: e.target.value})}
+                            onChange={(e) =>
+                              handleGuardedTextChange('zone', 'addressField', e.target.value, (val) =>
+                                setAddressParts({...addressParts, zone: val}),
+                              )
+                            }
                             placeholder="e.g., West Arsi Zone"
                             className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
                           />
+                          {renderInputGuards('zone')}
                         </div>
                         <div>
                           <label className="block text-xs font-semibold mb-1">
@@ -3400,20 +4046,30 @@ export const OnlineEnrollmentPage: React.FC = () => {
                             type="text"
                             required
                             value={addressParts.woreda}
-                            onChange={(e) => setAddressParts({...addressParts, woreda: e.target.value})}
+                            onChange={(e) =>
+                              handleGuardedTextChange('woreda', 'addressField', e.target.value, (val) =>
+                                setAddressParts({...addressParts, woreda: val}),
+                              )
+                            }
                             placeholder="e.g., Kore Woreda"
                             className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
                           />
+                          {renderInputGuards('woreda')}
                         </div>
                         <div>
                           <label className="block text-xs font-semibold mb-1">TOWN</label>
                           <input
                             type="text"
                             value={addressParts.town}
-                            onChange={(e) => setAddressParts({...addressParts, town: e.target.value})}
+                            onChange={(e) =>
+                              handleGuardedTextChange('town', 'addressField', e.target.value, (val) =>
+                                setAddressParts({...addressParts, town: val}),
+                              )
+                            }
                             placeholder="e.g., Kore Town"
                             className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
                           />
+                          {renderInputGuards('town')}
                         </div>
                         <div className="sm:col-span-2">
                           <label className="block text-xs font-semibold mb-1">
@@ -3423,10 +4079,15 @@ export const OnlineEnrollmentPage: React.FC = () => {
                             type="text"
                             required
                             value={addressParts.kebele}
-                            onChange={(e) => setAddressParts({...addressParts, kebele: e.target.value})}
+                            onChange={(e) =>
+                              handleGuardedTextChange('kebele', 'addressField', e.target.value, (val) =>
+                                setAddressParts({...addressParts, kebele: val}),
+                              )
+                            }
                             placeholder="e.g., Kore 01 Kebele"
                             className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
                           />
+                          {renderInputGuards('kebele')}
                         </div>
                       </div>
 
@@ -3444,10 +4105,18 @@ export const OnlineEnrollmentPage: React.FC = () => {
                               type="text"
                               required
                               value={emergencyContactName}
-                              onChange={(e) => setEmergencyContactName(e.target.value)}
+                              onChange={(e) =>
+                                handleGuardedTextChange(
+                                  'emergencyContactName',
+                                  'personName',
+                                  e.target.value,
+                                  setEmergencyContactName,
+                                )
+                              }
                               placeholder="e.g., Abebe Tadesse"
                               className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
                             />
+                            {renderInputGuards('emergencyContactName')}
                           </div>
                           <div>
                             <label className="block text-xs font-semibold mb-1">
@@ -3459,13 +4128,19 @@ export const OnlineEnrollmentPage: React.FC = () => {
                               required
                               value={emergencyContactNumber}
                               onChange={(e) => {
-                                const nextVal = e.target.value;
-                                setEmergencyContactNumber(nextVal);
-                                scheduleFieldCheck(
+                                const nextVal = handleGuardedTextChange(
                                   'emergencyContactNumber',
-                                  'emergencyContactNumber',
-                                  nextVal,
+                                  'phone',
+                                  e.target.value,
+                                  setEmergencyContactNumber,
                                 );
+                                if (nextVal !== null) {
+                                  scheduleFieldCheck(
+                                    'emergencyContactNumber',
+                                    'emergencyContactNumber',
+                                    nextVal,
+                                  );
+                                }
                               }}
                               onBlur={() =>
                                 triggerFieldCheckNow(
@@ -3477,6 +4152,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
                               placeholder="e.g., 0911223344"
                               className="bb-input w-full text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
                             />
+                            {renderInputGuards('emergencyContactNumber')}
                             {renderFieldCheckStatus('emergencyContactNumber', {
                               warnText:
                                 'This emergency contact number already exists in Biftu Bari Secondary School records (e.g., a parent or sibling). You may change it or continue.',
@@ -3561,7 +4237,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
                     {newStep < 3 ? (
                       <button
                         type="button"
-                        disabled={currentStepHasBlock}
+                        disabled={currentStepHasBlock || currentStepHasFirewallError}
                         onClick={() => {
                           if (validateNewStudentStep(newStep)) {
                             setNewStep((prev) => Math.min(3, prev + 1));
@@ -3576,7 +4252,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
                     ) : (
                       <button
                         type="submit"
-                        disabled={submitting || anyNewFormBlock}
+                        disabled={submitting || anyNewFormBlock || anyNewFirewallError}
                         className="min-h-[48px] px-5 rounded-xl text-xs sm:text-sm font-bold text-white inline-flex items-center gap-2 disabled:opacity-60"
                         style={{backgroundColor: '#0B2545'}}
                       >
@@ -3613,25 +4289,36 @@ export const OnlineEnrollmentPage: React.FC = () => {
               </p>
             </div>
 
-            <form onSubmit={handleTrackStatus} className="flex flex-col sm:flex-row gap-2.5">
-              <input
-                type="text"
-                value={trackCode}
-                onChange={(e) => setTrackCode(e.target.value.toUpperCase())}
-                placeholder="e.g., ENR-2026-0001 or APP-2026-0001"
-                className="bb-input flex-1 text-[16px] font-mono placeholder:italic placeholder:font-sans placeholder:text-[var(--text-muted)]"
-                autoCapitalize="characters"
-                spellCheck={false}
-              />
-              <button
-                type="submit"
-                disabled={trackBusy}
-                className="min-h-[48px] px-5 rounded-xl text-sm font-bold text-white inline-flex items-center justify-center gap-2 shrink-0 disabled:opacity-60"
-                style={{backgroundColor: '#0B2545'}}
-              >
-                {trackBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
-                <span>Check Status</span>
-              </button>
+            <form onSubmit={handleTrackStatus} className="space-y-2">
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <input
+                  type="text"
+                  value={trackCode}
+                  onChange={(e) =>
+                    handleGuardedTextChange(
+                      'trackCode',
+                      'referenceId',
+                      e.target.value,
+                      setTrackCode,
+                      {uppercase: true, detectAnomaly: false},
+                    )
+                  }
+                  placeholder="e.g., ENR-2026-0001 or APP-2026-0001"
+                  className="bb-input flex-1 text-[16px] font-mono placeholder:italic placeholder:font-sans placeholder:text-[var(--text-muted)]"
+                  autoCapitalize="characters"
+                  spellCheck={false}
+                />
+                <button
+                  type="submit"
+                  disabled={trackBusy || Boolean(firewallErrors.trackCode)}
+                  className="min-h-[48px] px-5 rounded-xl text-sm font-bold text-white inline-flex items-center justify-center gap-2 shrink-0 disabled:opacity-60"
+                  style={{backgroundColor: '#0B2545'}}
+                >
+                  {trackBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
+                  <span>Check Status</span>
+                </button>
+              </div>
+              {renderInputGuards('trackCode')}
             </form>
 
             {trackError && (
@@ -3806,10 +4493,19 @@ export const OnlineEnrollmentPage: React.FC = () => {
                   type="text"
                   required
                   value={findFullName}
-                  onChange={(e) => setFindFullName(e.target.value)}
+                  onChange={(e) =>
+                    handleGuardedTextChange(
+                      'findFullName',
+                      'personName',
+                      e.target.value,
+                      setFindFullName,
+                      {detectAnomaly: false},
+                    )
+                  }
                   placeholder="e.g., Chaltu Gemechu Tadesse"
                   className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
                 />
+                {renderInputGuards('findFullName')}
               </div>
 
               <div>
@@ -3839,10 +4535,19 @@ export const OnlineEnrollmentPage: React.FC = () => {
                   inputMode="tel"
                   required
                   value={findEmergencyPhone}
-                  onChange={(e) => setFindEmergencyPhone(e.target.value)}
+                  onChange={(e) =>
+                    handleGuardedTextChange(
+                      'findEmergencyPhone',
+                      'phone',
+                      e.target.value,
+                      setFindEmergencyPhone,
+                      {detectAnomaly: false},
+                    )
+                  }
                   placeholder="e.g., 0911223344"
                   className="bb-input w-full text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
                 />
+                {renderInputGuards('findEmergencyPhone')}
               </div>
 
               {findError && (
@@ -3876,7 +4581,11 @@ export const OnlineEnrollmentPage: React.FC = () => {
 
               <button
                 type="submit"
-                disabled={findBusy}
+                disabled={
+                  findBusy ||
+                  Boolean(firewallErrors.findFullName) ||
+                  Boolean(firewallErrors.findEmergencyPhone)
+                }
                 className="w-full min-h-[48px] px-5 rounded-xl text-sm font-bold text-white inline-flex items-center justify-center gap-2 disabled:opacity-60"
                 style={{backgroundColor: '#0B2545'}}
               >

@@ -28,7 +28,13 @@ import {
   type TelegramBotDeps,
 } from './telegramBot';
 import {isValidTelegramCardSlot, type TelegramCardSlot} from './telegramCardRenderer';
-import {pushApplicantDecisionTelegramAlert} from './telegramEnrollment';
+import {
+  assertCleanEnrollmentPayload,
+  hasUnsafePdfActiveContent,
+  pushApplicantDecisionTelegramAlert,
+  sniffMagicMime,
+  verifySafeBinaryUpload,
+} from './telegramEnrollment';
 import {searchRelaxFullTracks, searchRelaxRadioStations} from './relaxService';
 
 export interface Env {
@@ -98,7 +104,6 @@ const ALLOWED_IMAGE_TYPES = new Set([
   'image/jpeg',
   'image/webp',
   'image/gif',
-  'image/svg+xml',
 ]);
 
 const MAX_MEDIA_BYTES = 5 * 1024 * 1024;
@@ -789,12 +794,14 @@ function parseImageDataUrl(
     dataUrl.trim(),
   );
   if (!match) return null;
-  const contentType = match[1].toLowerCase();
-  if (!ALLOWED_IMAGE_TYPES.has(contentType)) return null;
+  const declaredType = match[1].toLowerCase();
+  if (!ALLOWED_IMAGE_TYPES.has(declaredType)) return null;
   try {
     const bytes = decodeBase64ToBytes(match[2]);
     if (bytes.byteLength === 0 || bytes.byteLength > MAX_MEDIA_BYTES) return null;
-    return {contentType, bytes};
+    const verified = verifySafeBinaryUpload(bytes, ALLOWED_IMAGE_TYPES);
+    if (!verified.ok) return null;
+    return {contentType: verified.contentType, bytes};
   } catch {
     return null;
   }
@@ -1782,8 +1789,16 @@ async function handlePutMedia(
     ) {
       return jsonResponse({error: 'Unsupported image Content-Type'}, 415, corsHeaders);
     }
+    const verified = verifySafeBinaryUpload(new Uint8Array(buf), ALLOWED_IMAGE_TYPES);
+    if (!verified.ok) {
+      return jsonResponse(
+        {error: 'Invalid image file signature. Only PNG, JPEG, WebP, or GIF are allowed.'},
+        415,
+        corsHeaders,
+      );
+    }
     binaryBytes = buf;
-    storedContentType = ALLOWED_IMAGE_TYPES.has(inferredType) ? inferredType : 'image/webp';
+    storedContentType = verified.contentType;
     const rawUpdatedAt = formData.get('updatedAt');
     if (typeof rawUpdatedAt === 'string' && rawUpdatedAt.trim()) {
       updatedAt = normalizeIsoTimestamp(rawUpdatedAt, updatedAt);
@@ -1803,8 +1818,16 @@ async function handlePutMedia(
     if (buf.byteLength > MAX_MEDIA_BYTES) {
       return jsonResponse({error: 'Image exceeds 5 MB limit'}, 413, corsHeaders);
     }
+    const verified = verifySafeBinaryUpload(new Uint8Array(buf), ALLOWED_IMAGE_TYPES);
+    if (!verified.ok) {
+      return jsonResponse(
+        {error: 'Invalid image file signature. Only PNG, JPEG, WebP, or GIF are allowed.'},
+        415,
+        corsHeaders,
+      );
+    }
     binaryBytes = buf;
-    storedContentType = rawType === 'application/octet-stream' ? 'image/png' : rawType;
+    storedContentType = verified.contentType;
   }
 
   const objectKey = `media/${assetKey}`;
@@ -1930,6 +1953,13 @@ async function handlePutIdCardPdf(
   if (!hasPdfMagicHeader(pdfBytes)) {
     return jsonResponse({error: 'Invalid PDF file signature'}, 400, corsHeaders);
   }
+  if (hasUnsafePdfActiveContent(pdfBytes)) {
+    return jsonResponse(
+      {error: 'Unsafe PDF containing active scripts or launch actions is blocked.'},
+      400,
+      corsHeaders,
+    );
+  }
 
   await env.MEDIA.put(r2Key, pdfBytes, {
     httpMetadata: {
@@ -1992,45 +2022,8 @@ async function handleGetIdCardPdf(
 const MAX_TELEGRAM_GUIDE_MEDIA_BYTES = 12 * 1024 * 1024;
 const ALLOWED_TELEGRAM_GUIDE_MEDIA_TYPES = new Set(['video/mp4', 'image/gif', 'image/webp']);
 
-function detectTelegramGuideMediaType(bytes: Uint8Array, declaredType: string): string | null {
-  if (bytes.byteLength < 12) return null;
-  // GIF87a or GIF89a
-  if (
-    bytes[0] === 0x47 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x38 &&
-    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
-    bytes[5] === 0x61
-  ) {
-    return 'image/gif';
-  }
-  // RIFF....WEBP
-  if (
-    bytes[0] === 0x52 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x46 &&
-    bytes[8] === 0x57 &&
-    bytes[9] === 0x45 &&
-    bytes[10] === 0x42 &&
-    bytes[11] === 0x50
-  ) {
-    return 'image/webp';
-  }
-  // ISO BMFF / MP4 ('ftyp' box at offset 4)
-  if (
-    bytes[4] === 0x66 &&
-    bytes[5] === 0x74 &&
-    bytes[6] === 0x79 &&
-    bytes[7] === 0x70
-  ) {
-    return 'video/mp4';
-  }
-  if (ALLOWED_TELEGRAM_GUIDE_MEDIA_TYPES.has(declaredType)) {
-    return declaredType;
-  }
-  return null;
+function detectTelegramGuideMediaType(bytes: Uint8Array, _declaredType: string): string | null {
+  return sniffMagicMime(bytes, ALLOWED_TELEGRAM_GUIDE_MEDIA_TYPES);
 }
 
 async function handleTelegramGuideMedia(
@@ -2376,30 +2369,17 @@ const ALLOWED_TELEGRAM_CELEBRATION_STICKER_TYPES = new Set([
 
 function detectTelegramCelebrationStickerType(
   bytes: Uint8Array,
-  declaredType: string,
-  filename: string,
+  _declaredType: string,
+  _filename: string,
 ): string | null {
   if (bytes.byteLength < 12) return null;
-  if (
-    bytes[0] === 0x52 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x46 &&
-    bytes[8] === 0x57 &&
-    bytes[9] === 0x45 &&
-    bytes[10] === 0x42 &&
-    bytes[11] === 0x50
-  ) {
+  const webpCheck = verifySafeBinaryUpload(bytes, new Set(['image/webp']));
+  if (webpCheck.ok) {
     return 'image/webp';
   }
-  if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
+  if (bytes[0] === 0x1f && bytes[1] === 0x8b && bytes[2] === 0x08) {
     return 'application/x-tgsticker';
   }
-  if (ALLOWED_TELEGRAM_CELEBRATION_STICKER_TYPES.has(declaredType)) {
-    return declaredType;
-  }
-  if (/\.tgs$/i.test(filename)) return 'application/x-tgsticker';
-  if (/\.webp$/i.test(filename)) return 'image/webp';
   return null;
 }
 
@@ -2589,67 +2569,25 @@ const ALLOWED_TELEGRAM_SECTION_CARD_TYPES = new Set([
 
 function detectTelegramSectionCardType(
   u8: Uint8Array,
-  declaredType: string,
-  filename: string,
+  _declaredType: string,
+  _filename: string,
 ): {contentType: string; mediaType: 'photo' | 'animation'; ext: string} | null {
-  if (u8.byteLength >= 8) {
-    // PNG: 89 50 4E 47 0D 0A 1A 0A
-    if (
-      u8[0] === 0x89 &&
-      u8[1] === 0x50 &&
-      u8[2] === 0x4e &&
-      u8[3] === 0x47 &&
-      u8[4] === 0x0d &&
-      u8[5] === 0x0a &&
-      u8[6] === 0x1a &&
-      u8[7] === 0x0a
-    ) {
+  const verified = verifySafeBinaryUpload(u8, ALLOWED_TELEGRAM_SECTION_CARD_TYPES);
+  if (!verified.ok) return null;
+  switch (verified.contentType) {
+    case 'image/png':
       return {contentType: 'image/png', mediaType: 'photo', ext: 'png'};
-    }
-    // JPEG: FF D8 FF
-    if (u8[0] === 0xff && u8[1] === 0xd8 && u8[2] === 0xff) {
+    case 'image/jpeg':
       return {contentType: 'image/jpeg', mediaType: 'photo', ext: 'jpg'};
-    }
-    // GIF: GIF87a / GIF89a
-    if (u8[0] === 0x47 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x38) {
-      return {contentType: 'image/gif', mediaType: 'animation', ext: 'gif'};
-    }
-    // WEBP: RIFF....WEBP
-    if (
-      u8.byteLength >= 12 &&
-      u8[0] === 0x52 &&
-      u8[1] === 0x49 &&
-      u8[2] === 0x46 &&
-      u8[3] === 0x46 &&
-      u8[8] === 0x57 &&
-      u8[9] === 0x45 &&
-      u8[10] === 0x42 &&
-      u8[11] === 0x50
-    ) {
+    case 'image/webp':
       return {contentType: 'image/webp', mediaType: 'photo', ext: 'webp'};
-    }
-    // MP4 / ISO BMFF: ....ftyp
-    if (u8[4] === 0x66 && u8[5] === 0x74 && u8[6] === 0x79 && u8[7] === 0x70) {
+    case 'image/gif':
+      return {contentType: 'image/gif', mediaType: 'animation', ext: 'gif'};
+    case 'video/mp4':
       return {contentType: 'video/mp4', mediaType: 'animation', ext: 'mp4'};
-    }
+    default:
+      return null;
   }
-  const clean = declaredType.split(';')[0].trim().toLowerCase();
-  if (clean === 'image/png' || /\.png$/i.test(filename)) {
-    return {contentType: 'image/png', mediaType: 'photo', ext: 'png'};
-  }
-  if (clean === 'image/jpeg' || /\.(jpe?g)$/i.test(filename)) {
-    return {contentType: 'image/jpeg', mediaType: 'photo', ext: 'jpg'};
-  }
-  if (clean === 'image/webp' || /\.webp$/i.test(filename)) {
-    return {contentType: 'image/webp', mediaType: 'photo', ext: 'webp'};
-  }
-  if (clean === 'image/gif' || /\.gif$/i.test(filename)) {
-    return {contentType: 'image/gif', mediaType: 'animation', ext: 'gif'};
-  }
-  if (clean === 'video/mp4' || /\.mp4$/i.test(filename)) {
-    return {contentType: 'video/mp4', mediaType: 'animation', ext: 'mp4'};
-  }
-  return null;
 }
 
 async function handleTelegramSectionCardMedia(
@@ -4325,7 +4263,38 @@ async function handlePostAdminMaterial(
       }
       attachmentBytes = new Uint8Array(await f.arrayBuffer());
       attachmentName = (f.name || 'attachment').trim().slice(0, 140);
-      attachmentMime = fMime;
+      if (fMime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') {
+        const isZip =
+          attachmentBytes.byteLength >= 4 &&
+          attachmentBytes[0] === 0x50 &&
+          attachmentBytes[1] === 0x4b &&
+          attachmentBytes[2] === 0x03 &&
+          attachmentBytes[3] === 0x04;
+        if (!isZip) {
+          return jsonResponse(
+            {ok: false, error: 'Invalid DOCX file signature.'},
+            400,
+            corsHeaders,
+          );
+        }
+        attachmentMime = fMime;
+      } else {
+        const verified = verifySafeBinaryUpload(attachmentBytes, PUBLIC_TRANSCRIPT_TYPES);
+        if (!verified.ok) {
+          return jsonResponse(
+            {
+              ok: false,
+              error:
+                verified.reason === 'unsafe_pdf'
+                  ? 'Unsafe PDF containing active scripts or launch actions is blocked.'
+                  : 'Invalid attachment file signature.',
+            },
+            400,
+            corsHeaders,
+          );
+        }
+        attachmentMime = verified.contentType;
+      }
     }
   } else {
     try {
@@ -4979,6 +4948,10 @@ async function handleGetPublicVerify(
       : '';
 
   const verified = status === 'Active' && cardStatus === 'Active';
+  const hasOebStuCode =
+    isStudent &&
+    typeof parsedPayload.oebStuCode === 'string' &&
+    /^\d{4,20}$/.test(parsedPayload.oebStuCode.trim());
 
   return jsonResponse(
     {
@@ -4993,6 +4966,7 @@ async function handleGetPublicVerify(
       status,
       cardStatus,
       cardVersion,
+      ...(isStudent ? {hasOebStuCode} : {}),
       ...(cardIssuedAt ? {cardIssuedAt} : {}),
       ...(cardIssuedEpoch !== null ? {cardIssuedEpoch} : {}),
       ...(demoDataPurgedAt ? {demoDataPurgedAt} : {}),
@@ -5839,42 +5813,52 @@ function sniffBinaryMediaType(bytes: Uint8Array, allowed: Set<string>): string |
 async function parseMultipartBinaryUpload(
   part: FormDataEntryValue | null,
   allowed: Set<string>,
-): Promise<{contentType: string; bytes: Uint8Array} | null> {
+): Promise<{ok: true; contentType: string; bytes: Uint8Array} | {ok: false; reason: 'invalid' | 'unsafe_pdf'} | null> {
   if (!part || typeof part !== 'object' || !('arrayBuffer' in part)) {
     return null;
   }
   if (typeof part.size === 'number' && (part.size <= 0 || part.size > MAX_MEDIA_BYTES)) {
-    return null;
+    return {ok: false, reason: 'invalid'};
   }
   try {
     const bytes = new Uint8Array(await part.arrayBuffer());
-    const contentType = sniffBinaryMediaType(bytes, allowed);
-    if (!contentType) return null;
+    const verified = verifySafeBinaryUpload(bytes, allowed);
+    if (!verified.ok) {
+      return {ok: false, reason: verified.reason === 'unsafe_pdf' ? 'unsafe_pdf' : 'invalid'};
+    }
+    const contentType = verified.contentType;
     const limit = contentType === 'application/pdf' ? MAX_PUBLIC_PDF_BYTES : MAX_MEDIA_BYTES;
-    if (bytes.byteLength === 0 || bytes.byteLength > limit) return null;
-    return {contentType, bytes};
+    if (bytes.byteLength === 0 || bytes.byteLength > limit) {
+      return {ok: false, reason: 'invalid'};
+    }
+    return {ok: true, contentType, bytes};
   } catch {
-    return null;
+    return {ok: false, reason: 'invalid'};
   }
 }
 
 function parsePublicTranscriptUpload(
   dataUrl: unknown,
-): {contentType: string; bytes: Uint8Array} | null {
+): {ok: true; contentType: string; bytes: Uint8Array} | {ok: false; reason: 'invalid' | 'unsafe_pdf'} | null {
   if (typeof dataUrl !== 'string' || !dataUrl.trim()) return null;
   const match = /^data:(image\/[a-zA-Z0-9.+-]+|application\/pdf);base64,([A-Za-z0-9+/=\s]+)$/.exec(
     dataUrl.trim(),
   );
-  if (!match) return null;
-  const contentType = match[1].toLowerCase();
-  if (!PUBLIC_TRANSCRIPT_TYPES.has(contentType)) return null;
+  if (!match) return {ok: false, reason: 'invalid'};
+  const declaredType = match[1].toLowerCase();
+  if (!PUBLIC_TRANSCRIPT_TYPES.has(declaredType)) return {ok: false, reason: 'invalid'};
   try {
     const bytes = decodeBase64ToBytes(match[2]);
+    const verified = verifySafeBinaryUpload(bytes, PUBLIC_TRANSCRIPT_TYPES);
+    if (!verified.ok) {
+      return {ok: false, reason: verified.reason === 'unsafe_pdf' ? 'unsafe_pdf' : 'invalid'};
+    }
+    const contentType = verified.contentType;
     const limit = contentType === 'application/pdf' ? MAX_PUBLIC_PDF_BYTES : MAX_MEDIA_BYTES;
-    if (bytes.byteLength === 0 || bytes.byteLength > limit) return null;
-    return {contentType, bytes};
+    if (bytes.byteLength === 0 || bytes.byteLength > limit) return {ok: false, reason: 'invalid'};
+    return {ok: true, contentType, bytes};
   } catch {
-    return null;
+    return {ok: false, reason: 'invalid'};
   }
 }
 
@@ -5961,6 +5945,15 @@ async function handlePostPublicEnroll(
     return jsonResponse({ok: false, error: 'Please select a valid student type.'}, 400, publicCors);
   }
 
+  const firewallPrecheck = assertCleanEnrollmentPayload(body, {studentType});
+  if (!firewallPrecheck.ok) {
+    return jsonResponse(
+      {ok: false, error: firewallPrecheck.error, field: firewallPrecheck.field},
+      400,
+      publicCors,
+    );
+  }
+
   let newAdmissionSubtype: NewAdmissionSubtype | null = null;
   let applicantProfile: Record<string, unknown>;
   let portrait: {contentType: string; bytes: Uint8Array} | null = null;
@@ -5971,10 +5964,13 @@ async function handlePostPublicEnroll(
 
   const paymentTxRef = normalizePaymentTxRef(body.paymentTxRef || body.paymentReference);
 
-  const receipt = isMultipart
-    ? (await parseMultipartBinaryUpload(multipartReceiptPart, PUBLIC_UPLOAD_IMAGE_TYPES)) ??
-      parsePublicImageUpload(body.receiptDataUrl)
-    : parsePublicImageUpload(body.receiptDataUrl);
+  const receiptPartRes = isMultipart && multipartReceiptPart
+    ? await parseMultipartBinaryUpload(multipartReceiptPart, PUBLIC_UPLOAD_IMAGE_TYPES)
+    : null;
+  const receipt =
+    receiptPartRes && receiptPartRes.ok
+      ? {contentType: receiptPartRes.contentType, bytes: receiptPartRes.bytes}
+      : parsePublicImageUpload(body.receiptDataUrl);
   if (!receipt) {
     return jsonResponse(
       {
@@ -6103,7 +6099,7 @@ async function handlePostPublicEnroll(
     const fullName = sanitizeOptionalText(body.fullName, 120);
     const gender = body.gender === 'Male' || body.gender === 'Female' ? body.gender : null;
     const dateOfBirth = sanitizeOptionalText(body.dateOfBirth, 20);
-    const gradeNum =
+    let gradeNum =
       newAdmissionSubtype === 'GRADE_9' ? 9 : Number(body.grade);
     const section = sanitizeOptionalText(body.section, 12).toUpperCase() || 'A';
 
@@ -6168,10 +6164,13 @@ async function handlePostPublicEnroll(
     }
 
     // Mandatory portrait selfie on ?enroll=1 for all New applicants
-    portrait = isMultipart
-      ? (await parseMultipartBinaryUpload(multipartPortraitPart, PUBLIC_UPLOAD_IMAGE_TYPES)) ??
-        parsePublicImageUpload(body.portraitDataUrl)
-      : parsePublicImageUpload(body.portraitDataUrl);
+    const portraitPartRes = isMultipart && multipartPortraitPart
+      ? await parseMultipartBinaryUpload(multipartPortraitPart, PUBLIC_UPLOAD_IMAGE_TYPES)
+      : null;
+    portrait =
+      portraitPartRes && portraitPartRes.ok
+        ? {contentType: portraitPartRes.contentType, bytes: portraitPartRes.bytes}
+        : parsePublicImageUpload(body.portraitDataUrl);
     if (!portrait) {
       return jsonResponse(
         {
@@ -6223,21 +6222,23 @@ async function handlePostPublicEnroll(
       }
       validatedOebStuCode = optOebCheck;
 
-      ministryCard = isMultipart
-        ? (await parseMultipartBinaryUpload(multipartMinistryCardPart, PUBLIC_TRANSCRIPT_TYPES)) ??
-          parsePublicTranscriptUpload(body.grade8MinistryCardDataUrl ?? body.ministryCardDataUrl)
+      const ministryRes = isMultipart && multipartMinistryCardPart
+        ? await parseMultipartBinaryUpload(multipartMinistryCardPart, PUBLIC_TRANSCRIPT_TYPES)
         : parsePublicTranscriptUpload(body.grade8MinistryCardDataUrl ?? body.ministryCardDataUrl);
-      if (!ministryCard) {
+      if (!ministryRes || !ministryRes.ok) {
         return jsonResponse(
           {
             ok: false,
             error:
-              'Grade 8 Ministry Card / Certificate (PNG, JPEG, WebP, or PDF up to 2.5 MB) is required for New Grade 9 applicants.',
+              ministryRes && !ministryRes.ok && ministryRes.reason === 'unsafe_pdf'
+                ? 'Unsafe PDF containing active scripts or launch actions (/JavaScript, /JS, /OpenAction, or /Launch) is blocked.'
+                : 'Grade 8 Ministry Card / Certificate (PNG, JPEG, WebP, or PDF up to 2.5 MB) is required for New Grade 9 applicants.',
           },
           400,
           publicCors,
         );
       }
+      ministryCard = {contentType: ministryRes.contentType, bytes: ministryRes.bytes};
 
       // Optional transcript if supplied
       const hasOptTranscript =
@@ -6247,12 +6248,44 @@ async function handlePostPublicEnroll(
         'arrayBuffer' in multipartTranscriptPart &&
         multipartTranscriptPart.size > 0;
       if (hasOptTranscript) {
-        transcript = await parseMultipartBinaryUpload(multipartTranscriptPart, PUBLIC_TRANSCRIPT_TYPES);
+        const optTrRes = await parseMultipartBinaryUpload(multipartTranscriptPart, PUBLIC_TRANSCRIPT_TYPES);
+        if (optTrRes && !optTrRes.ok) {
+          return jsonResponse(
+            {
+              ok: false,
+              error:
+                optTrRes.reason === 'unsafe_pdf'
+                  ? 'Unsafe PDF containing active scripts or launch actions is blocked.'
+                  : 'Invalid transcript upload format.',
+            },
+            400,
+            publicCors,
+          );
+        }
+        if (optTrRes && optTrRes.ok) {
+          transcript = {contentType: optTrRes.contentType, bytes: optTrRes.bytes};
+        }
       } else if (body.transcriptDataUrl) {
-        transcript = parsePublicTranscriptUpload(body.transcriptDataUrl);
+        const optTrRes = parsePublicTranscriptUpload(body.transcriptDataUrl);
+        if (optTrRes && !optTrRes.ok) {
+          return jsonResponse(
+            {
+              ok: false,
+              error:
+                optTrRes.reason === 'unsafe_pdf'
+                  ? 'Unsafe PDF containing active scripts or launch actions is blocked.'
+                  : 'Invalid transcript upload format.',
+            },
+            400,
+            publicCors,
+          );
+        }
+        if (optTrRes && optTrRes.ok) {
+          transcript = {contentType: optTrRes.contentType, bytes: optTrRes.bytes};
+        }
       }
-      previousSchool = sanitizeOptionalText(body.previousSchool, 140);
-      lastGrade = sanitizeOptionalText(body.lastGrade ?? body.lastGradeCompleted, 32) || 'Grade 8';
+      gradeNum = 9;
+      lastGrade = 'Grade 8';
     } else {
       // TRANSFERRED
       const rawReqOeb =
@@ -6280,30 +6313,50 @@ async function handlePostPublicEnroll(
         );
       }
 
-      lastGrade = sanitizeOptionalText(body.lastGrade ?? body.lastGradeCompleted, 40);
-      if (!lastGrade) {
+      const rawLast = sanitizeOptionalText(body.lastGrade ?? body.lastGradeCompleted, 40);
+      if (/^grade\s*8$|^8$/i.test(rawLast)) {
+        lastGrade = 'Grade 8';
+        gradeNum = 9;
+      } else if (/^grade\s*9$|^9$/i.test(rawLast)) {
+        lastGrade = 'Grade 9';
+        gradeNum = 10;
+      } else if (/^grade\s*10$|^10$/i.test(rawLast)) {
+        lastGrade = 'Grade 10';
+        if (gradeNum !== 11 && gradeNum !== 12) {
+          return jsonResponse(
+            {ok: false, error: 'Students transferring after Grade 10 must enroll in Grade 11 or Grade 12.'},
+            400,
+            publicCors,
+          );
+        }
+      } else if (/^grade\s*11$|^11$/i.test(rawLast)) {
+        lastGrade = 'Grade 11';
+        gradeNum = 12;
+      } else {
         return jsonResponse(
-          {ok: false, error: 'Last Completed Grade/Stream is required for transferred students.'},
+          {ok: false, error: 'Last Completed Grade must be Grade 8, Grade 9, Grade 10, or Grade 11.'},
           400,
           publicCors,
         );
       }
 
-      transcript = isMultipart
-        ? (await parseMultipartBinaryUpload(multipartTranscriptPart, PUBLIC_TRANSCRIPT_TYPES)) ??
-          parsePublicTranscriptUpload(body.transcriptDataUrl)
+      const transcriptRes = isMultipart && multipartTranscriptPart
+        ? await parseMultipartBinaryUpload(multipartTranscriptPart, PUBLIC_TRANSCRIPT_TYPES)
         : parsePublicTranscriptUpload(body.transcriptDataUrl);
-      if (!transcript) {
+      if (!transcriptRes || !transcriptRes.ok) {
         return jsonResponse(
           {
             ok: false,
             error:
-              'A valid Previous School Transcript upload (PNG, JPEG, WebP, or PDF up to 2.5 MB) is required for transferred students.',
+              transcriptRes && !transcriptRes.ok && transcriptRes.reason === 'unsafe_pdf'
+                ? 'Unsafe PDF containing active scripts or launch actions (/JavaScript, /JS, /OpenAction, or /Launch) is blocked.'
+                : 'A valid Previous School Transcript upload (PNG, JPEG, WebP, or PDF up to 2.5 MB) is required for transferred students.',
           },
           400,
           publicCors,
         );
       }
+      transcript = {contentType: transcriptRes.contentType, bytes: transcriptRes.bytes};
     }
 
     const stream =
@@ -6360,12 +6413,23 @@ async function handlePostPublicEnroll(
       ...(previousSchool ? {previousSchool} : {}),
       transferCertNo: sanitizeOptionalText(body.transferCertNo, 60),
       ...(lastGrade ? {lastGrade, lastGradeCompleted: lastGrade} : {}),
-      previousStream: sanitizeOptionalText(body.previousStream, 40),
       ...(originAddress ? {originAddress} : {}),
       address: addressText,
       paymentTxRef,
       addressParts,
     };
+
+    const profileFirewall = assertCleanEnrollmentPayload(applicantProfile, {
+      studentType,
+      newAdmissionSubtype,
+    });
+    if (!profileFirewall.ok) {
+      return jsonResponse(
+        {ok: false, error: profileFirewall.error, field: profileFirewall.field},
+        400,
+        publicCors,
+      );
+    }
   }
 
   const config = await readPublicEnrollmentConfigFromDb(env.DB);
@@ -11955,7 +12019,7 @@ export default {
       return jsonResponse({error: 'Method not allowed'}, 405, publicCors);
     }
 
-    if (pathname === '/public/enroll') {
+    if (pathname === '/public/enroll' || pathname === '/public/enroll/submit') {
       const publicCors = buildPublicVerifyCorsHeaders();
       if (request.method === 'OPTIONS') {
         return new Response(null, {status: 204, headers: publicCors});

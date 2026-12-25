@@ -235,10 +235,10 @@ export function findMatchingTeacher(
   return null;
 }
 
-/** Parse comma-separated or keyword-tagged Ethiopian address accurately */
+/** Parse comma- or slash-separated or keyword-tagged Ethiopian address accurately */
 export function parsePastedAddress(raw: string): AddressInfo {
   const parts = raw
-    .split(',')
+    .split(/[,/]+/)
     .map((p) => p.trim())
     .filter(Boolean);
 
@@ -759,4 +759,349 @@ export function resolveDirectorSignatory(snapshot: SchoolDatabaseSnapshot): {
     fromTeacherRecord: Boolean(matchedByName),
   };
 }
+
+export type EnrollmentFirewallFieldKind =
+  | 'personName'
+  | 'schoolName'
+  | 'addressField'
+  | 'numericCode'
+  | 'referenceId'
+  | 'phone';
+
+export interface EnrollmentFirewallResult {
+  ok: boolean;
+  error?: string;
+}
+
+export const ENROLLMENT_FIREWALL_BLOCK_MESSAGE =
+  'Links, code, or special script characters are not allowed';
+
+const DANGEROUS_URL_OR_SCHEME_RE =
+  /(?:https?:\/\/|ftp:\/\/|file:\/\/|javascript:|vbscript:|data:|(?:^|[\s(])(?:www\.|t\.me\/|wa\.me\/)|\.(?:com|net|org|io|xyz)(?=$|[^a-zA-Z0-9]))/i;
+const DANGEROUS_TAG_OR_HANDLER_RE =
+  /<\/?\s*[a-zA-Z!?]|<|>|\bon(?:error|load|click|mouseover|focus|submit|change|input)\s*=/i;
+const DANGEROUS_CODE_SYNTAX_RE =
+  /[{}\[\];]|=>|\b(?:function|eval|alert|prompt|confirm)\s*\(/i;
+const DANGEROUS_SQL_RE =
+  /(?:\b(?:SELECT|INSERT|UPDATE|DELETE|DROP|UNION|ALTER|TRUNCATE)\b\s+|--|\/\*|\*\/)/i;
+
+const NAME_AND_SCHOOL_WHITELIST_RE =
+  /^[A-Za-z\u1200-\u137F\u1380-\u139F\u2D80-\u2DDF\uAB00-\uAB2F\s'.-]+$/;
+const ADDRESS_FIELD_WHITELIST_RE =
+  /^[A-Za-z0-9\u1200-\u137F\u1380-\u139F\u2D80-\u2DDF\uAB00-\uAB2F\s,/-]+$/;
+const NUMERIC_CODE_WHITELIST_RE = /^[0-9]+$/;
+const REFERENCE_ID_WHITELIST_RE = /^[A-Z0-9-]+$/;
+const PHONE_WHITELIST_RE = /^[0-9+\s-]+$/;
+
+export function hasDangerousEnrollmentPayload(rawValue: string): boolean {
+  const val = rawValue || '';
+  if (!val) return false;
+  return (
+    DANGEROUS_URL_OR_SCHEME_RE.test(val) ||
+    DANGEROUS_TAG_OR_HANDLER_RE.test(val) ||
+    DANGEROUS_CODE_SYNTAX_RE.test(val) ||
+    DANGEROUS_SQL_RE.test(val)
+  );
+}
+
+/**
+ * Strict input firewall for public online enrollment fields.
+ * Blocks URLs/links, HTML/XML/SVG tags, JS code syntax, SQL injection keywords,
+ * and characters outside each field's strict character whitelist.
+ */
+export function validateSafeEnrollmentInput(
+  fieldKind: EnrollmentFirewallFieldKind,
+  rawValue: string,
+): EnrollmentFirewallResult {
+  const value = rawValue ?? '';
+  if (!value.trim()) {
+    return {ok: true};
+  }
+
+  if (hasDangerousEnrollmentPayload(value)) {
+    return {ok: false, error: ENROLLMENT_FIREWALL_BLOCK_MESSAGE};
+  }
+
+  switch (fieldKind) {
+    case 'personName':
+    case 'schoolName':
+      return NAME_AND_SCHOOL_WHITELIST_RE.test(value)
+        ? {ok: true}
+        : {ok: false, error: ENROLLMENT_FIREWALL_BLOCK_MESSAGE};
+    case 'addressField':
+      return ADDRESS_FIELD_WHITELIST_RE.test(value)
+        ? {ok: true}
+        : {ok: false, error: ENROLLMENT_FIREWALL_BLOCK_MESSAGE};
+    case 'numericCode':
+      return NUMERIC_CODE_WHITELIST_RE.test(value.trim())
+        ? {ok: true}
+        : {ok: false, error: ENROLLMENT_FIREWALL_BLOCK_MESSAGE};
+    case 'referenceId':
+      return REFERENCE_ID_WHITELIST_RE.test(value.trim())
+        ? {ok: true}
+        : {ok: false, error: ENROLLMENT_FIREWALL_BLOCK_MESSAGE};
+    case 'phone':
+      return PHONE_WHITELIST_RE.test(value.trim())
+        ? {ok: true}
+        : {ok: false, error: ENROLLMENT_FIREWALL_BLOCK_MESSAGE};
+    default:
+      return {ok: false, error: ENROLLMENT_FIREWALL_BLOCK_MESSAGE};
+  }
+}
+
+export type EnrollmentAnomalyFieldKey =
+  | 'fullName'
+  | 'motherName'
+  | 'phone'
+  | 'fin'
+  | 'fan'
+  | 'oebStuCode'
+  | 'returningOebStuCode'
+  | 'grade8AdmissionCode'
+  | 'previousSchool'
+  | 'transferCertNo'
+  | 'region'
+  | 'zone'
+  | 'woreda'
+  | 'town'
+  | 'kebele'
+  | 'emergencyContactName'
+  | 'emergencyContactNumber'
+  | 'paymentReference';
+
+export interface EnrollmentInputAnomaly {
+  kind: 'returning_enr_id' | 'cleaned_stu_prefix' | 'cleaned_digits';
+  tone: 'green' | 'amber';
+  message: string;
+  detectedEnrId?: string;
+  cleanedValue?: string;
+}
+
+const RETURNING_ENR_ID_PATTERN = /\bENR-\d{4}-\d{3,5}\b/i;
+
+/**
+ * Smart real-time detector for common public-enrollment entry mistakes:
+ * - ENR-2019-XXXX entered into a New Student field -> offers 1-tap switch to Returning Student
+ * - STU- prefix pasted into OEB STU ID -> auto-cleans digits cleanly with green/amber format badge
+ * - Spaces/dashes pasted into FIN/FAN/Grade 8 Admission Code -> auto-cleans digits cleanly
+ */
+export function detectEnrollmentInputAnomaly(
+  fieldKey: EnrollmentAnomalyFieldKey,
+  rawValue: string,
+): EnrollmentInputAnomaly | null {
+  const val = (rawValue || '').trim();
+  if (!val) return null;
+
+  if (hasDangerousEnrollmentPayload(val)) {
+    return null;
+  }
+
+  const enrMatch = RETURNING_ENR_ID_PATTERN.exec(val);
+  if (enrMatch && fieldKey !== 'returningOebStuCode') {
+    const detectedEnrId = enrMatch[0].toUpperCase();
+    return {
+      kind: 'returning_enr_id',
+      tone: 'amber',
+      detectedEnrId,
+      message: `Detected returning Student ID (${detectedEnrId}). Already a Biftu Bari student?`,
+    };
+  }
+
+  if (fieldKey === 'oebStuCode' || fieldKey === 'returningOebStuCode') {
+    if (/^\s*STU[-:\s_]*\d+/i.test(val)) {
+      const cleanedValue = normalizeOebStuCode(val);
+      return {
+        kind: 'cleaned_stu_prefix',
+        tone: isValidOebStuCode(cleanedValue) ? 'green' : 'amber',
+        cleanedValue,
+        message: isValidOebStuCode(cleanedValue)
+          ? `Removed STU- prefix automatically — saved digits ${cleanedValue} cleanly.`
+          : `Removed STU- prefix (${cleanedValue.length} digits). Enter 4–20 digits total.`,
+      };
+    }
+    if (/[\s-]/.test(val) && /\d/.test(val) && /^[0-9\s-]+$/.test(val)) {
+      const cleanedValue = normalizeOebStuCode(val);
+      return {
+        kind: 'cleaned_digits',
+        tone: isValidOebStuCode(cleanedValue) ? 'green' : 'amber',
+        cleanedValue,
+        message: `Auto-cleaned spaces/dashes — ${cleanedValue.length} digits kept cleanly.`,
+      };
+    }
+  }
+
+  if (fieldKey === 'fin' || fieldKey === 'fan' || fieldKey === 'grade8AdmissionCode') {
+    if (/[\s-]/.test(val) && /\d/.test(val) && /^[0-9\s-]+$/.test(val)) {
+      const cleanedValue =
+        fieldKey === 'fin'
+          ? normalizeFin(val)
+          : fieldKey === 'fan'
+            ? normalizeFan(val)
+            : normalizeGrade8AdmissionCode(val);
+      const targetLen =
+        fieldKey === 'fin' ? 12 : fieldKey === 'fan' ? 16 : 7;
+      const isComplete = cleanedValue.length === targetLen;
+      return {
+        kind: 'cleaned_digits',
+        tone: isComplete ? 'green' : 'amber',
+        cleanedValue,
+        message: isComplete
+          ? `Auto-cleaned spaces/dashes — ${cleanedValue.length}/${targetLen} digits verified.`
+          : `Auto-cleaned spaces/dashes — ${cleanedValue.length}/${targetLen} digits entered.`,
+      };
+    }
+  }
+
+  return null;
+}
+
+const BLOCKED_UPLOAD_EXT_RE =
+  /\.(?:html?|xhtml|svg|js|mjs|cjs|json|exe|dll|bat|cmd|ps1|sh|bash|php|py|pl|rb|xml|swf|jar|apk|msi|vbs)$/i;
+const BLOCKED_UPLOAD_MIME_RE =
+  /^(?:text\/html|text\/javascript|application\/javascript|application\/x-javascript|image\/svg\+xml|application\/json|application\/x-msdownload|application\/x-sh|text\/xml|application\/xhtml\+xml)$/i;
+
+export interface FileUploadFirewallResult {
+  ok: boolean;
+  detectedType?: 'image/jpeg' | 'image/png' | 'image/webp' | 'application/pdf';
+  error?: string;
+}
+
+function readAsciiSlice(bytes: Uint8Array, start: number, end: number): string {
+  let out = '';
+  const limit = Math.min(bytes.length, end);
+  for (let i = start; i < limit; i += 1) {
+    out += String.fromCharCode(bytes[i]);
+  }
+  return out;
+}
+
+/**
+ * Strict binary & extension firewall for public enrollment uploads.
+ * Rejects executable/script/HTML/SVG/JSON extensions, mismatched MIME/headers,
+ * unverified binary signatures, and PDFs containing /JavaScript, /JS, or /Launch.
+ */
+export async function inspectAndValidateUploadFile(
+  file: File,
+  options: {allowPdf: boolean; label: string},
+): Promise<FileUploadFirewallResult> {
+  const fileName = (file.name || '').trim();
+  const mime = (file.type || '').trim().toLowerCase();
+
+  if (BLOCKED_UPLOAD_EXT_RE.test(fileName) || BLOCKED_UPLOAD_MIME_RE.test(mime)) {
+    return {
+      ok: false,
+      error: `Unsafe or unsupported file type blocked for ${options.label}. Only clean JPEG, PNG, WebP${options.allowPdf ? ', or PDF' : ''} files are allowed.`,
+    };
+  }
+
+  if (file.size <= 0) {
+    return {
+      ok: false,
+      error: `Selected ${options.label} file is empty.`,
+    };
+  }
+
+  const maxScanBytes = options.allowPdf ? Math.min(file.size, 2.5 * 1024 * 1024 + 1024) : 512;
+  let bytes: Uint8Array;
+  try {
+    const buffer = await file.slice(0, maxScanBytes).arrayBuffer();
+    bytes = new Uint8Array(buffer);
+  } catch {
+    return {
+      ok: false,
+      error: `Could not read ${options.label} file header for security verification.`,
+    };
+  }
+
+  if (bytes.length < 12) {
+    return {
+      ok: false,
+      error: `Invalid or corrupted ${options.label} file header.`,
+    };
+  }
+
+  const isJpeg = bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  const isPng =
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a;
+  const isWebp =
+    readAsciiSlice(bytes, 0, 4) === 'RIFF' &&
+    readAsciiSlice(bytes, 8, 12) === 'WEBP';
+  const isPdf = readAsciiSlice(bytes, 0, 5) === '%PDF-';
+
+  const headSnippet = readAsciiSlice(bytes, 0, 256).toLowerCase();
+  if (
+    headSnippet.includes('<script') ||
+    headSnippet.includes('<svg') ||
+    headSnippet.includes('<html') ||
+    headSnippet.includes('<!doctype html')
+  ) {
+    return {
+      ok: false,
+      error: `Links, code, or special script payloads are blocked in ${options.label}.`,
+    };
+  }
+
+  if (isPdf) {
+    if (!options.allowPdf) {
+      return {
+        ok: false,
+        error: `${options.label} must be a verified JPEG, PNG, or WebP image (PDF not accepted here).`,
+      };
+    }
+    const lowerName = fileName.toLowerCase();
+    if (lowerName && /\.[a-z0-9]+$/.test(lowerName) && !lowerName.endsWith('.pdf')) {
+      return {
+        ok: false,
+        error: `File extension does not match PDF binary signature for ${options.label}.`,
+      };
+    }
+    let fullPdfText = '';
+    try {
+      const fullBuf =
+        file.size <= maxScanBytes
+          ? bytes
+          : new Uint8Array(await file.slice(0, 2.5 * 1024 * 1024).arrayBuffer());
+      const decoder = new TextDecoder('latin1');
+      fullPdfText = decoder.decode(fullBuf);
+    } catch {
+      fullPdfText = readAsciiSlice(bytes, 0, bytes.length);
+    }
+    if (/\/(?:JavaScript|JS|Launch)(?=[\s<\[(\/>]|$)/.test(fullPdfText)) {
+      return {
+        ok: false,
+        error: `Unsafe PDF blocked: ${options.label} contains active script or launch actions (/JavaScript, /JS, or /Launch). Upload a clean flat PDF or photo instead.`,
+      };
+    }
+    return {ok: true, detectedType: 'application/pdf'};
+  }
+
+  if (isJpeg || isPng || isWebp) {
+    const detectedType = isJpeg
+      ? 'image/jpeg'
+      : isPng
+        ? 'image/png'
+        : 'image/webp';
+    const lowerName = fileName.toLowerCase();
+    if (lowerName && !/\.(?:jpe?g|png|webp)$/.test(lowerName)) {
+      return {
+        ok: false,
+        error: `Unsupported file extension for ${options.label}. Rename or export as JPEG, PNG, or WebP.`,
+      };
+    }
+    return {ok: true, detectedType};
+  }
+
+  return {
+    ok: false,
+    error: `Blocked unverified file for ${options.label}: binary header does not match JPEG, PNG, WebP${options.allowPdf ? ', or PDF' : ''}.`,
+  };
+}
+
 
