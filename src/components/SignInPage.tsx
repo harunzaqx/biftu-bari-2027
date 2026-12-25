@@ -5,14 +5,18 @@ import {
   BookOpen,
   Calendar,
   ChevronRight,
+  Clock,
   Cloud,
   CloudDownload,
+  ExternalLink,
   Eye,
   EyeOff,
   Info,
   KeyRound,
   Loader2,
   Lock,
+  MessageCircle,
+  Phone,
   QrCode,
   RefreshCw,
   Send,
@@ -25,7 +29,11 @@ import {
   WifiOff,
 } from 'lucide-react';
 import {useSchool} from '../context/SchoolContext';
-import {normalizeEndpoint} from '../services/syncEngine';
+import {
+  confirmCloudPasswordReset,
+  normalizeEndpoint,
+  requestCloudPasswordReset,
+} from '../services/syncEngine';
 import type {CloudSyncConfig} from '../types/school';
 import {
   clampScrimOpacity,
@@ -63,6 +71,23 @@ import {OfflineStatusBanner} from './OfflineStatusBanner';
 
 type SignInLang = 'en' | 'om' | 'am';
 
+const RESET_NONCE_SS_KEY = 'biftu_bari_reset_nonce_v1';
+const RESET_RESEND_UNTIL_SS_KEY = 'biftu_bari_reset_resend_until_v1';
+const RESET_LINK_TTL_SEC = 120;
+
+function formatCountdownMmSs(totalSec: number): string {
+  const safe = Math.max(0, Math.floor(totalSec));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function generateResetChallengeNonceHex(): string {
+  const bytes = new Uint8Array(16);
+  window.crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
 const SIGNIN_COPY: Record<
   SignInLang,
   {
@@ -72,6 +97,7 @@ const SIGNIN_COPY: Record<
     passwordLabel: string;
     signInBtn: string;
     forgotBtn: string;
+    offlineRecoveryMsg: string;
     refreshBtn: string;
     enrollBtn: string;
     enrollSub: string;
@@ -81,6 +107,9 @@ const SIGNIN_COPY: Record<
     guideBody: string;
     aboutTitle: string;
     aboutBody: string;
+    resetGuideTitle: string;
+    resetGuideBody: string;
+    resetGuideSteps: Array<{title: string; body: string}>;
     footerLine: string;
   }
 > = {
@@ -91,6 +120,8 @@ const SIGNIN_COPY: Record<
     passwordLabel: 'Password',
     signInBtn: 'Sign In to Portal',
     forgotBtn: 'Forgot password?',
+    offlineRecoveryMsg:
+      'Password recovery requires an active internet connection so your Recovery PIN, registered phone number, and single-use reset link can be verified securely with the school cloud.',
     refreshBtn: 'Refresh Login Credentials',
     enrollBtn: 'Student Online Registration (New & Returning)',
     enrollSub: 'New Grade 9, Transferred, Promoted & Repeated students',
@@ -101,6 +132,30 @@ const SIGNIN_COPY: Record<
     guideBody: 'Step-by-step instructions, required codes, portrait & receipt rules',
     aboutTitle: 'About Biftu Bari Secondary School',
     aboutBody: 'Kore Woreda, West Arsi Zone, Oromia • Grades 9–12 & Digital Campus',
+    resetGuideTitle: 'How to Reset a Forgotten Password',
+    resetGuideBody: 'Cloud-only recovery via Recovery PIN, registered phone & 2-min reset link...',
+    resetGuideSteps: [
+      {
+        title: 'Connect to the Internet (Online Required)',
+        body: 'Password recovery only works when connected to the internet so your credentials sync safely with the school cloud.',
+      },
+      {
+        title: 'Verify Recovery PIN + Registered Phone Number',
+        body: `Tap Forgot Password, enter your Username, Recovery PIN, and the Phone Number registered on your account, and choose Telegram (${OFFICIAL_TELEGRAM_BOT_HANDLE}) or WhatsApp.`,
+      },
+      {
+        title: 'Open the 2-Minute Reset Link',
+        body: 'Open the single-use link sent to your Telegram or WhatsApp within 2 minutes (if it expires, you can request a new link after the 5-minute security cooldown).',
+      },
+      {
+        title: 'Confirm PIN & Set New Password',
+        body: 'Re-enter your Recovery PIN and create a strong new password—all other devices are signed out automatically for your safety.',
+      },
+      {
+        title: 'No Recovery PIN Set Yet?',
+        body: 'Contact the School Administrator / IT Office in person to reset your account and configure your Recovery PIN.',
+      },
+    ],
     footerLine: 'Quality Education • Academic Excellence • Bright Future',
   },
   om: {
@@ -110,6 +165,8 @@ const SIGNIN_COPY: Record<
     passwordLabel: 'Jecha Icciitii',
     signInBtn: 'Gara Poortaaliitti Seeni',
     forgotBtn: 'Jecha icciitii irraanfattee?',
+    offlineRecoveryMsg:
+      "Deebisaan jecha icciitii interneetii hojjetu barbaada; Koodiin Recovery PIN, lakkoofsi bilbilaa galmaa'eefi liinkiin yeroo tokkoof qofa tajaajilu duumessa mana barumsaa waliin nageenyaan mirkanaa'uu qaba.",
     refreshBtn: 'Ragaa Seensaa Haaromsi',
     enrollBtn: 'Galmee Barattootaa Toora Interneetii (Haaraa & Kan Deebi\'an)',
     enrollSub: 'Barattoota Kutaa 9ffaa, Jijjiirraa, Kan Darban & Kan Irra Deebi\'an',
@@ -120,6 +177,30 @@ const SIGNIN_COPY: Record<
     guideBody: 'Tarkaanfiiwwan galmee, koodii barbaachisu, suuraa & nagahee',
     aboutTitle: 'Waa\'ee M.B. Sad. 2ffaa Biiftuu Barii',
     aboutBody: 'Aanaa Koree, Godina Arsii Lixaa, Oromiyaa • Kutaa 9–12 & Kaampaasii Dijitaalaa',
+    resetGuideTitle: 'Akkaataa Jecha Icchitii Dagatame Deebisan',
+    resetGuideBody: "Recovery PIN, lakkoofsa bilbilaa galmaa'ee fi geessituu daqiiqaa 2 tiin...",
+    resetGuideSteps: [
+      {
+        title: 'Interneetii Waliin Walqabsiisi (Online Barbaachisaadha)',
+        body: 'Deebisaan jecha icchitii kan hojjetu yeroo interneetii qabaattu qofa; kunis ragaan kee duumessa mana barumsaa waliin nageenyaan akka wal-simu godha.',
+      },
+      {
+        title: 'Recovery PIN + Lakkoofsa Bilbilaa Galmaa\'e Mirkaneessi',
+        body: `\"Jecha icciitii irraanfattee?\" tuqi, Maqaa Fayyadamaa, Recovery PIN fi Lakkoofsa Bilbilaa herrega keerratti galmaa'e galchi; itti aansuun Telegram (${OFFICIAL_TELEGRAM_BOT_HANDLE}) ykn WhatsApp filadhu.`,
+      },
+      {
+        title: 'Geessituu (Link) Daqiiqaa 2 Bani',
+        body: 'Geessituu yeroo tokkoof qofa tajaajilu kan gara Telegram ykn WhatsApp keetiitti ergame daqiiqaa 2 keessatti bani (yoo yeroon irra darbe daqiiqaa 5 booda haarawa gaafachuu dandeessa).',
+      },
+      {
+        title: 'PIN Mirkaneessii Jecha Icchitii Haaraa Kaa\'i',
+        body: 'Recovery PIN kee irra deebi\'ii galchiitii jecha icchitii cimaa haaraa uumi—nageenya keetiif meeshaaleen biroon hundi ofumaan keessaa bahu.',
+      },
+      {
+        title: 'Recovery PIN Hanga Ammaatti Hin Kaa\'amnee?',
+        body: 'Herrega kee deebisuufi Recovery PIN qindeessuuf qaamaan Bulchaa Mana Barumsaa / Waajjira IT qunnami.',
+      },
+    ],
     footerLine: 'Barnoota Qulqullina Qabu • Caalmaa Barnootaa • Egeree Ifa',
   },
   am: {
@@ -129,6 +210,8 @@ const SIGNIN_COPY: Record<
     passwordLabel: 'የይለፍ ቃል',
     signInBtn: 'ወደ ፖርታል ይግቡ',
     forgotBtn: 'የይለፍ ቃል ረስተዋል?',
+    offlineRecoveryMsg:
+      'የይለፍ ቃል መመለስ የማገገሚያ ፒንዎ፣ የተመዘገበው ስልክ ቁጥርዎ እና አንድ ጊዜ ብቻ የሚያገለግለው ሊንክ ከት/ቤቱ ክላውድ ጋር በደህንነት እንዲረጋገጡ ንቁ የኢንተርኔት ግንኙነት ያስፈልገዋል።',
     refreshBtn: 'የመግቢያ መረጃ አድስ',
     enrollBtn: 'የተማሪ የመስመር ላይ ምዝገባ (አዲስና ነባር)',
     enrollSub: 'አዲስ 9ኛ ክፍል፣ ዝውውር፣ የታለፉ እና የሚደግሙ ተማሪዎች',
@@ -139,6 +222,30 @@ const SIGNIN_COPY: Record<
     guideBody: 'የደረጃ በደረጃ መመሪያ፣ የሚያስፈልጉ ኮዶች፣ ፎቶና ደረሰኝ',
     aboutTitle: 'ስለ ቢፍቱ ባሪ ሁለተኛ ደረጃ ትምህርት ቤት',
     aboutBody: 'ኮሬ ወረዳ፣ ምዕራብ አርሲ ዞን፣ ኦሮሚያ • ከ9ኛ–12ኛ ክፍል እና ዲጂታል ካምፓስ',
+    resetGuideTitle: 'የተረሳ የይለፍ ቃል እንዴት መቀየር ይቻላል',
+    resetGuideBody: 'በRecovery PIN፣ በተመዘገበ ስልክ ቁጥር እና ባለ 2 ደቂቃ ሊንክ...',
+    resetGuideSteps: [
+      {
+        title: 'ከኢንተርኔት ጋር ይገናኙ (ኦንላይን ግዴታ ነው)',
+        body: 'የይለፍ ቃል መመለስ የሚሰራው መረጃዎ ከት/ቤቱ ክላውድ ጋር በደህንነት እንዲመሳሰል ኢንተርኔት ሲኖር ብቻ ነው።',
+      },
+      {
+        title: 'Recovery PIN እና የተመዘገበ ስልክ ቁጥር ያረጋግጡ',
+        body: `\"የይለፍ ቃል ረስተዋል?\" የሚለውን ይንኩ፣ የተጠቃሚ ስምዎን፣ Recovery PIN እና በአካውንትዎ የተመዘገበውን ስልክ ቁጥር ያስገቡ፣ ከዚያ Telegram (${OFFICIAL_TELEGRAM_BOT_HANDLE}) ወይም WhatsApp ይምረጡ።`,
+      },
+      {
+        title: 'ባለ 2 ደቂቃ የመቀየሪያ ሊንክ ይክፈቱ',
+        body: 'ወደ Telegram ወይም WhatsApp የተላከውን አንድ ጊዜ ብቻ የሚያገለግል ሊንክ በ2 ደቂቃ ውስጥ ይክፈቱ (ጊዜው ካለፈበት ከ5 ደቂቃ የደህንነት ጥበቃ በኋላ አዲስ ሊንክ መጠየቅ ይችላሉ)።',
+      },
+      {
+        title: 'PIN ያረጋግጡ እና አዲስ የይለፍ ቃል ያዘጋጁ',
+        body: 'Recovery PINዎን በድጋሚ ያስገቡ እና ጠንካራ አዲስ የይለፍ ቃል ይፍጠሩ—ለደህንነትዎ ሲባል ሁሉም ሌሎች መሣሪያዎች በራስ-ሰር ይወጣሉ።',
+      },
+      {
+        title: 'Recovery PIN ገና አልተዘጋጀልዎትም?',
+        body: 'አካውንትዎን ለመቀየር እና Recovery PIN ለማዘጋጀት በአካል የት/ቤቱን አስተዳዳሪ / የIT ቢሮ ያነጋግሩ።',
+      },
+    ],
     footerLine: 'ጥራት ያለው ትምህርት • የትምህርት ልህቀት • ብሩህ ተስፋ',
   },
 };
@@ -156,7 +263,6 @@ export const SignInPage: React.FC = () => {
     settings,
     isOnline,
     signIn,
-    recoverPassword,
     pullCredentialsNow,
     reconcileRemoteAdminBootstrap,
     createOneTimeBootstrapAdmin,
@@ -175,6 +281,7 @@ export const SignInPage: React.FC = () => {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [resetGuideOpen, setResetGuideOpen] = useState(false);
   const [uiLang, setUiLang] = useState<SignInLang>(() => settings.uiLanguage || 'en');
 
   const t = SIGNIN_COPY[uiLang];
@@ -246,16 +353,45 @@ export const SignInPage: React.FC = () => {
     }, 60);
   };
 
-  // Forgot / Restore password state
+  // Forgot / Restore password state (Cloud-only two-step reset wizard)
+  const [resetStep, setResetStep] = useState<'request' | 'confirm'>('request');
+  const [resetPhone, setResetPhone] = useState('');
+  const [resetChannel, setResetChannel] = useState<'TELEGRAM' | 'WHATSAPP'>('TELEGRAM');
+  const [resetDeliveryResult, setResetDeliveryResult] = useState<{
+    delivery: 'TELEGRAM' | 'WHATSAPP';
+    whatsappUrl?: string;
+  } | null>(null);
+  const [resetResendUntilMs, setResetResendUntilMs] = useState<number>(() => {
+    try {
+      const saved = Number(window.sessionStorage.getItem(RESET_RESEND_UNTIL_SS_KEY) || 0);
+      return Number.isFinite(saved) && saved > Date.now() ? saved : 0;
+    } catch {
+      return 0;
+    }
+  });
+  const [resetResendRemainingSec, setResetResendRemainingSec] = useState<number>(() => {
+    try {
+      const saved = Number(window.sessionStorage.getItem(RESET_RESEND_UNTIL_SS_KEY) || 0);
+      return Number.isFinite(saved) && saved > Date.now()
+        ? Math.max(0, Math.ceil((saved - Date.now()) / 1000))
+        : 0;
+    } catch {
+      return 0;
+    }
+  });
+  const [resetToken, setResetToken] = useState('');
+  const [resetLinkExpiresAtMs, setResetLinkExpiresAtMs] = useState(0);
+  const [resetLinkRemainingSec, setResetLinkRemainingSec] = useState(0);
   const [recoveryCode, setRecoveryCode] = useState('');
   const [showRecoveryCode, setShowRecoveryCode] = useState(false);
   const [newPassword, setNewPassword] = useState('');
   const [showNewPassword, setShowNewPassword] = useState(false);
   const [confirmNewPassword, setConfirmNewPassword] = useState('');
   const [showConfirmNewPassword, setShowConfirmNewPassword] = useState(false);
-  const [signOutOthersOnRecover, setSignOutOthersOnRecover] = useState(true);
   const [bundlePassphrase, setBundlePassphrase] = useState('');
   const [showBundlePassphrase, setShowBundlePassphrase] = useState(false);
+  const isResetLinkExpired =
+    resetStep === 'confirm' && resetLinkExpiresAtMs > 0 && resetLinkRemainingSec <= 0;
 
   // Inline cloud connect setup on unconfigured fresh browsers
   const hasSyncKey =
@@ -465,32 +601,236 @@ export const SignInPage: React.FC = () => {
     }
   };
 
-  const handleRecoverSubmit = async (e: React.FormEvent) => {
+  // Capture ?resetToken=... on mount, strip it immediately from URL, and start 2-minute countdown
+  useEffect(() => {
+    try {
+      const url = new URL(window.location.href);
+      const token = url.searchParams.get('resetToken')?.trim() || '';
+      if (!token) return;
+      url.searchParams.delete('resetToken');
+      const cleaned = `${url.pathname}${url.search ? url.search : ''}${url.hash}`;
+      window.history.replaceState(window.history.state, '', cleaned);
+
+      setResetToken(token);
+      setResetLinkExpiresAtMs(Date.now() + RESET_LINK_TTL_SEC * 1000);
+      setResetLinkRemainingSec(RESET_LINK_TTL_SEC);
+      setRecoveryCode('');
+      setNewPassword('');
+      setConfirmNewPassword('');
+      setError('');
+      setSuccess('');
+      hideAllSensitive();
+      setRecoveryPath('pin');
+      setResetStep('confirm');
+      setMode('forgot');
+    } catch {
+      // Ignore malformed URL edge cases
+    }
+  }, [hideAllSensitive]);
+
+  // Live 5-minute resend cooldown countdown
+  useEffect(() => {
+    if (resetResendUntilMs <= Date.now()) {
+      setResetResendRemainingSec(0);
+      return;
+    }
+    const tick = () => {
+      const rem = Math.max(0, Math.ceil((resetResendUntilMs - Date.now()) / 1000));
+      setResetResendRemainingSec(rem);
+      if (rem <= 0) {
+        setResetResendUntilMs(0);
+        try {
+          window.sessionStorage.removeItem(RESET_RESEND_UNTIL_SS_KEY);
+        } catch {
+          // ignore
+        }
+      }
+    };
+    tick();
+    const id = window.setInterval(tick, 1000);
+    return () => window.clearInterval(id);
+  }, [resetResendUntilMs]);
+
+  // Live 2-minute single-use link expiration countdown
+  useEffect(() => {
+    if (resetStep !== 'confirm' || resetLinkExpiresAtMs <= 0) return;
+    const tick = () => {
+      const rem = Math.max(0, Math.ceil((resetLinkExpiresAtMs - Date.now()) / 1000));
+      setResetLinkRemainingSec(rem);
+    };
+    tick();
+    const id = window.setInterval(tick, 1000);
+    return () => window.clearInterval(id);
+  }, [resetStep, resetLinkExpiresAtMs]);
+
+  const handleRequestResetLink = async (channel: 'TELEGRAM' | 'WHATSAPP') => {
+    hideAllSensitive();
+    setError('');
+    setSuccess('');
+    setResetChannel(channel);
+    if (!isOnline || !navigator.onLine) {
+      setError(t.offlineRecoveryMsg);
+      return;
+    }
+    if (resetResendRemainingSec > 0) {
+      setError(
+        `Please wait ${formatCountdownMmSs(resetResendRemainingSec)} before requesting another reset link.`,
+      );
+      return;
+    }
+    const cleanUser = username.trim();
+    const cleanPin = recoveryCode.trim();
+    const cleanPhone = resetPhone.trim();
+    if (!cleanUser || !cleanPin || !cleanPhone) {
+      setError('Enter your username, Recovery PIN, and registered phone number first.');
+      return;
+    }
+
+    let challengeNonce = '';
+    try {
+      challengeNonce = window.sessionStorage.getItem(RESET_NONCE_SS_KEY) || '';
+      if (!challengeNonce || challengeNonce.length < 16) {
+        challengeNonce = generateResetChallengeNonceHex();
+        window.sessionStorage.setItem(RESET_NONCE_SS_KEY, challengeNonce);
+      }
+    } catch {
+      challengeNonce = generateResetChallengeNonceHex();
+    }
+
+    const endpoint =
+      settings.cloudSync.endpointUrl ||
+      resolveCloudflareSyncUrl() ||
+      DEFAULT_CLOUDFLARE_SYNC_URL;
+
+    setBusy(true);
+    try {
+      const res = await requestCloudPasswordReset(endpoint, {
+        username: cleanUser,
+        recoveryPin: cleanPin,
+        phoneNumber: cleanPhone,
+        channel,
+        challengeNonce,
+      });
+      if (!res.ok) {
+        if (res.retryAfterSec && res.retryAfterSec > 0) {
+          const until = Date.now() + res.retryAfterSec * 1000;
+          setResetResendUntilMs(until);
+          setResetResendRemainingSec(Math.ceil(res.retryAfterSec));
+          try {
+            window.sessionStorage.setItem(RESET_RESEND_UNTIL_SS_KEY, String(until));
+          } catch {
+            // ignore
+          }
+        }
+        setError(res.error || 'Could not send password reset link.');
+        return;
+      }
+
+      const cooldownSec = res.resendCooldownSec ?? 300;
+      const until = Date.now() + cooldownSec * 1000;
+      setResetResendUntilMs(until);
+      setResetResendRemainingSec(cooldownSec);
+      try {
+        window.sessionStorage.setItem(RESET_RESEND_UNTIL_SS_KEY, String(until));
+      } catch {
+        // ignore
+      }
+      const delivery = res.delivery || channel;
+      setResetDeliveryResult({
+        delivery,
+        whatsappUrl: res.whatsappUrl,
+      });
+      if (delivery === 'TELEGRAM') {
+        setSuccess(
+          `Single-use reset link sent via ${OFFICIAL_TELEGRAM_BOT_HANDLE}. Open it in this same browser tab within 2 minutes.`,
+        );
+      } else {
+        setSuccess(
+          'Verified! Tap the WhatsApp button below to open your 2-minute single-use reset link.',
+        );
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConfirmResetSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     hideAllSensitive();
     setError('');
     setSuccess('');
+    if (!isOnline || !navigator.onLine) {
+      setError(t.offlineRecoveryMsg);
+      return;
+    }
+    if (isResetLinkExpired || !resetToken) {
+      setError('This reset link has expired (2-minute limit). Please request a new link.');
+      return;
+    }
+    if (newPassword.trim().length < 8) {
+      setError('New password must be at least 8 characters.');
+      return;
+    }
     if (newPassword !== confirmNewPassword) {
       setError('New password and confirmation do not match.');
       return;
     }
+    let challengeNonce = '';
+    try {
+      challengeNonce = window.sessionStorage.getItem(RESET_NONCE_SS_KEY) || '';
+    } catch {
+      challengeNonce = '';
+    }
+    if (!challengeNonce) {
+      setError(
+        'Open this reset link in the same browser tab where you requested it so the session check can complete.',
+      );
+      return;
+    }
+
+    const endpoint =
+      settings.cloudSync.endpointUrl ||
+      resolveCloudflareSyncUrl() ||
+      DEFAULT_CLOUDFLARE_SYNC_URL;
+
     setBusy(true);
     try {
-      const result = await recoverPassword(
-        username,
-        recoveryCode,
+      const result = await confirmCloudPasswordReset(endpoint, {
+        resetToken,
+        recoveryPin: recoveryCode.trim(),
         newPassword,
-        signOutOthersOnRecover,
-      );
+        challengeNonce,
+      });
       if (!result.ok) {
-        setError(result.message);
-      } else {
-        setSuccess(result.message);
-        setRecoveryCode('');
-        setNewPassword('');
-        setConfirmNewPassword('');
-        setPassword('');
-        setMode('signin');
+        setError(result.error || 'Could not reset password.');
+        return;
+      }
+
+      try {
+        window.sessionStorage.removeItem(RESET_NONCE_SS_KEY);
+        window.sessionStorage.removeItem(RESET_RESEND_UNTIL_SS_KEY);
+      } catch {
+        // ignore
+      }
+      setResetToken('');
+      setResetLinkExpiresAtMs(0);
+      setResetLinkRemainingSec(0);
+      setResetResendUntilMs(0);
+      setResetResendRemainingSec(0);
+      setResetDeliveryResult(null);
+      setResetPhone('');
+      setRecoveryCode('');
+      setNewPassword('');
+      setConfirmNewPassword('');
+      setPassword('');
+      setResetStep('request');
+      setMode('signin');
+      setSuccess(
+        result.message ||
+          'Password reset successfully. Sign in with your new password.',
+      );
+      if (isCloudReady) {
+        void pullCredentialsNow();
       }
     } finally {
       setBusy(false);
@@ -1294,14 +1634,18 @@ export const SignInPage: React.FC = () => {
                     <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 pt-0.5">
                       <button
                         type="button"
+                        disabled={!isOnline}
+                        aria-disabled={!isOnline}
                         onClick={() => {
+                          if (!isOnline) return;
                           setError('');
                           setSuccess('');
                           hideAllSensitive();
                           setRecoveryPath('pin');
+                          setResetStep('request');
                           setMode('forgot');
                         }}
-                        className="min-h-[44px] px-1 text-xs font-semibold hover:underline rounded-md text-[#0B3B8C]"
+                        className="min-h-[44px] px-1 text-xs font-semibold hover:underline rounded-md text-[#0B3B8C] disabled:text-slate-400 disabled:no-underline disabled:cursor-not-allowed"
                       >
                         {t.forgotBtn}
                       </button>
@@ -1319,6 +1663,17 @@ export const SignInPage: React.FC = () => {
                         <span>{t.refreshBtn}</span>
                       </button>
                     </div>
+
+                    {!isOnline && (
+                      <div
+                        role="status"
+                        className="rounded-lg border border-amber-200 bg-amber-50/90 px-3 py-2 text-[11px] leading-snug text-amber-900 flex items-start gap-2"
+                        style={{fontFamily: ethiopicFont}}
+                      >
+                        <WifiOff className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-700" aria-hidden="true" />
+                        <span>{t.offlineRecoveryMsg}</span>
+                      </div>
+                    )}
 
                     {visibleSyncNotice && (
                       <p role="status" className="text-[11px] text-center text-slate-500">
@@ -1398,125 +1753,285 @@ export const SignInPage: React.FC = () => {
                     </div>
 
                     {recoveryPath === 'pin' && (
-                      <form onSubmit={handleRecoverSubmit} className="space-y-3" autoComplete="off">
-                        <div>
-                          <label htmlFor="recover-username" className="block text-xs font-semibold mb-1 text-slate-800">
-                            Username
-                          </label>
-                          <input
-                            id="recover-username"
-                            type="text"
-                            value={username}
-                            onChange={(e) => setUsername(e.target.value)}
-                            className="w-full min-h-[46px] px-3 rounded-lg border border-slate-300 bg-[#F8FAFC] text-[16px] text-slate-900 placeholder:italic placeholder:text-slate-400 outline-none focus:ring-2 focus:ring-[#0B3B8C]/30 focus:border-[#0B3B8C]"
-                            placeholder="e.g., username"
-                            autoCapitalize="none"
-                            spellCheck={false}
-                            required
-                          />
-                        </div>
+                      <div className="space-y-3">
+                        {!isOnline && (
+                          <div
+                            role="alert"
+                            className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs leading-snug text-amber-900 flex items-start gap-2"
+                            style={{fontFamily: ethiopicFont}}
+                          >
+                            <WifiOff className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" aria-hidden="true" />
+                            <span>{t.offlineRecoveryMsg}</span>
+                          </div>
+                        )}
 
-                        <div>
-                          <label htmlFor="recover-code" className="block text-xs font-semibold mb-1 text-slate-800">
-                            Recovery PIN
-                          </label>
-                          <div className="relative">
-                            <input
-                              id="recover-code"
-                              type={showRecoveryCode ? 'text' : 'password'}
-                              value={recoveryCode}
-                              onChange={(e) => setRecoveryCode(e.target.value)}
-                              onBlur={hideAllSensitive}
-                              className="w-full min-h-[46px] pl-3 pr-12 rounded-lg border border-slate-300 bg-[#F8FAFC] text-[16px] text-slate-900 placeholder:italic placeholder:text-slate-400 outline-none focus:ring-2 focus:ring-[#0B3B8C]/30 focus:border-[#0B3B8C]"
-                              placeholder="e.g., 1234"
-                              required
-                            />
+                        {resetStep === 'request' ? (
+                          <div className="space-y-3">
+                            <div>
+                              <label htmlFor="recover-username" className="block text-xs font-semibold mb-1 text-slate-800">
+                                Username
+                              </label>
+                              <input
+                                id="recover-username"
+                                type="text"
+                                value={username}
+                                onChange={(e) => setUsername(e.target.value)}
+                                disabled={!isOnline || busy}
+                                className="w-full min-h-[46px] px-3 rounded-lg border border-slate-300 bg-[#F8FAFC] text-[16px] text-slate-900 placeholder:italic placeholder:text-slate-400 outline-none focus:ring-2 focus:ring-[#0B3B8C]/30 focus:border-[#0B3B8C] disabled:opacity-60"
+                                placeholder="e.g., username"
+                                autoCapitalize="none"
+                                spellCheck={false}
+                                required
+                              />
+                            </div>
+
+                            <div>
+                              <label htmlFor="recover-code" className="block text-xs font-semibold mb-1 text-slate-800">
+                                Recovery PIN
+                              </label>
+                              <div className="relative">
+                                <input
+                                  id="recover-code"
+                                  type={showRecoveryCode ? 'text' : 'password'}
+                                  value={recoveryCode}
+                                  onChange={(e) => setRecoveryCode(e.target.value)}
+                                  onBlur={hideAllSensitive}
+                                  disabled={!isOnline || busy}
+                                  className="w-full min-h-[46px] pl-3 pr-12 rounded-lg border border-slate-300 bg-[#F8FAFC] text-[16px] text-slate-900 placeholder:italic placeholder:text-slate-400 outline-none focus:ring-2 focus:ring-[#0B3B8C]/30 focus:border-[#0B3B8C] disabled:opacity-60"
+                                  placeholder="e.g., 1234"
+                                  required
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => setShowRecoveryCode((prev) => !prev)}
+                                  aria-label={showRecoveryCode ? 'Hide recovery PIN' : 'Show recovery PIN'}
+                                  className="absolute right-0.5 top-1/2 -translate-y-1/2 h-[44px] w-[44px] inline-flex items-center justify-center rounded-md text-slate-600 hover:bg-slate-200/70"
+                                >
+                                  {showRecoveryCode ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                                </button>
+                              </div>
+                            </div>
+
+                            <div>
+                              <label htmlFor="recover-phone" className="block text-xs font-semibold mb-1 text-slate-800">
+                                Registered Phone Number
+                              </label>
+                              <div className="relative">
+                                <Phone className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
+                                <input
+                                  id="recover-phone"
+                                  type="tel"
+                                  value={resetPhone}
+                                  onChange={(e) => setResetPhone(e.target.value)}
+                                  disabled={!isOnline || busy}
+                                  className="w-full min-h-[46px] pl-9 pr-3 rounded-lg border border-slate-300 bg-[#F8FAFC] text-[16px] text-slate-900 placeholder:italic placeholder:text-slate-400 outline-none focus:ring-2 focus:ring-[#0B3B8C]/30 focus:border-[#0B3B8C] disabled:opacity-60"
+                                  placeholder="e.g., 0912345678"
+                                  inputMode="tel"
+                                  required
+                                />
+                              </div>
+                            </div>
+
+                            <p className="text-[11px] leading-snug text-slate-600">
+                              Both your Recovery PIN and registered phone number are verified in the cloud before sending a 2-minute single-use reset link.
+                            </p>
+
+                            <div className="grid grid-cols-1 gap-2">
+                              <button
+                                type="button"
+                                disabled={!isOnline || busy || resetResendRemainingSec > 0}
+                                onClick={() => void handleRequestResetLink('TELEGRAM')}
+                                className="w-full min-h-[46px] px-4 rounded-lg text-sm font-semibold text-white bg-[#0B3B8C] hover:bg-[#0B2545] disabled:opacity-60 disabled:cursor-not-allowed inline-flex items-center justify-center gap-2"
+                              >
+                                {busy && resetChannel === 'TELEGRAM' ? (
+                                  <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                                ) : (
+                                  <Send className="w-4 h-4" aria-hidden="true" />
+                                )}
+                                <span>Send via Telegram Bot</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                disabled={!isOnline || busy || resetResendRemainingSec > 0}
+                                onClick={() => void handleRequestResetLink('WHATSAPP')}
+                                className="w-full min-h-[46px] px-4 rounded-lg text-sm font-semibold text-emerald-900 border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-60 disabled:cursor-not-allowed inline-flex items-center justify-center gap-2"
+                              >
+                                {busy && resetChannel === 'WHATSAPP' ? (
+                                  <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                                ) : (
+                                  <MessageCircle className="w-4 h-4" aria-hidden="true" />
+                                )}
+                                <span>Send via WhatsApp</span>
+                              </button>
+                            </div>
+
+                            {resetResendRemainingSec > 0 && (
+                              <div
+                                role="status"
+                                className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 flex items-center justify-center gap-2 tabular-nums"
+                              >
+                                <Clock className="w-3.5 h-3.5 text-[#0B3B8C]" aria-hidden="true" />
+                                <span>
+                                  Resend available in {formatCountdownMmSs(resetResendRemainingSec)}
+                                </span>
+                              </div>
+                            )}
+
+                            {resetDeliveryResult?.delivery === 'WHATSAPP' &&
+                              resetDeliveryResult.whatsappUrl && (
+                                <a
+                                  href={resetDeliveryResult.whatsappUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="w-full min-h-[46px] px-4 rounded-lg text-sm font-semibold text-white bg-emerald-700 hover:bg-emerald-800 inline-flex items-center justify-center gap-2"
+                                >
+                                  <ExternalLink className="w-4 h-4" aria-hidden="true" />
+                                  <span>Open WhatsApp Reset Link</span>
+                                </a>
+                              )}
+
+                            {resetDeliveryResult?.delivery === 'TELEGRAM' && (
+                              <div className="rounded-lg border border-blue-200 bg-blue-50/80 px-3 py-2 text-[11px] leading-snug text-blue-900">
+                                Check <span className="font-semibold">{OFFICIAL_TELEGRAM_BOT_HANDLE}</span> and tap the reset button inside 2 minutes using this same browser tab.
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <form onSubmit={handleConfirmResetSubmit} className="space-y-3" autoComplete="off">
+                            <div
+                              role="status"
+                              className={`rounded-lg border px-3 py-2 text-xs font-semibold flex items-center justify-between gap-2 tabular-nums ${
+                                isResetLinkExpired
+                                  ? 'border-red-300 bg-red-50 text-red-900'
+                                  : resetLinkRemainingSec <= 30
+                                    ? 'border-amber-300 bg-amber-50 text-amber-900'
+                                    : 'border-blue-200 bg-blue-50 text-blue-900'
+                              }`}
+                            >
+                              <span className="inline-flex items-center gap-1.5">
+                                <Clock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                                {isResetLinkExpired
+                                  ? 'Link expired (00:00). Request a new link.'
+                                  : `Link expires in ${formatCountdownMmSs(resetLinkRemainingSec)}`}
+                              </span>
+                            </div>
+
+                            <div>
+                              <label htmlFor="confirm-recover-code" className="block text-xs font-semibold mb-1 text-slate-800">
+                                Re-enter Recovery PIN
+                              </label>
+                              <div className="relative">
+                                <input
+                                  id="confirm-recover-code"
+                                  type={showRecoveryCode ? 'text' : 'password'}
+                                  value={recoveryCode}
+                                  onChange={(e) => setRecoveryCode(e.target.value)}
+                                  onBlur={hideAllSensitive}
+                                  disabled={busy || !isOnline || isResetLinkExpired}
+                                  className="w-full min-h-[46px] pl-3 pr-12 rounded-lg border border-slate-300 bg-[#F8FAFC] text-[16px] text-slate-900 placeholder:italic placeholder:text-slate-400 outline-none focus:ring-2 focus:ring-[#0B3B8C]/30 focus:border-[#0B3B8C] disabled:opacity-60"
+                                  placeholder="e.g., 1234"
+                                  required
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => setShowRecoveryCode((prev) => !prev)}
+                                  aria-label={showRecoveryCode ? 'Hide recovery PIN' : 'Show recovery PIN'}
+                                  disabled={isResetLinkExpired}
+                                  className="absolute right-0.5 top-1/2 -translate-y-1/2 h-[44px] w-[44px] inline-flex items-center justify-center rounded-md text-slate-600 hover:bg-slate-200/70 disabled:opacity-50"
+                                >
+                                  {showRecoveryCode ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                                </button>
+                              </div>
+                            </div>
+
+                            <div>
+                              <label htmlFor="recover-new-password" className="block text-xs font-semibold mb-1 text-slate-800">
+                                New Password
+                              </label>
+                              <div className="relative">
+                                <input
+                                  id="recover-new-password"
+                                  type={showNewPassword ? 'text' : 'password'}
+                                  value={newPassword}
+                                  onChange={(e) => setNewPassword(e.target.value)}
+                                  onBlur={hideAllSensitive}
+                                  disabled={busy || !isOnline || isResetLinkExpired}
+                                  className="w-full min-h-[46px] pl-3 pr-12 rounded-lg border border-slate-300 bg-[#F8FAFC] text-[16px] text-slate-900 placeholder:italic placeholder:text-slate-400 outline-none focus:ring-2 focus:ring-[#0B3B8C]/30 focus:border-[#0B3B8C] disabled:opacity-60"
+                                  placeholder="e.g., 8+ characters"
+                                  autoComplete="new-password"
+                                  minLength={8}
+                                  required
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => setShowNewPassword((prev) => !prev)}
+                                  aria-label={showNewPassword ? 'Hide new password' : 'Show new password'}
+                                  disabled={isResetLinkExpired}
+                                  className="absolute right-0.5 top-1/2 -translate-y-1/2 h-[44px] w-[44px] inline-flex items-center justify-center rounded-md text-slate-600 hover:bg-slate-200/70 disabled:opacity-50"
+                                >
+                                  {showNewPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                                </button>
+                              </div>
+                            </div>
+
+                            <div>
+                              <label htmlFor="recover-confirm-password" className="block text-xs font-semibold mb-1 text-slate-800">
+                                Confirm New Password
+                              </label>
+                              <div className="relative">
+                                <input
+                                  id="recover-confirm-password"
+                                  type={showConfirmNewPassword ? 'text' : 'password'}
+                                  value={confirmNewPassword}
+                                  onChange={(e) => setConfirmNewPassword(e.target.value)}
+                                  onBlur={hideAllSensitive}
+                                  disabled={busy || !isOnline || isResetLinkExpired}
+                                  className="w-full min-h-[46px] pl-3 pr-12 rounded-lg border border-slate-300 bg-[#F8FAFC] text-[16px] text-slate-900 placeholder:italic placeholder:text-slate-400 outline-none focus:ring-2 focus:ring-[#0B3B8C]/30 focus:border-[#0B3B8C] disabled:opacity-60"
+                                  placeholder="e.g., Re-enter password"
+                                  autoComplete="new-password"
+                                  minLength={8}
+                                  required
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => setShowConfirmNewPassword((prev) => !prev)}
+                                  aria-label={showConfirmNewPassword ? 'Hide confirm password' : 'Show confirm password'}
+                                  disabled={isResetLinkExpired}
+                                  className="absolute right-0.5 top-1/2 -translate-y-1/2 h-[44px] w-[44px] inline-flex items-center justify-center rounded-md text-slate-600 hover:bg-slate-200/70 disabled:opacity-50"
+                                >
+                                  {showConfirmNewPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                                </button>
+                              </div>
+                            </div>
+
+                            <button
+                              type="submit"
+                              disabled={busy || !isOnline || isResetLinkExpired}
+                              className="w-full min-h-[46px] px-4 rounded-lg text-sm font-semibold text-white bg-[#0B3B8C] hover:bg-[#0B2545] disabled:opacity-60 disabled:cursor-not-allowed inline-flex items-center justify-center gap-2"
+                            >
+                              {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <KeyRound className="w-4 h-4" />}
+                              <span>Confirm Password Reset</span>
+                            </button>
+
                             <button
                               type="button"
-                              onClick={() => setShowRecoveryCode((prev) => !prev)}
-                              aria-label={showRecoveryCode ? 'Hide recovery PIN' : 'Show recovery PIN'}
-                              className="absolute right-0.5 top-1/2 -translate-y-1/2 h-[44px] w-[44px] inline-flex items-center justify-center rounded-md text-slate-600 hover:bg-slate-200/70"
+                              onClick={() => {
+                                hideAllSensitive();
+                                setError('');
+                                setSuccess('');
+                                setResetToken('');
+                                setResetLinkExpiresAtMs(0);
+                                setResetLinkRemainingSec(0);
+                                setResetStep('request');
+                              }}
+                              className="w-full min-h-[40px] px-3 rounded-lg text-xs font-semibold text-[#0B3B8C] hover:bg-slate-100"
                             >
-                              {showRecoveryCode ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                              Request a New Reset Link
                             </button>
-                          </div>
-                        </div>
-
-                        <div>
-                          <label htmlFor="recover-new-password" className="block text-xs font-semibold mb-1 text-slate-800">
-                            New Password
-                          </label>
-                          <div className="relative">
-                            <input
-                              id="recover-new-password"
-                              type={showNewPassword ? 'text' : 'password'}
-                              value={newPassword}
-                              onChange={(e) => setNewPassword(e.target.value)}
-                              onBlur={hideAllSensitive}
-                              className="w-full min-h-[46px] pl-3 pr-12 rounded-lg border border-slate-300 bg-[#F8FAFC] text-[16px] text-slate-900 placeholder:italic placeholder:text-slate-400 outline-none focus:ring-2 focus:ring-[#0B3B8C]/30 focus:border-[#0B3B8C]"
-                              placeholder="e.g., 8+ characters"
-                              autoComplete="new-password"
-                              minLength={6}
-                              required
-                            />
-                            <button
-                              type="button"
-                              onClick={() => setShowNewPassword((prev) => !prev)}
-                              aria-label={showNewPassword ? 'Hide new password' : 'Show new password'}
-                              className="absolute right-0.5 top-1/2 -translate-y-1/2 h-[44px] w-[44px] inline-flex items-center justify-center rounded-md text-slate-600 hover:bg-slate-200/70"
-                            >
-                              {showNewPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                            </button>
-                          </div>
-                        </div>
-
-                        <div>
-                          <label htmlFor="recover-confirm-password" className="block text-xs font-semibold mb-1 text-slate-800">
-                            Confirm New Password
-                          </label>
-                          <div className="relative">
-                            <input
-                              id="recover-confirm-password"
-                              type={showConfirmNewPassword ? 'text' : 'password'}
-                              value={confirmNewPassword}
-                              onChange={(e) => setConfirmNewPassword(e.target.value)}
-                              onBlur={hideAllSensitive}
-                              className="w-full min-h-[46px] pl-3 pr-12 rounded-lg border border-slate-300 bg-[#F8FAFC] text-[16px] text-slate-900 placeholder:italic placeholder:text-slate-400 outline-none focus:ring-2 focus:ring-[#0B3B8C]/30 focus:border-[#0B3B8C]"
-                              placeholder="e.g., Re-enter password"
-                              autoComplete="new-password"
-                              minLength={6}
-                              required
-                            />
-                            <button
-                              type="button"
-                              onClick={() => setShowConfirmNewPassword((prev) => !prev)}
-                              aria-label={showConfirmNewPassword ? 'Hide confirm password' : 'Show confirm password'}
-                              className="absolute right-0.5 top-1/2 -translate-y-1/2 h-[44px] w-[44px] inline-flex items-center justify-center rounded-md text-slate-600 hover:bg-slate-200/70"
-                            >
-                              {showConfirmNewPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                            </button>
-                          </div>
-                        </div>
-
-                        <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={signOutOthersOnRecover}
-                            onChange={(e) => setSignOutOthersOnRecover(e.target.checked)}
-                            className="w-4 h-4 accent-[#0B3B8C]"
-                          />
-                          <span>Sign out other devices after reset</span>
-                        </label>
-
-                        <button
-                          type="submit"
-                          disabled={busy}
-                          className="w-full min-h-[46px] px-4 rounded-lg text-sm font-semibold text-white bg-[#0B3B8C] hover:bg-[#0B2545] disabled:opacity-60 inline-flex items-center justify-center gap-2"
-                        >
-                          {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <KeyRound className="w-4 h-4" />}
-                          <span>Reset Password</span>
-                        </button>
-                      </form>
+                          </form>
+                        )}
+                      </div>
                     )}
 
                     {recoveryPath === 'cloud' && (
@@ -1746,6 +2261,68 @@ export const SignInPage: React.FC = () => {
               </span>
               <ChevronRight className="w-4 h-4 shrink-0 text-[#D99B26]" aria-hidden="true" />
             </a>
+
+            <div className="w-full rounded-2xl border border-slate-200 bg-white/95 shadow-sm overflow-hidden">
+              <button
+                type="button"
+                aria-expanded={resetGuideOpen}
+                aria-controls="signin-reset-password-guide"
+                onClick={() => setResetGuideOpen((prev) => !prev)}
+                className="w-full min-h-[52px] px-4 py-2.5 flex items-center justify-between gap-3 text-left hover:bg-slate-50 transition-colors"
+              >
+                <span className="flex items-center gap-3 min-w-0 flex-1">
+                  <span className="w-8 h-8 rounded-lg bg-[#0B3B8C]/10 text-[#0B3B8C] inline-flex items-center justify-center shrink-0">
+                    <KeyRound className="w-4 h-4" aria-hidden="true" />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span
+                      className="block text-xs font-bold text-[#0B2545]"
+                      style={{fontFamily: ethiopicFont}}
+                    >
+                      {t.resetGuideTitle}
+                    </span>
+                    <span
+                      className="block text-[11px] text-slate-600 truncate"
+                      style={{fontFamily: ethiopicFont}}
+                    >
+                      {t.resetGuideBody}
+                    </span>
+                  </span>
+                </span>
+                <ChevronRight
+                  className={`w-4 h-4 shrink-0 text-[#D99B26] transition-transform duration-200 ${
+                    resetGuideOpen ? 'rotate-90' : ''
+                  }`}
+                  aria-hidden="true"
+                />
+              </button>
+
+              <div
+                id="signin-reset-password-guide"
+                className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out ${
+                  resetGuideOpen ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0'
+                }`}
+              >
+                <div className="overflow-hidden">
+                  <ol
+                    className="px-4 pb-3.5 pt-2 border-t border-slate-100 space-y-2.5 text-[11px] leading-snug text-slate-700"
+                    style={{fontFamily: ethiopicFont}}
+                  >
+                    {t.resetGuideSteps.map((step, idx) => (
+                      <li key={step.title} className="flex items-start gap-2.5">
+                        <span className="w-5 h-5 rounded-md bg-[#0B2545]/8 text-[#0B2545] text-[10px] font-bold inline-flex items-center justify-center shrink-0 mt-0.5 tabular-nums">
+                          {idx + 1}
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="block font-bold text-[#0B2545]">{step.title}</span>
+                          <span className="block text-slate-600 mt-0.5">{step.body}</span>
+                        </span>
+                      </li>
+                    ))}
+                  </ol>
+                </div>
+              </div>
+            </div>
           </div>
         </section>
       </div>

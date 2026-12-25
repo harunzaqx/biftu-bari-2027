@@ -14,8 +14,15 @@ import {
   buildDemoSeedData,
 } from '../data/defaults';
 import {
+  clearOfflineAuthLockout,
+  getOfflineAuthLockoutStatus,
+  loadDecryptedCredentialsVault,
   loadSnapshotFromStorageWithStatus,
+  purgeCredentialFromEncryptedVault,
+  purgeLegacyCredentialLocalStorage,
   readSnapshotMirrorSync,
+  recordOfflineAuthFailure,
+  saveEncryptedCredentialsVault,
   saveSnapshotToStorage,
 } from '../services/indexedDb';
 import {
@@ -104,9 +111,12 @@ import {
 import {
   createCredentialRecord,
   getOrCreateDeviceId,
+  PBKDF2_ITERATIONS,
+  signWithDeviceHmac,
   updateCredentialPassword,
   verifyCredentialPassword,
   verifyRecoveryPin,
+  verifyWithDeviceHmac,
 } from '../utils/crypto';
 import {
   DEFAULT_CLOUDFLARE_SYNC_URL,
@@ -503,23 +513,126 @@ function writeLocalDeviceBan(banned: boolean, reason?: string | null): void {
   }
 }
 
-function readLocalSessionEpoch(): number {
+interface SessionEpochStore {
+  device: number;
+  accounts: Record<string, number>;
+}
+
+function readSessionEpochStore(): SessionEpochStore {
   try {
     const raw = localStorage.getItem(SESSION_EPOCH_LS_KEY);
-    const n = raw ? Number(raw) : 0;
-    return Number.isFinite(n) && n > 0 ? n : 0;
+    if (!raw) return {device: 0, accounts: {}};
+    const asNum = Number(raw);
+    if (Number.isFinite(asNum) && asNum > 0) {
+      return {device: Math.floor(asNum), accounts: {}};
+    }
+    const parsed = JSON.parse(raw) as Partial<SessionEpochStore>;
+    const device =
+      typeof parsed?.device === 'number' && Number.isFinite(parsed.device) && parsed.device > 0
+        ? Math.floor(parsed.device)
+        : 0;
+    const accounts: Record<string, number> = {};
+    if (parsed?.accounts && typeof parsed.accounts === 'object' && !Array.isArray(parsed.accounts)) {
+      for (const [k, v] of Object.entries(parsed.accounts)) {
+        const num = Number(v);
+        if (k && Number.isFinite(num) && num > 0) {
+          accounts[k] = Math.floor(num);
+        }
+      }
+    }
+    return {device, accounts};
   } catch {
-    return 0;
+    return {device: 0, accounts: {}};
   }
 }
 
-function writeLocalSessionEpoch(epoch: number): void {
+function readLocalSessionEpoch(accountId?: string | null): number {
+  const store = readSessionEpochStore();
+  if (accountId && store.accounts[accountId]) {
+    return store.accounts[accountId];
+  }
+  return store.device;
+}
+
+function writeLocalSessionEpoch(epoch: number, accountId?: string | null): void {
   try {
-    if (Number.isFinite(epoch) && epoch > 0) {
-      localStorage.setItem(SESSION_EPOCH_LS_KEY, String(epoch));
+    if (!Number.isFinite(epoch) || epoch <= 0) return;
+    const nextEpoch = Math.floor(epoch);
+    const store = readSessionEpochStore();
+    if (accountId) {
+      store.accounts[accountId] = Math.max(store.accounts[accountId] || 0, nextEpoch);
     }
+    store.device = Math.max(store.device || 0, nextEpoch);
+    localStorage.setItem(SESSION_EPOCH_LS_KEY, JSON.stringify(store));
   } catch {
     // ignore storage errors
+  }
+}
+
+interface SignedSessionEnvelope {
+  v: 1;
+  payload: SessionState;
+  signed: {
+    accountId: string;
+    role: string;
+    sessionEpoch: number;
+    lastActiveAt: number;
+  };
+  sig: string;
+}
+
+function canonicalizeSessionSignedFields(s: SessionState): {
+  accountId: string;
+  role: string;
+  sessionEpoch: number;
+  lastActiveAt: number;
+} {
+  return {
+    accountId: s.accountId || '',
+    role: s.role || '',
+    sessionEpoch: Number(s.sessionEpoch || 0),
+    lastActiveAt: Number(s.lastActiveAt || 0),
+  };
+}
+
+function formatLockoutCountdown(remainingSeconds: number): string {
+  const secs = Math.max(1, Math.ceil(remainingSeconds));
+  const mins = Math.floor(secs / 60);
+  const rem = secs % 60;
+  if (mins > 0) {
+    return `${mins}m ${String(rem).padStart(2, '0')}s (${secs}s remaining)`;
+  }
+  return `${secs}s remaining`;
+}
+
+async function verifyAndParseStoredSession(raw: string): Promise<SessionState | null> {
+  try {
+    const parsed = JSON.parse(raw) as Partial<SignedSessionEnvelope>;
+    if (
+      !parsed ||
+      parsed.v !== 1 ||
+      !parsed.payload ||
+      !parsed.signed ||
+      typeof parsed.sig !== 'string' ||
+      !parsed.sig
+    ) {
+      return null;
+    }
+    const expected = canonicalizeSessionSignedFields(parsed.payload);
+    if (
+      expected.accountId !== parsed.signed.accountId ||
+      expected.role !== parsed.signed.role ||
+      expected.sessionEpoch !== parsed.signed.sessionEpoch ||
+      expected.lastActiveAt !== parsed.signed.lastActiveAt
+    ) {
+      return null;
+    }
+    const canonical = JSON.stringify(expected);
+    const valid = await verifyWithDeviceHmac(canonical, parsed.sig);
+    if (!valid) return null;
+    return parsed.payload;
+  } catch {
+    return null;
   }
 }
 
@@ -830,6 +943,8 @@ interface SchoolContextValue {
   refreshPendingEnrollmentSummary: () => Promise<void>;
   toastMessage: string | null;
   showToast: (msg: string) => void;
+  autoLogoutWarningSeconds: number | null;
+  staySignedIn: () => void;
 }
 
 const SchoolContext = createContext<SchoolContextValue | null>(null);
@@ -983,41 +1098,11 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   const snapshotRef = useRef<SchoolDatabaseSnapshot>(snapshot);
   snapshotRef.current = snapshot;
 
+  // Never trust an unverified localStorage session synchronously;
+  // hydrate() verifies the non-extractable HMAC-SHA256 signature before unlocking.
   const initialSessionInfo = useMemo(() => {
-    const ban = readLocalDeviceBan();
-    if (ban.banned) {
-      return {session: createEmptySession(), route: 'dashboard' as RouteId};
-    }
-    try {
-      const rawSession = localStorage.getItem(SESSION_LS_KEY);
-      if (rawSession) {
-        const parsed = JSON.parse(rawSession) as SessionState;
-        const autoLockMins = snapshot.settings.autoLockMinutes || 15;
-        const timeoutMs = autoLockMins * 60 * 1000;
-        const latestTouch = Math.max(parsed.lastActiveAt || 0, parsed.backgroundedAt ?? 0);
-        if (
-          parsed.isUnlocked &&
-          parsed.role !== 'Student' &&
-          Date.now() - latestTouch < timeoutMs
-        ) {
-          return {
-            session: {...parsed, lastActiveAt: Date.now(), backgroundedAt: null},
-            route: (parsed.lastRouteBeforeLock || 'dashboard') as RouteId,
-          };
-        }
-        return {
-          session: {
-            ...createEmptySession(),
-            lastRouteBeforeLock: parsed.lastRouteBeforeLock || 'dashboard',
-          },
-          route: (parsed.lastRouteBeforeLock || 'dashboard') as RouteId,
-        };
-      }
-    } catch {
-      // ignore corrupted session metadata
-    }
+    purgeLegacyCredentialLocalStorage();
     return {session: createEmptySession(), route: 'dashboard' as RouteId};
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const [session, setSession] = useState<SessionState>(initialSessionInfo.session);
@@ -1058,6 +1143,9 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   const waitingWorkerRef = useRef<ServiceWorker | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const [autoLogoutWarningSeconds, setAutoLogoutWarningSeconds] = useState<number | null>(null);
+  const credentialsVaultLockedRef = useRef<boolean>(false);
+  const sessionWriteSeqRef = useRef<number>(0);
 
   const [isDeviceBanned, setIsDeviceBanned] = useState<boolean>(
     () => readLocalDeviceBan().banned,
@@ -1113,6 +1201,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   const initialCloudPullEndpointRef = useRef<string | null>(null);
   const postUnlockSyncDoneRef = useRef<boolean>(false);
   const activeAccountEpochRef = useRef<number>(0);
+  const forceRemoteLogoutRef = useRef<((notice: string) => Promise<void>) | null>(null);
   const syncFailureCountRef = useRef<number>(0);
   const nextRetryAllowedAtRef = useRef<number>(0);
   const lastBackgroundPullAtRef = useRef<number>(0);
@@ -1129,11 +1218,48 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   }, []);
 
   const persistSessionMeta = useCallback((next: SessionState) => {
-    try {
-      localStorage.setItem(SESSION_LS_KEY, JSON.stringify(next));
-    } catch {
-      // ignore storage errors
-    }
+    const seq = ++sessionWriteSeqRef.current;
+    void (async () => {
+      try {
+        if (!next.isUnlocked && !next.accountId) {
+          if (seq === sessionWriteSeqRef.current) {
+            localStorage.removeItem(SESSION_LS_KEY);
+          }
+          return;
+        }
+        const signed = canonicalizeSessionSignedFields(next);
+        const sig = await signWithDeviceHmac(JSON.stringify(signed));
+        if (seq !== sessionWriteSeqRef.current) return;
+        const envelope: SignedSessionEnvelope = {
+          v: 1,
+          payload: next,
+          signed,
+          sig,
+        };
+        localStorage.setItem(SESSION_LS_KEY, JSON.stringify(envelope));
+      } catch {
+        // ignore storage errors
+      }
+    })();
+  }, []);
+
+  const wipeDecryptedCredentialsFromMemory = useCallback(() => {
+    credentialsVaultLockedRef.current = true;
+    const strippedOutbox = snapshotRef.current.syncOutbox.map((item) =>
+      item.collection === 'credentials' ? {...item, payload: null} : item,
+    );
+    snapshotRef.current = {
+      ...snapshotRef.current,
+      credentials: [],
+      syncOutbox: strippedOutbox,
+    };
+    setSnapshot((curr) => ({
+      ...curr,
+      credentials: [],
+      syncOutbox: curr.syncOutbox.map((item) =>
+        item.collection === 'credentials' ? {...item, payload: null} : item,
+      ),
+    }));
   }, []);
 
   const flushSaveNow = useCallback(async () => {
@@ -1142,7 +1268,9 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
-    const savedAt = await saveSnapshotToStorage(snapshotRef.current);
+    const savedAt = await saveSnapshotToStorage(snapshotRef.current, {
+      preserveCredentialsVault: credentialsVaultLockedRef.current,
+    });
     setAutoSaveStatus(`Auto-Saved Offline • ${formatShortTime(savedAt)}`);
   }, [isHydrated]);
 
@@ -1151,7 +1279,9 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
     saveTimerRef.current = window.setTimeout(() => {
       saveTimerRef.current = null;
-      saveSnapshotToStorage(snapshotRef.current).then((savedAt) => {
+      saveSnapshotToStorage(snapshotRef.current, {
+        preserveCredentialsVault: credentialsVaultLockedRef.current,
+      }).then((savedAt) => {
         setAutoSaveStatus(`Auto-Saved Offline • ${formatShortTime(savedAt)}`);
       });
     }, AUTOSAVE_DEBOUNCE_MS);
@@ -1229,7 +1359,9 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       } catch {
         // ignore storage errors
       }
-      void saveSnapshotToStorage(snapshotRef.current).finally(() => {
+      void saveSnapshotToStorage(snapshotRef.current, {
+        preserveCredentialsVault: credentialsVaultLockedRef.current,
+      }).finally(() => {
         window.location.reload();
       });
     };
@@ -1304,23 +1436,59 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           try {
             const pull = await pullRemoteCredentials(cloudSync, deviceId, 2500);
             if (!cancelled && pull && pull.ok && pull.credentials.length > 0) {
-              setSnapshot((curr) => {
-                const mergedCreds = mergeCredentials(curr.credentials || [], pull.credentials);
-                const nextSnap = {
-                  ...curr,
-                  credentials: mergedCreds,
-                  settings: {
-                    ...curr.settings,
-                    cloudSync: {
-                      ...curr.settings.cloudSync,
-                      lastCredentialPullAt: new Date().toISOString(),
-                    },
-                  },
-                };
-                snapshotRef.current = nextSnap;
-                void saveSnapshotToStorage(nextSnap);
-                return nextSnap;
+              const activeSession = sessionRef.current;
+              let revokedCurrentSession = false;
+              const vaultCreds =
+                credentialsVaultLockedRef.current && snapshotRef.current.credentials.length === 0
+                  ? await loadDecryptedCredentialsVault()
+                  : snapshotRef.current.credentials;
+
+              // Enforce offline session_epoch replay protection for every pulled account
+              const filteredRemote = pull.credentials.filter((remoteCred) => {
+                if (!remoteCred?.accountId) return false;
+                const remoteEpoch = Math.max(1, Number(remoteCred.sessionEpoch || 1));
+                const localHigh = readLocalSessionEpoch(remoteCred.accountId);
+                if (localHigh > 0 && remoteEpoch > localHigh) {
+                  writeLocalSessionEpoch(remoteEpoch, remoteCred.accountId);
+                  if (activeSession.isUnlocked && activeSession.accountId === remoteCred.accountId) {
+                    revokedCurrentSession = true;
+                  }
+                  void purgeCredentialFromEncryptedVault(remoteCred.accountId);
+                  return false;
+                }
+                if (remoteEpoch > localHigh) {
+                  writeLocalSessionEpoch(remoteEpoch, remoteCred.accountId);
+                }
+                return true;
               });
+
+              const mergedCreds = mergeCredentials(vaultCreds || [], filteredRemote);
+              await saveEncryptedCredentialsVault(mergedCreds);
+
+              if (!credentialsVaultLockedRef.current) {
+                setSnapshot((curr) => {
+                  const nextSnap = {
+                    ...curr,
+                    credentials: mergedCreds,
+                    settings: {
+                      ...curr.settings,
+                      cloudSync: {
+                        ...curr.settings.cloudSync,
+                        lastCredentialPullAt: new Date().toISOString(),
+                      },
+                    },
+                  };
+                  snapshotRef.current = nextSnap;
+                  void saveSnapshotToStorage(nextSnap);
+                  return nextSnap;
+                });
+              }
+
+              if (revokedCurrentSession) {
+                void forceRemoteLogoutRef.current?.(
+                  'Your session has ended due to a newer security epoch. Please sign in again.',
+                );
+              }
             }
           } catch {
             // silent failure on slow/failing background network calls
@@ -1462,6 +1630,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       snapshotRef.current = working;
       setAutoSaveStatus(`Auto-Saved Offline • ${formatShortTime(savedAt)}`);
 
+      let restoredUnlocked = false;
       const localBan = readLocalDeviceBan();
       if (localBan.banned) {
         setIsDeviceBanned(true);
@@ -1474,27 +1643,78 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         try {
           const rawSession = localStorage.getItem(SESSION_LS_KEY);
           if (rawSession) {
-            const parsed = JSON.parse(rawSession) as SessionState;
-            const timeoutMs = (working.settings.autoLockMinutes || 15) * 60 * 1000;
-            const latestTouch = Math.max(parsed.lastActiveAt || 0, parsed.backgroundedAt ?? 0);
-            const stillValid = working.credentials.some(
-              (c) => c.accountId === parsed.accountId && !c.deletedAt && !c.disabled,
-            );
-            if (parsed.isUnlocked && stillValid && Date.now() - latestTouch < timeoutMs) {
-              setSession({...parsed, lastActiveAt: Date.now(), backgroundedAt: null});
-              if (parsed.lastRouteBeforeLock) setActiveRoute(parsed.lastRouteBeforeLock);
+            const parsed = await verifyAndParseStoredSession(rawSession);
+            if (!parsed) {
+              // Missing, legacy unsigned, or tampered HMAC signature — discard immediately!
+              try {
+                localStorage.removeItem(SESSION_LS_KEY);
+              } catch {
+                // ignore
+              }
+              setSession(createEmptySession());
             } else {
-              const locked: SessionState = {
-                ...createEmptySession(),
-                lastRouteBeforeLock: parsed.lastRouteBeforeLock || 'dashboard',
-              };
-              setSession(locked);
-              persistSessionMeta(locked);
+              const timeoutMs = (working.settings.autoLockMinutes || 3) * 60 * 1000;
+              const lastActive = Number(parsed.lastActiveAt || 0);
+              const matchedCred = working.credentials.find(
+                (c) => c.accountId === parsed.accountId && !c.deletedAt && !c.disabled,
+              );
+              const storedEpoch = readLocalSessionEpoch(parsed.accountId);
+              const credEpoch = matchedCred ? Math.max(1, Number(matchedCred.sessionEpoch || 1)) : 0;
+              const sessionEpoch = Number(parsed.sessionEpoch || 0);
+              const epochValid =
+                storedEpoch === 0 ||
+                (sessionEpoch >= storedEpoch && (credEpoch === 0 || credEpoch <= sessionEpoch));
+              const isRemoteMaster = parsed.role === 'MASTER_ADMIN';
+              const stillValid = Boolean(matchedCred) || isRemoteMaster;
+
+              if (
+                parsed.isUnlocked &&
+                parsed.role !== 'Student' &&
+                stillValid &&
+                epochValid &&
+                lastActive > 0 &&
+                Date.now() - lastActive < timeoutMs
+              ) {
+                const renewed: SessionState = {
+                  ...parsed,
+                  lastActiveAt: Date.now(),
+                  backgroundedAt: null,
+                };
+                activeAccountEpochRef.current = Math.max(1, sessionEpoch || credEpoch || 1);
+                credentialsVaultLockedRef.current = false;
+                restoredUnlocked = true;
+                setSession(renewed);
+                persistSessionMeta(renewed);
+                if (parsed.lastRouteBeforeLock) setActiveRoute(parsed.lastRouteBeforeLock);
+              } else {
+                const locked: SessionState = {
+                  ...createEmptySession(),
+                  lastRouteBeforeLock: parsed.lastRouteBeforeLock || 'dashboard',
+                };
+                setSession(locked);
+                persistSessionMeta(locked);
+              }
             }
           }
         } catch {
+          try {
+            localStorage.removeItem(SESSION_LS_KEY);
+          } catch {
+            // ignore
+          }
           setSession(createEmptySession());
         }
+      }
+
+      // If no unlocked session was restored, immediately wipe decrypted credentials from memory
+      if (!restoredUnlocked) {
+        credentialsVaultLockedRef.current = true;
+        working.credentials = [];
+        working.syncOutbox = working.syncOutbox.map((item) =>
+          item.collection === 'credentials' ? {...item, payload: null} : item,
+        );
+        snapshotRef.current = working;
+        setSnapshot(working);
       }
 
       const effLogo = getEffectiveSchoolLogo(working.settings);
@@ -1583,9 +1803,13 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
 
   const lockSession = useCallback(async () => {
     await flushSaveNow();
+    setAutoLogoutWarningSeconds(null);
     setOpenDisclosures({});
     setStudentTrackData(null);
     activeAccountEpochRef.current = 0;
+    // Clear cached media thumbnails and wipe decrypted credentials from memory immediately
+    void clearCachedMediaThumbnails().catch(() => {});
+    wipeDecryptedCredentialsFromMemory();
     // Revert exclusive Sovereign theme immediately when locking workspace
     if (snapshotRef.current.settings.theme === 'sovereign-crimson-emerald') {
       setSnapshot((curr) => ({
@@ -1601,52 +1825,94 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         backgroundedAt: null,
         lastRouteBeforeLock: activeRoute,
       };
+      sessionRef.current = next;
       persistSessionMeta(next);
       return next;
     });
-  }, [activeRoute, flushSaveNow, persistSessionMeta]);
+  }, [activeRoute, flushSaveNow, persistSessionMeta, wipeDecryptedCredentialsFromMemory]);
+
+  const staySignedIn = useCallback(() => {
+    const now = Date.now();
+    sessionRef.current = {...sessionRef.current, lastActiveAt: now, backgroundedAt: null};
+    setAutoLogoutWarningSeconds(null);
+    persistSessionMeta(sessionRef.current);
+  }, [persistSessionMeta]);
 
   useEffect(() => {
-    if (!isHydrated || !session.isUnlocked) return;
-    const timeoutMs = (snapshot.settings.autoLockMinutes || 15) * 60 * 1000;
+    if (!isHydrated || !session.isUnlocked) {
+      setAutoLogoutWarningSeconds(null);
+      return;
+    }
+    const timeoutMs = (snapshot.settings.autoLockMinutes || 3) * 60 * 1000;
     let lastWrite = 0;
+    let lockTriggered = false;
+
+    const triggerTimeoutLock = () => {
+      if (lockTriggered) return;
+      lockTriggered = true;
+      setAutoLogoutWarningSeconds(null);
+      void lockSession();
+    };
+
+    const checkTimeout = () => {
+      const s = sessionRef.current;
+      if (!s.isUnlocked || lockTriggered) return;
+      const elapsed = Date.now() - Number(s.lastActiveAt || 0);
+      const remainingMs = timeoutMs - elapsed;
+      if (remainingMs <= 0) {
+        triggerTimeoutLock();
+        return;
+      }
+      if (remainingMs <= 15_000) {
+        setAutoLogoutWarningSeconds(Math.max(1, Math.ceil(remainingMs / 1000)));
+      } else {
+        setAutoLogoutWarningSeconds((prev) => (prev !== null ? null : prev));
+      }
+    };
+
     const markActive = () => {
+      if (lockTriggered || !sessionRef.current.isUnlocked) return;
       const now = Date.now();
+      // Never extend an already-expired wall-clock timer
+      if (now - Number(sessionRef.current.lastActiveAt || 0) >= timeoutMs) {
+        triggerTimeoutLock();
+        return;
+      }
       sessionRef.current = {...sessionRef.current, lastActiveAt: now, backgroundedAt: null};
-      if (now - lastWrite > 15000) {
+      setAutoLogoutWarningSeconds((prev) => (prev !== null ? null : prev));
+      if (now - lastWrite > 10_000) {
         lastWrite = now;
         persistSessionMeta(sessionRef.current);
       }
     };
-    const markBackgrounded = () => {
-      sessionRef.current = {...sessionRef.current, backgroundedAt: Date.now()};
-      persistSessionMeta(sessionRef.current);
-    };
-    const checkTimeout = () => {
-      const s = sessionRef.current;
-      if (!s.isUnlocked) return;
-      if (Date.now() - Math.max(s.lastActiveAt, s.backgroundedAt ?? 0) >= timeoutMs) {
-        lockSession();
-      }
-    };
+
     const onVisibility = () => {
-      if (document.hidden) markBackgrounded();
-      else {
+      if (document.hidden) {
+        // Persist wall-clock lastActiveAt without resetting it so screen locks cannot bypass timeout
+        persistSessionMeta(sessionRef.current);
+      } else {
         checkTimeout();
-        if (sessionRef.current.isUnlocked) markActive();
+        if (sessionRef.current.isUnlocked && !lockTriggered) {
+          markActive();
+        }
       }
     };
-    const activeEvents = ['pointerdown', 'mousemove', 'keydown', 'touchstart', 'scroll', 'input'];
+
+    const onFocus = () => {
+      checkTimeout();
+    };
+
+    const activeEvents = ['pointerdown', 'keydown', 'touchstart', 'scroll'];
     activeEvents.forEach((ev) => window.addEventListener(ev, markActive, {passive: true}));
     document.addEventListener('visibilitychange', onVisibility);
-    window.addEventListener('pagehide', markBackgrounded);
-    window.addEventListener('blur', markBackgrounded);
-    const interval = window.setInterval(checkTimeout, 30000);
+    window.addEventListener('focus', onFocus);
+
+    checkTimeout();
+    const interval = window.setInterval(checkTimeout, 1000);
     return () => {
       activeEvents.forEach((ev) => window.removeEventListener(ev, markActive));
       document.removeEventListener('visibilitychange', onVisibility);
-      window.removeEventListener('pagehide', markBackgrounded);
-      window.removeEventListener('blur', markBackgrounded);
+      window.removeEventListener('focus', onFocus);
       window.clearInterval(interval);
     };
   }, [isHydrated, session.isUnlocked, snapshot.settings.autoLockMinutes, lockSession, persistSessionMeta]);
@@ -1902,10 +2168,15 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
 
   const forceRemoteLogout = useCallback(
     async (notice: string) => {
-      await saveSnapshotToStorage(snapshotRef.current);
+      await saveSnapshotToStorage(snapshotRef.current, {
+        preserveCredentialsVault: credentialsVaultLockedRef.current,
+      });
+      setAutoLogoutWarningSeconds(null);
       setOpenDisclosures({});
       setStudentTrackData(null);
       activeAccountEpochRef.current = 0;
+      void clearCachedMediaThumbnails().catch(() => {});
+      wipeDecryptedCredentialsFromMemory();
       if (snapshotRef.current.settings.theme === 'sovereign-crimson-emerald') {
         setSnapshot((curr) => ({
           ...curr,
@@ -1920,8 +2191,9 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       setHistoryStack([]);
       setRemoteAuthNotice(notice);
     },
-    [persistSessionMeta],
+    [persistSessionMeta, wipeDecryptedCredentialsFromMemory],
   );
+  forceRemoteLogoutRef.current = forceRemoteLogout;
 
   const enforceDeviceBan = useCallback(
     async (reason?: string | null) => {
@@ -1999,7 +2271,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           setIsDeviceBanned(false);
           setDeviceBanReason('');
           if (typeof res.sessionEpoch === 'number') {
-            writeLocalSessionEpoch(res.sessionEpoch);
+            writeLocalSessionEpoch(res.sessionEpoch, target.accountId);
           }
         }
         return {
@@ -2010,14 +2282,19 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         };
       }
 
-      const localEpoch = readLocalSessionEpoch();
+      const localEpoch = readLocalSessionEpoch(target.accountId);
       const serverEpoch =
         typeof res.sessionEpoch === 'number' ? res.sessionEpoch : localEpoch;
 
       if (
         res.status === 'logged_out' ||
+        (localEpoch > 0 && serverEpoch > localEpoch) ||
         (localEpoch > 0 && serverEpoch !== localEpoch)
       ) {
+        if (serverEpoch > localEpoch) {
+          writeLocalSessionEpoch(serverEpoch, target.accountId);
+          await purgeCredentialFromEncryptedVault(target.accountId);
+        }
         await forceRemoteLogout('Session expired — please sign in again.');
         return {
           allowed: false,
@@ -2028,7 +2305,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       }
 
       if (res.ok && serverEpoch > 0 && localEpoch === 0) {
-        writeLocalSessionEpoch(serverEpoch);
+        writeLocalSessionEpoch(serverEpoch, target.accountId);
       }
 
       return {
@@ -2078,7 +2355,22 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         return {ok: false, message: 'Invalid credentials.'};
       }
 
-      const cred = snapshotRef.current.credentials.find(
+      // Persistent offline brute-force lockout check
+      const lockout = await getOfflineAuthLockoutStatus(cleanUser);
+      if (lockout.remainingSeconds > 0) {
+        return {
+          ok: false,
+          message: `Too many failed attempts. Offline sign-in is locked: ${formatLockoutCountdown(lockout.remainingSeconds)}.`,
+        };
+      }
+
+      // Decrypt credentials vault strictly in memory on demand if locked
+      let availableCredentials = snapshotRef.current.credentials;
+      if (credentialsVaultLockedRef.current || availableCredentials.length === 0) {
+        availableCredentials = await loadDecryptedCredentialsVault();
+      }
+
+      const cred = availableCredentials.find(
         (c) =>
           !c.deletedAt &&
           (c.username.trim().toLowerCase() === cleanUser ||
@@ -2087,38 +2379,101 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
 
       if (cred) {
         if (cred.disabled) {
+          const nextLock = await recordOfflineAuthFailure(cleanUser);
+          if (nextLock.remainingSeconds > 0) {
+            return {
+              ok: false,
+              message: `Too many failed attempts. Offline sign-in is locked: ${formatLockoutCountdown(nextLock.remainingSeconds)}.`,
+            };
+          }
           return {ok: false, message: 'Invalid credentials.'};
         }
+        const localHighEpoch = readLocalSessionEpoch(cred.accountId);
+        const credEpoch = Math.max(1, Number(cred.sessionEpoch || 1));
+        if (localHighEpoch > 0 && credEpoch < localHighEpoch) {
+          await purgeCredentialFromEncryptedVault(cred.accountId);
+          return {
+            ok: false,
+            message: 'Session credentials are outdated. Please connect to the internet and sign in again.',
+          };
+        }
         const match = await verifyCredentialPassword(cred, password);
-        if (!match) return {ok: false, message: 'Invalid credentials.'};
+        if (!match) {
+          const nextLock = await recordOfflineAuthFailure(cleanUser);
+          if (nextLock.remainingSeconds > 0) {
+            return {
+              ok: false,
+              message: `Too many failed attempts. Offline sign-in is locked: ${formatLockoutCountdown(nextLock.remainingSeconds)}.`,
+            };
+          }
+          return {ok: false, message: 'Invalid credentials.'};
+        }
 
-        if (cred.role === 'Student') {
-          if (!cred.studentId) {
+        await clearOfflineAuthLockout(cleanUser);
+
+        // Silent PBKDF2 upgrade from legacy 100,000 iterations to 310,000 iterations
+        let activeCred = cred;
+        let upgradedOutbox = snapshotRef.current.syncOutbox;
+        if (!cred.iterations || cred.iterations < PBKDF2_ITERATIONS) {
+          try {
+            activeCred = await updateCredentialPassword(
+              cred,
+              password,
+              deviceIdRef.current,
+              undefined,
+              {keepEpoch: true},
+            );
+            availableCredentials = availableCredentials.map((c) =>
+              c.accountId === activeCred.accountId ? activeCred : c,
+            );
+            upgradedOutbox = enqueueOutbox(
+              snapshotRef.current.syncOutbox,
+              'credentials',
+              activeCred.accountId,
+              'upsert',
+              activeCred,
+            );
+            await saveEncryptedCredentialsVault(availableCredentials);
+          } catch {
+            activeCred = cred;
+          }
+        }
+
+        if (activeCred.role === 'Student') {
+          if (!activeCred.studentId) {
             return {ok: false, message: 'Invalid credentials.'};
           }
           const cloudCfg = snapshotRef.current.settings.cloudSync;
           const endpoint = normalizeEndpoint(cloudCfg.endpointUrl);
           let trackPayload: StudentTrackData | null = null;
           if (navigator.onLine && endpoint) {
-            const remoteRes = await fetchStudentTrackData(endpoint, cred.studentId, password);
+            const remoteRes = await fetchStudentTrackData(endpoint, activeCred.studentId, password);
             if (remoteRes.ok && remoteRes.student) {
               trackPayload = remoteRes.student;
             }
           }
           if (!trackPayload) {
-            trackPayload = buildLocalStudentTrackData(snapshotRef.current, cred.studentId);
+            trackPayload = buildLocalStudentTrackData(snapshotRef.current, activeCred.studentId);
           }
           if (!trackPayload) {
             return {ok: false, message: 'Invalid credentials.'};
           }
-          activeAccountEpochRef.current = Math.max(1, Number(cred.sessionEpoch || 1));
+          credentialsVaultLockedRef.current = false;
+          snapshotRef.current = {
+            ...snapshotRef.current,
+            credentials: availableCredentials,
+            syncOutbox: upgradedOutbox,
+          };
+          setSnapshot(snapshotRef.current);
+          activeAccountEpochRef.current = Math.max(1, Number(activeCred.sessionEpoch || 1));
+          writeLocalSessionEpoch(activeAccountEpochRef.current, activeCred.accountId);
           const nextSession: SessionState = {
             isUnlocked: true,
-            accountId: cred.accountId,
-            username: cred.username,
+            accountId: activeCred.accountId,
+            username: activeCred.username,
             displayName: trackPayload.fullName,
             role: 'Student',
-            studentId: cred.studentId,
+            studentId: activeCred.studentId,
             sessionEpoch: activeAccountEpochRef.current,
             lastActiveAt: Date.now(),
             backgroundedAt: null,
@@ -2133,9 +2488,9 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         }
 
         const cloudCheck = await verifyDeviceSessionWithCloud('signin', {
-          accountId: cred.accountId,
-          username: cred.username,
-          role: cred.role,
+          accountId: activeCred.accountId,
+          username: activeCred.username,
+          role: activeCred.role,
         });
         if (!cloudCheck.allowed && cloudCheck.banned) {
           return {
@@ -2144,11 +2499,11 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           };
         }
 
-        const isMaster = cred.role === 'MASTER_ADMIN';
+        const isMaster = activeCred.role === 'MASTER_ADMIN';
         const prevRoute: RouteId =
-          sessionRef.current.accountId === cred.accountId &&
+          sessionRef.current.accountId === activeCred.accountId &&
           (isMaster ||
-            cred.role === 'Admin' ||
+            activeCred.role === 'Admin' ||
             (sessionRef.current.lastRouteBeforeLock !== 'settings' &&
               sessionRef.current.lastRouteBeforeLock !== 'database' &&
               sessionRef.current.lastRouteBeforeLock !== 'director' &&
@@ -2157,36 +2512,39 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
             : isMaster
               ? 'sovereign'
               : 'dashboard';
-        const nextEpoch = cloudCheck.sessionEpoch ?? (readLocalSessionEpoch() || 1);
-        writeLocalSessionEpoch(nextEpoch);
-        activeAccountEpochRef.current = Math.max(1, Number(cred.sessionEpoch || 1));
+        const nextEpoch = Math.max(
+          1,
+          Number(cloudCheck.sessionEpoch ?? (readLocalSessionEpoch(activeCred.accountId) || 1)),
+        );
+        writeLocalSessionEpoch(nextEpoch, activeCred.accountId);
+        activeAccountEpochRef.current = Math.max(1, Number(activeCred.sessionEpoch || 1));
+        credentialsVaultLockedRef.current = false;
         const nextSession: SessionState = {
           isUnlocked: true,
-          accountId: cred.accountId,
-          username: cred.username,
-          displayName: cred.displayName,
-          role: cred.role,
-          teacherId: cred.teacherId,
+          accountId: activeCred.accountId,
+          username: activeCred.username,
+          displayName: activeCred.displayName,
+          role: activeCred.role,
+          teacherId: activeCred.teacherId,
           ...(isMaster ? {isAnonymousMaster: true, impersonatingRole: null} : {}),
-          ...(cred.role === 'Teacher'
-            ? {canEnrollStudents: Boolean(cred.canEnrollStudents)}
+          ...(activeCred.role === 'Teacher'
+            ? {canEnrollStudents: Boolean(activeCred.canEnrollStudents)}
             : {}),
           sessionEpoch: nextEpoch,
           lastActiveAt: Date.now(),
           backgroundedAt: null,
           lastRouteBeforeLock: prevRoute,
         };
-        if (isMaster) {
-          setSnapshot((curr) => ({
-            ...curr,
-            settings: {...curr.settings, theme: 'sovereign-crimson-emerald'},
-          }));
-        } else if (snapshotRef.current.settings.theme === 'sovereign-crimson-emerald') {
-          setSnapshot((curr) => ({
-            ...curr,
-            settings: {...curr.settings, theme: 'blue-white'},
-          }));
-        }
+        setSnapshot((curr) => ({
+          ...curr,
+          credentials: availableCredentials,
+          syncOutbox: upgradedOutbox,
+          settings: isMaster
+            ? {...curr.settings, theme: 'sovereign-crimson-emerald'}
+            : curr.settings.theme === 'sovereign-crimson-emerald'
+              ? {...curr.settings, theme: 'blue-white'}
+              : curr.settings,
+        }));
         setStudentTrackData(null);
         setRemoteAuthNotice(null);
         setSession(nextSession);
@@ -2201,6 +2559,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       if (navigator.onLine && endpoint && /^enr-/i.test(username.trim())) {
         const remoteRes = await fetchStudentTrackData(endpoint, username.trim(), password);
         if (remoteRes.ok && remoteRes.student) {
+          await clearOfflineAuthLockout(cleanUser);
           const nextSession: SessionState = {
             isUnlocked: true,
             accountId: `STU-TRACK-${remoteRes.student.id}`,
@@ -2249,11 +2608,14 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           };
         }
         if (masterAuth.ok && masterAuth.session) {
+          await clearOfflineAuthLockout(cleanUser);
           const nextEpoch = Math.max(1, Number(masterAuth.session.sessionEpoch || 1));
-          writeLocalSessionEpoch(nextEpoch);
+          writeLocalSessionEpoch(nextEpoch, masterAuth.session.accountId);
           activeAccountEpochRef.current = nextEpoch;
+          credentialsVaultLockedRef.current = false;
           setSnapshot((curr) => ({
             ...curr,
+            credentials: availableCredentials,
             settings: {...curr.settings, theme: 'sovereign-crimson-emerald'},
           }));
           const nextSession: SessionState = {
@@ -2286,16 +2648,26 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         }
       }
 
+      const nextLock = await recordOfflineAuthFailure(cleanUser);
+      if (nextLock.remainingSeconds > 0) {
+        return {
+          ok: false,
+          message: `Too many failed attempts. Offline sign-in is locked: ${formatLockoutCountdown(nextLock.remainingSeconds)}.`,
+        };
+      }
       return {ok: false, message: 'Invalid credentials.'};
     },
-    [persistSessionMeta, verifyDeviceSessionWithCloud],
+    [enforceDeviceBan, persistSessionMeta, verifyDeviceSessionWithCloud],
   );
 
   const signOut = useCallback(async () => {
     await flushSaveNow();
+    setAutoLogoutWarningSeconds(null);
     setOpenDisclosures({});
     setStudentTrackData(null);
     activeAccountEpochRef.current = 0;
+    void clearCachedMediaThumbnails().catch(() => {});
+    wipeDecryptedCredentialsFromMemory();
     // Revert exclusive Sovereign theme immediately on Sign Out
     if (snapshotRef.current.settings.theme === 'sovereign-crimson-emerald') {
       setSnapshot((curr) => ({
@@ -2304,11 +2676,12 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       }));
     }
     const empty = createEmptySession();
+    sessionRef.current = empty;
     setSession(empty);
     persistSessionMeta(empty);
     setActiveRoute('dashboard');
     setHistoryStack([]);
-  }, [flushSaveNow, persistSessionMeta]);
+  }, [flushSaveNow, persistSessionMeta, wipeDecryptedCredentialsFromMemory]);
 
   const recoverPassword = useCallback(
     async (
@@ -2317,11 +2690,22 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       newPassword: string,
       signOutOtherDevices = false,
     ) => {
+      if (!navigator.onLine) {
+        return {
+          ok: false,
+          message:
+            'Password recovery requires an active internet connection so your Recovery PIN, registered phone number, and single-use reset link can be verified securely with the school cloud.',
+        };
+      }
       if (newPassword.trim().length < 8) {
         return {ok: false, message: 'New password must be at least 8 characters.'};
       }
       const cleanUser = username.trim().toLowerCase();
-      const cred = snapshotRef.current.credentials.find(
+      let vaultCreds = snapshotRef.current.credentials;
+      if (credentialsVaultLockedRef.current || vaultCreds.length === 0) {
+        vaultCreds = await loadDecryptedCredentialsVault();
+      }
+      const cred = vaultCreds.find(
         (c) => c.username.trim().toLowerCase() === cleanUser && !c.deletedAt,
       );
       if (!cred || cred.disabled) {
@@ -2332,11 +2716,14 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         return {ok: false, message: 'Invalid credentials.'};
       }
       const updated = await updateCredentialPassword(cred, newPassword, deviceIdRef.current);
+      const nextCreds = vaultCreds.map((c) =>
+        c.accountId === updated.accountId ? updated : c,
+      );
+      await saveEncryptedCredentialsVault(nextCreds);
+      writeLocalSessionEpoch(updated.sessionEpoch || 1, updated.accountId);
       const nextSnapshot: SchoolDatabaseSnapshot = {
         ...snapshotRef.current,
-        credentials: snapshotRef.current.credentials.map((c) =>
-          c.accountId === updated.accountId ? updated : c,
-        ),
+        credentials: credentialsVaultLockedRef.current ? [] : nextCreds,
         syncOutbox: enqueueOutbox(
           snapshotRef.current.syncOutbox,
           'credentials',
@@ -2394,6 +2781,8 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     if (activeAccountEpochRef.current === 0) {
       activeAccountEpochRef.current = credEpoch;
     } else if (credEpoch > activeAccountEpochRef.current) {
+      writeLocalSessionEpoch(credEpoch, match.accountId);
+      void purgeCredentialFromEncryptedVault(match.accountId);
       void forceRemoteLogout('Your session has ended. Please sign in again.');
     }
   }, [isHydrated, session.isUnlocked, session.accountId, session.role, snapshot.credentials, forceRemoteLogout]);
@@ -7408,6 +7797,8 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     refreshPendingEnrollmentSummary,
     toastMessage,
     showToast,
+    autoLogoutWarningSeconds,
+    staySignedIn,
   };
 
   return <SchoolContext.Provider value={value}>{children}</SchoolContext.Provider>;

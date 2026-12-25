@@ -388,6 +388,27 @@ export async function sendTelegramMessage(
   return res.ok;
 }
 
+export async function sendPasswordResetTelegramLink(
+  botToken: string,
+  chatId: string,
+  username: string,
+  resetUrl: string,
+  expiresInSec = 120,
+): Promise<boolean> {
+  const mins = Math.max(1, Math.round(expiresInSec / 60));
+  const safeUser = escapeHtml(username);
+  const text =
+    `🔐 <b>Biftu Bari Password Reset Request</b>\n\n` +
+    `Account: <code>${safeUser}</code>\n` +
+    `Your Recovery PIN and registered phone number were verified.\n\n` +
+    `⏱ This single-use link expires in <b>${mins} minutes</b>.\n` +
+    `Open it in the <b>same browser</b> where you requested the reset and re-enter your Recovery PIN to set a new password.\n\n` +
+    `If you did not request this reset, ignore this message — your account remains locked and safe.`;
+  return await sendTelegramMessage(botToken, chatId, text, [
+    [{text: '🔐 Reset Password Now', url: resetUrl}],
+  ]);
+}
+
 export async function sendTelegramAudio(
   botToken: string,
   chatId: string,

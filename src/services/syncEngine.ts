@@ -1091,6 +1091,9 @@ export async function pushRemoteCredentials(
       ...(c.studentId ? {studentId: c.studentId} : {}),
       passwordSalt: c.passwordSalt,
       passwordHash: c.passwordHash,
+      ...(typeof c.iterations === 'number' && Number.isFinite(c.iterations) && c.iterations > 0
+        ? {iterations: Math.floor(c.iterations)}
+        : {}),
       recoveryPinHash: c.recoveryPinHash || 'NONE',
       disabled: Boolean(c.disabled),
       ...(c.role === 'Teacher'
@@ -3524,6 +3527,124 @@ export function buildLocalStudentTrackData(
     sectionMaterials: [],
     adminNotices: [],
   };
+}
+
+export interface RequestCloudPasswordResetPayload {
+  username: string;
+  recoveryPin: string;
+  phoneNumber: string;
+  channel: 'TELEGRAM' | 'WHATSAPP';
+  challengeNonce: string;
+}
+
+export interface RequestCloudPasswordResetResult {
+  ok: boolean;
+  delivery?: 'TELEGRAM' | 'WHATSAPP';
+  whatsappUrl?: string;
+  expiresInSec?: number;
+  resendCooldownSec?: number;
+  retryAfterSec?: number;
+  code?: string;
+  error?: string;
+}
+
+export async function requestCloudPasswordReset(
+  endpointUrl: string,
+  payload: RequestCloudPasswordResetPayload,
+): Promise<RequestCloudPasswordResetResult> {
+  const endpoint = normalizeEndpoint(endpointUrl);
+  if (!endpoint) {
+    return {ok: false, error: 'School cloud endpoint is not configured.'};
+  }
+  try {
+    const res = await fetch(`${endpoint}/public/auth/request-password-reset`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+    const data = (await res.json().catch(() => ({}))) as RequestCloudPasswordResetResult;
+    if (!res.ok || !data?.ok) {
+      return {
+        ok: false,
+        code: data?.code,
+        retryAfterSec:
+          typeof data?.retryAfterSec === 'number'
+            ? data.retryAfterSec
+            : res.status === 429
+              ? Number(res.headers.get('Retry-After') || 0) || undefined
+              : undefined,
+        error: data?.error || `Password reset request failed (HTTP ${res.status}).`,
+      };
+    }
+    return {
+      ok: true,
+      delivery: data.delivery,
+      whatsappUrl: data.whatsappUrl,
+      expiresInSec: data.expiresInSec ?? 120,
+      resendCooldownSec: data.resendCooldownSec ?? 300,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        err instanceof Error
+          ? err.message
+          : 'Could not reach the school cloud. Check your internet connection.',
+    };
+  }
+}
+
+export interface ConfirmCloudPasswordResetPayload {
+  resetToken: string;
+  recoveryPin: string;
+  newPassword: string;
+  challengeNonce: string;
+}
+
+export interface ConfirmCloudPasswordResetResult {
+  ok: boolean;
+  sessionEpoch?: number;
+  message?: string;
+  error?: string;
+}
+
+export async function confirmCloudPasswordReset(
+  endpointUrl: string,
+  payload: ConfirmCloudPasswordResetPayload,
+): Promise<ConfirmCloudPasswordResetResult> {
+  const endpoint = normalizeEndpoint(endpointUrl);
+  if (!endpoint) {
+    return {ok: false, error: 'School cloud endpoint is not configured.'};
+  }
+  try {
+    const res = await fetch(`${endpoint}/public/auth/confirm-password-reset`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+    const data = (await res.json().catch(() => ({}))) as ConfirmCloudPasswordResetResult;
+    if (!res.ok || !data?.ok) {
+      return {
+        ok: false,
+        error: data?.error || `Password reset failed (HTTP ${res.status}).`,
+      };
+    }
+    return {
+      ok: true,
+      sessionEpoch: data.sessionEpoch,
+      message:
+        data.message ||
+        'Password reset successfully. Sign in with your new password.',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        err instanceof Error
+          ? err.message
+          : 'Could not reach the school cloud. Check your internet connection.',
+    };
+  }
 }
 
 

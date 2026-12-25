@@ -45,7 +45,8 @@ export interface SchoolCredential {
   studentId?: string;
   passwordSalt: string; // base64 16 bytes
   passwordHash: string; // base64 PBKDF2-SHA256
-  recoveryPinHash: string; // base64 salted hash (salt:hash) or 'NONE'
+  iterations?: number; // PBKDF2-SHA256 iteration count (defaults to 100000 for legacy records)
+  recoveryPinHash: string; // base64 salted hash (salt:hash or salt:hash:iterations) or 'NONE'
   disabled?: boolean;
   canEnrollStudents?: boolean;
   sessionEpoch?: number;

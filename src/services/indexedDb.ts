@@ -1,20 +1,70 @@
 import type {
+  SchoolCredential,
   SchoolDatabaseSnapshot,
   StudentRecord,
+  SyncOutboxItem,
   TeacherRecord,
 } from '../types/school';
+import {
+  decryptWithDeviceKey,
+  encryptWithDeviceKey,
+  isEncryptedVaultEnvelope,
+  type EncryptedVaultEnvelope,
+} from '../utils/crypto';
 
 const DB_NAME = 'biftu_bari_school_db';
 const DB_VERSION = 1;
 const STORE_NAME = 'app_state';
 const SNAPSHOT_KEY = 'snapshot_v1';
+const CREDENTIALS_VAULT_KEY = 'credentials_vault_v1';
+const OFFLINE_AUTH_LOCKOUT_KEY = 'offline_auth_lockout_v1';
 export const MIRROR_LS_KEY = 'biftu_bari_mirror_v1';
+
+const LEGACY_CREDENTIAL_LS_KEYS = [
+  'biftu_bari_credentials_v1',
+  'biftu_bari_creds_v1',
+  'biftu_bari_creds',
+  'biftu_bari_credential_cache',
+  'biftu_bari_offline_credentials',
+  'school_credentials',
+  'credentials',
+];
+
+type StoredSyncOutboxItem = SyncOutboxItem & {
+  encryptedPayload?: EncryptedVaultEnvelope;
+};
+
+type StoredSnapshotRecord = Omit<SchoolDatabaseSnapshot, 'syncOutbox'> & {
+  syncOutbox: StoredSyncOutboxItem[];
+  encryptedCredentials?: EncryptedVaultEnvelope;
+};
+
+export interface OfflineAuthLockoutEntry {
+  attempts: number;
+  lockedUntil: number;
+  lastFailedAt: number;
+}
+
+export interface OfflineAuthLockoutStatus {
+  attempts: number;
+  lockedUntil: number;
+  remainingSeconds: number;
+}
 
 export type SnapshotLoadStatus = 'loaded' | 'empty' | 'timeout' | 'error';
 
 export interface SnapshotLoadResult {
   status: SnapshotLoadStatus;
   snapshot: SchoolDatabaseSnapshot | null;
+}
+
+export interface SaveSnapshotOptions {
+  /**
+   * When true, leaves the existing encrypted credentials vault (and encrypted
+   * credential outbox items) untouched even if `snapshot.credentials` is empty
+   * in memory (e.g. after locking or signing out).
+   */
+  preserveCredentialsVault?: boolean;
 }
 
 function attachVersionChangeGuard(db: IDBDatabase): void {
@@ -85,22 +135,249 @@ function openDB(timeoutMs = 1500): Promise<IDBDatabase> {
   });
 }
 
+function stripSensitiveFieldsForMirror(
+  snapshot: SchoolDatabaseSnapshot,
+): SchoolDatabaseSnapshot {
+  const safeOutbox = Array.isArray(snapshot.syncOutbox)
+    ? snapshot.syncOutbox.filter((item) => item && item.collection !== 'credentials')
+    : [];
+  return {
+    ...snapshot,
+    credentials: [],
+    directorLogs: [],
+    auditLogs: [],
+    syncOutbox: safeOutbox,
+    idCardPdfs: {},
+  };
+}
+
+/**
+ * Strips any legacy credential keys from localStorage and scrubs credentials,
+ * credential outbox items, directorLogs, and auditLogs from the local mirror.
+ */
+export function purgeLegacyCredentialLocalStorage(): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    for (const key of LEGACY_CREDENTIAL_LS_KEYS) {
+      localStorage.removeItem(key);
+    }
+    const raw = localStorage.getItem(MIRROR_LS_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Partial<SchoolDatabaseSnapshot>;
+    if (!parsed || typeof parsed !== 'object') return;
+    const hasCreds = Array.isArray(parsed.credentials) && parsed.credentials.length > 0;
+    const hasDirectorLogs = Array.isArray(parsed.directorLogs) && parsed.directorLogs.length > 0;
+    const hasAuditLogs = Array.isArray(parsed.auditLogs) && parsed.auditLogs.length > 0;
+    const hasCredOutbox =
+      Array.isArray(parsed.syncOutbox) &&
+      parsed.syncOutbox.some((item) => item && item.collection === 'credentials');
+    if (hasCreds || hasDirectorLogs || hasAuditLogs || hasCredOutbox) {
+      const scrubbed = stripSensitiveFieldsForMirror(parsed as SchoolDatabaseSnapshot);
+      localStorage.setItem(MIRROR_LS_KEY, JSON.stringify(scrubbed));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function readSnapshotMirrorSync(): SchoolDatabaseSnapshot | null {
   try {
     if (typeof localStorage === 'undefined') return null;
     const raw = localStorage.getItem(MIRROR_LS_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as SchoolDatabaseSnapshot;
-    if (parsed && parsed.settings) return parsed;
+    if (parsed && parsed.settings) {
+      return stripSensitiveFieldsForMirror(parsed);
+    }
   } catch {
     // ignore corrupted mirror
   }
   return null;
 }
 
+async function encryptSyncOutboxItems(
+  outbox: SyncOutboxItem[],
+): Promise<StoredSyncOutboxItem[]> {
+  const result: StoredSyncOutboxItem[] = [];
+  for (const item of outbox) {
+    if (!item) continue;
+    if (item.collection === 'credentials') {
+      const existingEnc = (item as StoredSyncOutboxItem).encryptedPayload;
+      if (item.payload && typeof item.payload === 'object') {
+        const encryptedPayload = await encryptWithDeviceKey(item.payload);
+        result.push({
+          ...item,
+          payload: null,
+          encryptedPayload,
+        });
+      } else if (isEncryptedVaultEnvelope(existingEnc)) {
+        result.push({
+          ...item,
+          payload: null,
+          encryptedPayload: existingEnc,
+        });
+      } else {
+        result.push({
+          ...item,
+          payload: null,
+        });
+      }
+    } else {
+      result.push(item);
+    }
+  }
+  return result;
+}
+
+async function decryptSyncOutboxItems(
+  outbox: StoredSyncOutboxItem[] | undefined,
+): Promise<SyncOutboxItem[]> {
+  if (!Array.isArray(outbox)) return [];
+  const result: SyncOutboxItem[] = [];
+  for (const item of outbox) {
+    if (!item) continue;
+    if (item.collection === 'credentials' && isEncryptedVaultEnvelope(item.encryptedPayload)) {
+      try {
+        const decryptedPayload = await decryptWithDeviceKey<unknown>(item.encryptedPayload);
+        const {encryptedPayload: _omit, ...rest} = item;
+        void _omit;
+        result.push({
+          ...rest,
+          payload: decryptedPayload,
+        });
+      } catch {
+        // Skip unreadable encrypted outbox item rather than crashing startup
+      }
+    } else {
+      const {encryptedPayload: _omit, ...rest} = item;
+      void _omit;
+      result.push(rest);
+    }
+  }
+  return result;
+}
+
+export async function loadDecryptedCredentialsVault(): Promise<SchoolCredential[]> {
+  if (typeof indexedDB === 'undefined') return [];
+  let db: IDBDatabase | null = null;
+  try {
+    db = await openDB(2500);
+    const {vaultEntry, snapRecord} = await new Promise<{
+      vaultEntry: unknown;
+      snapRecord: StoredSnapshotRecord | undefined;
+    }>((resolve, reject) => {
+      const tx = db!.transaction(STORE_NAME, 'readonly');
+      const store = tx.objectStore(STORE_NAME);
+      const vaultReq = store.get(CREDENTIALS_VAULT_KEY);
+      const snapReq = store.get(SNAPSHOT_KEY);
+      let vaultRes: unknown = undefined;
+      let snapRes: StoredSnapshotRecord | undefined = undefined;
+      tx.oncomplete = () => resolve({vaultEntry: vaultRes, snapRecord: snapRes});
+      tx.onerror = () => reject(tx.error);
+      vaultReq.onsuccess = () => {
+        vaultRes = vaultReq.result;
+      };
+      snapReq.onsuccess = () => {
+        snapRes = snapReq.result as StoredSnapshotRecord | undefined;
+      };
+    });
+
+    if (isEncryptedVaultEnvelope(vaultEntry)) {
+      const decrypted = await decryptWithDeviceKey<SchoolCredential[]>(vaultEntry);
+      return Array.isArray(decrypted) ? decrypted : [];
+    }
+    if (snapRecord && isEncryptedVaultEnvelope(snapRecord.encryptedCredentials)) {
+      const decrypted = await decryptWithDeviceKey<SchoolCredential[]>(
+        snapRecord.encryptedCredentials,
+      );
+      return Array.isArray(decrypted) ? decrypted : [];
+    }
+    // Seamless migration fallback if legacy unencrypted credentials exist in IDB
+    if (snapRecord && Array.isArray(snapRecord.credentials) && snapRecord.credentials.length > 0) {
+      return snapRecord.credentials;
+    }
+    return [];
+  } catch {
+    return [];
+  } finally {
+    if (db) {
+      try {
+        db.close();
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+}
+
+export async function saveEncryptedCredentialsVault(
+  credentials: SchoolCredential[],
+): Promise<void> {
+  if (typeof indexedDB === 'undefined') return;
+  const encrypted = await encryptWithDeviceKey(credentials);
+  let db: IDBDatabase | null = null;
+  try {
+    db = await openDB(3000);
+    await new Promise<void>((resolve, reject) => {
+      const tx = db!.transaction(STORE_NAME, 'readwrite');
+      tx.objectStore(STORE_NAME).put(encrypted, CREDENTIALS_VAULT_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // ignore storage errors
+  } finally {
+    if (db) {
+      try {
+        db.close();
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+}
+
+export async function purgeCredentialFromEncryptedVault(accountId: string): Promise<void> {
+  if (!accountId) return;
+  const current = await loadDecryptedCredentialsVault();
+  if (current.length === 0) return;
+  const filtered = current.filter((c) => c.accountId !== accountId);
+  if (filtered.length !== current.length) {
+    await saveEncryptedCredentialsVault(filtered);
+  }
+}
+
+export async function loadDecryptedCredentialOutboxItems(): Promise<SyncOutboxItem[]> {
+  if (typeof indexedDB === 'undefined') return [];
+  let db: IDBDatabase | null = null;
+  try {
+    db = await openDB(2500);
+    const snapRecord = await new Promise<StoredSnapshotRecord | undefined>((resolve, reject) => {
+      const tx = db!.transaction(STORE_NAME, 'readonly');
+      const req = tx.objectStore(STORE_NAME).get(SNAPSHOT_KEY);
+      req.onsuccess = () => resolve(req.result as StoredSnapshotRecord | undefined);
+      req.onerror = () => reject(req.error);
+    });
+    if (!snapRecord || !Array.isArray(snapRecord.syncOutbox)) return [];
+    const credItems = snapRecord.syncOutbox.filter((item) => item && item.collection === 'credentials');
+    return await decryptSyncOutboxItems(credItems);
+  } catch {
+    return [];
+  } finally {
+    if (db) {
+      try {
+        db.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
 export async function loadSnapshotFromStorageWithStatus(
   timeoutMs = 400,
 ): Promise<SnapshotLoadResult> {
+  purgeLegacyCredentialLocalStorage();
   if (typeof indexedDB !== 'undefined') {
     let timerId: number | null = null;
     let timedOut = false;
@@ -112,18 +389,62 @@ export async function loadSnapshotFromStorageWithStatus(
         if (timedOut) {
           return {status: 'timeout', snapshot: null};
         }
-        const record = await new Promise<SchoolDatabaseSnapshot | undefined>(
-          (resolve, reject) => {
-            const tx = db!.transaction(STORE_NAME, 'readonly');
-            const store = tx.objectStore(STORE_NAME);
-            const req = store.get(SNAPSHOT_KEY);
-            req.onsuccess = () =>
-              resolve(req.result as SchoolDatabaseSnapshot | undefined);
-            req.onerror = () => reject(req.error);
-          },
-        );
+        const {record, vaultEntry} = await new Promise<{
+          record: StoredSnapshotRecord | undefined;
+          vaultEntry: unknown;
+        }>((resolve, reject) => {
+          const tx = db!.transaction(STORE_NAME, 'readonly');
+          const store = tx.objectStore(STORE_NAME);
+          const snapReq = store.get(SNAPSHOT_KEY);
+          const vaultReq = store.get(CREDENTIALS_VAULT_KEY);
+          let snapRes: StoredSnapshotRecord | undefined = undefined;
+          let vaultRes: unknown = undefined;
+          tx.oncomplete = () => resolve({record: snapRes, vaultEntry: vaultRes});
+          tx.onerror = () => reject(tx.error);
+          snapReq.onsuccess = () => {
+            snapRes = snapReq.result as StoredSnapshotRecord | undefined;
+          };
+          vaultReq.onsuccess = () => {
+            vaultRes = vaultReq.result;
+          };
+        });
         if (record && record.settings) {
-          return {status: 'loaded', snapshot: record};
+          let decryptedCreds: SchoolCredential[] = [];
+          let needsMigrationEncrypt = false;
+          if (isEncryptedVaultEnvelope(vaultEntry)) {
+            try {
+              const parsed = await decryptWithDeviceKey<SchoolCredential[]>(vaultEntry);
+              decryptedCreds = Array.isArray(parsed) ? parsed : [];
+            } catch {
+              decryptedCreds = [];
+            }
+          } else if (isEncryptedVaultEnvelope(record.encryptedCredentials)) {
+            try {
+              const parsed = await decryptWithDeviceKey<SchoolCredential[]>(
+                record.encryptedCredentials,
+              );
+              decryptedCreds = Array.isArray(parsed) ? parsed : [];
+              needsMigrationEncrypt = true;
+            } catch {
+              decryptedCreds = [];
+            }
+          } else if (Array.isArray(record.credentials) && record.credentials.length > 0) {
+            decryptedCreds = record.credentials;
+            needsMigrationEncrypt = true;
+          }
+
+          const decryptedOutbox = await decryptSyncOutboxItems(record.syncOutbox);
+          const {encryptedCredentials: _omitEnc, ...cleanBase} = record;
+          void _omitEnc;
+          const hydrated: SchoolDatabaseSnapshot = {
+            ...cleanBase,
+            credentials: decryptedCreds,
+            syncOutbox: decryptedOutbox,
+          };
+          if (needsMigrationEncrypt) {
+            void saveSnapshotToStorage(hydrated);
+          }
+          return {status: 'loaded', snapshot: hydrated};
         }
         const mirror = readSnapshotMirrorSync();
         if (mirror) {
@@ -183,6 +504,7 @@ export async function loadSnapshotFromStorage(): Promise<SchoolDatabaseSnapshot 
 
 export async function saveSnapshotToStorage(
   snapshot: SchoolDatabaseSnapshot,
+  options?: SaveSnapshotOptions,
 ): Promise<string> {
   const savedAt = new Date().toISOString();
   const payload: SchoolDatabaseSnapshot = {
@@ -195,16 +517,59 @@ export async function saveSnapshotToStorage(
 
   let db: IDBDatabase | null = null;
   try {
+    const encryptedCredentials = options?.preserveCredentialsVault
+      ? null
+      : await encryptWithDeviceKey(Array.isArray(payload.credentials) ? payload.credentials : []);
+    const encryptedOutbox = await encryptSyncOutboxItems(
+      Array.isArray(payload.syncOutbox) ? payload.syncOutbox : [],
+    );
+
     db = await openDB(3000);
     await new Promise<void>((resolve, reject) => {
       const tx = db!.transaction(STORE_NAME, 'readwrite');
       const store = tx.objectStore(STORE_NAME);
-      store.put(payload, SNAPSHOT_KEY);
+
+      const writeSnapshotRecord = (finalOutbox: StoredSyncOutboxItem[]) => {
+        const storedPayload: StoredSnapshotRecord = {
+          ...payload,
+          credentials: [], // NEVER persist plaintext credentials in snapshot_v1
+          syncOutbox: finalOutbox,
+        };
+        store.put(storedPayload, SNAPSHOT_KEY);
+        if (!options?.preserveCredentialsVault && encryptedCredentials) {
+          store.put(encryptedCredentials, CREDENTIALS_VAULT_KEY);
+        }
+      };
+
+      if (options?.preserveCredentialsVault) {
+        const existingReq = store.get(SNAPSHOT_KEY);
+        existingReq.onsuccess = () => {
+          const existingSnap = existingReq.result as StoredSnapshotRecord | undefined;
+          const existingCredOutbox = Array.isArray(existingSnap?.syncOutbox)
+            ? existingSnap!.syncOutbox.filter((item) => item && item.collection === 'credentials')
+            : [];
+          const incomingNonCredOutbox = encryptedOutbox.filter(
+            (item) => item && item.collection !== 'credentials',
+          );
+          const incomingCredOutbox = encryptedOutbox.filter(
+            (item) => item && item.collection === 'credentials' && isEncryptedVaultEnvelope(item.encryptedPayload),
+          );
+          const mergedCredOutbox =
+            incomingCredOutbox.length > 0 ? incomingCredOutbox : existingCredOutbox;
+          writeSnapshotRecord([...incomingNonCredOutbox, ...mergedCredOutbox]);
+        };
+        existingReq.onerror = () => {
+          writeSnapshotRecord(encryptedOutbox);
+        };
+      } else {
+        writeSnapshotRecord(encryptedOutbox);
+      }
+
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
   } catch {
-    // Keep LocalStorage mirror below
+    // Keep LocalStorage mirror below (stripped of all credentials & logs)
   } finally {
     if (db) {
       try {
@@ -216,17 +581,123 @@ export async function saveSnapshotToStorage(
   }
 
   try {
-    // Mirror compact copy (omit heavy base64 PDFs if quota constrained)
-    const compact: SchoolDatabaseSnapshot = {
-      ...payload,
-      idCardPdfs: {},
-    };
-    localStorage.setItem(MIRROR_LS_KEY, JSON.stringify(compact));
+    // Never write credentials, credential outbox items, directorLogs, or auditLogs to localStorage
+    const mirror = stripSensitiveFieldsForMirror(payload);
+    localStorage.setItem(MIRROR_LS_KEY, JSON.stringify(mirror));
   } catch {
     // ignore quota errors
   }
 
   return savedAt;
+}
+
+// Persistent Offline Brute-Force Lockout (IndexedDB)
+async function readLockoutMap(): Promise<Record<string, OfflineAuthLockoutEntry>> {
+  if (typeof indexedDB === 'undefined') return {};
+  let db: IDBDatabase | null = null;
+  try {
+    db = await openDB(1500);
+    const data = await new Promise<unknown>((resolve, reject) => {
+      const tx = db!.transaction(STORE_NAME, 'readonly');
+      const req = tx.objectStore(STORE_NAME).get(OFFLINE_AUTH_LOCKOUT_KEY);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    if (data && typeof data === 'object' && !Array.isArray(data)) {
+      return data as Record<string, OfflineAuthLockoutEntry>;
+    }
+    return {};
+  } catch {
+    return {};
+  } finally {
+    if (db) {
+      try {
+        db.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+async function writeLockoutMap(map: Record<string, OfflineAuthLockoutEntry>): Promise<void> {
+  if (typeof indexedDB === 'undefined') return;
+  let db: IDBDatabase | null = null;
+  try {
+    db = await openDB(2000);
+    await new Promise<void>((resolve, reject) => {
+      const tx = db!.transaction(STORE_NAME, 'readwrite');
+      tx.objectStore(STORE_NAME).put(map, OFFLINE_AUTH_LOCKOUT_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // ignore storage errors
+  } finally {
+    if (db) {
+      try {
+        db.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+export async function getOfflineAuthLockoutStatus(
+  username: string,
+): Promise<OfflineAuthLockoutStatus> {
+  const key = username.trim().toLowerCase();
+  if (!key) return {attempts: 0, lockedUntil: 0, remainingSeconds: 0};
+  const map = await readLockoutMap();
+  const entry = map[key];
+  if (!entry) return {attempts: 0, lockedUntil: 0, remainingSeconds: 0};
+  const now = Date.now();
+  const remainingMs = entry.lockedUntil > now ? entry.lockedUntil - now : 0;
+  return {
+    attempts: Number(entry.attempts || 0),
+    lockedUntil: Number(entry.lockedUntil || 0),
+    remainingSeconds: remainingMs > 0 ? Math.ceil(remainingMs / 1000) : 0,
+  };
+}
+
+export async function recordOfflineAuthFailure(
+  username: string,
+): Promise<OfflineAuthLockoutStatus> {
+  const key = username.trim().toLowerCase();
+  if (!key) return {attempts: 0, lockedUntil: 0, remainingSeconds: 0};
+  const map = await readLockoutMap();
+  const now = Date.now();
+  const prev = map[key];
+  const prevAttempts = prev && now - (prev.lastFailedAt || 0) < 60 * 60_000 ? Number(prev.attempts || 0) : 0;
+  const attempts = prevAttempts + 1;
+  let lockedUntil = prev?.lockedUntil && prev.lockedUntil > now ? prev.lockedUntil : 0;
+  if (attempts >= 8) {
+    lockedUntil = now + 15 * 60_000; // 15 minutes (900s)
+  } else if (attempts >= 5) {
+    lockedUntil = now + 5 * 60_000; // 5 minutes (300s)
+  }
+  map[key] = {
+    attempts,
+    lockedUntil,
+    lastFailedAt: now,
+  };
+  await writeLockoutMap(map);
+  const remainingMs = lockedUntil > now ? lockedUntil - now : 0;
+  return {
+    attempts,
+    lockedUntil,
+    remainingSeconds: remainingMs > 0 ? Math.ceil(remainingMs / 1000) : 0,
+  };
+}
+
+export async function clearOfflineAuthLockout(username: string): Promise<void> {
+  const key = username.trim().toLowerCase();
+  if (!key) return;
+  const map = await readLockoutMap();
+  if (!(key in map)) return;
+  delete map[key];
+  await writeLockoutMap(map);
 }
 
 export interface ReadOnlyRegistryLookup {
@@ -487,4 +958,3 @@ export async function saveAssistantMemoryToCache(
     // ignore quota errors
   }
 }
-

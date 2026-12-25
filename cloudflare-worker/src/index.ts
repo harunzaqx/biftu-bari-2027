@@ -23,6 +23,7 @@ import {
   saveLogoAnimationConfigToD1,
   saveTelegramSectionMediaEntry,
   sendCelebrationMedia,
+  sendPasswordResetTelegramLink,
   sendTelegramMessage,
   type TelegramBotDeps,
 } from './telegramBot';
@@ -135,6 +136,7 @@ interface CredentialRow {
   student_id: string | null;
   password_salt: string;
   password_hash: string;
+  iterations?: number | null;
   recovery_pin_hash: string;
   disabled: number | null;
   can_enroll_students?: number | null;
@@ -154,6 +156,7 @@ interface CredentialPayload {
   studentId?: string;
   passwordSalt: string;
   passwordHash: string;
+  iterations?: number;
   recoveryPinHash: string;
   disabled?: boolean;
   canEnrollStudents?: boolean;
@@ -466,6 +469,12 @@ async function ensureSchemaUpgrades(db: D1Database): Promise<void> {
         .run()
         .catch(() => {});
     }
+    if (!(await tableHasColumn(db, 'school_credentials', 'iterations'))) {
+      await db
+        .prepare(`ALTER TABLE school_credentials ADD COLUMN iterations INTEGER`)
+        .run()
+        .catch(() => {});
+    }
     await db
       .prepare(
         `CREATE TABLE IF NOT EXISTS cbe_payment_sms (
@@ -476,6 +485,30 @@ async function ensureSchemaUpgrades(db: D1Database): Promise<void> {
            matched_application_code TEXT,
            received_at TEXT NOT NULL
          )`,
+      )
+      .run()
+      .catch(() => {});
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS password_reset_tokens (
+           token_hash TEXT PRIMARY KEY,
+           account_id TEXT NOT NULL,
+           username TEXT NOT NULL,
+           channel TEXT NOT NULL,
+           challenge_nonce_hash TEXT NOT NULL,
+           created_at TEXT NOT NULL,
+           expires_at TEXT NOT NULL,
+           next_resend_at TEXT NOT NULL,
+           used_at TEXT,
+           failed_attempts INTEGER NOT NULL DEFAULT 0
+         )`,
+      )
+      .run()
+      .catch(() => {});
+    await db
+      .prepare(
+        `CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_username_resend
+           ON password_reset_tokens (username, next_resend_at DESC)`,
       )
       .run()
       .catch(() => {});
@@ -1233,7 +1266,7 @@ async function handleGetCredentials(
   const callerIsMaster = await isMasterCaller(request, env);
   const res = await env.DB.prepare(
     `SELECT account_id, username, display_name, role, teacher_id, student_id,
-            password_salt, password_hash, recovery_pin_hash,
+            password_salt, password_hash, iterations, recovery_pin_hash,
             disabled, can_enroll_students, session_epoch,
             password_updated_at, device_id, updated_at, deleted_at
      FROM school_credentials
@@ -1249,6 +1282,9 @@ async function handleGetCredentials(
     ...(row.student_id ? {studentId: row.student_id} : {}),
     passwordSalt: row.password_salt,
     passwordHash: row.password_hash,
+    ...(typeof row.iterations === 'number' && Number.isFinite(row.iterations) && row.iterations > 0
+      ? {iterations: Math.floor(row.iterations)}
+      : {}),
     recoveryPinHash: row.recovery_pin_hash,
     disabled: Boolean(row.disabled),
     canEnrollStudents: row.role === 'Teacher' ? Number(row.can_enroll_students || 0) === 1 : false,
@@ -3235,8 +3271,11 @@ async function verifyPbkdf2Password(
   password: string,
   saltBase64: string,
   expectedHashBase64: string,
+  iterations = 100000,
 ): Promise<boolean> {
   try {
+    const safeIterations =
+      Number.isFinite(iterations) && iterations >= 10000 ? Math.floor(iterations) : 100000;
     const saltBytes = decodeBase64ToBytes(saltBase64);
     const keyMaterial = await crypto.subtle.importKey(
       'raw',
@@ -3251,7 +3290,7 @@ async function verifyPbkdf2Password(
       {
         name: 'PBKDF2',
         salt: saltBuffer.buffer,
-        iterations: 100000,
+        iterations: safeIterations,
         hash: 'SHA-256',
       },
       keyMaterial,
@@ -3298,9 +3337,10 @@ async function handlePostStudentTrack(
     return genericUnauthorized();
   }
 
+  await ensureSchemaUpgrades(env.DB);
   const credRes = await env.DB.prepare(
     `SELECT account_id, username, display_name, role, teacher_id, student_id,
-            password_salt, password_hash, recovery_pin_hash,
+            password_salt, password_hash, iterations, recovery_pin_hash,
             disabled, session_epoch,
             password_updated_at, device_id, updated_at, deleted_at
      FROM school_credentials
@@ -3321,6 +3361,7 @@ async function handlePostStudentTrack(
     password,
     cred.password_salt,
     cred.password_hash,
+    typeof cred.iterations === 'number' && cred.iterations > 0 ? cred.iterations : 100000,
   );
   if (!valid) {
     return genericUnauthorized();
@@ -9638,6 +9679,609 @@ async function sha256HexServer(input: string): Promise<string> {
     .join('');
 }
 
+const PASSWORD_RESET_PBKDF2_ITERATIONS = 310000;
+const PASSWORD_RESET_TTL_MS = 120 * 1000; // strictly 2 minutes
+const PASSWORD_RESET_RESEND_COOLDOWN_MS = 300 * 1000; // strictly 5 minutes
+
+function generateUrlSafeResetToken(byteLength = 32): string {
+  const bytes = new Uint8Array(byteLength);
+  crypto.getRandomValues(bytes);
+  return bytesToBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function extractCoreEthiopianPhone(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const digits = raw.replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('251') && digits.length >= 12) {
+    const core = digits.slice(3, 12);
+    return core.length === 9 ? core : '';
+  }
+  if (digits.startsWith('0') && digits.length === 10) {
+    return digits.slice(1);
+  }
+  if (digits.length === 9 && (digits.startsWith('9') || digits.startsWith('7'))) {
+    return digits;
+  }
+  return '';
+}
+
+async function verifyRecoveryPinHashServer(
+  pin: string,
+  storedSaltedHash: string,
+): Promise<boolean> {
+  const trimmed = pin.trim();
+  if (!trimmed || !storedSaltedHash || storedSaltedHash === 'NONE') return false;
+  const parts = storedSaltedHash.split(':');
+  if (parts.length !== 2 && parts.length !== 3) return false;
+  const parsedIter = parts.length === 3 ? Number(parts[2]) : 100000;
+  const iterations =
+    Number.isFinite(parsedIter) && parsedIter >= 10000 ? Math.floor(parsedIter) : 100000;
+  return await verifyPbkdf2Password(trimmed, parts[0], parts[1], iterations);
+}
+
+async function resolveRegisteredCorePhonesForCredential(
+  env: Env,
+  cred: CredentialRow,
+): Promise<Set<string>> {
+  const phones = new Set<string>();
+  const pushPhone = (val: unknown) => {
+    const core = extractCoreEthiopianPhone(val);
+    if (core) phones.add(core);
+  };
+
+  if (cred.student_id) {
+    const studentRow = await env.DB.prepare(
+      `SELECT payload_json FROM sync_records
+       WHERE collection = 'students' AND record_id = ? AND deleted_at IS NULL
+       LIMIT 1`,
+    )
+      .bind(cred.student_id)
+      .first<{payload_json: string}>();
+    if (studentRow?.payload_json) {
+      try {
+        const obj = JSON.parse(studentRow.payload_json) as Record<string, unknown>;
+        pushPhone(obj.studentPhone);
+        pushPhone(obj.phone);
+        pushPhone(obj.phoneNumber);
+        pushPhone(obj.emergencyContactNumber);
+        pushPhone(obj.emergencyPhone);
+        pushPhone(obj.guardianPhone);
+      } catch {
+        // ignore malformed JSON
+      }
+    }
+  }
+
+  if (cred.teacher_id) {
+    const teacherRow = await env.DB.prepare(
+      `SELECT payload_json FROM sync_records
+       WHERE collection = 'teachers' AND record_id = ? AND deleted_at IS NULL
+       LIMIT 1`,
+    )
+      .bind(cred.teacher_id)
+      .first<{payload_json: string}>();
+    if (teacherRow?.payload_json) {
+      try {
+        const obj = JSON.parse(teacherRow.payload_json) as Record<string, unknown>;
+        pushPhone(obj.phone);
+        pushPhone(obj.phoneNumber);
+        pushPhone(obj.mobile);
+        pushPhone(obj.contactPhone);
+        pushPhone(obj.emergencyContactNumber);
+        pushPhone(obj.emergencyPhone);
+      } catch {
+        // ignore malformed JSON
+      }
+    }
+  }
+
+  if ((cred.role === 'Admin' || cred.role === 'MASTER_ADMIN') && phones.size === 0) {
+    const settingsRow = await env.DB.prepare(
+      `SELECT payload_json FROM sync_records
+       WHERE collection = 'settings' AND record_id = 'school-settings'
+       LIMIT 1`,
+    ).first<{payload_json: string}>();
+    if (settingsRow?.payload_json) {
+      try {
+        const obj = JSON.parse(settingsRow.payload_json) as Record<string, unknown>;
+        pushPhone(obj.directorPhone);
+        pushPhone(obj.recoveryPhone);
+        pushPhone(obj.schoolPhone);
+      } catch {
+        // ignore malformed JSON
+      }
+    }
+  }
+
+  return phones;
+}
+
+async function resolveTelegramChatIdForCredential(
+  env: Env,
+  cred: CredentialRow,
+): Promise<string> {
+  const candidates = Array.from(
+    new Set(
+      [cred.account_id, cred.teacher_id, cred.student_id, cred.username]
+        .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+        .map((v) => v.trim()),
+    ),
+  );
+  if (candidates.length > 0) {
+    const placeholders = candidates.map(() => '?').join(', ');
+    const row = await env.DB.prepare(
+      `SELECT chat_id FROM telegram_links
+       WHERE linked_record_id IN (${placeholders})
+       ORDER BY updated_at DESC
+       LIMIT 1`,
+    )
+      .bind(...candidates)
+      .first<{chat_id: string}>();
+    if (row?.chat_id?.trim()) return row.chat_id.trim();
+  }
+  if (cred.role === 'Admin' && env.TELEGRAM_ADMIN_CHAT_ID?.trim()) {
+    return env.TELEGRAM_ADMIN_CHAT_ID.trim();
+  }
+  return '';
+}
+
+async function handlePostRequestPasswordReset(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  await ensureSchemaUpgrades(env.DB);
+  const limit = await checkPublicSlidingWindowRateLimit(
+    request,
+    'pwd-reset-request',
+    10,
+    5 * 60_000,
+  );
+  if (!limit.allowed) {
+    return buildPublicRateLimitResponse(limit.retryAfterSeconds, corsHeaders, {
+      ok: false,
+      retryAfterSec: limit.retryAfterSeconds,
+    });
+  }
+  if (isOversizedContentLength(request, 8192)) {
+    return jsonResponse({ok: false, error: 'Request payload too large.'}, 413, corsHeaders);
+  }
+
+  let body: {
+    username?: unknown;
+    recoveryPin?: unknown;
+    phoneNumber?: unknown;
+    channel?: unknown;
+    challengeNonce?: unknown;
+  };
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return jsonResponse({ok: false, error: 'Invalid JSON request body.'}, 400, corsHeaders);
+  }
+
+  const cleanUser = typeof body?.username === 'string' ? body.username.trim().toLowerCase() : '';
+  const recoveryPin = typeof body?.recoveryPin === 'string' ? body.recoveryPin.trim() : '';
+  const corePhone = extractCoreEthiopianPhone(body?.phoneNumber);
+  const rawChannel = typeof body?.channel === 'string' ? body.channel.trim().toUpperCase() : '';
+  const channel = rawChannel === 'TELEGRAM' || rawChannel === 'WHATSAPP' ? rawChannel : '';
+  const challengeNonce =
+    typeof body?.challengeNonce === 'string' ? body.challengeNonce.trim() : '';
+
+  if (!cleanUser || cleanUser.length > 100 || !recoveryPin || !corePhone || !channel || challengeNonce.length < 16) {
+    return jsonResponse(
+      {
+        ok: false,
+        error: 'Username, Recovery PIN, valid registered phone number, delivery channel, and session challenge are required.',
+      },
+      400,
+      corsHeaders,
+    );
+  }
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  // 5-Minute Resend Cooldown (300s) check per username
+  const recentToken = await env.DB.prepare(
+    `SELECT next_resend_at FROM password_reset_tokens
+     WHERE username = ?
+     ORDER BY next_resend_at DESC
+     LIMIT 1`,
+  )
+    .bind(cleanUser)
+    .first<{next_resend_at: string}>();
+
+  if (recentToken?.next_resend_at) {
+    const nextAllowedMs = Date.parse(recentToken.next_resend_at);
+    if (Number.isFinite(nextAllowedMs) && nowMs < nextAllowedMs) {
+      const retryAfterSec = Math.max(1, Math.ceil((nextAllowedMs - nowMs) / 1000));
+      return jsonResponse(
+        {
+          ok: false,
+          error: `Please wait ${retryAfterSec}s before requesting another password reset link.`,
+          retryAfterSec,
+        },
+        429,
+        {...corsHeaders, 'Retry-After': String(retryAfterSec)},
+      );
+    }
+  }
+
+  const uniformFailure = () =>
+    jsonResponse(
+      {
+        ok: false,
+        error:
+          'Verification failed. Check your username, Recovery PIN, and registered phone number.',
+      },
+      401,
+      corsHeaders,
+    );
+
+  // Per-username failed verification throttle
+  const cred = await env.DB.prepare(
+    `SELECT account_id, username, display_name, role, teacher_id, student_id,
+            password_salt, password_hash, iterations, recovery_pin_hash,
+            disabled, session_epoch, password_updated_at, device_id, updated_at, deleted_at
+     FROM school_credentials
+     WHERE deleted_at IS NULL
+       AND (LOWER(username) = ? OR (role = 'Student' AND LOWER(student_id) = ?))
+     LIMIT 1`,
+  )
+    .bind(cleanUser, cleanUser)
+    .first<CredentialRow>();
+
+  if (!cred || Boolean(cred.disabled)) {
+    return uniformFailure();
+  }
+
+  // Two-Factor Gate 1: Constant-time Recovery PIN verification (reject immediately if NONE)
+  const pinValid = await verifyRecoveryPinHashServer(recoveryPin, cred.recovery_pin_hash);
+  if (!pinValid) {
+    return uniformFailure();
+  }
+
+  // Two-Factor Gate 2: Registered 9-digit Ethiopian core phone match
+  const registeredPhones = await resolveRegisteredCorePhonesForCredential(env, cred);
+  if (!registeredPhones.has(corePhone)) {
+    return uniformFailure();
+  }
+
+  // Both PIN and registered phone verified — issue 2-minute single-use token
+  const resetToken = generateUrlSafeResetToken(32);
+  const tokenHash = await sha256HexServer(resetToken);
+  const challengeNonceHash = await sha256HexServer(challengeNonce);
+  const expiresAtIso = new Date(nowMs + PASSWORD_RESET_TTL_MS).toISOString();
+  const nextResendAtIso = new Date(nowMs + PASSWORD_RESET_RESEND_COOLDOWN_MS).toISOString();
+
+  await env.DB.prepare(
+    `INSERT INTO password_reset_tokens (
+       token_hash, account_id, username, channel, challenge_nonce_hash,
+       created_at, expires_at, next_resend_at, used_at, failed_attempts
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 0)`,
+  )
+    .bind(
+      tokenHash,
+      cred.account_id,
+      cleanUser,
+      channel,
+      challengeNonceHash,
+      nowIso,
+      expiresAtIso,
+      nextResendAtIso,
+    )
+    .run();
+
+  const origin = resolvePublicSiteOrigin(env, request) || 'https://biftu-bar.vercel.app';
+  const resetUrl = `${origin}/?resetToken=${encodeURIComponent(resetToken)}`;
+
+  await recordAuditEvent(env, {
+    actionType: 'AUTH_EVENT',
+    collection: 'school_credentials',
+    recordId: cred.account_id,
+    summary: `Password reset link issued for ${cred.username} via ${channel}`,
+    actorId: cred.account_id,
+    actorName: cred.display_name,
+    actorRole: cred.role,
+    beforeJson: null,
+    afterJson: JSON.stringify({channel, expiresAt: expiresAtIso}),
+  });
+
+  if (channel === 'TELEGRAM') {
+    const botToken = env.TELEGRAM_BOT_TOKEN?.trim() || '';
+    const chatId = await resolveTelegramChatIdForCredential(env, cred);
+    if (!botToken || !chatId) {
+      // Remove undelivered token so user can immediately choose WhatsApp
+      await env.DB.prepare(`DELETE FROM password_reset_tokens WHERE token_hash = ?`)
+        .bind(tokenHash)
+        .run()
+        .catch(() => {});
+      return jsonResponse(
+        {
+          ok: false,
+          code: 'telegram_not_linked',
+          error:
+            'No linked Telegram account was found for this user. Link via @BiftuBariSchoolBot or select WhatsApp.',
+        },
+        400,
+        corsHeaders,
+      );
+    }
+
+    const sent = await sendPasswordResetTelegramLink(
+      botToken,
+      chatId,
+      cred.username,
+      resetUrl,
+      120,
+    );
+    if (!sent) {
+      await env.DB.prepare(`DELETE FROM password_reset_tokens WHERE token_hash = ?`)
+        .bind(tokenHash)
+        .run()
+        .catch(() => {});
+      return jsonResponse(
+        {
+          ok: false,
+          error: 'Could not deliver the reset link via Telegram right now. Please try WhatsApp.',
+        },
+        502,
+        corsHeaders,
+      );
+    }
+
+    return jsonResponse(
+      {
+        ok: true,
+        delivery: 'TELEGRAM',
+        expiresInSec: 120,
+        resendCooldownSec: 300,
+      },
+      200,
+      corsHeaders,
+    );
+  }
+
+  // WhatsApp delivery URL pre-addressed strictly to the verified registered 251 + 9-digit core phone
+  const waMessage =
+    `Biftu Bari Password Reset (expires in 2 minutes).\n` +
+    `Open this link in the same browser where you requested the reset and re-enter your Recovery PIN:\n` +
+    resetUrl;
+  const whatsappUrl = `https://wa.me/251${corePhone}?text=${encodeURIComponent(waMessage)}`;
+
+  return jsonResponse(
+    {
+      ok: true,
+      delivery: 'WHATSAPP',
+      whatsappUrl,
+      expiresInSec: 120,
+      resendCooldownSec: 300,
+    },
+    200,
+    corsHeaders,
+  );
+}
+
+async function handlePostConfirmPasswordReset(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  await ensureSchemaUpgrades(env.DB);
+  const limit = await checkPublicSlidingWindowRateLimit(
+    request,
+    'pwd-reset-confirm',
+    12,
+    60_000,
+  );
+  if (!limit.allowed) {
+    return buildPublicRateLimitResponse(limit.retryAfterSeconds, corsHeaders, {ok: false});
+  }
+  if (isOversizedContentLength(request, 8192)) {
+    return jsonResponse({ok: false, error: 'Request payload too large.'}, 413, corsHeaders);
+  }
+
+  let body: {
+    resetToken?: unknown;
+    recoveryPin?: unknown;
+    newPassword?: unknown;
+    challengeNonce?: unknown;
+  };
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return jsonResponse({ok: false, error: 'Invalid JSON request body.'}, 400, corsHeaders);
+  }
+
+  const resetToken = typeof body?.resetToken === 'string' ? body.resetToken.trim() : '';
+  const recoveryPin = typeof body?.recoveryPin === 'string' ? body.recoveryPin.trim() : '';
+  const newPassword = typeof body?.newPassword === 'string' ? body.newPassword : '';
+  const challengeNonce =
+    typeof body?.challengeNonce === 'string' ? body.challengeNonce.trim() : '';
+
+  if (!resetToken || !recoveryPin || !challengeNonce) {
+    return jsonResponse(
+      {ok: false, error: 'Reset link, Recovery PIN, and browser session challenge are required.'},
+      400,
+      corsHeaders,
+    );
+  }
+  if (newPassword.trim().length < 8) {
+    return jsonResponse(
+      {ok: false, error: 'New password must be at least 8 characters.'},
+      400,
+      corsHeaders,
+    );
+  }
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const tokenHash = await sha256HexServer(resetToken);
+
+  const tokenRow = await env.DB.prepare(
+    `SELECT token_hash, account_id, username, channel, challenge_nonce_hash,
+            created_at, expires_at, next_resend_at, used_at, failed_attempts
+     FROM password_reset_tokens
+     WHERE token_hash = ?
+     LIMIT 1`,
+  )
+    .bind(tokenHash)
+    .first<{
+      token_hash: string;
+      account_id: string;
+      username: string;
+      channel: string;
+      challenge_nonce_hash: string;
+      created_at: string;
+      expires_at: string;
+      next_resend_at: string;
+      used_at: string | null;
+      failed_attempts: number;
+    }>();
+
+  if (!tokenRow) {
+    return jsonResponse(
+      {ok: false, error: 'This reset link is invalid or has expired.'},
+      401,
+      corsHeaders,
+    );
+  }
+  if (tokenRow.used_at) {
+    return jsonResponse(
+      {ok: false, error: 'This single-use reset link has already been used or locked.'},
+      401,
+      corsHeaders,
+    );
+  }
+  const expiresMs = Date.parse(tokenRow.expires_at);
+  if (!Number.isFinite(expiresMs) || nowMs > expiresMs) {
+    return jsonResponse(
+      {ok: false, error: 'This reset link has expired (2-minute limit). Please request a new one.'},
+      401,
+      corsHeaders,
+    );
+  }
+  const currentFails = Number(tokenRow.failed_attempts || 0);
+  if (currentFails >= 2) {
+    await env.DB.prepare(`UPDATE password_reset_tokens SET used_at = ? WHERE token_hash = ?`)
+      .bind(nowIso, tokenHash)
+      .run()
+      .catch(() => {});
+    return jsonResponse(
+      {ok: false, error: 'This reset link has been locked after too many failed attempts.'},
+      401,
+      corsHeaders,
+    );
+  }
+
+  const recordTokenFailure = async (msg: string) => {
+    const nextFails = currentFails + 1;
+    await env.DB.prepare(
+      `UPDATE password_reset_tokens
+       SET failed_attempts = ?, used_at = CASE WHEN ? >= 2 THEN ? ELSE used_at END
+       WHERE token_hash = ?`,
+    )
+      .bind(nextFails, nextFails, nowIso, tokenHash)
+      .run()
+      .catch(() => {});
+    return jsonResponse({ok: false, error: msg}, 401, corsHeaders);
+  };
+
+  const submittedNonceHash = await sha256HexServer(challengeNonce);
+  if (!constantTimeEqual(submittedNonceHash, tokenRow.challenge_nonce_hash)) {
+    return await recordTokenFailure(
+      'Open this reset link in the same browser where you requested it.',
+    );
+  }
+
+  const cred = await env.DB.prepare(
+    `SELECT account_id, username, display_name, role, teacher_id, student_id,
+            password_salt, password_hash, iterations, recovery_pin_hash,
+            disabled, session_epoch, password_updated_at, device_id, updated_at, deleted_at
+     FROM school_credentials
+     WHERE account_id = ? AND deleted_at IS NULL
+     LIMIT 1`,
+  )
+    .bind(tokenRow.account_id)
+    .first<CredentialRow>();
+
+  if (!cred || Boolean(cred.disabled)) {
+    return jsonResponse({ok: false, error: 'Account unavailable for password reset.'}, 401, corsHeaders);
+  }
+
+  // Second Recovery PIN verification closes link-interception risk
+  const pinValid = await verifyRecoveryPinHashServer(recoveryPin, cred.recovery_pin_hash);
+  if (!pinValid) {
+    return await recordTokenFailure('Invalid Recovery PIN.');
+  }
+
+  const nextSalt = generateSaltBase64Server(16);
+  const nextHash = await derivePbkdf2HashServer(
+    newPassword,
+    nextSalt,
+    PASSWORD_RESET_PBKDF2_ITERATIONS,
+  );
+  const nextEpoch = Math.max(1, Number(cred.session_epoch || 1)) + 1;
+
+  await runBatchChunked(env.DB, [
+    env.DB.prepare(
+      `UPDATE school_credentials
+       SET password_salt = ?,
+           password_hash = ?,
+           iterations = ?,
+           session_epoch = ?,
+           password_updated_at = ?,
+           updated_at = ?
+       WHERE account_id = ?`,
+    ).bind(
+      nextSalt,
+      nextHash,
+      PASSWORD_RESET_PBKDF2_ITERATIONS,
+      nextEpoch,
+      nowIso,
+      nowIso,
+      cred.account_id,
+    ),
+    env.DB.prepare(
+      `UPDATE device_sessions
+       SET status = 'logged_out', session_epoch = ?
+       WHERE account_id = ? AND status = 'active'`,
+    ).bind(nextEpoch, cred.account_id),
+    env.DB.prepare(
+      `UPDATE password_reset_tokens SET used_at = ? WHERE token_hash = ?`,
+    ).bind(nowIso, tokenHash),
+  ]);
+
+  await recordAuditEvent(env, {
+    actionType: 'AUTH_EVENT',
+    collection: 'school_credentials',
+    recordId: cred.account_id,
+    summary: `Password reset completed for ${cred.username} via ${tokenRow.channel}; session_epoch bumped to ${nextEpoch}`,
+    actorId: cred.account_id,
+    actorName: cred.display_name,
+    actorRole: cred.role,
+    beforeJson: JSON.stringify({sessionEpoch: Number(cred.session_epoch || 1)}),
+    afterJson: JSON.stringify({
+      sessionEpoch: nextEpoch,
+      iterations: PASSWORD_RESET_PBKDF2_ITERATIONS,
+      channel: tokenRow.channel,
+    }),
+  });
+
+  return jsonResponse(
+    {
+      ok: true,
+      sessionEpoch: nextEpoch,
+      message:
+        'Password reset successfully. All other devices have been signed out. Sign in with your new password.',
+    },
+    200,
+    corsHeaders,
+  );
+}
+
 const MASTER_LOGIN_RATE_WINDOW_MS = 60 * 1000;
 const MASTER_LOGIN_RATE_MAX_REQUESTS = 8;
 const masterLoginRateLimitMap = new Map<string, number[]>();
@@ -11191,6 +11835,44 @@ export default {
         }
       }
       return jsonResponse({error: 'Method not allowed'}, 405, exactCors.headers);
+    }
+
+    if (pathname === '/public/auth/request-password-reset') {
+      const publicCors = buildPublicVerifyCorsHeaders();
+      if (request.method === 'OPTIONS') {
+        return new Response(null, {status: 204, headers: publicCors});
+      }
+      if (request.method === 'POST') {
+        try {
+          return await handlePostRequestPasswordReset(request, env, publicCors);
+        } catch {
+          return jsonResponse(
+            {ok: false, error: 'Unable to process password reset request right now.'},
+            500,
+            publicCors,
+          );
+        }
+      }
+      return jsonResponse({ok: false, error: 'Method not allowed'}, 405, publicCors);
+    }
+
+    if (pathname === '/public/auth/confirm-password-reset') {
+      const publicCors = buildPublicVerifyCorsHeaders();
+      if (request.method === 'OPTIONS') {
+        return new Response(null, {status: 204, headers: publicCors});
+      }
+      if (request.method === 'POST') {
+        try {
+          return await handlePostConfirmPasswordReset(request, env, publicCors);
+        } catch {
+          return jsonResponse(
+            {ok: false, error: 'Unable to complete password reset right now.'},
+            500,
+            publicCors,
+          );
+        }
+      }
+      return jsonResponse({ok: false, error: 'Method not allowed'}, 405, publicCors);
     }
 
     if (pathname === '/auth/master-login') {

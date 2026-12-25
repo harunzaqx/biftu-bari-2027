@@ -71,9 +71,15 @@ function resolveCurrentSessionEpoch(explicitEpoch?: number): number | undefined 
   try {
     if (typeof localStorage !== 'undefined') {
       const raw = localStorage.getItem(SESSION_EPOCH_LS_KEY);
-      const parsed = raw ? Number(raw) : 0;
+      if (!raw) return undefined;
+      const parsed = Number(raw);
       if (Number.isFinite(parsed) && parsed >= 1) {
         return Math.floor(parsed);
+      }
+      const obj = JSON.parse(raw) as {device?: unknown};
+      const devEpoch = Number(obj?.device);
+      if (Number.isFinite(devEpoch) && devEpoch >= 1) {
+        return Math.floor(devEpoch);
       }
     }
   } catch {

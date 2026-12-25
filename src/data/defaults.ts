@@ -116,7 +116,7 @@ export function buildDefaultSettings(deviceId: string): SchoolSettings {
     studentSortMode: 'newest',
     teacherSortMode: 'az',
     theme: 'blue-white',
-    autoLockMinutes: 15,
+    autoLockMinutes: 3,
     nextStudentSeq: 1,
     nextTeacherSeq: 1,
     lockedSemesters: {},

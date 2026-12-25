@@ -1,6 +1,24 @@
 import type {SchoolCredential} from '../types/school';
 
-const PBKDF2_ITERATIONS = 100000;
+export const PBKDF2_ITERATIONS = 310000;
+export const LEGACY_PBKDF2_ITERATIONS = 100000;
+
+const KEYSTORE_DB_NAME = 'biftu_bari_keystore';
+const KEYSTORE_DB_VERSION = 1;
+const KEYSTORE_STORE_NAME = 'keys';
+const DEVICE_AES_KEY_ID = 'device_aes_gcm_256_v1';
+const DEVICE_HMAC_KEY_ID = 'device_hmac_sha256_v1';
+
+export interface EncryptedVaultEnvelope {
+  v: 1;
+  alg: 'AES-GCM-256';
+  iv: string; // base64 96-bit (12-byte) IV
+  ciphertext: string; // base64 AES-GCM ciphertext
+}
+
+let cachedAesKey: CryptoKey | null = null;
+let cachedHmacKey: CryptoKey | null = null;
+let keystorePromise: Promise<{aesKey: CryptoKey; hmacKey: CryptoKey}> | null = null;
 
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = '';
@@ -29,6 +47,239 @@ function toArrayBuffer(view: Uint8Array): ArrayBuffer {
   const copy = new Uint8Array(view.byteLength);
   copy.set(view);
   return copy.buffer;
+}
+
+function openKeystoreDb(timeoutMs = 2500): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer =
+      typeof window !== 'undefined'
+        ? window.setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              reject(new Error('KEYSTORE_OPEN_TIMEOUT'));
+            }
+          }, timeoutMs)
+        : null;
+
+    const clearTimer = () => {
+      if (timer !== null && typeof window !== 'undefined') {
+        window.clearTimeout(timer);
+      }
+    };
+
+    const req = indexedDB.open(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(KEYSTORE_STORE_NAME)) {
+        db.createObjectStore(KEYSTORE_STORE_NAME);
+      }
+    };
+    req.onblocked = () => {
+      if (!settled) {
+        settled = true;
+        clearTimer();
+        reject(new Error('KEYSTORE_OPEN_BLOCKED'));
+      }
+    };
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => {
+        try {
+          db.close();
+        } catch {
+          // ignore
+        }
+      };
+      if (settled) {
+        try {
+          db.close();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      settled = true;
+      clearTimer();
+      resolve(db);
+    };
+    req.onerror = () => {
+      if (!settled) {
+        settled = true;
+        clearTimer();
+        reject(req.error || new Error('KEYSTORE_OPEN_ERROR'));
+      }
+    };
+  });
+}
+
+async function readKeyFromStore(db: IDBDatabase, keyId: string): Promise<CryptoKey | null> {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(KEYSTORE_STORE_NAME, 'readonly');
+    const req = tx.objectStore(KEYSTORE_STORE_NAME).get(keyId);
+    req.onsuccess = () => {
+      const val = req.result;
+      if (val && typeof val === 'object' && 'type' in val && 'extractable' in val) {
+        resolve(val as CryptoKey);
+      } else {
+        resolve(null);
+      }
+    };
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function writeKeyToStore(db: IDBDatabase, keyId: string, key: CryptoKey): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(KEYSTORE_STORE_NAME, 'readwrite');
+    tx.objectStore(KEYSTORE_STORE_NAME).put(key, keyId);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+/**
+ * Generates or retrieves non-extractable device-bound CryptoKey handles
+ * (AES-GCM 256-bit and HMAC SHA-256) persisted inside IndexedDB `biftu_bari_keystore`.
+ * Raw key bytes can never be exported by scripts or DevTools inspection.
+ */
+export async function getOrCreateDeviceKeys(): Promise<{
+  aesKey: CryptoKey;
+  hmacKey: CryptoKey;
+}> {
+  if (cachedAesKey && cachedHmacKey) {
+    return {aesKey: cachedAesKey, hmacKey: cachedHmacKey};
+  }
+  if (keystorePromise) {
+    return keystorePromise;
+  }
+
+  keystorePromise = (async () => {
+    const generateFreshAes = () =>
+      crypto.subtle.generateKey(
+        {name: 'AES-GCM', length: 256},
+        false, // strictly non-extractable
+        ['encrypt', 'decrypt'],
+      );
+    const generateFreshHmac = () =>
+      crypto.subtle.generateKey(
+        {name: 'HMAC', hash: 'SHA-256', length: 256},
+        false, // strictly non-extractable
+        ['sign', 'verify'],
+      );
+
+    if (typeof indexedDB === 'undefined') {
+      const [aesKey, hmacKey] = await Promise.all([generateFreshAes(), generateFreshHmac()]);
+      cachedAesKey = aesKey;
+      cachedHmacKey = hmacKey;
+      return {aesKey, hmacKey};
+    }
+
+    let db: IDBDatabase | null = null;
+    try {
+      db = await openKeystoreDb();
+      let aesKey = await readKeyFromStore(db, DEVICE_AES_KEY_ID);
+      let hmacKey = await readKeyFromStore(db, DEVICE_HMAC_KEY_ID);
+
+      if (!aesKey || aesKey.extractable) {
+        aesKey = await generateFreshAes();
+        await writeKeyToStore(db, DEVICE_AES_KEY_ID, aesKey);
+      }
+      if (!hmacKey || hmacKey.extractable) {
+        hmacKey = await generateFreshHmac();
+        await writeKeyToStore(db, DEVICE_HMAC_KEY_ID, hmacKey);
+      }
+
+      cachedAesKey = aesKey;
+      cachedHmacKey = hmacKey;
+      return {aesKey, hmacKey};
+    } catch {
+      // Ephemeral fallback if IndexedDB keystore is temporarily unavailable
+      const [aesKey, hmacKey] = await Promise.all([generateFreshAes(), generateFreshHmac()]);
+      cachedAesKey = aesKey;
+      cachedHmacKey = hmacKey;
+      return {aesKey, hmacKey};
+    } finally {
+      if (db) {
+        try {
+          db.close();
+        } catch {
+          // ignore
+        }
+      }
+      keystorePromise = null;
+    }
+  })();
+
+  return keystorePromise;
+}
+
+export function isEncryptedVaultEnvelope(value: unknown): value is EncryptedVaultEnvelope {
+  if (!value || typeof value !== 'object') return false;
+  const v = value as Record<string, unknown>;
+  return (
+    v.v === 1 &&
+    v.alg === 'AES-GCM-256' &&
+    typeof v.iv === 'string' &&
+    v.iv.length > 0 &&
+    typeof v.ciphertext === 'string' &&
+    v.ciphertext.length > 0
+  );
+}
+
+export async function encryptWithDeviceKey(plaintextObj: unknown): Promise<EncryptedVaultEnvelope> {
+  const {aesKey} = await getOrCreateDeviceKeys();
+  const ivBytes = new Uint8Array(12); // fresh 96-bit random IV per encryption
+  crypto.getRandomValues(ivBytes);
+  const encoded = new TextEncoder().encode(JSON.stringify(plaintextObj));
+  const cipherBuf = await crypto.subtle.encrypt(
+    {name: 'AES-GCM', iv: toArrayBuffer(ivBytes)},
+    aesKey,
+    encoded,
+  );
+  return {
+    v: 1,
+    alg: 'AES-GCM-256',
+    iv: bytesToBase64(ivBytes),
+    ciphertext: bytesToBase64(new Uint8Array(cipherBuf)),
+  };
+}
+
+export async function decryptWithDeviceKey<T>(envelope: EncryptedVaultEnvelope): Promise<T> {
+  if (!isEncryptedVaultEnvelope(envelope)) {
+    throw new Error('INVALID_VAULT_ENVELOPE');
+  }
+  const {aesKey} = await getOrCreateDeviceKeys();
+  const ivBytes = base64ToBytes(envelope.iv);
+  const cipherBytes = base64ToBytes(envelope.ciphertext);
+  const plainBuf = await crypto.subtle.decrypt(
+    {name: 'AES-GCM', iv: toArrayBuffer(ivBytes)},
+    aesKey,
+    toArrayBuffer(cipherBytes),
+  );
+  return JSON.parse(new TextDecoder().decode(plainBuf)) as T;
+}
+
+export async function signWithDeviceHmac(canonicalData: string): Promise<string> {
+  const {hmacKey} = await getOrCreateDeviceKeys();
+  const encoded = new TextEncoder().encode(canonicalData);
+  const sigBuf = await crypto.subtle.sign('HMAC', hmacKey, encoded);
+  return bytesToBase64(new Uint8Array(sigBuf));
+}
+
+export async function verifyWithDeviceHmac(
+  canonicalData: string,
+  signatureBase64: string,
+): Promise<boolean> {
+  if (!signatureBase64 || typeof signatureBase64 !== 'string') return false;
+  try {
+    const {hmacKey} = await getOrCreateDeviceKeys();
+    const encoded = new TextEncoder().encode(canonicalData);
+    const sigBytes = base64ToBytes(signatureBase64);
+    return await crypto.subtle.verify('HMAC', hmacKey, toArrayBuffer(sigBytes), encoded);
+  } catch {
+    return false;
+  }
 }
 
 export async function derivePbkdf2Hash(
@@ -71,8 +322,8 @@ export async function hashRecoveryPin(pin: string): Promise<string> {
   const trimmed = pin.trim();
   if (!trimmed) return 'NONE';
   const salt = generateSaltBase64(16);
-  const hash = await derivePbkdf2Hash(trimmed, salt);
-  return `${salt}:${hash}`;
+  const hash = await derivePbkdf2Hash(trimmed, salt, PBKDF2_ITERATIONS);
+  return `${salt}:${hash}:${PBKDF2_ITERATIONS}`;
 }
 
 export async function verifyRecoveryPin(
@@ -83,8 +334,13 @@ export async function verifyRecoveryPin(
   if (!trimmed) return false;
   if (!storedSaltedHash || storedSaltedHash === 'NONE') return false;
   const parts = storedSaltedHash.split(':');
-  if (parts.length !== 2) return false;
-  const computed = await derivePbkdf2Hash(trimmed, parts[0]);
+  if (parts.length !== 2 && parts.length !== 3) return false;
+  const parsedIterations = parts.length === 3 ? Number(parts[2]) : LEGACY_PBKDF2_ITERATIONS;
+  const iterations =
+    Number.isFinite(parsedIterations) && parsedIterations >= 10000
+      ? Math.floor(parsedIterations)
+      : LEGACY_PBKDF2_ITERATIONS;
+  const computed = await derivePbkdf2Hash(trimmed, parts[0], iterations);
   return constantTimeEqual(computed, parts[1]);
 }
 
@@ -92,7 +348,13 @@ export async function verifyCredentialPassword(
   credential: SchoolCredential,
   password: string,
 ): Promise<boolean> {
-  const computed = await derivePbkdf2Hash(password, credential.passwordSalt);
+  const iterations =
+    typeof credential.iterations === 'number' &&
+    Number.isFinite(credential.iterations) &&
+    credential.iterations >= 10000
+      ? Math.floor(credential.iterations)
+      : LEGACY_PBKDF2_ITERATIONS;
+  const computed = await derivePbkdf2Hash(password, credential.passwordSalt, iterations);
   return constantTimeEqual(computed, credential.passwordHash);
 }
 
@@ -112,7 +374,7 @@ export async function createCredentialRecord(params: {
 }): Promise<SchoolCredential> {
   const now = new Date().toISOString();
   const passwordSalt = generateSaltBase64(16);
-  const passwordHash = await derivePbkdf2Hash(params.password, passwordSalt);
+  const passwordHash = await derivePbkdf2Hash(params.password, passwordSalt, PBKDF2_ITERATIONS);
   const recoveryPinHash = params.recoveryPin?.trim()
     ? await hashRecoveryPin(params.recoveryPin)
     : 'NONE';
@@ -125,6 +387,7 @@ export async function createCredentialRecord(params: {
     ...(params.studentId ? {studentId: params.studentId} : {}),
     passwordSalt,
     passwordHash,
+    iterations: PBKDF2_ITERATIONS,
     recoveryPinHash,
     disabled: Boolean(params.disabled),
     ...(params.role === 'Teacher'
@@ -142,19 +405,22 @@ export async function updateCredentialPassword(
   newPassword: string,
   deviceId: string,
   newRecoveryPin?: string,
+  options?: {keepEpoch?: boolean},
 ): Promise<SchoolCredential> {
   const now = new Date().toISOString();
   const passwordSalt = generateSaltBase64(16);
-  const passwordHash = await derivePbkdf2Hash(newPassword, passwordSalt);
+  const passwordHash = await derivePbkdf2Hash(newPassword, passwordSalt, PBKDF2_ITERATIONS);
   const recoveryPinHash =
     typeof newRecoveryPin === 'string' && newRecoveryPin.trim()
       ? await hashRecoveryPin(newRecoveryPin)
       : credential.recoveryPinHash;
-  const nextEpoch = Math.max(1, Number(credential.sessionEpoch || 1)) + 1;
+  const currentEpoch = Math.max(1, Number(credential.sessionEpoch || 1));
+  const nextEpoch = options?.keepEpoch ? currentEpoch : currentEpoch + 1;
   return {
     ...credential,
     passwordSalt,
     passwordHash,
+    iterations: PBKDF2_ITERATIONS,
     recoveryPinHash,
     sessionEpoch: nextEpoch,
     passwordUpdatedAt: now,

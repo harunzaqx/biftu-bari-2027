@@ -266,4 +266,19 @@ CREATE TABLE IF NOT EXISTS telegram_chat_states (
   updated_at TEXT NOT NULL
 );
 
+-- Single-use cloud password reset tokens (SHA-256 hashes only; 2-min expiry, 5-min resend cooldown).
+CREATE TABLE IF NOT EXISTS password_reset_tokens (
+  token_hash TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL,
+  username TEXT NOT NULL,
+  channel TEXT NOT NULL,
+  challenge_nonce_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  next_resend_at TEXT NOT NULL,
+  used_at TEXT,
+  failed_attempts INTEGER NOT NULL DEFAULT 0
+);
 
+CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_username_resend
+  ON password_reset_tokens (username, next_resend_at DESC);

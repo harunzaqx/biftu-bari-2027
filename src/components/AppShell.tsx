@@ -143,6 +143,8 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
     applyPendingUpdate,
     toastMessage,
     showToast,
+    autoLogoutWarningSeconds,
+    staySignedIn,
   } = useSchool();
 
   const dedupedOutbox = useMemo(
@@ -2232,8 +2234,26 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
         </div>
       )}
 
+      {/* Active Auto-Logout 15-second countdown warning */}
+      {autoLogoutWarningSeconds !== null && (
+        <button
+          type="button"
+          onClick={staySignedIn}
+          className="no-print fixed bottom-4 left-1/2 -translate-x-1/2 z-50 px-4 py-3 rounded-xl text-xs sm:text-sm font-semibold max-w-[92vw] text-center border cursor-pointer"
+          style={{
+            backgroundColor: 'var(--status-warning-bg, #FEF3C7)',
+            color: 'var(--status-warning-text, #92400E)',
+            borderColor: 'var(--status-warning-border, #F59E0B)',
+            boxShadow: 'var(--shadow-elevated)',
+          }}
+          role="alert"
+        >
+          Auto-logout in {autoLogoutWarningSeconds}s due to inactivity — Tap to stay signed in
+        </button>
+      )}
+
       {/* General status toast */}
-      {toastMessage && !undoToast && (
+      {toastMessage && !undoToast && autoLogoutWarningSeconds === null && (
         <div
           className="no-print fixed bottom-4 left-1/2 -translate-x-1/2 z-40 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-medium max-w-[92vw] text-center border"
           style={{

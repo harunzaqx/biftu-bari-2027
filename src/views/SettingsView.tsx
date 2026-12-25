@@ -60,6 +60,7 @@ export const SettingsView: React.FC = () => {
   const {
     settings,
     snapshot,
+    session,
     isAdmin,
     setTheme,
     setCalendarDisplayMode,
@@ -531,6 +532,20 @@ export const SettingsView: React.FC = () => {
   const sectionMatched = (id: string) =>
     !normalizedQuery || searchMatchedGroupIds.has(id);
 
+  const signedInCredential = useMemo(() => {
+    if (!session?.accountId) return null;
+    return (
+      snapshot.credentials.find(
+        (c) => c.accountId === session.accountId && !c.deletedAt,
+      ) || null
+    );
+  }, [session?.accountId, snapshot.credentials]);
+
+  const needsRecoveryPinSetup =
+    (session?.role === 'Admin' || session?.role === 'Teacher') &&
+    Boolean(signedInCredential) &&
+    (!signedInCredential?.recoveryPinHash || signedInCredential.recoveryPinHash === 'NONE');
+
   if (!isAdmin) {
     return (
       <div className="bb-card rounded-2xl p-8 text-center max-w-lg mx-auto">
@@ -544,6 +559,50 @@ export const SettingsView: React.FC = () => {
 
   return (
     <div className="space-y-4 max-w-5xl mx-auto">
+      {/* Security Health Banner for Admin / Teacher without a Recovery PIN */}
+      {needsRecoveryPinSetup && (
+        <div
+          className="rounded-2xl border p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          style={{
+            backgroundColor: 'var(--status-warning-bg, #FFFBEB)',
+            borderColor: 'var(--status-warning-border, #F59E0B)',
+            color: 'var(--status-warning-text, #92400E)',
+          }}
+          role="note"
+        >
+          <div className="flex items-start gap-2.5">
+            <KeyRound className="w-4 h-4 shrink-0 mt-0.5" />
+            <div className="text-xs leading-relaxed">
+              <p className="font-semibold">Security Health Tip: Set Your Recovery PIN</p>
+              <p className="opacity-90">
+                Your account does not have a Recovery PIN configured yet. Add a Recovery PIN and verify your registered phone number so you can securely recover access offline.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setSettingsQuery('');
+              setManualSearchOverrides({});
+              setDisclosureOpen('settings-credentials', true);
+              window.setTimeout(() => {
+                document
+                  .getElementById('settings-credentials')
+                  ?.scrollIntoView({behavior: 'smooth', block: 'start'});
+              }, 80);
+            }}
+            className="min-h-[36px] px-3 rounded-lg border text-xs font-semibold shrink-0 self-start sm:self-center"
+            style={{
+              backgroundColor: 'var(--surface-card)',
+              borderColor: 'var(--status-warning-border, #F59E0B)',
+              color: 'var(--status-warning-text, #92400E)',
+            }}
+          >
+            Configure Recovery PIN
+          </button>
+        </div>
+      )}
+
       {/* Sticky Deep Settings Search Bar — always mounted outside filtered branches */}
       <div
         className="rounded-2xl p-3 space-y-2 border"
@@ -1120,16 +1179,16 @@ export const SettingsView: React.FC = () => {
                 inputMode="numeric"
                 min={1}
                 max={240}
-                defaultValue={15}
+                defaultValue={3}
                 fieldLabel="Auto-Lock Timeout"
                 value={settings.autoLockMinutes}
                 onCommitNumber={(val) => updateSettings({autoLockMinutes: val})}
                 onValidationError={setAutoLockError}
-                placeholder="e.g., 15"
+                placeholder="e.g., 3"
                 className="bb-input w-28 tabular-data"
               />
               <div className="flex flex-wrap gap-1.5">
-                {[5, 10, 15, 30, 60].map((m) => (
+                {[3, 5, 10, 15, 30].map((m) => (
                   <button
                     key={m}
                     type="button"
