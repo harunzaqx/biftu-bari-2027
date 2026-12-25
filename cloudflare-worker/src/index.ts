@@ -4582,33 +4582,68 @@ async function handlePostAdminAnnouncement(
   const channelsSent: string[] = ['PORTAL'];
   const dispatchNotes: string[] = [];
 
-  // Optional zero-PII Telegram dispatch via Worker secrets
-  if (requestedChannels.includes('TELEGRAM') && env.TELEGRAM_BOT_TOKEN?.trim()) {
-    const botToken = env.TELEGRAM_BOT_TOKEN.trim();
-    const chats: string[] = [];
-    if ((audienceGroup === 'STAFF' || audienceGroup === 'BOTH') && env.TELEGRAM_STAFF_CHAT_ID?.trim()) {
-      chats.push(env.TELEGRAM_STAFF_CHAT_ID.trim());
-    }
-    if ((audienceGroup === 'STUDENTS' || audienceGroup === 'BOTH') && env.TELEGRAM_STUDENT_CHAT_ID?.trim()) {
-      chats.push(env.TELEGRAM_STUDENT_CHAT_ID.trim());
-    }
-    const uniqueChats = Array.from(new Set(chats));
-    const tgText = `${priority === 'URGENT' ? '[URGENT] ' : ''}${title}\n\n${bodyText}\n\n— Biftu Bari Secondary School`;
-    let anySent = false;
-    for (const chatId of uniqueChats) {
-      try {
-        const tgRes = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({chat_id: chatId, text: tgText}),
-        });
-        if (tgRes.ok) anySent = true;
-      } catch {
-        // non-fatal
+  // Mass Telegram Bot broadcast to every matching linked personal inbox (+ optional school channels)
+  if (requestedChannels.includes('TELEGRAM')) {
+    const botToken = env.TELEGRAM_BOT_TOKEN?.trim() || '';
+    if (!botToken) {
+      dispatchNotes.push('⚠️ Telegram Bot token is not configured on the server.');
+    } else {
+      const linkedDeliveredCount = await pushLinkedAnnouncementTelegramAlerts(env, {
+        audienceGroup,
+        staffScope,
+        targetTeacherIds,
+        studentScope,
+        targetSectionIds,
+        targetStudentIds,
+        priority,
+        title,
+        bodyText,
+      }).catch(() => 0);
+
+      const channelIds: string[] = [];
+      if ((audienceGroup === 'STAFF' || audienceGroup === 'BOTH') && env.TELEGRAM_STAFF_CHAT_ID?.trim()) {
+        channelIds.push(env.TELEGRAM_STAFF_CHAT_ID.trim());
+      }
+      if ((audienceGroup === 'STUDENTS' || audienceGroup === 'BOTH') && env.TELEGRAM_STUDENT_CHAT_ID?.trim()) {
+        channelIds.push(env.TELEGRAM_STUDENT_CHAT_ID.trim());
+      }
+      const uniqueChannels = Array.from(new Set(channelIds));
+      const tgText = `${priority === 'URGENT' ? '🚨 URGENT' : '📢 SCHOOL NOTICE'}\n${title}\n\n${bodyText}\n\n— Biftu Bari Secondary School`;
+      let channelSentCount = 0;
+      for (const chatId of uniqueChannels) {
+        try {
+          const tgRes = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({chat_id: chatId, text: tgText}),
+          });
+          if (tgRes.ok) channelSentCount += 1;
+        } catch {
+          // non-fatal
+        }
+      }
+
+      if (linkedDeliveredCount > 0 || channelSentCount > 0) {
+        channelsSent.push('TELEGRAM');
+        if (linkedDeliveredCount > 0 && channelSentCount > 0) {
+          dispatchNotes.push(
+            `✅ Telegram Bot: Delivered to ${linkedDeliveredCount} linked inbox(es) + ${channelSentCount} school channel(s).`,
+          );
+        } else if (linkedDeliveredCount > 0) {
+          dispatchNotes.push(
+            `✅ Telegram Bot: Delivered to ${linkedDeliveredCount} linked inbox(es).`,
+          );
+        } else {
+          dispatchNotes.push(
+            `✅ Telegram Bot: Delivered to ${channelSentCount} school channel(s).`,
+          );
+        }
+      } else {
+        dispatchNotes.push(
+          'ℹ️ Telegram Bot: No linked Telegram accounts matched this audience yet.',
+        );
       }
     }
-    if (anySent) channelsSent.push('TELEGRAM');
-    else dispatchNotes.push('Telegram bot chat ID not configured or unreachable.');
   }
 
   // Optional SMS gateway dispatch via Worker secrets
@@ -4667,19 +4702,6 @@ async function handlePostAdminAnnouncement(
       now,
     )
     .run();
-
-  const linkedAnnTask = pushLinkedAnnouncementTelegramAlerts(env, {
-    audienceGroup,
-    staffScope,
-    targetTeacherIds,
-    studentScope,
-    targetSectionIds,
-    targetStudentIds,
-    priority,
-    title,
-    bodyText,
-  }).catch(() => 0);
-  if (ctx) ctx.waitUntil(linkedAnnTask);
 
   return jsonResponse(
     {

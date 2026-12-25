@@ -7046,11 +7046,28 @@ export async function pushLinkedAnnouncementTelegramAlerts(
          AND linked_record_id NOT LIKE 'APP-%'`,
     ).all<{chat_id: string; linked_record_id: string; preferred_lang: string}>();
 
+    let homeroomTeacherIds: Set<string> | null = null;
+    if (params.staffScope === 'HOMEROOM_ONLY') {
+      homeroomTeacherIds = new Set<string>();
+      const teacherRows = await env.DB.prepare(
+        `SELECT record_id, payload_json FROM sync_records WHERE collection = 'teachers' AND deleted_at IS NULL`,
+      ).all<{record_id: string; payload_json: string}>();
+      for (const tr of teacherRows.results || []) {
+        const t = safeParseJson<{homeroomFolderId?: unknown}>(tr.payload_json, {});
+        if (typeof t.homeroomFolderId === 'string' && t.homeroomFolderId.trim()) {
+          homeroomTeacherIds.add(tr.record_id);
+        }
+      }
+    }
+
     const targetSet = new Set(params.targetTeacherIds);
     for (const r of staffLinks.results || []) {
-      if (targetSet.size === 0 || targetSet.has(r.linked_record_id)) {
-        recipients.set(r.chat_id, normalizeTelegramLang(r.preferred_lang));
+      if (params.staffScope === 'SELECTED_STAFF' || targetSet.size > 0) {
+        if (!targetSet.has(r.linked_record_id)) continue;
+      } else if (homeroomTeacherIds !== null) {
+        if (!homeroomTeacherIds.has(r.linked_record_id)) continue;
       }
+      recipients.set(r.chat_id, normalizeTelegramLang(r.preferred_lang));
     }
   }
 
@@ -7068,21 +7085,38 @@ export async function pushLinkedAnnouncementTelegramAlerts(
       preferred_lang: string;
     }>();
 
+    let monitorStudentIds: Set<string> | null = null;
+    if (params.studentScope === 'CLASS_MONITORS') {
+      monitorStudentIds = new Set<string>();
+      const stuRows = await env.DB.prepare(
+        `SELECT record_id, payload_json FROM sync_records WHERE collection = 'students' AND deleted_at IS NULL`,
+      ).all<{record_id: string; payload_json: string}>();
+      for (const sr of stuRows.results || []) {
+        const s = safeParseJson<{isMonitor?: unknown}>(sr.payload_json, {});
+        if (Boolean(s.isMonitor)) {
+          monitorStudentIds.add(sr.record_id);
+        }
+      }
+    }
+
     const secSet = new Set(params.targetSectionIds);
     const stuSet = new Set(params.targetStudentIds);
     for (const r of stuLinks.results || []) {
-      const matchByStudent = stuSet.size > 0 && stuSet.has(r.linked_record_id);
-      const matchBySection = secSet.size > 0 && r.section_id && secSet.has(r.section_id);
-      const matchAll = stuSet.size === 0 && secSet.size === 0;
-      if (matchByStudent || matchBySection || matchAll || params.studentScope === 'ALL') {
-        recipients.set(r.chat_id, normalizeTelegramLang(r.preferred_lang));
+      if (monitorStudentIds !== null) {
+        if (!monitorStudentIds.has(r.linked_record_id)) continue;
+      } else if (params.studentScope === 'SELECTED_SECTIONS' || secSet.size > 0) {
+        if (!r.section_id || !secSet.has(r.section_id)) continue;
+      } else if (stuSet.size > 0) {
+        if (!stuSet.has(r.linked_record_id)) continue;
       }
+      recipients.set(r.chat_id, normalizeTelegramLang(r.preferred_lang));
     }
   }
 
   let sentCount = 0;
-  const urgency = params.priority === 'URGENT' ? '🚨 [URGENT] ' : '📢 ';
-  const msgText = `${urgency}<b>${escapeHtml(params.title)}</b>\n────────────────────\n${escapeHtml(
+  const header =
+    params.priority === 'URGENT' ? '🚨 <b>URGENT</b>' : '📢 <b>SCHOOL NOTICE</b>';
+  const msgText = `${header}\n<b>${escapeHtml(params.title)}</b>\n────────────────────\n${escapeHtml(
     params.bodyText.slice(0, 1200),
   )}\n\n<i>— Biftu Bari Secondary School</i>`;
 

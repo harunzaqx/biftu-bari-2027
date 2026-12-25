@@ -286,7 +286,7 @@ export async function sendAdminAnnouncement(
     priority: 'NORMAL' | 'URGENT';
     title: string;
     bodyText: string;
-    channels: Array<'PORTAL' | 'TELEGRAM' | 'SMS'>;
+    channels: Array<'PORTAL' | 'TELEGRAM' | 'WHATSAPP' | 'SMS'>;
     smsRecipients?: string[];
   },
 ): Promise<{

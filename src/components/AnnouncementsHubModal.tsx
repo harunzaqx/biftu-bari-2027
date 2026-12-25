@@ -1,11 +1,14 @@
 import React, {useCallback, useEffect, useMemo, useState} from 'react';
 import {
+  CheckCircle2,
   Copy,
   Loader2,
   Megaphone,
+  MessageCircle,
   MessageSquare,
   Send,
   Trash2,
+  Users,
   X,
 } from 'lucide-react';
 import {useSchool} from '../context/SchoolContext';
@@ -15,6 +18,31 @@ import {
   sendAdminAnnouncement,
 } from '../services/learningHubService';
 import type {AdminAnnouncementItem} from '../types/school';
+
+type AnnouncementChannel = 'PORTAL' | 'TELEGRAM' | 'WHATSAPP' | 'SMS';
+
+interface RecipientContact {
+  key: string;
+  name: string;
+  roleLabel: string;
+  core9: string;
+  displayPhone: string;
+}
+
+function normalizeEthiopianCore9(raw?: string | null): string | null {
+  if (!raw) return null;
+  const digits = raw.replace(/\D/g, '');
+  if (digits.length === 12 && digits.startsWith('251')) {
+    return digits.slice(3);
+  }
+  if (digits.length === 10 && digits.startsWith('0')) {
+    return digits.slice(1);
+  }
+  if (digits.length === 9) {
+    return digits;
+  }
+  return null;
+}
 
 interface AnnouncementsHubModalProps {
   onClose: () => void;
@@ -37,21 +65,43 @@ export const AnnouncementsHubModal: React.FC<AnnouncementsHubModalProps> = ({onC
   const [priority, setPriority] = useState<'NORMAL' | 'URGENT'>('NORMAL');
   const [title, setTitle] = useState('');
   const [bodyText, setBodyText] = useState('');
-  const [channels, setChannels] = useState<Array<'PORTAL' | 'TELEGRAM' | 'SMS'>>(['PORTAL']);
+  const [channels, setChannels] = useState<AnnouncementChannel[]>(['PORTAL']);
+  const [showDirectInbox, setShowDirectInbox] = useState(false);
+  const [sentInboxMap, setSentInboxMap] = useState<
+    Record<string, {whatsapp?: boolean; telegram?: boolean}>
+  >({});
 
   const activeTeachers = useMemo(
     () => snapshot.teachers.filter((t) => !t.deletedAt && t.registrationStatus === 'Active'),
     [snapshot.teachers],
   );
   const activeFolders = useMemo(() => snapshot.classFolders, [snapshot.classFolders]);
+  const folderLabelMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const f of activeFolders) map.set(f.id, f.label);
+    return map;
+  }, [activeFolders]);
 
-  const smsPhones = useMemo(() => {
-    const phones = new Set<string>();
+  const recipientContacts = useMemo<RecipientContact[]>(() => {
+    const seen = new Map<string, RecipientContact>();
     if (audienceGroup === 'STAFF' || audienceGroup === 'BOTH') {
       activeTeachers.forEach((t) => {
         if (staffScope === 'HOMEROOM_ONLY' && !t.homeroomFolderId) return;
         if (staffScope === 'SELECTED_STAFF' && !selectedTeacherIds.includes(t.id)) return;
-        if (t.phone?.trim()) phones.add(t.phone.trim());
+        const core9 =
+          normalizeEthiopianCore9(t.phone) ||
+          normalizeEthiopianCore9(t.emergencyContactNumber);
+        if (!core9 || seen.has(core9)) return;
+        const homeroomLabel = t.homeroomFolderId
+          ? folderLabelMap.get(t.homeroomFolderId) || ''
+          : '';
+        seen.set(core9, {
+          key: core9,
+          name: t.fullName || 'Teacher',
+          roleLabel: homeroomLabel ? `Teacher • Homeroom ${homeroomLabel}` : 'Teacher',
+          core9,
+          displayPhone: `+251 ${core9}`,
+        });
       });
     }
     if (audienceGroup === 'STUDENTS' || audienceGroup === 'BOTH') {
@@ -60,11 +110,38 @@ export const AnnouncementsHubModal: React.FC<AnnouncementsHubModalProps> = ({onC
         .forEach((s) => {
           if (studentScope === 'CLASS_MONITORS' && !s.isMonitor) return;
           if (studentScope === 'SELECTED_SECTIONS' && !selectedSectionIds.includes(s.folderId)) return;
-          if (s.phone?.trim()) phones.add(s.phone.trim());
+          const core9 =
+            normalizeEthiopianCore9(s.phone) ||
+            normalizeEthiopianCore9(s.emergencyContactNumber);
+          if (!core9 || seen.has(core9)) return;
+          const sectionLabel = folderLabelMap.get(s.folderId) || `${s.grade}${s.section}`;
+          seen.set(core9, {
+            key: core9,
+            name: s.fullName || 'Student',
+            roleLabel: s.isMonitor
+              ? `Class Monitor • ${sectionLabel}`
+              : `Student • ${sectionLabel}`,
+            core9,
+            displayPhone: `+251 ${core9}`,
+          });
         });
     }
-    return Array.from(phones);
-  }, [audienceGroup, staffScope, studentScope, selectedTeacherIds, selectedSectionIds, activeTeachers, snapshot.students]);
+    return Array.from(seen.values());
+  }, [
+    audienceGroup,
+    staffScope,
+    studentScope,
+    selectedTeacherIds,
+    selectedSectionIds,
+    activeTeachers,
+    snapshot.students,
+    folderLabelMap,
+  ]);
+
+  const smsPhones = useMemo(
+    () => recipientContacts.map((r) => `0${r.core9}`),
+    [recipientContacts],
+  );
 
   const loadList = useCallback(async () => {
     setLoading(true);
@@ -85,10 +162,15 @@ export const AnnouncementsHubModal: React.FC<AnnouncementsHubModalProps> = ({onC
 
   if (!isAdmin) return null;
 
-  const toggleChannel = (ch: 'PORTAL' | 'TELEGRAM' | 'SMS') => {
-    setChannels((prev) =>
-      prev.includes(ch) ? (prev.length > 1 ? prev.filter((x) => x !== ch) : prev) : [...prev, ch],
-    );
+  const toggleChannel = (ch: AnnouncementChannel) => {
+    setChannels((prev) => {
+      const exists = prev.includes(ch);
+      if (exists) {
+        return prev.length > 1 ? prev.filter((x) => x !== ch) : prev;
+      }
+      if (ch === 'WHATSAPP') setShowDirectInbox(true);
+      return [...prev, ch];
+    });
   };
 
   const handleSend = async (e: React.FormEvent) => {
@@ -149,6 +231,23 @@ export const AnnouncementsHubModal: React.FC<AnnouncementsHubModalProps> = ({onC
     showToast('Moved to 7-day Recycle Bin.');
   };
 
+  const formattedNoticeText = `${priority === 'URGENT' ? '🚨 URGENT\n' : '📢 SCHOOL NOTICE\n'}${title.trim() ? `${title.trim()}\n\n` : ''}${bodyText.trim()}\n\n— ${settings.schoolName || 'Biftu Bari Secondary School'}`;
+  const encodedNoticeText = encodeURIComponent(formattedNoticeText);
+
+  const markInboxSent = (key: string, platform: 'whatsapp' | 'telegram') => {
+    setSentInboxMap((prev) => ({
+      ...prev,
+      [key]: {...prev[key], [platform]: true},
+    }));
+  };
+
+  const nextUnsentWhatsappRecipient = recipientContacts.find(
+    (r) => !sentInboxMap[r.key]?.whatsapp,
+  );
+  const sentWaCount = recipientContacts.filter(
+    (r) => sentInboxMap[r.key]?.whatsapp,
+  ).length;
+
   const smsHref =
     smsPhones.length > 0
       ? `sms:${smsPhones.slice(0, 50).join(',')}?body=${encodeURIComponent(`${title ? `${title}: ` : ''}${bodyText}`)}`
@@ -175,7 +274,7 @@ export const AnnouncementsHubModal: React.FC<AnnouncementsHubModalProps> = ({onC
             <div className="min-w-0">
               <h2 className="text-sm sm:text-base font-bold truncate">Announcements &amp; Broadcasts</h2>
               <p className="text-[11px] truncate" style={{color: 'var(--text-muted)'}}>
-                Reach staff, class monitors, students, or sections across portal, Telegram &amp; SMS
+                Reach staff, class monitors, students, or sections across portal, Telegram, WhatsApp &amp; SMS
               </p>
             </div>
           </div>
@@ -332,7 +431,7 @@ export const AnnouncementsHubModal: React.FC<AnnouncementsHubModalProps> = ({onC
 
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-2">
-                {(['PORTAL', 'TELEGRAM', 'SMS'] as const).map((ch) => {
+                {(['PORTAL', 'TELEGRAM', 'WHATSAPP', 'SMS'] as const).map((ch) => {
                   const active = channels.includes(ch);
                   return (
                     <button
@@ -346,7 +445,13 @@ export const AnnouncementsHubModal: React.FC<AnnouncementsHubModalProps> = ({onC
                           : {borderColor: 'var(--border-subtle)'}
                       }
                     >
-                      {ch === 'PORTAL' ? 'In-App Portal' : ch === 'TELEGRAM' ? 'Telegram' : 'SMS'}
+                      {ch === 'PORTAL'
+                        ? 'In-App Portal'
+                        : ch === 'TELEGRAM'
+                          ? 'Telegram'
+                          : ch === 'WHATSAPP'
+                            ? 'WhatsApp'
+                            : 'SMS'}
                     </button>
                   );
                 })}
@@ -360,6 +465,19 @@ export const AnnouncementsHubModal: React.FC<AnnouncementsHubModalProps> = ({onC
                 >
                   <Copy className="w-3.5 h-3.5" />
                   <span>Copy</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowDirectInbox((prev) => !prev)}
+                  className="bb-btn-secondary min-h-[42px] px-3 inline-flex items-center gap-1.5 text-xs font-semibold"
+                  style={
+                    showDirectInbox
+                      ? {borderColor: 'var(--brand-primary)', color: 'var(--brand-primary)', backgroundColor: 'var(--brand-soft)'}
+                      : undefined
+                  }
+                >
+                  <Users className="w-3.5 h-3.5" />
+                  <span>Direct Inboxes ({recipientContacts.length})</span>
                 </button>
                 {smsHref && (
                   <a
@@ -380,6 +498,112 @@ export const AnnouncementsHubModal: React.FC<AnnouncementsHubModalProps> = ({onC
                 </button>
               </div>
             </div>
+
+            {showDirectInbox && (
+              <div
+                className="rounded-xl border p-3.5 space-y-3"
+                style={{backgroundColor: 'var(--surface-elevated)', borderColor: 'var(--border-subtle)'}}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-bold">
+                      Direct Personal Inboxes ({sentWaCount}/{recipientContacts.length} WhatsApp clicked)
+                    </div>
+                    <p className="text-[11px]" style={{color: 'var(--text-muted)'}}>
+                      Send individually to each person&apos;s WhatsApp or Telegram inbox pre-filled with your message.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {nextUnsentWhatsappRecipient && (
+                      <a
+                        href={`https://wa.me/251${nextUnsentWhatsappRecipient.core9}?text=${encodedNoticeText}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={() => markInboxSent(nextUnsentWhatsappRecipient.key, 'whatsapp')}
+                        className="min-h-[36px] px-3 rounded-lg text-xs font-semibold bg-emerald-700 text-white hover:bg-emerald-800 inline-flex items-center gap-1.5"
+                      >
+                        <MessageCircle className="w-3.5 h-3.5" />
+                        <span>Send Next Unsent (WhatsApp)</span>
+                      </a>
+                    )}
+                    {Object.keys(sentInboxMap).length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setSentInboxMap({})}
+                        className="min-h-[36px] px-2.5 rounded-lg text-xs font-medium border hover:bg-[var(--brand-soft)]"
+                        style={{borderColor: 'var(--border-subtle)'}}
+                      >
+                        Reset Marks
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {recipientContacts.length === 0 ? (
+                  <p className="text-xs py-2" style={{color: 'var(--text-muted)'}}>
+                    No valid Ethiopian phone numbers found for the selected audience.
+                  </p>
+                ) : (
+                  <div className="max-h-60 overflow-y-auto divide-y rounded-lg border" style={{borderColor: 'var(--border-subtle)'}}>
+                    {recipientContacts.map((r) => {
+                      const status = sentInboxMap[r.key];
+                      const isSent = Boolean(status?.whatsapp || status?.telegram);
+                      return (
+                        <div
+                          key={r.key}
+                          className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+                          style={{borderColor: 'var(--border-subtle)'}}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="font-semibold truncate">{r.name}</span>
+                              {isSent && (
+                                <span
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-semibold"
+                                  style={{
+                                    backgroundColor: 'var(--status-success-bg)',
+                                    color: 'var(--status-success-text)',
+                                  }}
+                                >
+                                  <CheckCircle2 className="w-3 h-3" />
+                                  Sent
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] truncate" style={{color: 'var(--text-muted)'}}>
+                              {r.roleLabel} · {r.displayPhone}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <a
+                              href={`https://wa.me/251${r.core9}?text=${encodedNoticeText}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              onClick={() => markInboxSent(r.key, 'whatsapp')}
+                              className="min-h-[34px] px-2.5 rounded-lg text-[11px] font-semibold border border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100 inline-flex items-center gap-1"
+                            >
+                              <MessageCircle className="w-3.5 h-3.5" />
+                              <span>WhatsApp</span>
+                            </a>
+                            <a
+                              href={`https://t.me/+251${r.core9}?text=${encodedNoticeText}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              onClick={() => markInboxSent(r.key, 'telegram')}
+                              className="min-h-[34px] px-2.5 rounded-lg text-[11px] font-semibold border hover:bg-[var(--brand-soft)] inline-flex items-center gap-1"
+                              style={{borderColor: 'var(--border-subtle)', color: 'var(--brand-primary)'}}
+                            >
+                              <Send className="w-3.5 h-3.5" />
+                              <span>Telegram</span>
+                            </a>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
 
             {errorMsg && (
               <p className="text-xs font-medium" role="alert" style={{color: 'var(--status-danger-text)'}}>
