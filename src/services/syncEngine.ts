@@ -352,6 +352,32 @@ function mergeGenericRecordsById<T extends {id: string; updatedAt?: string}>(
   return {nextList: Array.from(map.values()), pulled};
 }
 
+function readActiveSessionRoleFromStorage(): UserRole | null {
+  try {
+    const raw = window.localStorage.getItem('biftu_bari_session_v1');
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as {
+      payload?: {isUnlocked?: boolean; role?: unknown};
+      isUnlocked?: boolean;
+      role?: unknown;
+    } | null;
+    const payload = parsed?.payload ?? parsed;
+    if (!payload?.isUnlocked) return null;
+    const role = payload.role;
+    if (
+      role === 'MASTER_ADMIN' ||
+      role === 'Admin' ||
+      role === 'Teacher' ||
+      role === 'Student'
+    ) {
+      return role;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 function buildAuthHeaders(
   config: CloudSyncConfig,
   deviceId?: string,
@@ -1047,7 +1073,12 @@ export async function pushRemoteCredentials(
   config: CloudSyncConfig,
   credentials: SchoolCredential[],
   deviceId?: string,
-  options?: {bootstrap?: boolean; timeoutMs?: number},
+  options?: {
+    bootstrap?: boolean;
+    timeoutMs?: number;
+    actorRole?: UserRole;
+    isMasterAdmin?: boolean;
+  },
 ): Promise<{
   ok: boolean;
   pushedCount: number;
@@ -1123,6 +1154,14 @@ export async function pushRemoteCredentials(
   try {
     const headers = buildAuthHeaders(config, deviceId);
     if (config.provider === 'cloudflare-worker') {
+      const resolvedRole = options?.actorRole ?? readActiveSessionRoleFromStorage();
+      const resolvedIsMaster = options?.isMasterAdmin ?? resolvedRole === 'MASTER_ADMIN';
+      if (resolvedIsMaster) {
+        headers['X-School-Role'] = 'MASTER_ADMIN';
+        headers['X-Master-Admin'] = 'true';
+      } else if (resolvedRole) {
+        headers['X-School-Role'] = resolvedRole;
+      }
       const payload = options?.bootstrap
         ? {credentials: safeCredentials, bootstrap: true}
         : {credentials: safeCredentials};
@@ -1505,6 +1544,7 @@ export async function pullRemoteCredentials(
         return {
           ...c,
           username: c.username.trim().toLowerCase(),
+          disabled: Boolean(c.disabled),
           ...(iterations ? {iterations} : {}),
           ...(c.role === 'Teacher'
             ? {

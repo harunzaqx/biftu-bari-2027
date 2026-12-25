@@ -1468,21 +1468,16 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
                   ? await loadDecryptedCredentialsVault()
                   : snapshotRef.current.credentials;
 
-              // Enforce offline session_epoch replay protection for every pulled account
+              // Enforce active session_epoch revocation while still caching updated verifiers & disabled status
               const filteredRemote = pull.credentials.filter((remoteCred) => {
                 if (!remoteCred?.accountId) return false;
                 const remoteEpoch = Math.max(1, Number(remoteCred.sessionEpoch || 1));
                 const localHigh = readLocalSessionEpoch(remoteCred.accountId);
-                if (localHigh > 0 && remoteEpoch > localHigh) {
+                if (remoteEpoch > localHigh) {
                   writeLocalSessionEpoch(remoteEpoch, remoteCred.accountId);
                   if (activeSession.isUnlocked && activeSession.accountId === remoteCred.accountId) {
                     revokedCurrentSession = true;
                   }
-                  void purgeCredentialFromEncryptedVault(remoteCred.accountId);
-                  return false;
-                }
-                if (remoteEpoch > localHigh) {
-                  writeLocalSessionEpoch(remoteEpoch, remoteCred.accountId);
                 }
                 return true;
               });
@@ -2403,23 +2398,53 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         availableCredentials = await loadDecryptedCredentialsVault();
       }
 
-      const cred = availableCredentials.find(
-        (c) =>
-          !c.deletedAt &&
-          (c.username.trim().toLowerCase() === cleanUser ||
-            (c.role === 'Student' && c.studentId?.trim().toLowerCase() === cleanUser)),
-      );
+      const findMatchingCred = (list: SchoolCredential[]) =>
+        list.find(
+          (c) =>
+            !c.deletedAt &&
+            (c.username.trim().toLowerCase() === cleanUser ||
+              (c.role === 'Student' && c.studentId?.trim().toLowerCase() === cleanUser)),
+        );
+
+      let cred = findMatchingCred(availableCredentials);
+
+      const signInCloudCfg = resolveEffectiveCloudSyncConfig({
+        ...snapshotRef.current.settings.cloudSync,
+        ...(endpointOverride ? {endpointUrl: normalizeEndpoint(endpointOverride)} : {}),
+      });
+      if (
+        navigator.onLine &&
+        isCloudSyncConfigured(signInCloudCfg) &&
+        cleanUser !== 'harun_zaqx' &&
+        (!cred || cred.role !== 'MASTER_ADMIN')
+      ) {
+        try {
+          const remoteCredPull = await pullRemoteCredentials(
+            signInCloudCfg,
+            deviceIdRef.current,
+            6000,
+          );
+          if (remoteCredPull.ok && remoteCredPull.credentials.length > 0) {
+            availableCredentials = mergeCredentials(
+              availableCredentials,
+              remoteCredPull.credentials,
+            );
+            await saveEncryptedCredentialsVault(availableCredentials);
+            snapshotRef.current = {
+              ...snapshotRef.current,
+              credentials: credentialsVaultLockedRef.current ? [] : availableCredentials,
+            };
+            setSnapshot(snapshotRef.current);
+            cred = findMatchingCred(availableCredentials);
+          }
+        } catch {
+          // fall back cleanly to local vault if cloud request fails
+        }
+      }
 
       if (cred) {
         if (cred.disabled) {
-          const nextLock = await recordOfflineAuthFailure(cleanUser);
-          if (nextLock.remainingSeconds > 0) {
-            return {
-              ok: false,
-              message: `Too many failed attempts. Offline sign-in is locked: ${formatLockoutCountdown(nextLock.remainingSeconds)}.`,
-            };
-          }
-          return {ok: false, message: 'Invalid credentials.'};
+          return {ok: false, message: 'This account has been disabled by an administrator.'};
         }
         const localHighEpoch = readLocalSessionEpoch(cred.accountId);
         const credEpoch = Math.max(1, Number(cred.sessionEpoch || 1));
@@ -5573,7 +5598,14 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       if (credsToPush.length === 0) {
         return {attempted: false, ok: true, pushedCount: 0, cloudCfg};
       }
-      const pushRes = await pushRemoteCredentials(cloudCfg, credsToPush, deviceIdRef.current);
+      const pushRes = await pushRemoteCredentials(cloudCfg, credsToPush, deviceIdRef.current, {
+        actorRole:
+          sessionRef.current.isUnlocked && sessionRef.current.role
+            ? sessionRef.current.role
+            : undefined,
+        isMasterAdmin:
+          sessionRef.current.isUnlocked && sessionRef.current.role === 'MASTER_ADMIN',
+      });
       if (pushRes.banned) {
         await enforceDeviceBan(pushRes.banReason);
         return {
@@ -6028,8 +6060,16 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
 
   const importCredentialsList = useCallback(
     async (creds: SchoolCredential[]) => {
-      const merged = mergeCredentials(snapshotRef.current.credentials, creds);
-      snapshotRef.current = {...snapshotRef.current, credentials: merged};
+      const baseCreds =
+        snapshotRef.current.credentials.length > 0
+          ? snapshotRef.current.credentials
+          : await loadDecryptedCredentialsVault();
+      const merged = mergeCredentials(baseCreds, creds);
+      await saveEncryptedCredentialsVault(merged);
+      snapshotRef.current = {
+        ...snapshotRef.current,
+        credentials: credentialsVaultLockedRef.current ? [] : merged,
+      };
       setSnapshot(snapshotRef.current);
       await flushSaveNow();
       showToast(`Merged ${creds.length} credential record(s)`);
@@ -6459,10 +6499,15 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         const pull = await pullRemoteCredentials(effectiveCfg, deviceIdRef.current);
         setLastSyncMessage(pull.message);
         if (pull.ok) {
+          const baseCreds =
+            snapshotRef.current.credentials.length > 0
+              ? snapshotRef.current.credentials
+              : await loadDecryptedCredentialsVault();
           const merged =
             pull.credentials.length > 0
-              ? mergeCredentials(snapshotRef.current.credentials, pull.credentials)
-              : snapshotRef.current.credentials;
+              ? mergeCredentials(baseCreds, pull.credentials)
+              : baseCreds;
+          await saveEncryptedCredentialsVault(merged);
           const nextCloudSync: CloudSyncConfig = {
             ...effectiveCfg,
             lastCredentialPullAt: new Date().toISOString(),
@@ -6470,7 +6515,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           saveCloudSyncMirror(nextCloudSync);
           snapshotRef.current = {
             ...snapshotRef.current,
-            credentials: merged,
+            credentials: credentialsVaultLockedRef.current ? [] : merged,
             settings: {
               ...snapshotRef.current.settings,
               cloudSync: nextCloudSync,

@@ -1605,7 +1605,11 @@ async function handlePostCredentials(
     const hasPwdUpdatedAt = liveCols.has('password_updated_at');
     const hasUpdatedAt = liveCols.has('updated_at');
 
+    const masterCaller = await isMasterCaller(request, env);
+    const targetMasterUsername = (env.MASTER_ADMIN_USERNAME?.trim() || 'Harun_ZaqX').toLowerCase();
+
     const statements: D1PreparedStatement[] = [];
+    let savedRecordCount = 0;
     for (const item of rawList) {
       const validated = validateCredentialRecord(item);
       if (!validated) {
@@ -1620,11 +1624,34 @@ async function handlePostCredentials(
         );
       }
 
+      const existingMatches = await env.DB.prepare(
+        `SELECT account_id, username, role, disabled, deleted_at,
+                can_enroll_students, session_epoch, password_updated_at, updated_at
+         FROM school_credentials
+         WHERE account_id = ? OR LOWER(TRIM(username)) = ?`,
+      )
+        .bind(validated.accountId, validated.username)
+        .all<{
+          account_id: string;
+          username: string;
+          role: string;
+          disabled: number | null;
+          deleted_at: string | null;
+          can_enroll_students: number | null;
+          session_epoch: number | null;
+          password_updated_at: string | null;
+          updated_at: string | null;
+        }>();
+      const matchedRows = existingMatches.results || [];
+
       // Protect MASTER_ADMIN (Harun_ZaqX) strictly from standard Admins
-      const masterCaller = await isMasterCaller(request, env);
-      const targetMasterUsername = (env.MASTER_ADMIN_USERNAME?.trim() || 'Harun_ZaqX').toLowerCase();
       if (
-        (validated.role === 'MASTER_ADMIN' || validated.username === targetMasterUsername) &&
+        (validated.role === 'MASTER_ADMIN' ||
+          validated.username === targetMasterUsername ||
+          matchedRows.some(
+            (r) =>
+              r.role === 'MASTER_ADMIN' || r.username.trim().toLowerCase() === targetMasterUsername,
+          )) &&
         !masterCaller
       ) {
         return jsonResponse(
@@ -1634,20 +1661,66 @@ async function handlePostCredentials(
         );
       }
 
-      let prevCanEnroll = false;
-      let prevEpoch = 1;
-      if (hasCanEnroll || hasSessionEpoch) {
-        const selectParts: string[] = [];
-        if (hasCanEnroll) selectParts.push('can_enroll_students');
-        if (hasSessionEpoch) selectParts.push('session_epoch');
-        const existingRow = await env.DB.prepare(
-          `SELECT ${selectParts.join(', ')} FROM school_credentials WHERE account_id = ? LIMIT 1`,
-        )
-          .bind(validated.accountId)
-          .first<{can_enroll_students?: number | null; session_epoch?: number | null}>();
-        if (hasCanEnroll) prevCanEnroll = Number(existingRow?.can_enroll_students || 0) === 1;
-        if (hasSessionEpoch) prevEpoch = Number(existingRow?.session_epoch || 1);
+      const exactRow = matchedRows.find((r) => r.account_id === validated.accountId);
+      const conflictRow = matchedRows.find(
+        (r) =>
+          r.account_id !== validated.accountId &&
+          r.username.trim().toLowerCase() === validated.username,
+      );
+      const existingAdminRow = exactRow || conflictRow;
+
+      // Require Master Admin authorization to create a new Admin or flip disabled/deleted state on an Admin
+      if (validated.role === 'Admin' || existingAdminRow?.role === 'Admin') {
+        const isCreatingNewAdmin = !existingAdminRow;
+        const isPromotingToAdmin = Boolean(
+          existingAdminRow && existingAdminRow.role !== 'Admin' && validated.role === 'Admin',
+        );
+        const isChangingAdminStatus = Boolean(
+          existingAdminRow &&
+            (Boolean(existingAdminRow.disabled) !== Boolean(validated.disabled) ||
+              Boolean(existingAdminRow.deleted_at) !== Boolean(validated.deletedAt)),
+        );
+        if ((isCreatingNewAdmin || isPromotingToAdmin || isChangingAdminStatus) && !masterCaller) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: 'Only Master Admin can create or disable Admin accounts.',
+            },
+            403,
+            corsHeaders,
+          );
+        }
       }
+
+      // Skip stale duplicate-username push if D1 already holds a strictly newer record
+      if (
+        conflictRow &&
+        conflictRow.updated_at &&
+        conflictRow.password_updated_at &&
+        validated.updatedAt < conflictRow.updated_at &&
+        validated.passwordUpdatedAt < conflictRow.password_updated_at
+      ) {
+        continue;
+      }
+
+      // Remove stale row when username matches an older/different account_id so no duplicates or 409 remain
+      if (conflictRow) {
+        statements.push(
+          env.DB.prepare(
+            `DELETE FROM school_credentials WHERE account_id = ? AND role != 'MASTER_ADMIN'`,
+          ).bind(conflictRow.account_id),
+        );
+      }
+
+      const prevCanEnroll = hasCanEnroll
+        ? Number(exactRow?.can_enroll_students ?? conflictRow?.can_enroll_students ?? 0) === 1
+        : false;
+      const prevEpoch = hasSessionEpoch
+        ? Math.max(
+            Number(exactRow?.session_epoch || 1),
+            Number(conflictRow?.session_epoch || 1),
+          )
+        : 1;
 
       const nextCanEnroll = validated.role === 'Teacher' && Boolean(validated.canEnrollStudents);
       const revokedEnroll = prevCanEnroll && !nextCanEnroll;
@@ -1703,22 +1776,25 @@ async function handlePostCredentials(
            ${whereClause}`,
         ).bind(...entries.map(([, v]) => v)),
       );
+      savedRecordCount++;
     }
 
-    await runBatchChunked(env.DB, statements);
-    const actor = await resolveAuditActor(request, env, null);
-    await recordAuditEvent(env, {
-      actionType: 'AUTH_EVENT',
-      collection: 'school_credentials',
-      recordId: `${statements.length}-records`,
-      summary: `Updated ${statements.length} credential record(s)`,
-      actorId: actor.actorId,
-      actorName: actor.actorName,
-      actorRole: actor.actorRole,
-      beforeJson: null,
-      afterJson: JSON.stringify({savedCount: statements.length}),
-    });
-    return jsonResponse({ok: true, savedCount: statements.length}, 200, corsHeaders);
+    if (statements.length > 0) {
+      await runBatchChunked(env.DB, statements);
+      const actor = await resolveAuditActor(request, env, null);
+      await recordAuditEvent(env, {
+        actionType: 'AUTH_EVENT',
+        collection: 'school_credentials',
+        recordId: `${savedRecordCount}-records`,
+        summary: `Updated ${savedRecordCount} credential record(s)`,
+        actorId: actor.actorId,
+        actorName: actor.actorName,
+        actorRole: actor.actorRole,
+        beforeJson: null,
+        afterJson: JSON.stringify({savedCount: savedRecordCount}),
+      });
+    }
+    return jsonResponse({ok: true, savedCount: savedRecordCount}, 200, corsHeaders);
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : '';
     if (/UNIQUE constraint failed/i.test(rawMsg)) {
@@ -9630,8 +9706,9 @@ async function recordAuditEvent(
 
 async function isMasterCaller(request: Request, env: Env): Promise<boolean> {
   const roleHeader = request.headers.get('X-School-Role')?.trim();
-  const masterHeader = request.headers.get('X-Master-Admin')?.trim();
-  const isDeclaredMaster = roleHeader === 'MASTER_ADMIN' || masterHeader === '1';
+  const masterHeader = request.headers.get('X-Master-Admin')?.trim().toLowerCase();
+  const isDeclaredMaster =
+    roleHeader === 'MASTER_ADMIN' || masterHeader === '1' || masterHeader === 'true';
   if (!isDeclaredMaster) return false;
 
   const hasValidKey = await isAuthorized(request, env);
