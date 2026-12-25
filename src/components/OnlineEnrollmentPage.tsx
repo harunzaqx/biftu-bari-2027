@@ -44,12 +44,16 @@ import {
 } from '../utils/telegramWebApp';
 import {
   DEFAULT_ENROLLMENT_WORKER_URL,
+  checkEnrollmentFieldExists,
   extractEnrollmentIdFromQrText,
   fetchPublicEnrollmentConfig,
   fetchPublicEnrollmentStatus,
   findReturningEnrollmentId,
+  isDuplicateCheckReady,
+  normalizeFieldForDuplicateCheck,
   submitPublicEnrollment,
   verifyExistingStudentById,
+  type DuplicateCheckField,
 } from '../services/onlineEnrollmentService';
 import type {
   AddressInfo,
@@ -518,6 +522,270 @@ export const OnlineEnrollmentPage: React.FC = () => {
   const [verifyBusy, setVerifyBusy] = useState(false);
   const [verifyError, setVerifyError] = useState('');
   const [verifiedMatch, setVerifiedMatch] = useState<PublicVerifyMatch | null>(null);
+
+  // Live duplicate/existing-record auto-check state
+  type FieldCheckKey =
+    | 'fullName'
+    | 'motherName'
+    | 'phone'
+    | 'fin'
+    | 'fan'
+    | 'oebStuCode'
+    | 'returningOebStuCode'
+    | 'grade8AdmissionCode'
+    | 'transferCertNo'
+    | 'emergencyContactNumber'
+    | 'paymentReference';
+  type FieldCheckEntry = {
+    status: 'idle' | 'checking' | 'ok' | 'warn' | 'block';
+    source: 'STUDENT_ROSTER' | 'PENDING_APPLICATION' | null;
+    checkedValue: string;
+  };
+  const [fieldChecks, setFieldChecks] = useState<Partial<Record<FieldCheckKey, FieldCheckEntry>>>({});
+  const fieldCheckTimersRef = useRef<Partial<Record<FieldCheckKey, number>>>({});
+  const fieldCheckSeqRef = useRef<Partial<Record<FieldCheckKey, number>>>({});
+
+  const clearFieldCheck = useCallback((key: FieldCheckKey) => {
+    const prevTimer = fieldCheckTimersRef.current[key];
+    if (prevTimer) {
+      window.clearTimeout(prevTimer);
+      delete fieldCheckTimersRef.current[key];
+    }
+    fieldCheckSeqRef.current[key] = (fieldCheckSeqRef.current[key] || 0) + 1;
+    setFieldChecks((prev) => {
+      if (!prev[key]) return prev;
+      const next = {...prev};
+      delete next[key];
+      return next;
+    });
+  }, []);
+
+  const executeFieldCheck = useCallback(
+    async (
+      key: FieldCheckKey,
+      field: DuplicateCheckField,
+      rawValue: string,
+      excludeEnrollmentId?: string,
+    ) => {
+      if (!isDuplicateCheckReady(field, rawValue)) {
+        clearFieldCheck(key);
+        return;
+      }
+      const norm = normalizeFieldForDuplicateCheck(field, rawValue);
+      const seq = (fieldCheckSeqRef.current[key] || 0) + 1;
+      fieldCheckSeqRef.current[key] = seq;
+      setFieldChecks((prev) => ({
+        ...prev,
+        [key]: {status: 'checking', source: null, checkedValue: norm},
+      }));
+      const res = await checkEnrollmentFieldExists(field, rawValue, {
+        excludeEnrollmentId,
+      });
+      if (fieldCheckSeqRef.current[key] !== seq) return;
+      if (!res.ok) {
+        setFieldChecks((prev) => ({
+          ...prev,
+          [key]: {status: 'idle', source: null, checkedValue: norm},
+        }));
+        return;
+      }
+      if (res.exists) {
+        setFieldChecks((prev) => ({
+          ...prev,
+          [key]: {
+            status: res.severity === 'BLOCK' ? 'block' : 'warn',
+            source: res.source,
+            checkedValue: norm,
+          },
+        }));
+      } else {
+        setFieldChecks((prev) => ({
+          ...prev,
+          [key]: {status: 'ok', source: null, checkedValue: norm},
+        }));
+      }
+    },
+    [clearFieldCheck],
+  );
+
+  const scheduleFieldCheck = useCallback(
+    (
+      key: FieldCheckKey,
+      field: DuplicateCheckField,
+      rawValue: string,
+      excludeEnrollmentId?: string,
+    ) => {
+      const prevTimer = fieldCheckTimersRef.current[key];
+      if (prevTimer) {
+        window.clearTimeout(prevTimer);
+      }
+      if (!isDuplicateCheckReady(field, rawValue)) {
+        clearFieldCheck(key);
+        return;
+      }
+      const norm = normalizeFieldForDuplicateCheck(field, rawValue);
+      setFieldChecks((prev) => ({
+        ...prev,
+        [key]: {status: 'checking', source: null, checkedValue: norm},
+      }));
+      fieldCheckTimersRef.current[key] = window.setTimeout(() => {
+        delete fieldCheckTimersRef.current[key];
+        void executeFieldCheck(key, field, rawValue, excludeEnrollmentId);
+      }, 450);
+    },
+    [clearFieldCheck, executeFieldCheck],
+  );
+
+  const triggerFieldCheckNow = useCallback(
+    (
+      key: FieldCheckKey,
+      field: DuplicateCheckField,
+      rawValue: string,
+      excludeEnrollmentId?: string,
+    ) => {
+      const prevTimer = fieldCheckTimersRef.current[key];
+      if (prevTimer) {
+        window.clearTimeout(prevTimer);
+        delete fieldCheckTimersRef.current[key];
+      }
+      void executeFieldCheck(key, field, rawValue, excludeEnrollmentId);
+    },
+    [executeFieldCheck],
+  );
+
+  useEffect(() => {
+    const timers = fieldCheckTimersRef.current;
+    return () => {
+      Object.values(timers).forEach((t) => {
+        if (t) window.clearTimeout(t);
+      });
+    };
+  }, []);
+
+  const hasBlockConflictForStep = useCallback(
+    (stepIdx: number): string | null => {
+      if (stepIdx === 0) {
+        if (fieldChecks.oebStuCode?.status === 'block') {
+          return 'This OEB Student ID (STU Number) already exists in school records. Please change it or switch to Returning Student.';
+        }
+        if (fieldChecks.fin?.status === 'block') {
+          return 'This 12-digit FIN already exists in school records. Please enter a different valid FIN or leave it blank.';
+        }
+        if (fieldChecks.fan?.status === 'block') {
+          return 'This 16-digit FAN already exists in school records. Please enter a different valid FAN or leave it blank.';
+        }
+      }
+      if (stepIdx === 1) {
+        if (fieldChecks.grade8AdmissionCode?.status === 'block') {
+          return 'This Grade 8 Ministry admission code already exists in school records. Please enter a different valid code.';
+        }
+        if (fieldChecks.transferCertNo?.status === 'block') {
+          return 'This Transfer Certificate number already exists in school records. Please enter a different number or leave it blank.';
+        }
+      }
+      if (stepIdx === 3) {
+        if (fieldChecks.paymentReference?.status === 'block') {
+          return 'This payment transaction reference has already been used. Please enter a different valid receipt reference.';
+        }
+      }
+      return null;
+    },
+    [fieldChecks],
+  );
+
+  const hasReturningBlockConflict = useMemo(() => {
+    return (
+      fieldChecks.returningOebStuCode?.status === 'block' ||
+      fieldChecks.paymentReference?.status === 'block'
+    );
+  }, [fieldChecks.returningOebStuCode?.status, fieldChecks.paymentReference?.status]);
+
+  const anyNewFormBlock = useMemo(() => {
+    return Boolean(
+      hasBlockConflictForStep(0) ||
+        hasBlockConflictForStep(1) ||
+        hasBlockConflictForStep(3),
+    );
+  }, [hasBlockConflictForStep]);
+
+  const renderFieldCheckStatus = (
+    key: FieldCheckKey,
+    options?: {
+      blockText?: string;
+      warnText?: string;
+      allowSwitchToReturning?: boolean;
+    },
+  ) => {
+    const entry = fieldChecks[key];
+    if (!entry || entry.status === 'idle' || entry.status === 'ok') return null;
+    if (entry.status === 'checking') {
+      return (
+        <p className="mt-1 text-[11px] font-medium inline-flex items-center gap-1.5" style={{color: 'var(--text-muted)'}}>
+          <Loader2 className="w-3 h-3 animate-spin" />
+          <span>Checking availability...</span>
+        </p>
+      );
+    }
+    const sourceLabel =
+      entry.source === 'STUDENT_ROSTER'
+        ? 'the active student roster'
+        : 'an existing enrollment application';
+    if (entry.status === 'block') {
+      return (
+        <div
+          role="alert"
+          className="mt-1.5 p-2.5 rounded-lg border text-[11px] sm:text-xs font-medium flex items-start gap-2"
+          style={{
+            backgroundColor: 'var(--status-danger-bg)',
+            borderColor: 'var(--status-danger-border)',
+            color: 'var(--status-danger-text)',
+          }}
+        >
+          <XCircle className="w-4 h-4 shrink-0 mt-0.5" />
+          <span>
+            {options?.blockText ||
+              `Already exists in ${sourceLabel}. Please change this value before proceeding.`}
+          </span>
+        </div>
+      );
+    }
+    return (
+      <div
+        role="status"
+        className="mt-1.5 p-2.5 rounded-lg border text-[11px] sm:text-xs font-medium space-y-2"
+        style={{
+          backgroundColor: 'rgba(245, 158, 11, 0.12)',
+          borderColor: 'rgba(217, 119, 6, 0.45)',
+          color: '#92400e',
+        }}
+      >
+        <div className="flex items-start gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+          <span>
+            {options?.warnText ||
+              `This value already exists in ${sourceLabel} at Biftu Bari Secondary School. If this is a sibling or shared family number, you can continue.`}
+          </span>
+        </div>
+        {options?.allowSwitchToReturning && (
+          <button
+            type="button"
+            onClick={() => {
+              stopCamera();
+              setStudentType('Promoted');
+              setNewStep(0);
+              setSubmitError('');
+              setVerifyError('');
+            }}
+            className="min-h-[36px] px-3 rounded-lg text-[11px] font-bold text-white inline-flex items-center gap-1.5"
+            style={{backgroundColor: '#0B2545'}}
+          >
+            <UserCheck className="w-3.5 h-3.5" />
+            <span>Switch to Returning Student (Promoted / Repeated)</span>
+          </button>
+        )}
+      </div>
+    );
+  };
   const [qrDecodeBusy, setQrDecodeBusy] = useState(false);
   const [cameraOpen, setCameraOpen] = useState(false);
   const [cameraError, setCameraError] = useState('');
@@ -537,6 +805,9 @@ export const OnlineEnrollmentPage: React.FC = () => {
 
   // New Student canonical 4-step state
   const [newStep, setNewStep] = useState(0);
+  const currentStepHasBlock = useMemo(() => {
+    return Boolean(hasBlockConflictForStep(newStep));
+  }, [hasBlockConflictForStep, newStep]);
   const [fullName, setFullName] = useState('');
   const [motherName, setMotherName] = useState('');
   const [gender, setGender] = useState<'Male' | 'Female'>('Male');
@@ -1081,6 +1352,11 @@ export const OnlineEnrollmentPage: React.FC = () => {
         setSubmitError('FAN must be exactly 16 digits (or leave blank).');
         return false;
       }
+      const block0 = hasBlockConflictForStep(0);
+      if (block0) {
+        setSubmitError(block0);
+        return false;
+      }
     }
     if (stepIdx === 1) {
       if (newAdmissionSubtype === 'GRADE_9') {
@@ -1107,6 +1383,11 @@ export const OnlineEnrollmentPage: React.FC = () => {
           return false;
         }
       }
+      const block1 = hasBlockConflictForStep(1);
+      if (block1) {
+        setSubmitError(block1);
+        return false;
+      }
     }
     if (stepIdx === 2) {
       if (!addressParts.region.trim() || !addressParts.zone.trim() || !addressParts.woreda.trim() || !addressParts.kebele.trim()) {
@@ -1119,6 +1400,13 @@ export const OnlineEnrollmentPage: React.FC = () => {
       }
       if (emergencyContactNumber.replace(/\D/g, '').length < 9) {
         setSubmitError('Please enter a valid Emergency Contact Phone Number.');
+        return false;
+      }
+    }
+    if (stepIdx === 3) {
+      const block3 = hasBlockConflictForStep(3);
+      if (block3) {
+        setSubmitError(block3);
         return false;
       }
     }
@@ -1145,6 +1433,14 @@ export const OnlineEnrollmentPage: React.FC = () => {
       const cleanReturningStu = normalizeOebStuCode(returningOebStuCode);
       if (returningOebStuCode && !isValidOebStuCode(cleanReturningStu)) {
         setSubmitError('OEB Student ID (STU Number) must be 4–20 digits only, with no letters.');
+        return;
+      }
+      if (fieldChecks.returningOebStuCode?.status === 'block') {
+        setSubmitError('This OEB Student ID already belongs to another student record.');
+        return;
+      }
+      if (fieldChecks.paymentReference?.status === 'block') {
+        setSubmitError('This payment transaction reference has already been used. Please enter a different valid receipt reference.');
         return;
       }
       if (!receiptBlob && !receiptDataUrl) {
@@ -1201,6 +1497,9 @@ export const OnlineEnrollmentPage: React.FC = () => {
     }
     if (!validateNewStudentStep(2)) {
       setNewStep(2);
+      return;
+    }
+    if (!validateNewStudentStep(3)) {
       return;
     }
     if (!receiptBlob && !receiptDataUrl) {
@@ -1470,12 +1769,33 @@ export const OnlineEnrollmentPage: React.FC = () => {
         <input
           type="text"
           value={paymentReference}
-          onChange={(e) => setPaymentReference(e.target.value.toUpperCase())}
+          onChange={(e) => {
+            const nextVal = e.target.value.toUpperCase();
+            setPaymentReference(nextVal);
+            scheduleFieldCheck(
+              'paymentReference',
+              'paymentTxRef',
+              nextVal,
+              studentType !== 'New' ? verifiedMatch?.id : undefined,
+            );
+          }}
+          onBlur={() =>
+            triggerFieldCheckNow(
+              'paymentReference',
+              'paymentTxRef',
+              paymentReference,
+              studentType !== 'New' ? verifiedMatch?.id : undefined,
+            )
+          }
           placeholder="e.g., FT26354ABCD"
           autoCapitalize="characters"
           spellCheck={false}
           className="bb-input w-full text-[16px] font-mono placeholder:italic placeholder:font-sans placeholder:text-[var(--text-muted)]"
         />
+        {renderFieldCheckStatus('paymentReference', {
+          blockText:
+            'This transaction reference has already been submitted in school records. Please enter a different valid receipt reference.',
+        })}
       </div>
 
       <div
@@ -1875,6 +2195,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
                     setEnrInput('');
                     setNewStep(0);
                     setSubmitError('');
+                    setFieldChecks({});
                   }}
                   className="w-full sm:w-auto bb-btn-secondary min-h-[44px] px-5 text-sm font-semibold"
                 >
@@ -2241,10 +2562,31 @@ export const OnlineEnrollmentPage: React.FC = () => {
                         inputMode="numeric"
                         maxLength={20}
                         value={returningOebStuCode}
-                        onChange={(e) => setReturningOebStuCode(normalizeOebStuCode(e.target.value))}
+                        onChange={(e) => {
+                          const nextVal = normalizeOebStuCode(e.target.value);
+                          setReturningOebStuCode(nextVal);
+                          scheduleFieldCheck(
+                            'returningOebStuCode',
+                            'oebStuCode',
+                            nextVal,
+                            verifiedMatch?.id,
+                          );
+                        }}
+                        onBlur={() =>
+                          triggerFieldCheckNow(
+                            'returningOebStuCode',
+                            'oebStuCode',
+                            returningOebStuCode,
+                            verifiedMatch?.id,
+                          )
+                        }
                         placeholder="e.g., 104829537"
                         className="bb-input w-full sm:max-w-xs text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
                       />
+                      {renderFieldCheckStatus('returningOebStuCode', {
+                        blockText:
+                          'This OEB Student ID (STU Number) is already registered to another student record. Please verify your STU number or leave it blank.',
+                      })}
                       <p className="text-[11px]" style={{color: 'var(--text-muted)'}}>
                         Digits only (no letters or STU- prefix). Enter if you have your permanent Oromia Education Bureau STU ID.
                       </p>
@@ -2278,7 +2620,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
 
                   <button
                     type="submit"
-                    disabled={submitting || !verifiedMatch}
+                    disabled={submitting || !verifiedMatch || hasReturningBlockConflict}
                     className="w-full min-h-[50px] px-5 rounded-xl text-sm font-bold text-white inline-flex items-center justify-center gap-2 disabled:opacity-60"
                     style={{backgroundColor: '#0B2545'}}
                   >
@@ -2452,10 +2794,20 @@ export const OnlineEnrollmentPage: React.FC = () => {
                             type="text"
                             required
                             value={fullName}
-                            onChange={(e) => setFullName(e.target.value)}
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              setFullName(nextVal);
+                              scheduleFieldCheck('fullName', 'fullName', nextVal);
+                            }}
+                            onBlur={() => triggerFieldCheckNow('fullName', 'fullName', fullName)}
                             placeholder="e.g., Chaltu Gemechu Tadesse"
                             className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
                           />
+                          {renderFieldCheckStatus('fullName', {
+                            warnText:
+                              'This exact name already exists in Biftu Bari Secondary School records. If you are already a student here, please switch to Returning Student (Promoted / Repeated).',
+                            allowSwitchToReturning: true,
+                          })}
                         </div>
 
                         <div className="sm:col-span-2">
@@ -2463,10 +2815,21 @@ export const OnlineEnrollmentPage: React.FC = () => {
                           <input
                             type="text"
                             value={motherName}
-                            onChange={(e) => setMotherName(e.target.value)}
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              setMotherName(nextVal);
+                              scheduleFieldCheck('motherName', 'motherName', nextVal);
+                            }}
+                            onBlur={() =>
+                              triggerFieldCheckNow('motherName', 'motherName', motherName)
+                            }
                             placeholder="e.g., Aster Bekele"
                             className="bb-input w-full text-[16px] placeholder:italic placeholder:text-[var(--text-muted)]"
                           />
+                          {renderFieldCheckStatus('motherName', {
+                            warnText:
+                              'This mother’s name already appears in Biftu Bari Secondary School records (for example, a sibling). You may continue if registering a different student.',
+                          })}
                         </div>
 
                         <div>
@@ -2486,10 +2849,19 @@ export const OnlineEnrollmentPage: React.FC = () => {
                           <input
                             type="tel"
                             value={phone}
-                            onChange={(e) => setPhone(e.target.value)}
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              setPhone(nextVal);
+                              scheduleFieldCheck('phone', 'phone', nextVal);
+                            }}
+                            onBlur={() => triggerFieldCheckNow('phone', 'phone', phone)}
                             placeholder="e.g., 0911223344"
                             className="bb-input w-full text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
                           />
+                          {renderFieldCheckStatus('phone', {
+                            warnText:
+                              'This phone number already exists in Biftu Bari Secondary School records (e.g., a shared family phone). You may edit it or continue.',
+                          })}
                         </div>
 
                         <DualDobPicker dob={dateOfBirth} onChange={setDateOfBirth} />
@@ -2506,13 +2878,22 @@ export const OnlineEnrollmentPage: React.FC = () => {
                             inputMode="numeric"
                             maxLength={12}
                             value={fin}
-                            onChange={(e) => setFin(normalizeFin(e.target.value))}
+                            onChange={(e) => {
+                              const nextVal = normalizeFin(e.target.value);
+                              setFin(nextVal);
+                              scheduleFieldCheck('fin', 'fin', nextVal);
+                            }}
+                            onBlur={() => triggerFieldCheckNow('fin', 'fin', fin)}
                             placeholder="e.g., 12 digits"
                             className="bb-input w-full text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
                           />
                           <div className="mt-1 px-2.5 py-1 rounded-lg border text-[11px] font-semibold tabular-data" style={{backgroundColor: 'var(--surface-elevated)', borderColor: 'var(--border-subtle)', color: fin ? 'var(--brand-primary)' : 'var(--text-muted)'}}>
                             {fin ? formatFinGrouped(fin) : 'XXXX XXXX XXXX'}
                           </div>
+                          {renderFieldCheckStatus('fin', {
+                            blockText:
+                              'This 12-digit FIN is already registered in school records. Please enter a different valid FIN or leave it blank.',
+                          })}
                         </div>
 
                         <div>
@@ -2527,13 +2908,22 @@ export const OnlineEnrollmentPage: React.FC = () => {
                             inputMode="numeric"
                             maxLength={16}
                             value={fan}
-                            onChange={(e) => setFan(normalizeFan(e.target.value))}
+                            onChange={(e) => {
+                              const nextVal = normalizeFan(e.target.value);
+                              setFan(nextVal);
+                              scheduleFieldCheck('fan', 'fan', nextVal);
+                            }}
+                            onBlur={() => triggerFieldCheckNow('fan', 'fan', fan)}
                             placeholder="e.g., 16 digits"
                             className="bb-input w-full text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
                           />
                           <div className="mt-1 px-2.5 py-1 rounded-lg border text-[11px] font-semibold tabular-data" style={{backgroundColor: 'var(--surface-elevated)', borderColor: 'var(--border-subtle)', color: fan ? 'var(--brand-primary)' : 'var(--text-muted)'}}>
                             {fan ? formatFanGrouped(fan) : 'XXXX XXXX XXXX XXXX'}
                           </div>
+                          {renderFieldCheckStatus('fan', {
+                            blockText:
+                              'This 16-digit FAN is already registered in school records. Please enter a different valid FAN or leave it blank.',
+                          })}
                         </div>
                         <div className="sm:col-span-2">
                           <label className="block text-xs font-semibold mb-1">
@@ -2550,10 +2940,22 @@ export const OnlineEnrollmentPage: React.FC = () => {
                             maxLength={20}
                             required={newAdmissionSubtype === 'TRANSFERRED'}
                             value={oebStuCode}
-                            onChange={(e) => setOebStuCode(normalizeOebStuCode(e.target.value))}
+                            onChange={(e) => {
+                              const nextVal = normalizeOebStuCode(e.target.value);
+                              setOebStuCode(nextVal);
+                              scheduleFieldCheck('oebStuCode', 'oebStuCode', nextVal);
+                            }}
+                            onBlur={() =>
+                              triggerFieldCheckNow('oebStuCode', 'oebStuCode', oebStuCode)
+                            }
                             placeholder="e.g., 104829537"
                             className="bb-input w-full text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
                           />
+                          {renderFieldCheckStatus('oebStuCode', {
+                            blockText:
+                              'This OEB Student ID (STU Number) is already registered in school records. Please change it or switch to Returning Student.',
+                            allowSwitchToReturning: true,
+                          })}
                           <p className="mt-1 text-[11px]" style={{color: 'var(--text-muted)'}}>
                             Enter your permanent Oromia Education Bureau numeric STU ID (digits only, no letters or STU- prefix).
                           </p>
@@ -2634,10 +3036,30 @@ export const OnlineEnrollmentPage: React.FC = () => {
                                 maxLength={7}
                                 required
                                 value={grade8AdmissionCode}
-                                onChange={(e) => setGrade8AdmissionCode(normalizeGrade8AdmissionCode(e.target.value))}
+                                onChange={(e) => {
+                                  const nextVal = normalizeGrade8AdmissionCode(e.target.value);
+                                  setGrade8AdmissionCode(nextVal);
+                                  scheduleFieldCheck(
+                                    'grade8AdmissionCode',
+                                    'grade8AdmissionCode',
+                                    nextVal,
+                                  );
+                                }}
+                                onBlur={() =>
+                                  triggerFieldCheckNow(
+                                    'grade8AdmissionCode',
+                                    'grade8AdmissionCode',
+                                    grade8AdmissionCode,
+                                  )
+                                }
                                 placeholder="e.g., 0054391"
                                 className="bb-input w-full text-[16px] tabular-data font-mono placeholder:italic placeholder:font-sans placeholder:text-[var(--text-muted)]"
                               />
+                              {renderFieldCheckStatus('grade8AdmissionCode', {
+                                blockText:
+                                  'This Grade 8 Ministry admission code is already registered in school records. Please verify your code or switch to Returning Student.',
+                                allowSwitchToReturning: true,
+                              })}
                               <p className="mt-1 text-[11px]" style={{color: 'var(--text-muted)'}}>
                                 Enter your 7-digit Grade 8 Ministry admission number including leading zeros.
                               </p>
@@ -2763,10 +3185,25 @@ export const OnlineEnrollmentPage: React.FC = () => {
                               <input
                                 type="text"
                                 value={transferCertNo}
-                                onChange={(e) => setTransferCertNo(e.target.value)}
+                                onChange={(e) => {
+                                  const nextVal = e.target.value;
+                                  setTransferCertNo(nextVal);
+                                  scheduleFieldCheck('transferCertNo', 'transferCertNo', nextVal);
+                                }}
+                                onBlur={() =>
+                                  triggerFieldCheckNow(
+                                    'transferCertNo',
+                                    'transferCertNo',
+                                    transferCertNo,
+                                  )
+                                }
                                 placeholder="e.g., TR-2018-042"
                                 className="bb-input w-full text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
                               />
+                              {renderFieldCheckStatus('transferCertNo', {
+                                blockText:
+                                  'This Transfer Certificate number already exists in school records. Please enter a different number or leave it blank.',
+                              })}
                             </div>
 
                             <div>
@@ -3021,10 +3458,29 @@ export const OnlineEnrollmentPage: React.FC = () => {
                               inputMode="tel"
                               required
                               value={emergencyContactNumber}
-                              onChange={(e) => setEmergencyContactNumber(e.target.value)}
+                              onChange={(e) => {
+                                const nextVal = e.target.value;
+                                setEmergencyContactNumber(nextVal);
+                                scheduleFieldCheck(
+                                  'emergencyContactNumber',
+                                  'emergencyContactNumber',
+                                  nextVal,
+                                );
+                              }}
+                              onBlur={() =>
+                                triggerFieldCheckNow(
+                                  'emergencyContactNumber',
+                                  'emergencyContactNumber',
+                                  emergencyContactNumber,
+                                )
+                              }
                               placeholder="e.g., 0911223344"
                               className="bb-input w-full text-[16px] tabular-data placeholder:italic placeholder:text-[var(--text-muted)]"
                             />
+                            {renderFieldCheckStatus('emergencyContactNumber', {
+                              warnText:
+                                'This emergency contact number already exists in Biftu Bari Secondary School records (e.g., a parent or sibling). You may change it or continue.',
+                            })}
                           </div>
                         </div>
                       </div>
@@ -3105,12 +3561,13 @@ export const OnlineEnrollmentPage: React.FC = () => {
                     {newStep < 3 ? (
                       <button
                         type="button"
+                        disabled={currentStepHasBlock}
                         onClick={() => {
                           if (validateNewStudentStep(newStep)) {
                             setNewStep((prev) => Math.min(3, prev + 1));
                           }
                         }}
-                        className="min-h-[46px] px-5 rounded-xl text-xs sm:text-sm font-bold text-white inline-flex items-center gap-1.5"
+                        className="min-h-[46px] px-5 rounded-xl text-xs sm:text-sm font-bold text-white inline-flex items-center gap-1.5 disabled:opacity-55"
                         style={{backgroundColor: '#0B2545'}}
                       >
                         <span>Continue</span>
@@ -3119,7 +3576,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
                     ) : (
                       <button
                         type="submit"
-                        disabled={submitting}
+                        disabled={submitting || anyNewFormBlock}
                         className="min-h-[48px] px-5 rounded-xl text-xs sm:text-sm font-bold text-white inline-flex items-center gap-2 disabled:opacity-60"
                         style={{backgroundColor: '#0B2545'}}
                       >

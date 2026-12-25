@@ -5,6 +5,8 @@ import {
   handleRegistrationCallback,
   handleRegistrationMessage,
   startRegistrationWizard,
+  type DuplicateCheckField,
+  type DuplicateCheckResult,
   type EnrollmentWizardDeps,
   type PublicEnrollmentConfigLite,
   type TelegramRegDraft,
@@ -53,6 +55,12 @@ export interface TelegramBotDeps {
   extractEmergencyNumber: (obj: Record<string, unknown>) => string;
   extractEmergencyName: (obj: Record<string, unknown>) => string;
   readPublicEnrollmentConfig: (db: D1Database) => Promise<PublicEnrollmentConfigLite>;
+  checkEnrollmentFieldDuplicate?: (
+    env: TelegramBotEnv,
+    field: DuplicateCheckField,
+    rawValue: unknown,
+    opts?: {excludeEnrollmentId?: string},
+  ) => Promise<DuplicateCheckResult>;
   isEnrollmentPaused: (env: TelegramBotEnv) => Promise<{paused: boolean; message?: string}>;
 }
 
@@ -508,6 +516,52 @@ async function deleteTelegramMessage(
     });
   } catch {
     // Ignore Telegram delete permission quirks
+  }
+}
+
+async function downloadTelegramFileToR2(
+  botToken: string,
+  env: Pick<TelegramBotEnv, 'MEDIA'>,
+  fileId: string,
+  r2Key: string,
+  opts: {maxBytes: number; fallbackContentType: string; kind: string},
+): Promise<{ok: true; r2Key: string; contentType: string; size: number} | {ok: false; reason: string}> {
+  if (!botToken.trim() || !fileId.trim()) return {ok: false, reason: 'missing_file'};
+  try {
+    const getFileRes = await callTelegramApi<{file_path?: string; file_size?: number}>(
+      botToken,
+      'getFile',
+      {file_id: fileId.trim()},
+    );
+    const filePath = getFileRes.result?.file_path;
+    if (!getFileRes.ok || !filePath) {
+      return {ok: false, reason: 'getfile_failed'};
+    }
+    const dlRes = await fetch(`https://api.telegram.org/file/bot${botToken.trim()}/${filePath}`, {
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!dlRes.ok) {
+      return {ok: false, reason: 'download_failed'};
+    }
+    const bytes = new Uint8Array(await dlRes.arrayBuffer());
+    if (bytes.byteLength === 0) return {ok: false, reason: 'empty'};
+    if (bytes.byteLength > opts.maxBytes) return {ok: false, reason: 'too_large'};
+    const ct = dlRes.headers.get('content-type')?.split(';')[0]?.trim() || opts.fallbackContentType;
+    const contentType = ct && ct !== 'application/octet-stream' ? ct : opts.fallbackContentType;
+    await env.MEDIA.put(r2Key, bytes, {
+      httpMetadata: {
+        contentType,
+        cacheControl: 'public, max-age=3600',
+      },
+      customMetadata: {
+        kind: opts.kind,
+        source: 'telegram-admin',
+        uploadedAt: new Date().toISOString(),
+      },
+    });
+    return {ok: true, r2Key, contentType, size: bytes.byteLength};
+  } catch {
+    return {ok: false, reason: 'exception'};
   }
 }
 
@@ -1504,6 +1558,7 @@ export async function renderBotCard(
 ): Promise<{
   ok: boolean;
   messageId?: number;
+  secondaryMessageId?: number;
   mediaType?: 'photo' | 'animation';
   isCaptionMessage?: boolean;
 }> {
@@ -1622,10 +1677,12 @@ export async function renderBotCard(
     }
   };
 
-  const maybeSendSplitBody = async () => {
+  const maybeSendSplitBody = async (): Promise<number | undefined> => {
     if (shouldSplitLong) {
-      await sendTelegramMessageWithId(botToken, chatId, htmlCaption, inlineKeyboard);
+      const splitSent = await sendTelegramMessageWithId(botToken, chatId, htmlCaption, inlineKeyboard);
+      return splitSent.messageId;
     }
+    return undefined;
   };
 
   // Attempt 1: In-place editMessageMedia when targetMessageId is provided
@@ -1654,13 +1711,25 @@ export async function renderBotCard(
         if (returnedId && returnedId !== cachedFileId) {
           await cacheFileId(returnedId);
         }
-        await maybeSendSplitBody();
-        return {ok: true, messageId: targetMessageId, mediaType, isCaptionMessage: true};
+        const secondaryMessageId = await maybeSendSplitBody();
+        return {
+          ok: true,
+          messageId: targetMessageId,
+          ...(secondaryMessageId ? {secondaryMessageId} : {}),
+          mediaType,
+          isCaptionMessage: true,
+        };
       }
       const desc = (editJson.description || '').toLowerCase();
       if (desc.includes('message is not modified')) {
-        await maybeSendSplitBody();
-        return {ok: true, messageId: targetMessageId, mediaType, isCaptionMessage: true};
+        const secondaryMessageId = await maybeSendSplitBody();
+        return {
+          ok: true,
+          messageId: targetMessageId,
+          ...(secondaryMessageId ? {secondaryMessageId} : {}),
+          mediaType,
+          isCaptionMessage: true,
+        };
       }
     }
 
@@ -1694,13 +1763,25 @@ export async function renderBotCard(
       if (editMultipart.ok) {
         const returnedId = extractReturnedMediaFileId(editMultipart.result, mediaType);
         await cacheFileId(returnedId, loaded.bytes.byteLength, loaded.contentType);
-        await maybeSendSplitBody();
-        return {ok: true, messageId: targetMessageId, mediaType, isCaptionMessage: true};
+        const secondaryMessageId = await maybeSendSplitBody();
+        return {
+          ok: true,
+          messageId: targetMessageId,
+          ...(secondaryMessageId ? {secondaryMessageId} : {}),
+          mediaType,
+          isCaptionMessage: true,
+        };
       }
       const desc = (editMultipart.description || '').toLowerCase();
       if (desc.includes('message is not modified')) {
-        await maybeSendSplitBody();
-        return {ok: true, messageId: targetMessageId, mediaType, isCaptionMessage: true};
+        const secondaryMessageId = await maybeSendSplitBody();
+        return {
+          ok: true,
+          messageId: targetMessageId,
+          ...(secondaryMessageId ? {secondaryMessageId} : {}),
+          mediaType,
+          isCaptionMessage: true,
+        };
       }
     }
   }
@@ -1788,8 +1869,14 @@ export async function renderBotCard(
     if (targetMessageId && targetMessageId !== fresh.messageId) {
       await deleteTelegramMessage(botToken, chatId, targetMessageId);
     }
-    await maybeSendSplitBody();
-    return {ok: true, messageId: fresh.messageId, mediaType, isCaptionMessage: true};
+    const secondaryMessageId = await maybeSendSplitBody();
+    return {
+      ok: true,
+      messageId: fresh.messageId,
+      ...(secondaryMessageId ? {secondaryMessageId} : {}),
+      mediaType,
+      isCaptionMessage: true,
+    };
   }
 
   // Attempt 3: Graceful text/caption fallback so users are never blocked
@@ -1807,6 +1894,9 @@ export async function renderBotCard(
     }
   }
   const sentText = await sendTelegramMessageWithId(botToken, chatId, htmlCaption, inlineKeyboard);
+  if (targetMessageId && sentText.messageId && targetMessageId !== sentText.messageId) {
+    await deleteTelegramMessage(botToken, chatId, targetMessageId);
+  }
   return {
     ok: sentText.ok,
     messageId: sentText.messageId,
@@ -2412,6 +2502,13 @@ async function sendBotTransientPrompt(
       {allowLongSplit: true},
     );
     if (rendered.ok && rendered.messageId) {
+      const trackedIds = Array.from(
+        new Set(
+          [rendered.messageId, rendered.secondaryMessageId].filter(
+            (id): id is number => typeof id === 'number' && Number.isInteger(id) && id > 0,
+          ),
+        ),
+      );
       updatedLink = await saveChatState(
         env.DB,
         chatId,
@@ -2420,10 +2517,14 @@ async function sendBotTransientPrompt(
           ...nextState,
           activeWizardMessageId: rendered.messageId,
           lastPromptMessageId: rendered.messageId,
-          transientPromptIds: [rendered.messageId],
+          transientPromptIds: trackedIds,
         },
         updatedLink,
       );
+      return updatedLink;
+    }
+    if (!rendered.ok && existingWizardId) {
+      await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, [existingWizardId]);
     }
     return updatedLink;
   }
@@ -2500,6 +2601,9 @@ async function editOrSendWithKeyboard(
     }
   }
   const sent = await sendTelegramMessageWithId(botToken, chatId, htmlText, inlineKeyboard);
+  if (targetMessageId && sent.messageId && sent.messageId !== targetMessageId) {
+    await deleteTelegramMessage(botToken, chatId, targetMessageId);
+  }
   return sent.messageId;
 }
 
@@ -2568,6 +2672,17 @@ function buildWizardHandlers(
     normalizePhoneComparable: deps.normalizePhoneComparable,
     extractEmergencyNumber: deps.extractEmergencyNumber,
     extractEmergencyName: deps.extractEmergencyName,
+    ...(deps.checkEnrollmentFieldDuplicate
+      ? {
+          checkEnrollmentFieldDuplicate: (wEnv, field, rawValue, opts) =>
+            deps.checkEnrollmentFieldDuplicate!(
+              wEnv as unknown as TelegramBotEnv,
+              field,
+              rawValue,
+              opts,
+            ),
+        }
+      : {}),
     isEnrollmentPaused: (wEnv) => deps.isEnrollmentPaused(wEnv as unknown as TelegramBotEnv),
   };
 
@@ -2650,6 +2765,12 @@ function resolveEnvPublicOrigin(env: TelegramBotEnv): string {
   if (httpsOrigin) return httpsOrigin.replace(/\/+$/, '');
   if (origins[0]) return origins[0].replace(/\/+$/, '');
   return '';
+}
+
+function mainMenuButtonRow(lang: TelegramLang): InlineButton[] {
+  const label =
+    lang === 'AM' ? '🏠 ዋና ማውጫ' : lang === 'EN' ? '🏠 Main Menu' : '🏠 Menu Guddaa';
+  return [{text: label, callback_data: 'menu:home'}];
 }
 
 function getStudentPortalInlineKeyboard(lang: TelegramLang): InlineButton[][] {
@@ -2847,7 +2968,13 @@ async function sendApplicationStatusResult(
     }>();
 
   if (!row) {
-    await sendTelegramMessage(botToken, chatId, t.appNotFound);
+    await editOrSendWithKeyboard(
+      botToken,
+      chatId,
+      t.appNotFound,
+      [mainMenuButtonRow(lang)],
+      state?.activeWizardMessageId ?? state?.lastPromptMessageId,
+    );
     return true;
   }
 
@@ -2901,9 +3028,16 @@ async function sendApplicationStatusResult(
     );
   }
 
-  await renderBotCard(botToken, chatId, env, 'status_tracker', lines.join('\n'), undefined, undefined, {
-    allowLongSplit: true,
-  });
+  await renderBotCard(
+    botToken,
+    chatId,
+    env,
+    'status_tracker',
+    lines.join('\n'),
+    [mainMenuButtonRow(lang)],
+    undefined,
+    {allowLongSplit: true},
+  );
   return true;
 }
 
@@ -2913,7 +3047,9 @@ async function sendStudentMarks(
   lang: TelegramLang,
   env: TelegramBotEnv,
   studentId: string,
-): Promise<void> {
+  targetMessageId?: number,
+  isCaptionMessage?: boolean,
+): Promise<{messageId?: number; secondaryMessageId?: number}> {
   const t = LABELS[lang];
   const [studentRes, marksRes, subjectsRes, settingsRes, foldersRes] = await Promise.all([
     env.DB.prepare(
@@ -2938,8 +3074,15 @@ async function sendStudentMarks(
   ]);
 
   if (!studentRes || studentRes.deleted_at) {
-    await sendTelegramMessage(botToken, chatId, t.noMarks, getStudentPortalInlineKeyboard(lang));
-    return;
+    const shownId = await editOrSendWithKeyboard(
+      botToken,
+      chatId,
+      t.noMarks,
+      getStudentPortalInlineKeyboard(lang),
+      targetMessageId,
+      isCaptionMessage,
+    );
+    return {messageId: shownId};
   }
 
   const student = safeParseJson<Record<string, unknown>>(studentRes.payload_json, {});
@@ -2994,8 +3137,15 @@ async function sendStudentMarks(
   }
 
   if (semMarks.length === 0) {
-    await sendTelegramMessage(botToken, chatId, t.noMarks, getStudentPortalInlineKeyboard(lang));
-    return;
+    const shownId = await editOrSendWithKeyboard(
+      botToken,
+      chatId,
+      t.noMarks,
+      getStudentPortalInlineKeyboard(lang),
+      targetMessageId,
+      isCaptionMessage,
+    );
+    return {messageId: shownId};
   }
 
   const studentName = String(student.fullName || studentId).slice(0, 40);
@@ -3066,19 +3216,21 @@ async function sendStudentMarks(
     lines.push(t.detailedHiddenNote);
   }
 
-  await renderBotCard(
+  const rendered = await renderBotCard(
     botToken,
     chatId,
     env,
     'student_marks',
     lines.join('\n'),
     getStudentPortalInlineKeyboard(lang),
-    undefined,
+    targetMessageId,
     {
       allowLongSplit: true,
+      isCaptionMessage,
       headerCaption: studentHeader,
     },
   );
+  return {messageId: rendered.messageId, secondaryMessageId: rendered.secondaryMessageId};
 }
 
 async function sendStudentTasks(
@@ -3088,11 +3240,20 @@ async function sendStudentTasks(
   env: TelegramBotEnv,
   sectionId: string | null,
   studentId?: string | null,
-): Promise<void> {
+  targetMessageId?: number,
+  isCaptionMessage?: boolean,
+): Promise<{messageId?: number; secondaryMessageId?: number}> {
   const t = LABELS[lang];
   if (!sectionId) {
-    await sendTelegramMessage(botToken, chatId, t.noTasks, getStudentPortalInlineKeyboard(lang));
-    return;
+    const shownId = await editOrSendWithKeyboard(
+      botToken,
+      chatId,
+      t.noTasks,
+      getStudentPortalInlineKeyboard(lang),
+      targetMessageId,
+      isCaptionMessage,
+    );
+    return {messageId: shownId};
   }
 
   const [matsRes, subjectsRes, studentRes, folderRes] = await Promise.all([
@@ -3142,8 +3303,15 @@ async function sendStudentTasks(
 
   const rows = matsRes.results || [];
   if (rows.length === 0) {
-    await sendTelegramMessage(botToken, chatId, t.noTasks, getStudentPortalInlineKeyboard(lang));
-    return;
+    const shownId = await editOrSendWithKeyboard(
+      botToken,
+      chatId,
+      t.noTasks,
+      getStudentPortalInlineKeyboard(lang),
+      targetMessageId,
+      isCaptionMessage,
+    );
+    return {messageId: shownId};
   }
 
   const stuObj = studentRes ? safeParseJson<Record<string, unknown>>(studentRes.payload_json, {}) : {};
@@ -3169,19 +3337,21 @@ async function sendStudentTasks(
     `🏫 <b>Class:</b> ${escapeHtml(classLabel)} • <b>Items:</b> ${rows.length}`,
   ].join('\n');
 
-  await renderBotCard(
+  const rendered = await renderBotCard(
     botToken,
     chatId,
     env,
     'student_tasks',
     `${header}\n\n${cards.join('\n')}`,
     getStudentPortalInlineKeyboard(lang),
-    undefined,
+    targetMessageId,
     {
       allowLongSplit: true,
+      isCaptionMessage,
       headerCaption: header,
     },
   );
+  return {messageId: rendered.messageId, secondaryMessageId: rendered.secondaryMessageId};
 }
 
 async function sendStudentNotices(
@@ -3191,7 +3361,9 @@ async function sendStudentNotices(
   env: TelegramBotEnv,
   studentId: string,
   sectionId: string | null,
-): Promise<void> {
+  targetMessageId?: number,
+  isCaptionMessage?: boolean,
+): Promise<{messageId?: number; secondaryMessageId?: number}> {
   const t = LABELS[lang];
   const [secNotices, adminNotices] = await Promise.all([
     sectionId
@@ -3257,16 +3429,33 @@ async function sendStudentNotices(
   }
 
   if (combined.length === 0) {
-    await sendTelegramMessage(botToken, chatId, t.noNotices, getStudentPortalInlineKeyboard(lang));
-    return;
+    const shownId = await editOrSendWithKeyboard(
+      botToken,
+      chatId,
+      t.noNotices,
+      getStudentPortalInlineKeyboard(lang),
+      targetMessageId,
+      isCaptionMessage,
+    );
+    return {messageId: shownId};
   }
 
-  await sendTelegramMessage(
+  const header = `📢 <b>SCHOOL &amp; CLASS NOTICES</b>\n<i>Biftu Bari Secondary School • ${Math.min(8, combined.length)} notice(s)</i>`;
+  const rendered = await renderBotCard(
     botToken,
     chatId,
+    env,
+    'student_tasks',
     `📢 <b>School &amp; Class Notices</b>\n────────────────────\n${combined.slice(0, 8).join('\n\n')}`,
     getStudentPortalInlineKeyboard(lang),
+    targetMessageId,
+    {
+      allowLongSplit: true,
+      isCaptionMessage,
+      headerCaption: header,
+    },
   );
+  return {messageId: rendered.messageId, secondaryMessageId: rendered.secondaryMessageId};
 }
 
 async function resolveLinkedStudentMeta(
@@ -3373,7 +3562,7 @@ async function sendStudentPortalHome(
   link: TelegramLinkRow,
   targetMessageId?: number,
   isCaptionMessage?: boolean,
-): Promise<void> {
+): Promise<{messageId?: number}> {
   const meta = await resolveLinkedStudentMeta(env, link.linked_record_id, link.section_id);
   const studentId = link.linked_record_id;
 
@@ -3423,7 +3612,7 @@ async function sendStudentPortalHome(
             '<blockquote>Tajaajila barbaaddan battalumatti argachuuf qabduuwwan armaan gadii tuqaa.</blockquote>',
           ];
 
-  await renderBotCard(
+  const rendered = await renderBotCard(
     botToken,
     chatId,
     env,
@@ -3436,6 +3625,7 @@ async function sendStudentPortalHome(
       allowLongSplit: false,
     },
   );
+  return {messageId: rendered.messageId};
 }
 
 async function sendStudentIdCardPdf(
@@ -3444,7 +3634,9 @@ async function sendStudentIdCardPdf(
   lang: TelegramLang,
   env: TelegramBotEnv,
   link: TelegramLinkRow,
-  publicOrigin: string,
+  _publicOrigin: string,
+  targetMessageId?: number,
+  isCaptionMessage?: boolean,
 ): Promise<void> {
   const studentId = link.linked_record_id.trim();
   const meta = await resolveLinkedStudentMeta(env, studentId, link.section_id);
@@ -3457,7 +3649,7 @@ async function sendStudentIdCardPdf(
         : lang === 'EN'
           ? '❌ Student record not found. Please contact the Registrar Office.'
           : '❌ Ragaan barataa hin argamne. Maaloo waajjira mana barumsaa qunnamaa.';
-    await sendTelegramMessage(botToken, chatId, missingMsg, keyboard);
+    await editOrSendWithKeyboard(botToken, chatId, missingMsg, keyboard, targetMessageId, isCaptionMessage);
     return;
   }
 
@@ -3498,7 +3690,7 @@ async function sendStudentIdCardPdf(
         : lang === 'EN'
           ? '🪪 Your official Student ID card has not yet been issued and uploaded to the cloud by the School Registrar or your Homeroom Teacher. Please check back once your class ID cards are published.'
           : "🪪 Kaardiin Eenyummaa (ID) keessan kan ofiisaa ammallee Waajjira Galmee / Barsiisaa Kutaa keessaniin gara kuusaa duumessaa (Cloud) hin ol-fe'amne. Erga qophaa'ee ol-fe'amee booda deebi'aatii yaalaa.";
-    await sendTelegramMessage(botToken, chatId, notIssuedMsg, keyboard);
+    await editOrSendWithKeyboard(botToken, chatId, notIssuedMsg, keyboard, targetMessageId, isCaptionMessage);
     return;
   }
 
@@ -3509,6 +3701,7 @@ async function sendStudentIdCardPdf(
         ? `🪪 <b>Official Student ID Card (ISO ID-1 PDF)</b>\n👤 ${escapeHtml(meta.fullName)}\n🆔 <code>${escapeHtml(studentId)}</code> • ${escapeHtml(meta.classLabel)}\n📅 ${escapeHtml(meta.academicYear)} E.C. • Front & Back sheet with QR + 50mm ruler`
         : `🪪 <b>Waraqaa Eenyummaa Barataa (ISO ID-1 PDF)</b>\n👤 ${escapeHtml(meta.fullName)}\n🆔 <code>${escapeHtml(studentId)}</code> • ${escapeHtml(meta.classLabel)}\n📅 ${escapeHtml(meta.academicYear)} E.C. • Fuula & Duuba + QR mirkaneessaa + safartuu 50mm`;
 
+  // Permanent deliverable PDF — NEVER tracked or auto-deleted
   await sendTelegramDocumentBytes(
     botToken,
     chatId,
@@ -3523,9 +3716,19 @@ async function sendStudentIdCardPdf(
 async function sendTeacherClasses(
   botToken: string,
   chatId: string,
+  lang: TelegramLang,
   env: TelegramBotEnv,
   teacherRecordId: string,
-): Promise<void> {
+  targetMessageId?: number,
+  isCaptionMessage?: boolean,
+): Promise<{messageId?: number; secondaryMessageId?: number}> {
+  const t = LABELS[lang];
+  const teacherKb: InlineButton[][] = [
+    [
+      mainMenuButtonRow(lang)[0],
+      {text: t.btnUnlink, callback_data: 'action:unlink'},
+    ],
+  ];
   const [teacherRes, foldersRes, subjectsRes] = await Promise.all([
     env.DB.prepare(
       `SELECT payload_json FROM sync_records WHERE collection = 'teachers' AND record_id = ? AND deleted_at IS NULL LIMIT 1`,
@@ -3541,8 +3744,15 @@ async function sendTeacherClasses(
   ]);
 
   if (!teacherRes) {
-    await sendTelegramMessage(botToken, chatId, '👩‍🏫 No active teacher profile record found.');
-    return;
+    const shownId = await editOrSendWithKeyboard(
+      botToken,
+      chatId,
+      '👩‍🏫 No active teacher profile record found.',
+      teacherKb,
+      targetMessageId,
+      isCaptionMessage,
+    );
+    return {messageId: shownId};
   }
 
   const teacher = safeParseJson<Record<string, unknown>>(teacherRes.payload_json, {});
@@ -3600,18 +3810,32 @@ async function sendTeacherClasses(
     );
   }
 
-  await renderBotCard(botToken, chatId, env, 'teacher_portal', lines.join('\n'), undefined, undefined, {
-    allowLongSplit: true,
-    headerCaption: `👨‍🏫 <b>TEACHER PORTAL</b>\n👤 <b>Teacher:</b> ${escapeHtml(String(teacher.fullName || 'Teacher').slice(0, 40))}\n🏫 <b>Assigned Sections:</b> ${assignedFolderIds.length}`,
-  });
+  const rendered = await renderBotCard(
+    botToken,
+    chatId,
+    env,
+    'teacher_portal',
+    lines.join('\n'),
+    teacherKb,
+    targetMessageId,
+    {
+      allowLongSplit: true,
+      isCaptionMessage,
+      headerCaption: `👨‍🏫 <b>TEACHER PORTAL</b>\n👤 <b>Teacher:</b> ${escapeHtml(String(teacher.fullName || 'Teacher').slice(0, 40))}\n🏫 <b>Assigned Sections:</b> ${assignedFolderIds.length}`,
+    },
+  );
+  return {messageId: rendered.messageId, secondaryMessageId: rendered.secondaryMessageId};
 }
 
 async function sendAdminPendingApprovals(
   botToken: string,
   chatId: string,
+  lang: TelegramLang,
   env: TelegramBotEnv,
   publicOrigin: string,
-): Promise<void> {
+  targetMessageId?: number,
+  isCaptionMessage?: boolean,
+): Promise<number | undefined> {
   const [agg, latestRows] = await Promise.all([
     env.DB.prepare(
       `SELECT COUNT(*) AS cnt FROM online_enrollments WHERE decision_status = 'PENDING_APPROVAL'`,
@@ -3633,12 +3857,14 @@ async function sendAdminPendingApprovals(
 
   const count = Number(agg?.cnt || 0);
   if (count === 0) {
-    await sendTelegramMessage(
+    return await editOrSendWithKeyboard(
       botToken,
       chatId,
       `⏳ <b>PENDING REGISTRATIONS</b>\n<i>Biftu Bari Secondary School • Registrar’s Office</i>\n\n✅ There are currently no applications waiting for review.`,
+      [mainMenuButtonRow(lang)],
+      targetMessageId,
+      isCaptionMessage,
     );
-    return;
   }
 
   const lines: string[] = [
@@ -3661,16 +3887,28 @@ async function sendAdminPendingApprovals(
   lines.push('\n<blockquote>Open the Admin Dashboard to review documents and approve applications.</blockquote>');
 
   const dashBtn = buildPortalLaunchButton('🎓 Open Admin Dashboard', publicOrigin);
-  const buttons: InlineButton[][] = dashBtn ? [[dashBtn]] : [];
-  await sendTelegramMessage(botToken, chatId, lines.join('\n'), buttons);
+  const buttons: InlineButton[][] = dashBtn
+    ? [[dashBtn], mainMenuButtonRow(lang)]
+    : [mainMenuButtonRow(lang)];
+  return await editOrSendWithKeyboard(
+    botToken,
+    chatId,
+    lines.join('\n'),
+    buttons,
+    targetMessageId,
+    isCaptionMessage,
+  );
 }
 
 async function sendAdminSummary(
   botToken: string,
   chatId: string,
+  lang: TelegramLang,
   env: TelegramBotEnv,
   publicOrigin: string,
-): Promise<void> {
+  targetMessageId?: number,
+  isCaptionMessage?: boolean,
+): Promise<number | undefined> {
   const [countsRes, pendingRes, cbeRes, tgRes] = await Promise.all([
     env.DB.prepare(
       `SELECT collection, COUNT(*) AS cnt
@@ -3713,8 +3951,17 @@ async function sendAdminSummary(
   ];
 
   const dashBtn = buildPortalLaunchButton('🎓 Open Admin Dashboard', publicOrigin);
-  const buttons: InlineButton[][] = dashBtn ? [[dashBtn]] : [];
-  await sendTelegramMessage(botToken, chatId, lines.join('\n'), buttons);
+  const buttons: InlineButton[][] = dashBtn
+    ? [[dashBtn], mainMenuButtonRow(lang)]
+    : [mainMenuButtonRow(lang)];
+  return await editOrSendWithKeyboard(
+    botToken,
+    chatId,
+    lines.join('\n'),
+    buttons,
+    targetMessageId,
+    isCaptionMessage,
+  );
 }
 
 async function handleLinkPasswordAttempt(
@@ -3742,7 +3989,10 @@ async function handleLinkPasswordAttempt(
       botToken,
       chatId,
       t.linkFailed,
-      [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+      [
+        [{text: t.btnCancel, callback_data: 'action:cancel'}],
+        mainMenuButtonRow(lang),
+      ],
       activeWizardMessageId,
     );
   };
@@ -3869,7 +4119,7 @@ async function handleLinkPasswordAttempt(
     botToken,
     chatId,
     successMsg,
-    tgRole === 'STUDENT' ? getStudentPortalInlineKeyboard(lang) : undefined,
+    tgRole === 'STUDENT' ? getStudentPortalInlineKeyboard(lang) : [mainMenuButtonRow(lang)],
   );
 }
 
@@ -3894,7 +4144,10 @@ async function handleFindIdFinalCheck(
       botToken,
       chatId,
       t.findIdRateLimited,
-      [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+      [
+        [{text: t.btnCancel, callback_data: 'action:cancel'}],
+        mainMenuButtonRow(lang),
+      ],
       wizardId,
     );
     await saveChatState(
@@ -3924,6 +4177,7 @@ async function handleFindIdFinalCheck(
       [
         [{text: t.btnFindId, callback_data: 'menu:findid'}],
         [{text: t.btnCancel, callback_data: 'action:cancel'}],
+        mainMenuButtonRow(lang),
       ],
       wizardId,
     );
@@ -3991,9 +4245,16 @@ async function handleFindIdFinalCheck(
         `📘 <b>Stream:</b> ${escapeHtml(safeStream)}`,
       ].join('\n');
       // Standalone permanent Found ENR-... ID Result
-      await renderBotCard(botToken, chatId, env, 'find_enr_id', msg, undefined, undefined, {
-        allowLongSplit: true,
-      });
+      await renderBotCard(
+        botToken,
+        chatId,
+        env,
+        'find_enr_id',
+        msg,
+        [mainMenuButtonRow(lang)],
+        undefined,
+        {allowLongSplit: true},
+      );
       return;
     }
   }
@@ -4212,7 +4473,7 @@ export async function handlePostTelegramWebhook(
         );
       } else if (data === 'menu:student') {
         if (isVerifiedStudentLink(ctx.link)) {
-          await sendStudentPortalHome(
+          const shown = await sendStudentPortalHome(
             botToken,
             chatId,
             ctx.lang,
@@ -4221,6 +4482,20 @@ export async function handlePostTelegramWebhook(
             cq.message?.message_id,
             cq.message?.caption !== undefined,
           );
+          if (shown.messageId) {
+            await saveChatState(
+              env.DB,
+              chatId,
+              ctx.lang,
+              {
+                findIdAttempts: ctx.state.findIdAttempts,
+                activeWizardMessageId: shown.messageId,
+                lastPromptMessageId: shown.messageId,
+                transientPromptIds: [shown.messageId],
+              },
+              ctx.link,
+            );
+          }
         } else {
           await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
           const nextState: TelegramConversationState = {
@@ -4236,14 +4511,42 @@ export async function handlePostTelegramWebhook(
             env,
             'student_login',
             t.linkPromptId,
-            [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+            [
+              [{text: t.btnCancel, callback_data: 'action:cancel'}],
+              mainMenuButtonRow(ctx.lang),
+            ],
             cq.message?.message_id,
             {isCaptionMessage: cq.message?.caption !== undefined},
           );
         }
       } else if (data === 'menu:teacher') {
         if (isVerifiedTeacherLink(ctx.link)) {
-          await sendTeacherClasses(botToken, chatId, env, ctx.link!.linked_record_id);
+          const shown = await sendTeacherClasses(
+            botToken,
+            chatId,
+            ctx.lang,
+            env,
+            ctx.link!.linked_record_id,
+            cq.message?.message_id,
+            cq.message?.caption !== undefined,
+          );
+          if (shown.messageId) {
+            const ids = [shown.messageId, shown.secondaryMessageId].filter(
+              (id): id is number => typeof id === 'number' && id > 0,
+            );
+            await saveChatState(
+              env.DB,
+              chatId,
+              ctx.lang,
+              {
+                findIdAttempts: ctx.state.findIdAttempts,
+                activeWizardMessageId: shown.messageId,
+                lastPromptMessageId: shown.messageId,
+                transientPromptIds: ids,
+              },
+              ctx.link,
+            );
+          }
         } else {
           await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
           await sendBotTransientPrompt(
@@ -4258,48 +4561,151 @@ export async function handlePostTelegramWebhook(
             },
             ctx.link,
             t.linkPromptId,
-            [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+            [
+              [{text: t.btnCancel, callback_data: 'action:cancel'}],
+              mainMenuButtonRow(ctx.lang),
+            ],
             ctx.state,
             cq.message?.message_id,
           );
         }
       } else if (data === 'stu_cmd:idpdf' || data === 'stu_cmd:idcard') {
         if (isVerifiedStudentLink(ctx.link)) {
-          await sendStudentIdCardPdf(botToken, chatId, ctx.lang, env, ctx.link!, publicOrigin);
+          await sendStudentIdCardPdf(
+            botToken,
+            chatId,
+            ctx.lang,
+            env,
+            ctx.link!,
+            publicOrigin,
+            cq.message?.message_id,
+            cq.message?.caption !== undefined,
+          );
         } else {
-          await sendTelegramMessage(botToken, chatId, t.notLinkedStudent);
+          await editOrSendWithKeyboard(
+            botToken,
+            chatId,
+            t.notLinkedStudent,
+            [mainMenuButtonRow(ctx.lang)],
+            cq.message?.message_id,
+            cq.message?.caption !== undefined,
+          );
         }
       } else if (data === 'stu_cmd:marks' || data === 'action:marks') {
         if (isVerifiedStudentLink(ctx.link)) {
-          await sendStudentMarks(botToken, chatId, ctx.lang, env, ctx.link!.linked_record_id);
+          const shown = await sendStudentMarks(
+            botToken,
+            chatId,
+            ctx.lang,
+            env,
+            ctx.link!.linked_record_id,
+            cq.message?.message_id,
+            cq.message?.caption !== undefined,
+          );
+          if (shown.messageId) {
+            const ids = [shown.messageId, shown.secondaryMessageId].filter(
+              (id): id is number => typeof id === 'number' && id > 0,
+            );
+            await saveChatState(
+              env.DB,
+              chatId,
+              ctx.lang,
+              {
+                findIdAttempts: ctx.state.findIdAttempts,
+                activeWizardMessageId: shown.messageId,
+                lastPromptMessageId: shown.messageId,
+                transientPromptIds: ids,
+              },
+              ctx.link,
+            );
+          }
         } else {
-          await sendTelegramMessage(botToken, chatId, t.notLinkedStudent);
+          await editOrSendWithKeyboard(
+            botToken,
+            chatId,
+            t.notLinkedStudent,
+            [mainMenuButtonRow(ctx.lang)],
+            cq.message?.message_id,
+            cq.message?.caption !== undefined,
+          );
         }
       } else if (data === 'stu_cmd:tasks' || data === 'action:tasks') {
         if (isVerifiedStudentLink(ctx.link)) {
-          await sendStudentTasks(
+          const shown = await sendStudentTasks(
             botToken,
             chatId,
             ctx.lang,
             env,
             ctx.link!.section_id,
             ctx.link!.linked_record_id,
+            cq.message?.message_id,
+            cq.message?.caption !== undefined,
           );
+          if (shown.messageId) {
+            const ids = [shown.messageId, shown.secondaryMessageId].filter(
+              (id): id is number => typeof id === 'number' && id > 0,
+            );
+            await saveChatState(
+              env.DB,
+              chatId,
+              ctx.lang,
+              {
+                findIdAttempts: ctx.state.findIdAttempts,
+                activeWizardMessageId: shown.messageId,
+                lastPromptMessageId: shown.messageId,
+                transientPromptIds: ids,
+              },
+              ctx.link,
+            );
+          }
         } else {
-          await sendTelegramMessage(botToken, chatId, t.notLinkedStudent);
+          await editOrSendWithKeyboard(
+            botToken,
+            chatId,
+            t.notLinkedStudent,
+            [mainMenuButtonRow(ctx.lang)],
+            cq.message?.message_id,
+            cq.message?.caption !== undefined,
+          );
         }
       } else if (data === 'stu_cmd:notices' || data === 'action:notices') {
         if (isVerifiedStudentLink(ctx.link)) {
-          await sendStudentNotices(
+          const shown = await sendStudentNotices(
             botToken,
             chatId,
             ctx.lang,
             env,
             ctx.link!.linked_record_id,
             ctx.link!.section_id,
+            cq.message?.message_id,
+            cq.message?.caption !== undefined,
           );
+          if (shown.messageId) {
+            const ids = [shown.messageId, shown.secondaryMessageId].filter(
+              (id): id is number => typeof id === 'number' && id > 0,
+            );
+            await saveChatState(
+              env.DB,
+              chatId,
+              ctx.lang,
+              {
+                findIdAttempts: ctx.state.findIdAttempts,
+                activeWizardMessageId: shown.messageId,
+                lastPromptMessageId: shown.messageId,
+                transientPromptIds: ids,
+              },
+              ctx.link,
+            );
+          }
         } else {
-          await sendTelegramMessage(botToken, chatId, t.notLinkedStudent);
+          await editOrSendWithKeyboard(
+            botToken,
+            chatId,
+            t.notLinkedStudent,
+            [mainMenuButtonRow(ctx.lang)],
+            cq.message?.message_id,
+            cq.message?.caption !== undefined,
+          );
         }
       } else if (data === 'stu_cmd:unlink') {
         await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, collectBotTransientIds(ctx.state));
@@ -4312,24 +4718,93 @@ export async function handlePostTelegramWebhook(
           {findIdAttempts: ctx.state.findIdAttempts},
           null,
         );
-        await sendTelegramMessage(botToken, chatId, t.unlinked);
+        await editOrSendWithKeyboard(
+          botToken,
+          chatId,
+          t.unlinked,
+          [mainMenuButtonRow(ctx.lang)],
+          cq.message?.message_id,
+          cq.message?.caption !== undefined,
+        );
       } else if (data === 'action:myclasses') {
         if (isVerifiedTeacherLink(ctx.link)) {
-          await sendTeacherClasses(botToken, chatId, env, ctx.link!.linked_record_id);
+          const shown = await sendTeacherClasses(
+            botToken,
+            chatId,
+            ctx.lang,
+            env,
+            ctx.link!.linked_record_id,
+            cq.message?.message_id,
+            cq.message?.caption !== undefined,
+          );
+          if (shown.messageId) {
+            const ids = [shown.messageId, shown.secondaryMessageId].filter(
+              (id): id is number => typeof id === 'number' && id > 0,
+            );
+            await saveChatState(
+              env.DB,
+              chatId,
+              ctx.lang,
+              {
+                findIdAttempts: ctx.state.findIdAttempts,
+                activeWizardMessageId: shown.messageId,
+                lastPromptMessageId: shown.messageId,
+                transientPromptIds: ids,
+              },
+              ctx.link,
+            );
+          }
         } else {
-          await sendTelegramMessage(botToken, chatId, t.notLinkedTeacher);
+          await editOrSendWithKeyboard(
+            botToken,
+            chatId,
+            t.notLinkedTeacher,
+            [mainMenuButtonRow(ctx.lang)],
+            cq.message?.message_id,
+            cq.message?.caption !== undefined,
+          );
         }
       } else if (data === 'action:pending') {
         if (isAdminChat || isVerifiedAdminLink(ctx.link)) {
-          await sendAdminPendingApprovals(botToken, chatId, env, publicOrigin);
+          await sendAdminPendingApprovals(
+            botToken,
+            chatId,
+            ctx.lang,
+            env,
+            publicOrigin,
+            cq.message?.message_id,
+            cq.message?.caption !== undefined,
+          );
         } else {
-          await sendTelegramMessage(botToken, chatId, t.adminOnly);
+          await editOrSendWithKeyboard(
+            botToken,
+            chatId,
+            t.adminOnly,
+            [mainMenuButtonRow(ctx.lang)],
+            cq.message?.message_id,
+            cq.message?.caption !== undefined,
+          );
         }
       } else if (data === 'action:summary') {
         if (isAdminChat || isVerifiedAdminLink(ctx.link)) {
-          await sendAdminSummary(botToken, chatId, env, publicOrigin);
+          await sendAdminSummary(
+            botToken,
+            chatId,
+            ctx.lang,
+            env,
+            publicOrigin,
+            cq.message?.message_id,
+            cq.message?.caption !== undefined,
+          );
         } else {
-          await sendTelegramMessage(botToken, chatId, t.adminOnly);
+          await editOrSendWithKeyboard(
+            botToken,
+            chatId,
+            t.adminOnly,
+            [mainMenuButtonRow(ctx.lang)],
+            cq.message?.message_id,
+            cq.message?.caption !== undefined,
+          );
         }
       } else if (data === 'action:clean') {
         const toClean = collectBotTransientIds(ctx.state).filter(
@@ -4353,7 +4828,7 @@ export async function handlePostTelegramWebhook(
           },
           ctx.link,
         );
-        await sendTelegramMessage(botToken, chatId, t.cleanedMsg);
+        await sendTelegramMessage(botToken, chatId, t.cleanedMsg, [mainMenuButtonRow(ctx.lang)]);
       } else if (data === 'action:unlink') {
         await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, collectBotTransientIds(ctx.state));
         await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
@@ -4365,7 +4840,14 @@ export async function handlePostTelegramWebhook(
           {findIdAttempts: ctx.state.findIdAttempts},
           null,
         );
-        await sendTelegramMessage(botToken, chatId, t.unlinked);
+        await editOrSendWithKeyboard(
+          botToken,
+          chatId,
+          t.unlinked,
+          [mainMenuButtonRow(ctx.lang)],
+          cq.message?.message_id,
+          cq.message?.caption !== undefined,
+        );
       } else if (data === 'action:cancel') {
         await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
         await saveChatState(
@@ -4397,6 +4879,8 @@ export async function handlePostTelegramWebhook(
 
     const msg = update.message;
     const chatId = msg?.chat?.id != null ? String(msg.chat.id) : '';
+    const isPrivateChat = msg?.chat?.type === 'private';
+    const userMsgIdToDelete = isPrivateChat ? msg?.message_id : undefined;
     const text = typeof msg?.text === 'string' ? msg.text.trim() : '';
     const captionText = typeof msg?.caption === 'string' ? msg.caption.trim() : '';
     const hasMedia = Boolean(
@@ -4556,10 +5040,13 @@ export async function handlePostTelegramWebhook(
           },
           ctx.link,
           '🎉 <b>Set Celebration Sticker</b>\n────────────────────\nSend any Telegram sticker (<code>.webp</code> or animated <code>.tgs</code>), reply <code>/setsticker</code> to a sticker, or paste a sticker <code>file_id</code> below.',
-          [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+          [
+            [{text: t.btnCancel, callback_data: 'action:cancel'}],
+            mainMenuButtonRow(ctx.lang),
+          ],
           ctx.state,
           undefined,
-          msg?.message_id,
+          userMsgIdToDelete,
         );
         return new Response(JSON.stringify({ok: true}), {
           status: 200,
@@ -4612,9 +5099,11 @@ export async function handlePostTelegramWebhook(
       });
     }
 
-    // If single-message `/link ID PASSWORD`, delete previous transient prompt + password message immediately
+    // If single-message `/link ID PASSWORD`, delete previous transient prompt + password message immediately (private chats only)
     if (/^\/link(?:@\w+)?\s+\S+\s+\S+/i.test(text)) {
-      await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, [msg?.message_id]);
+      if (userMsgIdToDelete) {
+        await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, [userMsgIdToDelete]);
+      }
       const parts = text.split(/\s+/);
       const identifier = parts[1] || '';
       const password = parts.slice(2).join(' ');
@@ -4798,10 +5287,13 @@ export async function handlePostTelegramWebhook(
           },
           ctx.link,
           `🎨 <b>Set Custom Banner:</b> <code>${escapeHtml(slot)}</code>\n<i>${escapeHtml(TELEGRAM_CARD_META[slot].title)}</i>\n\nSend a photo (<code>.png/.jpg/.webp</code>), looping <code>.gif/.mp4</code> animation, or paste a Telegram <code>file_id</code> below.\nTo restore the auto banner, send <code>/setcard ${escapeHtml(slot)} reset</code>.`,
-          [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+          [
+            [{text: t.btnCancel, callback_data: 'action:cancel'}],
+            mainMenuButtonRow(ctx.lang),
+          ],
           ctx.state,
           undefined,
-          msg?.message_id,
+          userMsgIdToDelete,
         );
         return new Response(JSON.stringify({ok: true}), {
           status: 200,
@@ -4904,8 +5396,11 @@ export async function handlePostTelegramWebhook(
           const query = argText.slice(0, 120);
           if (!query) {
             const buttons: InlineButton[][] = relaxOrigin
-              ? [[{text: '▶ Open Relax Lounge', url: `${relaxOrigin}/?relax=1&mode=full`}]]
-              : [];
+              ? [
+                  [{text: '▶ Open Relax Lounge', url: `${relaxOrigin}/?relax=1&mode=full`}],
+                  mainMenuButtonRow(ctx.lang),
+                ]
+              : [mainMenuButtonRow(ctx.lang)];
             await sendTelegramMessage(
               botToken,
               chatId,
@@ -4931,6 +5426,7 @@ export async function handlePostTelegramWebhook(
               botToken,
               chatId,
               `✦ <b>No tracks found for</b> <code>${escapeHtml(query)}</code>\n<i>Try a shorter song title or artist name.</i>`,
+              [mainMenuButtonRow(ctx.lang)],
             );
             return new Response(JSON.stringify({ok: true}), {
               status: 200,
@@ -4941,6 +5437,7 @@ export async function handlePostTelegramWebhook(
           const lead = topTracks[0];
           if (lead.previewUrl) {
             try {
+              // Permanent deliverable audio preview — NEVER auto-deleted
               await sendTelegramAudio(botToken, chatId, lead.previewUrl, {
                 title: lead.title,
                 performer: lead.artist,
@@ -4978,6 +5475,7 @@ export async function handlePostTelegramWebhook(
           if (safeYtUrl) {
             buttons.push([{text: '🎵 Open on YouTube Music', url: safeYtUrl}]);
           }
+          buttons.push(mainMenuButtonRow(ctx.lang));
 
           await sendTelegramMessage(botToken, chatId, lines.join('\n'), buttons);
           return new Response(JSON.stringify({ok: true}), {
@@ -4995,6 +5493,7 @@ export async function handlePostTelegramWebhook(
             botToken,
             chatId,
             `✦ <b>No live 24/7 stations found for</b> <code>${escapeHtml(radioQuery)}</code>\n<i>Try Ethiopia, Oromo, Jazz, Lo-Fi, or Piano.</i>`,
+            [mainMenuButtonRow(ctx.lang)],
           );
           return new Response(JSON.stringify({ok: true}), {
             status: 200,
@@ -5029,6 +5528,7 @@ export async function handlePostTelegramWebhook(
             },
           ]);
         }
+        buttons.push(mainMenuButtonRow(ctx.lang));
 
         await sendTelegramMessage(botToken, chatId, lines.join('\n'), buttons);
         return new Response(JSON.stringify({ok: true}), {
@@ -5122,7 +5622,7 @@ export async function handlePostTelegramWebhook(
       } else if (cmd === '/clean') {
         await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, [
           ...collectBotTransientIds(ctx.state),
-          msg?.message_id,
+          userMsgIdToDelete,
         ]);
         if (ctx.state.reg) {
           ctx.state.reg.activeWizardMessageId = undefined;
@@ -5141,9 +5641,9 @@ export async function handlePostTelegramWebhook(
           },
           ctx.link,
         );
-        await sendTelegramMessage(botToken, chatId, t.cleanedMsg);
+        await sendTelegramMessage(botToken, chatId, t.cleanedMsg, [mainMenuButtonRow(ctx.lang)]);
       } else if (cmd === '/cancel') {
-        await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, [msg?.message_id]);
+        await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, [userMsgIdToDelete]);
         await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
         await saveChatState(
           env.DB,
@@ -5168,7 +5668,7 @@ export async function handlePostTelegramWebhook(
           const nextLang = normalizeTelegramLang(argText);
           await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, [
             ...collectBotTransientIds(ctx.state),
-            msg?.message_id,
+            userMsgIdToDelete,
           ]);
           if (ctx.state.reg) {
             ctx.state.reg.activeWizardMessageId = undefined;
@@ -5183,7 +5683,9 @@ export async function handlePostTelegramWebhook(
             ctx.link,
             true,
           );
-          await sendTelegramMessage(botToken, chatId, LABELS[nextLang].langSaved);
+          await sendTelegramMessage(botToken, chatId, LABELS[nextLang].langSaved, [
+            mainMenuButtonRow(nextLang),
+          ]);
         } else {
           await sendBotTransientPrompt(
             botToken,
@@ -5203,7 +5705,7 @@ export async function handlePostTelegramWebhook(
             ],
             ctx.state,
             undefined,
-            msg?.message_id,
+            userMsgIdToDelete,
           );
         }
       } else if (cmd === '/status') {
@@ -5217,7 +5719,7 @@ export async function handlePostTelegramWebhook(
             argText,
             ctx.state,
             ctx.link,
-            msg?.message_id,
+            userMsgIdToDelete,
           );
           if (done) {
             await saveChatState(
@@ -5237,10 +5739,13 @@ export async function handlePostTelegramWebhook(
             {step: 'await_status_code', findIdAttempts: ctx.state.findIdAttempts},
             ctx.link,
             t.askAppCode,
-            [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+            [
+              [{text: t.btnCancel, callback_data: 'action:cancel'}],
+              mainMenuButtonRow(ctx.lang),
+            ],
             ctx.state,
             undefined,
-            msg?.message_id,
+            userMsgIdToDelete,
           );
         }
       } else if (cmd === '/findid') {
@@ -5253,15 +5758,18 @@ export async function handlePostTelegramWebhook(
           {step: 'findid_name', findIdAttempts: ctx.state.findIdAttempts},
           ctx.link,
           t.findIdStart,
-          [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+          [
+            [{text: t.btnCancel, callback_data: 'action:cancel'}],
+            mainMenuButtonRow(ctx.lang),
+          ],
           ctx.state,
           undefined,
-          msg?.message_id,
+          userMsgIdToDelete,
         );
       } else if (cmd === '/register' || cmd === '/enroll') {
         await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, [
           ...collectBotTransientIds(ctx.state),
-          msg?.message_id,
+          userMsgIdToDelete,
         ]);
         await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
         const {wizardDeps, persistDraft} = buildWizardHandlers(
@@ -5287,6 +5795,7 @@ export async function handlePostTelegramWebhook(
           if (cmd === '/verify') buttons.push([{text: t.btnVerify, url: `${publicOrigin}/?verify=1`}]);
           if (cmd === '/about') buttons.push([{text: t.btnAbout, url: `${publicOrigin}/?about=1`}]);
         }
+        buttons.push(mainMenuButtonRow(ctx.lang));
         await renderBotCard(
           botToken,
           chatId,
@@ -5312,10 +5821,13 @@ export async function handlePostTelegramWebhook(
             },
             ctx.link,
             t.linkPromptPassword,
-            [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+            [
+              [{text: t.btnCancel, callback_data: 'action:cancel'}],
+              mainMenuButtonRow(ctx.lang),
+            ],
             ctx.state,
             undefined,
-            msg?.message_id,
+            userMsgIdToDelete,
           );
         } else {
           await sendBotTransientPrompt(
@@ -5326,10 +5838,13 @@ export async function handlePostTelegramWebhook(
             {step: 'link_id', findIdAttempts: ctx.state.findIdAttempts},
             ctx.link,
             t.linkPromptId,
-            [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+            [
+              [{text: t.btnCancel, callback_data: 'action:cancel'}],
+              mainMenuButtonRow(ctx.lang),
+            ],
             ctx.state,
             undefined,
-            msg?.message_id,
+            userMsgIdToDelete,
           );
         }
       } else if (cmd === '/unlink') {
@@ -5343,18 +5858,18 @@ export async function handlePostTelegramWebhook(
           {findIdAttempts: ctx.state.findIdAttempts},
           null,
         );
-        await sendTelegramMessage(botToken, chatId, t.unlinked);
+        await sendTelegramMessage(botToken, chatId, t.unlinked, [mainMenuButtonRow(ctx.lang)]);
       } else if (cmd === '/idcard' || cmd === '/id') {
         if (isVerifiedStudentLink(ctx.link)) {
           await sendStudentIdCardPdf(botToken, chatId, ctx.lang, env, ctx.link!, publicOrigin);
         } else {
-          await sendTelegramMessage(botToken, chatId, t.notLinkedStudent);
+          await sendTelegramMessage(botToken, chatId, t.notLinkedStudent, [mainMenuButtonRow(ctx.lang)]);
         }
       } else if (cmd === '/marks') {
         if (isVerifiedStudentLink(ctx.link)) {
           await sendStudentMarks(botToken, chatId, ctx.lang, env, ctx.link!.linked_record_id);
         } else {
-          await sendTelegramMessage(botToken, chatId, t.notLinkedStudent);
+          await sendTelegramMessage(botToken, chatId, t.notLinkedStudent, [mainMenuButtonRow(ctx.lang)]);
         }
       } else if (cmd === '/tasks') {
         if (isVerifiedStudentLink(ctx.link)) {
@@ -5367,7 +5882,7 @@ export async function handlePostTelegramWebhook(
             ctx.link!.linked_record_id,
           );
         } else {
-          await sendTelegramMessage(botToken, chatId, t.notLinkedStudent);
+          await sendTelegramMessage(botToken, chatId, t.notLinkedStudent, [mainMenuButtonRow(ctx.lang)]);
         }
       } else if (cmd === '/notices') {
         if (isVerifiedStudentLink(ctx.link)) {
@@ -5380,25 +5895,25 @@ export async function handlePostTelegramWebhook(
             ctx.link!.section_id,
           );
         } else {
-          await sendTelegramMessage(botToken, chatId, t.notLinkedStudent);
+          await sendTelegramMessage(botToken, chatId, t.notLinkedStudent, [mainMenuButtonRow(ctx.lang)]);
         }
       } else if (cmd === '/myclasses') {
         if (isVerifiedTeacherLink(ctx.link)) {
-          await sendTeacherClasses(botToken, chatId, env, ctx.link!.linked_record_id);
+          await sendTeacherClasses(botToken, chatId, ctx.lang, env, ctx.link!.linked_record_id);
         } else {
-          await sendTelegramMessage(botToken, chatId, t.notLinkedTeacher);
+          await sendTelegramMessage(botToken, chatId, t.notLinkedTeacher, [mainMenuButtonRow(ctx.lang)]);
         }
       } else if (cmd === '/pending') {
         if (isAdminChat || isVerifiedAdminLink(ctx.link)) {
-          await sendAdminPendingApprovals(botToken, chatId, env, publicOrigin);
+          await sendAdminPendingApprovals(botToken, chatId, ctx.lang, env, publicOrigin);
         } else {
-          await sendTelegramMessage(botToken, chatId, t.adminOnly);
+          await sendTelegramMessage(botToken, chatId, t.adminOnly, [mainMenuButtonRow(ctx.lang)]);
         }
       } else if (cmd === '/summary') {
         if (isAdminChat || isVerifiedAdminLink(ctx.link)) {
-          await sendAdminSummary(botToken, chatId, env, publicOrigin);
+          await sendAdminSummary(botToken, chatId, ctx.lang, env, publicOrigin);
         } else {
-          await sendTelegramMessage(botToken, chatId, t.adminOnly);
+          await sendTelegramMessage(botToken, chatId, t.adminOnly, [mainMenuButtonRow(ctx.lang)]);
         }
       } else {
         await renderBotCard(
@@ -5448,6 +5963,7 @@ export async function handlePostTelegramWebhook(
         env,
         wizardDeps,
         persistDraft,
+        isPrivateChat,
       );
       return new Response(JSON.stringify({ok: true}), {
         status: 200,
@@ -5465,6 +5981,7 @@ export async function handlePostTelegramWebhook(
           stickerDocMime === 'application/x-tgsticker' ||
           /\.(webp|tgs)$/i.test(stickerDocName));
       const trimmedId = text.trim();
+      const isDirectMedia = Boolean(msg?.sticker?.file_id || isStickerDoc);
       const extractedStickerId =
         msg?.sticker?.file_id ||
         (isStickerDoc ? stickerDoc?.file_id : undefined) ||
@@ -5484,10 +6001,13 @@ export async function handlePostTelegramWebhook(
           },
           ctx.link,
           '⚠️ Please send a valid Telegram sticker (<code>.webp</code> or <code>.tgs</code>) or paste a sticker <code>file_id</code>.',
-          [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+          [
+            [{text: t.btnCancel, callback_data: 'action:cancel'}],
+            mainMenuButtonRow(ctx.lang),
+          ],
           ctx.state,
           undefined,
-          msg?.message_id,
+          userMsgIdToDelete,
         );
         return new Response(JSON.stringify({ok: true}), {
           status: 200,
@@ -5507,10 +6027,13 @@ export async function handlePostTelegramWebhook(
           },
           ctx.link,
           '⚠️ Celebration sticker exceeds the <b>2 MB</b> limit. Please send a smaller <code>.webp</code> or <code>.tgs</code> sticker.',
-          [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+          [
+            [{text: t.btnCancel, callback_data: 'action:cancel'}],
+            mainMenuButtonRow(ctx.lang),
+          ],
           ctx.state,
           undefined,
-          msg?.message_id,
+          userMsgIdToDelete,
         );
         return new Response(JSON.stringify({ok: true}), {
           status: 200,
@@ -5518,12 +6041,29 @@ export async function handlePostTelegramWebhook(
         });
       }
 
-      await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, [
-        ...collectBotTransientIds(ctx.state),
-        msg?.message_id,
-      ]);
+      // Safe Download-Before-Delete: download sticker bytes to R2 BEFORE deleting user's message
+      let uploadedR2Key: string | undefined;
+      if (isDirectMedia) {
+        const dl = await downloadTelegramFileToR2(
+          botToken,
+          env,
+          extractedStickerId,
+          'branding/celebration-sticker',
+          {
+            maxBytes: 2 * 1024 * 1024,
+            fallbackContentType:
+              stickerDocMime || (stickerDocName.endsWith('.tgs') ? 'application/x-tgsticker' : 'image/webp'),
+            kind: 'celebration-sticker',
+          },
+        );
+        if (dl.ok) {
+          uploadedR2Key = dl.r2Key;
+        }
+      }
+
       await saveLogoAnimationConfigToD1(env.DB, {
         celebrationStickerId: extractedStickerId,
+        ...(uploadedR2Key ? {celebrationStickerR2Key: uploadedR2Key} : {}),
       });
       await saveChatState(
         env.DB,
@@ -5532,6 +6072,10 @@ export async function handlePostTelegramWebhook(
         {findIdAttempts: ctx.state.findIdAttempts},
         ctx.link,
       );
+      await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, [
+        ...collectBotTransientIds(ctx.state),
+        userMsgIdToDelete,
+      ]);
 
       const previewRes = await sendTelegramSticker(botToken, chatId, extractedStickerId);
       if (previewRes.ok && previewRes.fileId && previewRes.fileId !== extractedStickerId) {
@@ -5547,6 +6091,7 @@ export async function handlePostTelegramWebhook(
         `✅ <b>Celebration sticker saved!</b>\nTelegram <code>file_id</code> cached in D1:\n<code>${escapeHtml(
           finalStickerId,
         )}</code>\n\n<blockquote>This sticker will play automatically alongside Online Registration receipts, portal link confirmations, and Approved status alerts.</blockquote>`,
+        [mainMenuButtonRow(ctx.lang)],
       );
       return new Response(JSON.stringify({ok: true}), {
         status: 200,
@@ -5557,6 +6102,7 @@ export async function handlePostTelegramWebhook(
     if (ctx.state.step === 'await_section_card' && isAdminChat && ctx.state.pendingCardSlot) {
       const slot = ctx.state.pendingCardSlot;
       const trimmedId = text.trim();
+      let isDirectMedia = false;
       let extracted: {
         fileId: string;
         mediaType: 'photo' | 'animation';
@@ -5565,6 +6111,7 @@ export async function handlePostTelegramWebhook(
       } | null = null;
 
       if (msg?.animation?.file_id) {
+        isDirectMedia = true;
         extracted = {
           fileId: msg.animation.file_id,
           mediaType: 'animation',
@@ -5572,6 +6119,7 @@ export async function handlePostTelegramWebhook(
           contentType: msg.animation.mime_type || 'video/mp4',
         };
       } else if (msg?.video?.file_id) {
+        isDirectMedia = true;
         extracted = {
           fileId: msg.video.file_id,
           mediaType: 'animation',
@@ -5581,6 +6129,7 @@ export async function handlePostTelegramWebhook(
       } else if (Array.isArray(msg?.photo) && msg.photo.length > 0) {
         const largest = msg.photo[msg.photo.length - 1];
         if (largest?.file_id) {
+          isDirectMedia = true;
           extracted = {
             fileId: largest.file_id,
             mediaType: 'photo',
@@ -5592,6 +6141,7 @@ export async function handlePostTelegramWebhook(
         const mime = (msg.document.mime_type || '').toLowerCase();
         const fname = (msg.document.file_name || '').toLowerCase();
         if (mime.startsWith('video/') || mime === 'image/gif' || /\.(mp4|gif)$/i.test(fname)) {
+          isDirectMedia = true;
           extracted = {
             fileId: msg.document.file_id,
             mediaType: 'animation',
@@ -5599,6 +6149,7 @@ export async function handlePostTelegramWebhook(
             contentType: mime || 'video/mp4',
           };
         } else if (mime.startsWith('image/') || /\.(png|jpe?g|webp)$/i.test(fname)) {
+          isDirectMedia = true;
           extracted = {
             fileId: msg.document.file_id,
             mediaType: 'photo',
@@ -5623,10 +6174,13 @@ export async function handlePostTelegramWebhook(
           },
           ctx.link,
           `⚠️ Please send a photo (<code>.png/.jpg/.webp</code>), looping <code>.gif/.mp4</code>, or a Telegram <code>file_id</code> for <code>${escapeHtml(slot)}</code>.`,
-          [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+          [
+            [{text: t.btnCancel, callback_data: 'action:cancel'}],
+            mainMenuButtonRow(ctx.lang),
+          ],
           ctx.state,
           undefined,
-          msg?.message_id,
+          userMsgIdToDelete,
         );
         return new Response(JSON.stringify({ok: true}), {
           status: 200,
@@ -5647,10 +6201,13 @@ export async function handlePostTelegramWebhook(
           },
           ctx.link,
           `⚠️ Media exceeds the <b>5 MB</b> limit. Please send a smaller photo, GIF, or MP4 for <code>${escapeHtml(slot)}</code>.`,
-          [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+          [
+            [{text: t.btnCancel, callback_data: 'action:cancel'}],
+            mainMenuButtonRow(ctx.lang),
+          ],
           ctx.state,
           undefined,
-          msg?.message_id,
+          userMsgIdToDelete,
         );
         return new Response(JSON.stringify({ok: true}), {
           status: 200,
@@ -5658,16 +6215,37 @@ export async function handlePostTelegramWebhook(
         });
       }
 
-      await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, [
-        ...collectBotTransientIds(ctx.state),
-        msg?.message_id,
-      ]);
+      // Safe Download-Before-Delete: download card bytes to R2 BEFORE deleting user's message
+      let uploadedR2Key: string | undefined;
+      let uploadedContentType = extracted.contentType;
+      let uploadedSize = extracted.size;
+      if (isDirectMedia) {
+        const dl = await downloadTelegramFileToR2(
+          botToken,
+          env,
+          extracted.fileId,
+          `branding/telegram-custom/${slot}`,
+          {
+            maxBytes: 5 * 1024 * 1024,
+            fallbackContentType:
+              extracted.contentType || (extracted.mediaType === 'animation' ? 'video/mp4' : 'image/png'),
+            kind: `telegram-card:${slot}`,
+          },
+        );
+        if (dl.ok) {
+          uploadedR2Key = dl.r2Key;
+          uploadedContentType = dl.contentType;
+          uploadedSize = dl.size;
+        }
+      }
+
       await saveTelegramSectionMediaEntry(env.DB, slot, {
         source: 'custom',
         mediaType: extracted.mediaType,
         fileId: extracted.fileId,
-        contentType: extracted.contentType,
-        size: extracted.size,
+        ...(uploadedR2Key ? {r2Key: uploadedR2Key} : {}),
+        contentType: uploadedContentType,
+        size: uploadedSize,
         updatedAt: new Date().toISOString(),
       });
       await saveChatState(
@@ -5677,12 +6255,17 @@ export async function handlePostTelegramWebhook(
         {findIdAttempts: ctx.state.findIdAttempts},
         ctx.link,
       );
+      await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, [
+        ...collectBotTransientIds(ctx.state),
+        userMsgIdToDelete,
+      ]);
       await renderBotCard(
         botToken,
         chatId,
         env,
         slot,
         `✅ <b>Custom banner saved:</b> <code>${escapeHtml(slot)}</code>\nType: <code>${extracted.mediaType}</code> · <i>${escapeHtml(TELEGRAM_CARD_META[slot].title)}</i>`,
+        [mainMenuButtonRow(ctx.lang)],
       );
       return new Response(JSON.stringify({ok: true}), {
         status: 200,
@@ -5707,7 +6290,7 @@ export async function handlePostTelegramWebhook(
         text,
         ctx.state,
         ctx.link,
-        msg?.message_id,
+        userMsgIdToDelete,
       );
       if (done) {
         await saveChatState(
@@ -5731,10 +6314,13 @@ export async function handlePostTelegramWebhook(
         },
         ctx.link,
         t.findIdAskDob,
-        [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+        [
+          [{text: t.btnCancel, callback_data: 'action:cancel'}],
+          mainMenuButtonRow(ctx.lang),
+        ],
         ctx.state,
         undefined,
-        msg?.message_id,
+        userMsgIdToDelete,
       );
     } else if (ctx.state.step === 'findid_dob') {
       const cleanedDob = text.trim();
@@ -5751,10 +6337,13 @@ export async function handlePostTelegramWebhook(
           },
           ctx.link,
           t.findIdInvalidDob,
-          [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+          [
+            [{text: t.btnCancel, callback_data: 'action:cancel'}],
+            mainMenuButtonRow(ctx.lang),
+          ],
           ctx.state,
           undefined,
-          msg?.message_id,
+          userMsgIdToDelete,
         );
       } else {
         await sendBotTransientPrompt(
@@ -5770,14 +6359,19 @@ export async function handlePostTelegramWebhook(
           },
           ctx.link,
           t.findIdAskPhone,
-          [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+          [
+            [{text: t.btnCancel, callback_data: 'action:cancel'}],
+            mainMenuButtonRow(ctx.lang),
+          ],
           ctx.state,
           undefined,
-          msg?.message_id,
+          userMsgIdToDelete,
         );
       }
     } else if (ctx.state.step === 'findid_phone') {
-      await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, [msg?.message_id]);
+      if (userMsgIdToDelete) {
+        await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, [userMsgIdToDelete]);
+      }
       await handleFindIdFinalCheck(
         botToken,
         chatId,
@@ -5802,13 +6396,18 @@ export async function handlePostTelegramWebhook(
         },
         ctx.link,
         t.linkPromptPassword,
-        [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
+        [
+          [{text: t.btnCancel, callback_data: 'action:cancel'}],
+          mainMenuButtonRow(ctx.lang),
+        ],
         ctx.state,
         undefined,
-        msg?.message_id,
+        userMsgIdToDelete,
       );
     } else if (ctx.state.step === 'link_password') {
-      await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, [msg?.message_id]);
+      if (userMsgIdToDelete) {
+        await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, [userMsgIdToDelete]);
+      }
       await handleLinkPasswordAttempt(
         botToken,
         chatId,
@@ -5836,7 +6435,7 @@ export async function handlePostTelegramWebhook(
         TRILINGUAL_LANG_BUTTONS,
         ctx.state,
         undefined,
-        msg?.message_id,
+        userMsgIdToDelete,
       );
     } else {
       await renderBotCard(

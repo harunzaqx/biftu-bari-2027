@@ -533,6 +533,13 @@ function getTelegramBotDeps(): TelegramBotDeps {
     extractEmergencyNumber,
     extractEmergencyName,
     readPublicEnrollmentConfig: readPublicEnrollmentConfigFromDb,
+    checkEnrollmentFieldDuplicate: async (wEnv, field, rawValue, opts) =>
+      checkEnrollmentFieldDuplicate(
+        wEnv as unknown as Env,
+        field,
+        rawValue,
+        opts,
+      ),
     isEnrollmentPaused: async (wEnv) => {
       const state = await getLockdownState(wEnv as unknown as Env);
       return {
@@ -5095,6 +5102,353 @@ function normalizePhoneComparable(raw: unknown): string {
 function normalizeNameExact(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   return raw.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+export type DuplicateCheckField =
+  | 'fullName'
+  | 'motherName'
+  | 'oebStuCode'
+  | 'grade8AdmissionCode'
+  | 'fin'
+  | 'fan'
+  | 'paymentTxRef'
+  | 'phone'
+  | 'emergencyContactNumber'
+  | 'transferCertNo';
+
+export interface DuplicateCheckResult {
+  exists: boolean;
+  source: 'STUDENT_ROSTER' | 'PENDING_APPLICATION' | null;
+  severity: 'BLOCK' | 'WARN' | null;
+}
+
+const DUPLICATE_CHECK_ALLOWED_FIELDS = new Set<DuplicateCheckField>([
+  'fullName',
+  'motherName',
+  'oebStuCode',
+  'grade8AdmissionCode',
+  'fin',
+  'fan',
+  'paymentTxRef',
+  'phone',
+  'emergencyContactNumber',
+  'transferCertNo',
+]);
+
+const DUPLICATE_CHECK_BLOCK_FIELDS = new Set<DuplicateCheckField>([
+  'grade8AdmissionCode',
+  'oebStuCode',
+  'fin',
+  'fan',
+  'paymentTxRef',
+  'transferCertNo',
+]);
+
+const ENROLL_FIELD_RATE_WINDOW_MS = 60 * 1000;
+const ENROLL_FIELD_RATE_MAX_REQUESTS = 60;
+const enrollFieldRateLimitMap = new Map<string, number[]>();
+
+function checkEnrollFieldRateLimit(clientKey: string, nowMs: number): boolean {
+  const cutoff = nowMs - ENROLL_FIELD_RATE_WINDOW_MS;
+  const existing = enrollFieldRateLimitMap.get(clientKey) || [];
+  const recent = existing.filter((t) => t > cutoff);
+  if (recent.length >= ENROLL_FIELD_RATE_MAX_REQUESTS) {
+    enrollFieldRateLimitMap.set(clientKey, recent);
+    return false;
+  }
+  recent.push(nowMs);
+  enrollFieldRateLimitMap.set(clientKey, recent);
+  if (enrollFieldRateLimitMap.size > 1000) {
+    for (const [k, list] of enrollFieldRateLimitMap.entries()) {
+      const kept = list.filter((t) => t > cutoff);
+      if (kept.length === 0) enrollFieldRateLimitMap.delete(k);
+      else enrollFieldRateLimitMap.set(k, kept);
+    }
+  }
+  return true;
+}
+
+export function normalizeFieldForDuplicateCheck(
+  field: DuplicateCheckField,
+  rawValue: unknown,
+): string {
+  if (typeof rawValue !== 'string' && typeof rawValue !== 'number') return '';
+  const raw = String(rawValue);
+  switch (field) {
+    case 'fullName':
+    case 'motherName':
+      return raw
+        .replace(/[^\p{L}\p{M}\s]/gu, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .toUpperCase();
+    case 'oebStuCode': {
+      const cleaned = raw.toUpperCase().replace(/[\s\-_/]+/g, '');
+      return cleaned.replace(/^STU/, '');
+    }
+    case 'grade8AdmissionCode':
+    case 'fin':
+    case 'fan':
+      return raw.replace(/[\s\-_/]+/g, '').replace(/\D/g, '');
+    case 'paymentTxRef':
+    case 'transferCertNo':
+      return raw.toUpperCase().replace(/[\s\-_]+/g, '');
+    case 'phone':
+    case 'emergencyContactNumber': {
+      const digits = raw.replace(/\D/g, '');
+      if (!digits) return '';
+      if (digits.startsWith('00251') && digits.length >= 14) {
+        return digits.slice(5, 14);
+      }
+      if (digits.startsWith('251') && digits.length >= 12) {
+        return digits.slice(3, 12);
+      }
+      if (digits.startsWith('0') && digits.length === 10) {
+        return digits.slice(1);
+      }
+      if (digits.length === 9) {
+        return digits;
+      }
+      return digits;
+    }
+    default:
+      return raw.trim().toUpperCase();
+  }
+}
+
+function isDuplicateCheckValueLongEnough(
+  field: DuplicateCheckField,
+  normalized: string,
+): boolean {
+  if (!normalized) return false;
+  switch (field) {
+    case 'fin':
+      return normalized.length === 12;
+    case 'fan':
+      return normalized.length === 16;
+    case 'phone':
+    case 'emergencyContactNumber':
+      return normalized.length === 9;
+    case 'grade8AdmissionCode':
+    case 'paymentTxRef':
+      return normalized.length >= 5;
+    case 'oebStuCode':
+      return normalized.length >= 4;
+    case 'fullName':
+    case 'motherName':
+    case 'transferCertNo':
+      return normalized.length >= 3;
+    default:
+      return normalized.length >= 3;
+  }
+}
+
+function extractFieldValueFromRecord(
+  obj: Record<string, unknown>,
+  field: DuplicateCheckField,
+  explicitTxRef?: string | null,
+): unknown[] {
+  switch (field) {
+    case 'fullName':
+      return [obj.fullName];
+    case 'motherName':
+      return [obj.motherName];
+    case 'oebStuCode':
+      return [obj.oebStuCode, obj.stuCode];
+    case 'grade8AdmissionCode':
+      return [obj.grade8AdmissionCode];
+    case 'fin':
+      return [obj.fin];
+    case 'fan':
+      return [obj.fan];
+    case 'paymentTxRef':
+      return [explicitTxRef, obj.paymentTxRef, obj.paymentReference];
+    case 'phone':
+      return [obj.phone, obj.studentPhone];
+    case 'emergencyContactNumber':
+      return [extractEmergencyNumber(obj)];
+    case 'transferCertNo':
+      return [obj.transferCertNo];
+    default:
+      return [];
+  }
+}
+
+export async function checkEnrollmentFieldDuplicate(
+  env: Env,
+  field: DuplicateCheckField,
+  rawValue: unknown,
+  opts?: {excludeEnrollmentId?: string},
+): Promise<DuplicateCheckResult> {
+  const empty: DuplicateCheckResult = {exists: false, source: null, severity: null};
+  if (!DUPLICATE_CHECK_ALLOWED_FIELDS.has(field)) return empty;
+  const normalizedTarget = normalizeFieldForDuplicateCheck(field, rawValue);
+  if (!isDuplicateCheckValueLongEnough(field, normalizedTarget)) return empty;
+
+  const excludeNorm =
+    typeof opts?.excludeEnrollmentId === 'string' && opts.excludeEnrollmentId.trim()
+      ? opts.excludeEnrollmentId.trim().toUpperCase()
+      : '';
+  const severity: 'BLOCK' | 'WARN' = DUPLICATE_CHECK_BLOCK_FIELDS.has(field) ? 'BLOCK' : 'WARN';
+
+  // 1. Check active students in sync_records
+  const studentRows = await env.DB.prepare(
+    `SELECT record_id, payload_json
+     FROM sync_records
+     WHERE collection = 'students' AND deleted_at IS NULL`,
+  ).all<{record_id: string; payload_json: string}>();
+
+  for (const row of studentRows.results || []) {
+    if (excludeNorm && row.record_id.trim().toUpperCase() === excludeNorm) {
+      continue;
+    }
+    let payload: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(row.payload_json) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+      payload = parsed as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    if (payload.deletedAt) continue;
+    const status = typeof payload.registrationStatus === 'string' ? payload.registrationStatus : 'Active';
+    if (status === 'Withdrawn') continue;
+    if (excludeNorm) {
+      const recEnr = typeof payload.enrollmentNumber === 'string' ? payload.enrollmentNumber.trim().toUpperCase() : '';
+      const recId = typeof payload.id === 'string' ? payload.id.trim().toUpperCase() : '';
+      if ((recEnr && recEnr === excludeNorm) || (recId && recId === excludeNorm)) {
+        continue;
+      }
+    }
+
+    const candidates = extractFieldValueFromRecord(payload, field);
+    for (const cand of candidates) {
+      if (cand == null || cand === '') continue;
+      if (normalizeFieldForDuplicateCheck(field, cand) === normalizedTarget) {
+        return {exists: true, source: 'STUDENT_ROSTER', severity};
+      }
+    }
+  }
+
+  // 2. Check active/pending applications in online_enrollments
+  const appRows = await env.DB.prepare(
+    `SELECT application_code, assigned_enrollment_id, payment_tx_ref, applicant_json
+     FROM online_enrollments
+     WHERE decision_status IN ('PENDING_APPROVAL', 'APPROVED')`,
+  ).all<{
+    application_code: string;
+    assigned_enrollment_id: string | null;
+    payment_tx_ref: string | null;
+    applicant_json: string;
+  }>();
+
+  for (const row of appRows.results || []) {
+    if (excludeNorm) {
+      if (row.application_code && row.application_code.trim().toUpperCase() === excludeNorm) {
+        continue;
+      }
+      if (
+        row.assigned_enrollment_id &&
+        row.assigned_enrollment_id.trim().toUpperCase() === excludeNorm
+      ) {
+        continue;
+      }
+    }
+    let applicant: Record<string, unknown> = {};
+    try {
+      const parsed = JSON.parse(row.applicant_json) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        applicant = parsed as Record<string, unknown>;
+      }
+    } catch {
+      continue;
+    }
+    if (excludeNorm) {
+      const appEnr =
+        typeof applicant.enrollmentNumber === 'string'
+          ? applicant.enrollmentNumber.trim().toUpperCase()
+          : '';
+      if (appEnr && appEnr === excludeNorm) continue;
+    }
+
+    const candidates = extractFieldValueFromRecord(applicant, field, row.payment_tx_ref);
+    for (const cand of candidates) {
+      if (cand == null || cand === '') continue;
+      if (normalizeFieldForDuplicateCheck(field, cand) === normalizedTarget) {
+        return {exists: true, source: 'PENDING_APPLICATION', severity};
+      }
+    }
+  }
+
+  return empty;
+}
+
+async function handlePostEnrollCheckField(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  const clientIp =
+    (request.headers.get('CF-Connecting-IP') || '').trim() ||
+    (request.headers.get('X-Forwarded-For') || '').split(',')[0].trim() ||
+    'unknown';
+  if (!checkEnrollFieldRateLimit(clientIp, Date.now())) {
+    return jsonResponse(
+      {exists: false, source: null, severity: null, error: 'Too many requests.'},
+      429,
+      {...corsHeaders, 'Retry-After': '60'},
+    );
+  }
+  if (isOversizedContentLength(request, 8192)) {
+    return jsonResponse(
+      {exists: false, source: null, severity: null, error: 'Payload too large.'},
+      413,
+      corsHeaders,
+    );
+  }
+
+  let body: {field?: unknown; value?: unknown; excludeEnrollmentId?: unknown};
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return jsonResponse(
+      {exists: false, source: null, severity: null, error: 'Invalid JSON.'},
+      400,
+      corsHeaders,
+    );
+  }
+
+  const fieldRaw = typeof body.field === 'string' ? body.field.trim() : '';
+  if (!DUPLICATE_CHECK_ALLOWED_FIELDS.has(fieldRaw as DuplicateCheckField)) {
+    return jsonResponse(
+      {exists: false, source: null, severity: null, error: 'Invalid field.'},
+      400,
+      corsHeaders,
+    );
+  }
+
+  const rawValue = typeof body.value === 'string' ? body.value.slice(0, 200) : '';
+  const excludeEnrollmentId =
+    typeof body.excludeEnrollmentId === 'string'
+      ? body.excludeEnrollmentId.trim().slice(0, 64)
+      : undefined;
+
+  const result = await checkEnrollmentFieldDuplicate(
+    env,
+    fieldRaw as DuplicateCheckField,
+    rawValue,
+    excludeEnrollmentId ? {excludeEnrollmentId} : undefined,
+  );
+  // Strict privacy: return ONLY exists, source, and severity. Never leak record data.
+  return jsonResponse(
+    {
+      exists: result.exists,
+      source: result.source,
+      severity: result.severity,
+    },
+    200,
+    corsHeaders,
+  );
 }
 
 function normalizeOebStuCodeStrict(raw: unknown): string | null {
@@ -10585,6 +10939,25 @@ export default {
           return await handleGetPublicEnrollmentConfig(env);
         } catch {
           return jsonResponse({ok: false, error: 'Internal server error'}, 500, publicCors);
+        }
+      }
+      return jsonResponse({error: 'Method not allowed'}, 405, publicCors);
+    }
+
+    if (pathname === '/public/enroll/check-field') {
+      const publicCors = buildPublicVerifyCorsHeaders();
+      if (request.method === 'OPTIONS') {
+        return new Response(null, {status: 204, headers: publicCors});
+      }
+      if (request.method === 'POST') {
+        try {
+          return await handlePostEnrollCheckField(request, env, publicCors);
+        } catch {
+          return jsonResponse(
+            {exists: false, source: null, severity: null},
+            200,
+            publicCors,
+          );
         }
       }
       return jsonResponse({error: 'Method not allowed'}, 405, publicCors);

@@ -787,3 +787,165 @@ export function blobToDataUrl(blob: Blob): Promise<string> {
     reader.readAsDataURL(blob);
   });
 }
+
+export type DuplicateCheckField =
+  | 'fullName'
+  | 'motherName'
+  | 'oebStuCode'
+  | 'grade8AdmissionCode'
+  | 'fin'
+  | 'fan'
+  | 'paymentTxRef'
+  | 'phone'
+  | 'emergencyContactNumber'
+  | 'transferCertNo';
+
+export interface DuplicateCheckResult {
+  ok: boolean;
+  exists: boolean;
+  source: 'STUDENT_ROSTER' | 'PENDING_APPLICATION' | null;
+  severity: 'BLOCK' | 'WARN' | null;
+}
+
+export function normalizeFieldForDuplicateCheck(
+  field: DuplicateCheckField,
+  rawValue: unknown,
+): string {
+  if (typeof rawValue !== 'string' && typeof rawValue !== 'number') return '';
+  const raw = String(rawValue);
+  switch (field) {
+    case 'fullName':
+    case 'motherName':
+      return raw
+        .replace(/[^\p{L}\p{M}\s]/gu, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .toUpperCase();
+    case 'oebStuCode': {
+      const cleaned = raw.toUpperCase().replace(/[\s\-_/]+/g, '');
+      return cleaned.replace(/^STU/, '');
+    }
+    case 'grade8AdmissionCode':
+    case 'fin':
+    case 'fan':
+      return raw.replace(/[\s\-_/]+/g, '').replace(/\D/g, '');
+    case 'paymentTxRef':
+    case 'transferCertNo':
+      return raw.toUpperCase().replace(/[\s\-_]+/g, '');
+    case 'phone':
+    case 'emergencyContactNumber': {
+      const digits = raw.replace(/\D/g, '');
+      if (!digits) return '';
+      if (digits.startsWith('00251') && digits.length >= 14) {
+        return digits.slice(5, 14);
+      }
+      if (digits.startsWith('251') && digits.length >= 12) {
+        return digits.slice(3, 12);
+      }
+      if (digits.startsWith('0') && digits.length === 10) {
+        return digits.slice(1);
+      }
+      if (digits.length === 9) {
+        return digits;
+      }
+      return digits;
+    }
+    default:
+      return raw.trim().toUpperCase();
+  }
+}
+
+export function isDuplicateCheckReady(
+  field: DuplicateCheckField,
+  rawValue: string,
+): boolean {
+  const normalized = normalizeFieldForDuplicateCheck(field, rawValue);
+  if (!normalized) return false;
+  switch (field) {
+    case 'fin':
+      return normalized.length === 12;
+    case 'fan':
+      return normalized.length === 16;
+    case 'phone':
+    case 'emergencyContactNumber':
+      return normalized.length === 9;
+    case 'grade8AdmissionCode':
+    case 'paymentTxRef':
+      return normalized.length >= 5;
+    case 'oebStuCode':
+      return normalized.length >= 4;
+    case 'fullName':
+    case 'motherName':
+    case 'transferCertNo':
+      return normalized.length >= 3;
+    default:
+      return normalized.length >= 3;
+  }
+}
+
+export async function checkEnrollmentFieldExists(
+  field: DuplicateCheckField,
+  value: string,
+  options?: {
+    excludeEnrollmentId?: string;
+    baseUrl?: string;
+    timeoutMs?: number;
+  },
+): Promise<DuplicateCheckResult> {
+  const empty: DuplicateCheckResult = {
+    ok: false,
+    exists: false,
+    source: null,
+    severity: null,
+  };
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return empty;
+  }
+  const normalized = normalizeFieldForDuplicateCheck(field, value);
+  if (!isDuplicateCheckReady(field, value)) {
+    return {ok: true, exists: false, source: null, severity: null};
+  }
+  const baseUrl = (options?.baseUrl || DEFAULT_ENROLLMENT_WORKER_URL).replace(/\/+$/, '');
+  const timeoutMs = options?.timeoutMs ?? 6000;
+  try {
+    const res = await fetchWithTimeout(
+      `${baseUrl}/public/enroll/check-field`,
+      {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          field,
+          value: normalized,
+          ...(options?.excludeEnrollmentId
+            ? {excludeEnrollmentId: options.excludeEnrollmentId}
+            : {}),
+        }),
+        cache: 'no-store',
+      },
+      timeoutMs,
+    );
+    if (!res.ok) {
+      return empty;
+    }
+    const data = (await res.json()) as Partial<{
+      exists: boolean;
+      source: 'STUDENT_ROSTER' | 'PENDING_APPLICATION' | null;
+      severity: 'BLOCK' | 'WARN' | null;
+    }>;
+    return {
+      ok: true,
+      exists: Boolean(data.exists),
+      source:
+        data.source === 'STUDENT_ROSTER' || data.source === 'PENDING_APPLICATION'
+          ? data.source
+          : null,
+      severity:
+        data.severity === 'BLOCK' || data.severity === 'WARN'
+          ? data.severity
+          : null,
+    };
+  } catch {
+    return empty;
+  }
+}
+

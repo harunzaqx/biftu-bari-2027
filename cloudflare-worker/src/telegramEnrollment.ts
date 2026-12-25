@@ -96,7 +96,30 @@ export interface TelegramRegDraft {
   lastPromptMessageId?: number;
   transientPromptIds?: number[];
   retakePortraitOnly?: boolean;
+  pendingWarn?: {
+    field: DuplicateCheckField;
+    step: TelegramRegDraft['step'];
+    value: string;
+  };
   startedAt: string;
+}
+
+export type DuplicateCheckField =
+  | 'fullName'
+  | 'motherName'
+  | 'oebStuCode'
+  | 'grade8AdmissionCode'
+  | 'fin'
+  | 'fan'
+  | 'paymentTxRef'
+  | 'phone'
+  | 'emergencyContactNumber'
+  | 'transferCertNo';
+
+export interface DuplicateCheckResult {
+  exists: boolean;
+  source: 'STUDENT_ROSTER' | 'PENDING_APPLICATION' | null;
+  severity: 'BLOCK' | 'WARN' | null;
 }
 
 export interface PublicEnrollmentConfigLite {
@@ -167,6 +190,7 @@ export interface EnrollmentWizardDeps {
     messageId: number,
     htmlText: string,
     inlineKeyboard?: InlineBtn[][],
+    isCaptionMessage?: boolean,
   ) => Promise<{ok: boolean; notModified?: boolean; description?: string; errorCode?: number}>;
   renderBotCard?: (
     botToken: string,
@@ -179,6 +203,7 @@ export interface EnrollmentWizardDeps {
   ) => Promise<{
     ok: boolean;
     messageId?: number;
+    secondaryMessageId?: number;
     mediaType?: 'photo' | 'animation';
     isCaptionMessage?: boolean;
   }>;
@@ -188,6 +213,12 @@ export interface EnrollmentWizardDeps {
   normalizePhoneComparable: (raw: unknown) => string;
   extractEmergencyNumber: (obj: Record<string, unknown>) => string;
   extractEmergencyName: (obj: Record<string, unknown>) => string;
+  checkEnrollmentFieldDuplicate?: (
+    env: TelegramEnrollmentEnv,
+    field: DuplicateCheckField,
+    rawValue: unknown,
+    opts?: {excludeEnrollmentId?: string},
+  ) => Promise<DuplicateCheckResult>;
   isEnrollmentPaused: (env: TelegramEnrollmentEnv) => Promise<{paused: boolean; message?: string}>;
 }
 
@@ -439,12 +470,15 @@ async function sendWizardPrompt(
   htmlText: string,
   inlineKeyboard?: InlineBtn[][],
   preferredMessageId?: number,
+  isCaptionMessage?: boolean,
 ): Promise<void> {
   const targetMessageId = preferredMessageId ?? draft.activeWizardMessageId ?? draft.lastPromptMessageId;
   if (targetMessageId) {
     draft.activeWizardMessageId = targetMessageId;
     draft.lastPromptMessageId = targetMessageId;
-    draft.transientPromptIds = [targetMessageId];
+    draft.transientPromptIds = Array.from(
+      new Set([...(draft.transientPromptIds ?? []), targetMessageId]),
+    );
   }
   // Persist draft.step and activeWizardMessageId in D1 before calling Telegram API
   await persistDraft(draft);
@@ -458,13 +492,28 @@ async function sendWizardPrompt(
       htmlText,
       inlineKeyboard,
       targetMessageId,
-      {allowLongSplit: true},
+      {allowLongSplit: true, isCaptionMessage},
     );
     if (rendered.ok) {
-      if (rendered.messageId && rendered.messageId !== draft.activeWizardMessageId) {
-        draft.activeWizardMessageId = rendered.messageId;
-        draft.lastPromptMessageId = rendered.messageId;
-        draft.transientPromptIds = [rendered.messageId];
+      const nextIds = Array.from(
+        new Set(
+          [rendered.messageId ?? draft.activeWizardMessageId, rendered.secondaryMessageId].filter(
+            (id): id is number => typeof id === 'number' && Number.isInteger(id) && id > 0,
+          ),
+        ),
+      );
+      const changedMain = Boolean(
+        rendered.messageId && rendered.messageId !== draft.activeWizardMessageId,
+      );
+      const prevIds = draft.transientPromptIds ?? [];
+      const changedIds =
+        nextIds.length !== prevIds.length || nextIds.some((id, idx) => prevIds[idx] !== id);
+      if (changedMain || changedIds) {
+        if (rendered.messageId) {
+          draft.activeWizardMessageId = rendered.messageId;
+          draft.lastPromptMessageId = rendered.messageId;
+        }
+        draft.transientPromptIds = nextIds;
         await persistDraft(draft);
       }
       return;
@@ -478,10 +527,13 @@ async function sendWizardPrompt(
       targetMessageId,
       htmlText,
       inlineKeyboard,
+      isCaptionMessage,
     );
     if (edited.ok) {
       return;
     }
+    // Message was too old (>48h), deleted, or exceeded photo caption limit — remove stale card before sending fresh one
+    await cleanTrackedMessages(botToken, chatId, deps.deleteTelegramMessage, [targetMessageId]);
   }
 
   // Fallback to sendMessage and update activeWizardMessageId only if uneditable or missing
@@ -701,6 +753,31 @@ const REG_COPY = {
     submittedNote:
       '<blockquote>✅ Galmeen keessan milkaa’inaan ergameera. Kutaa Bulchiinsa Mana Barumsaa erga mirkaneessee booda, lakkoofsa eenyummaa barataa (ENR ID) keessan kallattiin Telegram irratti isiniif ergina.</blockquote>',
     cancelled: '✅ Adeemsi galmee haqameera.',
+    dupSourceRoster: 'galmee barattoota mana barumsaa',
+    dupSourcePending: 'iyyannoo galmee amma jiru',
+    dupBlockG8:
+      '🚫 <b>Koodiin Kutaa 8ffaa Kun Duraan Galmaa’eera</b>\nKoodiin kun {source} keessa jira. Maaloo koodii sirrii kan biraa galchaa ykn yoo barataa duraanii taatan gara <b>Barataa Deebi’aa</b> jijjiiraa.',
+    dupBlockOeb:
+      '🚫 <b>Lakkoofsi OEB STU Kun Duraan Galmaa’eera</b>\nLakkoofsi STU kun {source} keessa jira. Maaloo lakkoofsa STU sirrii kan biraa galchaa (ykn filannoo <b>Irra Darbi</b> tuqaa).',
+    dupBlockFin:
+      '🚫 <b>Lakkoofsi FIN Kun Duraan Galmaa’eera</b>\nFIN kun {source} keessa jira. Maaloo FIN sirrii kan biraa galchaa ykn <b>Irra Darbi</b> tuqaa.',
+    dupBlockFan:
+      '🚫 <b>Lakkoofsi FAN Kun Duraan Galmaa’eera</b>\nFAN kun {source} keessa jira. Maaloo FAN sirrii kan biraa galchaa ykn <b>Irra Darbi</b> tuqaa.',
+    dupBlockTxRef:
+      '🚫 <b>Koodiin Kaffaltii (FT...) Kun Duraan Fayyadameera</b>\nKoodiin kun {source} keessa jira. Maaloo nagahee haaraa fi koodii sirrii kan biraa galchaa.',
+    dupBlockTransferCert:
+      '🚫 <b>Lakkoofsi Waraqaa Jijjiirraa Kun Duraan Galmaa’eera</b>\nLakkoofsi kun {source} keessa jira. Maaloo lakkoofsa sirrii kan biraa galchaa ykn <b>Irra Darbi</b> tuqaa.',
+    dupWarnName:
+      '⚠️ <b>Maqaan Kun Galmee Biftu Bari Keessa Jira</b>\nMaqaan kun {source} keessa jira. Yoo barataa duraanii (Darbaa / Irra Deebi’aa) taatan armaan gadii tuqaa. Yoo nama biraa taatan itti fufuu dandeessu.',
+    dupWarnMotherName:
+      '⚠️ <b>Maqaan Haadhaa Kun Galmee Keessa Jira</b>\nMaqaan kun {source} keessa jira (obboleessa/obboleettii ta’uu danda’a). Sirreessuu ykn itti fufuu dandeessu.',
+    dupWarnPhone:
+      '⚠️ <b>Lakkoofsi Bilbilaa Kun Galmee Keessa Jira</b>\nLakkoofsi kun {source} keessa jira (bilbila maatii walfakkaataa ta’uu danda’a). Jijjiiruu ykn itti fufuu dandeessu.',
+    btnSwitchReturning: '🔄 Gara Barataa Deebi’aa (Darbaa/Irra Deebi’aa) Jijjiiri',
+    btnChangeInput: '✏️ Deebii Jijjiiri',
+    btnContinueAnyway: '✅ Itti Fufi (Nama Biraa / Obboleessa)',
+    switchReturningPrompt:
+      '🔄 <b>Barataa Deebi’aa (Darbaa / Irra Deebi’aa)</b>\nMaaloo sadarkaa keessan filadhaa, ergasii lakkoofsa <code>ENR-...</code> keessan galchaa:',
   },
   AM: {
     stepPrefix: 'ደረጃ',
@@ -824,6 +901,31 @@ const REG_COPY = {
     submittedNote:
       '<blockquote>✅ ምዝገባዎ በተሳካ ሁኔታ ተልኳል። የትምህርት ቤቱ አስተዳደር እንዳረጋገጠው የቋሚ ተማሪ መለያ ቁጥርዎን (ENR ID) በቀጥታ በቴሌግራም እንልክልዎታለን።</blockquote>',
     cancelled: '✅ ምዝገባው ተሰርዟል።',
+    dupSourceRoster: 'የትምህርት ቤቱ ተማሪዎች መዝገብ',
+    dupSourcePending: 'በሂደት ላይ ያለ ማመልከቻ',
+    dupBlockG8:
+      '🚫 <b>ይህ የ8ኛ ክፍል ኮድ ቀደም ሲል ተመዝግቧል</b>\nይህ ኮድ በ{source} ውስጥ አለ። እባክዎ ሌላ ትክክለኛ ኮድ ያስገቡ ወይም ነባር ተማሪ ከሆኑ ወደ <b>ነባር ተማሪ</b> ይቀይሩ።',
+    dupBlockOeb:
+      '🚫 <b>ይህ የOEB STU መለያ ቀደም ሲል ተመዝግቧል</b>\nይህ STU ቁጥር በ{source} ውስጥ አለ። እባክዎ ሌላ ትክክለኛ STU ያስገቡ (ወይም አማራጭ ከሆነ <b>እለፍ</b> ይንኩ)።',
+    dupBlockFin:
+      '🚫 <b>ይህ FIN ቁጥር ቀደም ሲል ተመዝግቧል</b>\nይህ FIN በ{source} ውስጥ አለ። እባክዎ ሌላ ትክክለኛ FIN ያስገቡ ወይም <b>እለፍ</b> ይንኩ።',
+    dupBlockFan:
+      '🚫 <b>ይህ FAN ቁጥር ቀደም ሲል ተመዝግቧል</b>\nይህ FAN በ{source} ውስጥ አለ። እባክዎ ሌላ ትክክለኛ FAN ያስገቡ ወይም <b>እለፍ</b> ይንኩ።',
+    dupBlockTxRef:
+      '🚫 <b>ይህ የክፍያ ማመሳከሪያ (FT...) ቀደም ሲል ጥቅም ላይ ውሏል</b>\nይህ ኮድ በ{source} ውስጥ አለ። እባክዎ ሌላ አዲስ እና ትክክለኛ የክፍያ ኮድ ያስገቡ።',
+    dupBlockTransferCert:
+      '🚫 <b>ይህ የዝውውር ሰርተፊኬት ቁጥር ቀደም ሲል ተመዝግቧል</b>\nይህ ቁጥር በ{source} ውስጥ አለ። እባክዎ ሌላ ትክክለኛ ቁጥር ያስገቡ ወይም <b>እለፍ</b> ይንኩ።',
+    dupWarnName:
+      '⚠️ <b>ይህ ስም በቢፍቱ ባሪ መዝገብ ውስጥ አለ</b>\nይህ ስም በ{source} ውስጥ ተገኝቷል። ነባር ተማሪ (ያለፈ/ደጋሚ) ከሆኑ ከታች ያለውን ቁልፍ ይንኩ። የተለየ ሰው ከሆኑ መቀጠል ይችላሉ።',
+    dupWarnMotherName:
+      '⚠️ <b>ይህ የእናት ስም በመዝገብ ውስጥ አለ</b>\nይህ ስም በ{source} ውስጥ ተገኝቷል (ወንድም/እህት ሊሆኑ ይችላሉ)። ማስተካከል ወይም መቀጠል ይችላሉ።',
+    dupWarnPhone:
+      '⚠️ <b>ይህ ስልክ ቁጥር በመዝገብ ውስጥ አለ</b>\nይህ ቁጥር በ{source} ውስጥ ተገኝቷል (የቤተሰብ የጋራ ስልክ ሊሆን ይችላል)። መቀየር ወይም መቀጠል ይችላሉ።',
+    btnSwitchReturning: '🔄 ወደ ነባር ተማሪ (ያለፈ/ደጋሚ) ቀይር',
+    btnChangeInput: '✏️ መረጃ ቀይር',
+    btnContinueAnyway: '✅ ቀጥል (የተለየ ሰው / ወንድም-እህት)',
+    switchReturningPrompt:
+      '🔄 <b>ነባር ተማሪ (ያለፈ / ደጋሚ)</b>\nእባክዎ ምድብዎን ይምረጡ እና የ<code>ENR-...</code> መለያዎን ያስገቡ:',
   },
   EN: {
     stepPrefix: 'Step',
@@ -947,8 +1049,39 @@ const REG_COPY = {
     submittedNote:
       '<blockquote>✅ Your application has been received by the Registrar’s Office. Once our team verifies your documents and bank receipt, your official Student ID (ENR) will be sent directly to this chat.</blockquote>',
     cancelled: '✅ Registration cancelled.',
+    dupSourceRoster: 'the school student roster',
+    dupSourcePending: 'an existing enrollment application',
+    dupBlockG8:
+      '🚫 <b>Grade 8 Code Already Registered</b>\nThis code already exists in {source}. Please enter a different valid code, or switch to <b>Returning Student</b> if you already study here.',
+    dupBlockOeb:
+      '🚫 <b>OEB STU ID Already Registered</b>\nThis STU ID already exists in {source}. Please enter a different valid STU ID (or tap <b>Skip</b> if optional).',
+    dupBlockFin:
+      '🚫 <b>FIN Already Registered</b>\nThis 12-digit FIN already exists in {source}. Please enter a different valid FIN or tap <b>Skip</b>.',
+    dupBlockFan:
+      '🚫 <b>FAN Already Registered</b>\nThis 16-digit FAN already exists in {source}. Please enter a different valid FAN or tap <b>Skip</b>.',
+    dupBlockTxRef:
+      '🚫 <b>Transaction Reference Already Used</b>\nThis payment reference already exists in {source}. Please enter a different valid receipt reference.',
+    dupBlockTransferCert:
+      '🚫 <b>Transfer Certificate Number Already Registered</b>\nThis certificate number already exists in {source}. Please enter a different number or tap <b>Skip</b>.',
+    dupWarnName:
+      '⚠️ <b>Name Already Exists in Biftu Bari Records</b>\nThis exact name was found in {source}. If you are already studying here, tap below to switch to Returning Student. Otherwise you may continue.',
+    dupWarnMotherName:
+      '⚠️ <b>Mother’s Name Matches an Existing Record</b>\nThis name was found in {source} (e.g., a sibling). You may change it or continue.',
+    dupWarnPhone:
+      '⚠️ <b>Phone Number Matches an Existing Record</b>\nThis phone number was found in {source} (e.g., a shared family phone). You may change it or continue.',
+    btnSwitchReturning: '🔄 Switch to Returning (Promoted/Repeated)',
+    btnChangeInput: '✏️ Change Input',
+    btnContinueAnyway: '✅ Continue Anyway (Different Person / Sibling)',
+    switchReturningPrompt:
+      '🔄 <b>Returning Student (Promoted / Repeated)</b>\nChoose your category below, then enter your existing <code>ENR-...</code> ID:',
   },
 } as const;
+
+function mainMenuButtonRow(lang: TelegramLang): InlineBtn[] {
+  const label =
+    lang === 'AM' ? '🏠 ዋና ማውጫ' : lang === 'EN' ? '🏠 Main Menu' : '🏠 Menu Guddaa';
+  return [{text: label, callback_data: 'menu:home'}];
+}
 
 function cancelButtonRow(lang: TelegramLang): InlineBtn[] {
   return [{text: REG_COPY[lang].btnCancelReg, callback_data: 'reg:cancel'}];
@@ -969,11 +1102,12 @@ export async function startRegistrationWizard(
       paused.message ||
         'Online enrollment submissions are temporarily paused for maintenance.',
     )}`;
+    const kb: InlineBtn[][] = [mainMenuButtonRow(lang)];
     if (existingWizardMessageId) {
-      const edited = await deps.editTelegramMessage(botToken, chatId, existingWizardMessageId, pausedText, []);
+      const edited = await deps.editTelegramMessage(botToken, chatId, existingWizardMessageId, pausedText, kb);
       if (edited.ok) return;
     }
-    await deps.sendTelegramMessage(botToken, chatId, pausedText);
+    await deps.sendTelegramMessage(botToken, chatId, pausedText, kb);
     return;
   }
 
@@ -1364,6 +1498,7 @@ async function finalizeAndSubmitTelegramEnrollment(
   if (!draft.receiptFile || !draft.portraitFile) {
     await deps.sendTelegramMessage(botToken, chatId, c.invalidDoc, [
       [{text: c.btnRestart, callback_data: 'reg:restart'}],
+      mainMenuButtonRow(lang),
     ]);
     return;
   }
@@ -1371,12 +1506,14 @@ async function finalizeAndSubmitTelegramEnrollment(
     if (draft.newAdmissionSubtype === 'GRADE_9' && !draft.ministryCardFile) {
       await deps.sendTelegramMessage(botToken, chatId, c.invalidDoc, [
         [{text: c.btnRestart, callback_data: 'reg:restart'}],
+        mainMenuButtonRow(lang),
       ]);
       return;
     }
     if (draft.newAdmissionSubtype === 'TRANSFERRED' && !draft.transcriptFile) {
       await deps.sendTelegramMessage(botToken, chatId, c.invalidDoc, [
         [{text: c.btnRestart, callback_data: 'reg:restart'}],
+        mainMenuButtonRow(lang),
       ]);
       return;
     }
@@ -1392,12 +1529,14 @@ async function finalizeAndSubmitTelegramEnrollment(
   if (!receiptObj || !portraitObj) {
     await deps.sendTelegramMessage(botToken, chatId, c.invalidDoc, [
       [{text: c.btnRestart, callback_data: 'reg:restart'}],
+      mainMenuButtonRow(lang),
     ]);
     return;
   }
   if (draft.studentType === 'New' && draft.newAdmissionSubtype === 'GRADE_9' && !ministryObj) {
     await deps.sendTelegramMessage(botToken, chatId, c.invalidDoc, [
       [{text: c.btnRestart, callback_data: 'reg:restart'}],
+      mainMenuButtonRow(lang),
     ]);
     return;
   }
@@ -1408,6 +1547,7 @@ async function finalizeAndSubmitTelegramEnrollment(
   ) {
     await deps.sendTelegramMessage(botToken, chatId, c.invalidDoc, [
       [{text: c.btnRestart, callback_data: 'reg:restart'}],
+      mainMenuButtonRow(lang),
     ]);
     return;
   }
@@ -1600,7 +1740,7 @@ async function finalizeAndSubmitTelegramEnrollment(
     await deps.sendCelebrationMedia(botToken, chatId, env).catch(() => {});
   }
   // Permanent Application Submitted Receipt — never tracked in lastPromptMessageId
-  await deps.sendTelegramMessage(botToken, chatId, doneMsg);
+  await deps.sendTelegramMessage(botToken, chatId, doneMsg, [mainMenuButtonRow(lang)]);
 }
 
 export async function handleRegistrationCallback(
@@ -1643,10 +1783,11 @@ export async function handleRegistrationCallback(
     if (onRestoreMainMenu) {
       await onRestoreMainMenu(editId, c.cancelled);
     } else if (editId) {
-      const edited = await deps.editTelegramMessage(botToken, chatId, editId, c.cancelled, []);
-      if (!edited.ok) await deps.sendTelegramMessage(botToken, chatId, c.cancelled);
+      const kb: InlineBtn[][] = [mainMenuButtonRow(lang)];
+      const edited = await deps.editTelegramMessage(botToken, chatId, editId, c.cancelled, kb);
+      if (!edited.ok) await deps.sendTelegramMessage(botToken, chatId, c.cancelled, kb);
     } else {
-      await deps.sendTelegramMessage(botToken, chatId, c.cancelled);
+      await deps.sendTelegramMessage(botToken, chatId, c.cancelled, [mainMenuButtonRow(lang)]);
     }
     return true;
   }
@@ -1681,6 +1822,134 @@ export async function handleRegistrationCallback(
   if (callbackMessageId) {
     draft.activeWizardMessageId = callbackMessageId;
     draft.lastPromptMessageId = callbackMessageId;
+  }
+
+  if (data === 'reg:warn_switch_returning') {
+    draft.pendingWarn = undefined;
+    draft.studentType = undefined;
+    draft.newAdmissionSubtype = undefined;
+    draft.grade8AdmissionCode = undefined;
+    draft.oebStuCode = undefined;
+    draft.previousSchool = undefined;
+    draft.transferCertNo = undefined;
+    draft.lastGradeCompleted = undefined;
+    draft.fin = undefined;
+    draft.fan = undefined;
+    draft.step = 'choose_category';
+    const cfg = await deps.readPublicEnrollmentConfig(env.DB);
+    await sendWizardPrompt(
+      botToken,
+      chatId,
+      draft,
+      deps,
+      persistDraft,
+      c.switchReturningPrompt,
+      [
+        [
+          {
+            text: `${c.btnCatPromoted} (${cfg.promotedFeeEtb.toLocaleString()} ETB)`,
+            callback_data: 'reg:cat:Promoted',
+          },
+        ],
+        [
+          {
+            text: `${c.btnCatRepeated} (${cfg.repeatedFeeEtb.toLocaleString()} ETB)`,
+            callback_data: 'reg:cat:Repeated',
+          },
+        ],
+        [{text: c.btnForgotEnr, callback_data: 'menu:findid'}],
+        cancelButtonRow(lang),
+      ],
+    );
+    return true;
+  }
+
+  if (data === 'reg:warn_edit' && draft.pendingWarn) {
+    const step = draft.pendingWarn.step;
+    draft.pendingWarn = undefined;
+    if (step === 'full_name') {
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askFullName, [
+        cancelButtonRow(lang),
+      ]);
+      return true;
+    }
+    if (step === 'mother_name') {
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askMotherName, [
+        cancelButtonRow(lang),
+      ]);
+      return true;
+    }
+    if (step === 'student_phone') {
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askStudentPhone, [
+        [{text: c.btnSkip, callback_data: 'reg:skip_phone'}],
+        cancelButtonRow(lang),
+      ]);
+      return true;
+    }
+    if (step === 'emergency_phone') {
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askEmPhone, [
+        cancelButtonRow(lang),
+      ]);
+      return true;
+    }
+  }
+
+  if (data === 'reg:warn_continue' && draft.pendingWarn) {
+    const pending = draft.pendingWarn;
+    draft.pendingWarn = undefined;
+    if (pending.field === 'fullName' && pending.step === 'full_name') {
+      draft.fullName = pending.value.slice(0, 120);
+      draft.step = 'mother_name';
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askMotherName, [
+        cancelButtonRow(lang),
+      ]);
+      return true;
+    }
+    if (pending.field === 'motherName' && pending.step === 'mother_name') {
+      draft.motherName = pending.value.slice(0, 120);
+      draft.step = 'gender';
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askGender, [
+        [
+          {text: c.btnMale, callback_data: 'reg:gender:Male'},
+          {text: c.btnFemale, callback_data: 'reg:gender:Female'},
+        ],
+        cancelButtonRow(lang),
+      ]);
+      return true;
+    }
+    if (pending.field === 'phone' && pending.step === 'student_phone') {
+      draft.phone = pending.value.slice(0, 40);
+      if (draft.studentType !== 'New') {
+        draft.step = draft.address ? 'portal_password' : 'address';
+        await sendWizardPrompt(
+          botToken,
+          chatId,
+          draft,
+          deps,
+          persistDraft,
+          draft.step === 'address' ? c.askAddress : c.askPortalPwd,
+          draft.step === 'portal_password'
+            ? [[{text: c.btnSkip, callback_data: 'reg:skip_pwd'}], cancelButtonRow(lang)]
+            : [cancelButtonRow(lang)],
+        );
+        return true;
+      }
+      draft.step = 'fin_opt';
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askFinOpt, [
+        [{text: c.btnSkip, callback_data: 'reg:skip_fin'}],
+        cancelButtonRow(lang),
+      ]);
+      return true;
+    }
+    if (pending.field === 'emergencyContactNumber' && pending.step === 'emergency_phone') {
+      draft.emergencyContactNumber = pending.value.slice(0, 40);
+      draft.step = 'portal_password';
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askPortalPwd, [
+        [{text: c.btnSkip, callback_data: 'reg:skip_pwd'}],
+        cancelButtonRow(lang),
+      ]);
+      return true;
+    }
   }
 
   if (data.startsWith('reg:cat:')) {
@@ -2036,14 +2305,15 @@ export async function handleRegistrationMessage(
   env: TelegramEnrollmentEnv,
   deps: EnrollmentWizardDeps,
   persistDraft: (next?: TelegramRegDraft) => Promise<void>,
+  isPrivateChat = true,
 ): Promise<void> {
   const c = REG_COPY[lang];
   const text = typeof msg.text === 'string' ? msg.text.trim() : '';
   const hasMedia = Boolean(
     (Array.isArray(msg.photo) && msg.photo.length > 0) || msg.document?.file_id,
   );
-  // Delete only the user's transient text input immediately (isolated try/catch); keep activeWizardMessageId for editMessageText
-  if (!hasMedia && msg.message_id) {
+  // Private chats only: delete user's transient text input immediately (isolated try/catch); keep activeWizardMessageId for in-place editing
+  if (isPrivateChat && !hasMedia && msg.message_id) {
     await cleanTrackedMessages(botToken, chatId, deps.deleteTelegramMessage, [msg.message_id]);
   }
 
@@ -2178,6 +2448,33 @@ export async function handleRegistrationMessage(
       ]);
       return;
     }
+    if (deps.checkEnrollmentFieldDuplicate) {
+      const dup = await deps
+        .checkEnrollmentFieldDuplicate(env, 'oebStuCode', text, {
+          excludeEnrollmentId: draft.enrollmentNumber,
+        })
+        .catch(() => ({exists: false, source: null, severity: null} as DuplicateCheckResult));
+      if (dup.exists && dup.severity === 'BLOCK') {
+        const src = dup.source === 'STUDENT_ROSTER' ? c.dupSourceRoster : c.dupSourcePending;
+        const actionRow: InlineBtn[] = draft.oebStuCode
+          ? [
+              {text: c.btnKeepOeb, callback_data: 'reg:keep_returning_oeb'},
+              {text: c.btnSkip, callback_data: 'reg:skip_returning_oeb'},
+            ]
+          : [{text: c.btnSkip, callback_data: 'reg:skip_returning_oeb'}];
+        await sendWizardPrompt(
+          botToken,
+          chatId,
+          draft,
+          deps,
+          persistDraft,
+          c.dupBlockOeb.replace('{source}', src),
+          [actionRow, cancelButtonRow(lang)],
+        );
+        return;
+      }
+    }
+    draft.pendingWarn = undefined;
     draft.oebStuCode = text;
     draft.step = 'target_grade';
     await sendWizardPrompt(
@@ -2213,6 +2510,25 @@ export async function handleRegistrationMessage(
       ]);
       return;
     }
+    if (deps.checkEnrollmentFieldDuplicate) {
+      const dup = await deps
+        .checkEnrollmentFieldDuplicate(env, 'grade8AdmissionCode', text)
+        .catch(() => ({exists: false, source: null, severity: null} as DuplicateCheckResult));
+      if (dup.exists && dup.severity === 'BLOCK') {
+        const src = dup.source === 'STUDENT_ROSTER' ? c.dupSourceRoster : c.dupSourcePending;
+        await sendWizardPrompt(
+          botToken,
+          chatId,
+          draft,
+          deps,
+          persistDraft,
+          c.dupBlockG8.replace('{source}', src),
+          [[{text: c.btnSwitchReturning, callback_data: 'reg:warn_switch_returning'}], cancelButtonRow(lang)],
+        );
+        return;
+      }
+    }
+    draft.pendingWarn = undefined;
     draft.grade8AdmissionCode = text;
     draft.step = 'oeb_id_opt';
     await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askOebOpt, [
@@ -2230,6 +2546,25 @@ export async function handleRegistrationMessage(
       ]);
       return;
     }
+    if (deps.checkEnrollmentFieldDuplicate) {
+      const dup = await deps
+        .checkEnrollmentFieldDuplicate(env, 'oebStuCode', text)
+        .catch(() => ({exists: false, source: null, severity: null} as DuplicateCheckResult));
+      if (dup.exists && dup.severity === 'BLOCK') {
+        const src = dup.source === 'STUDENT_ROSTER' ? c.dupSourceRoster : c.dupSourcePending;
+        await sendWizardPrompt(
+          botToken,
+          chatId,
+          draft,
+          deps,
+          persistDraft,
+          c.dupBlockOeb.replace('{source}', src),
+          [[{text: c.btnSkip, callback_data: 'reg:skip_oeb'}], cancelButtonRow(lang)],
+        );
+        return;
+      }
+    }
+    draft.pendingWarn = undefined;
     draft.oebStuCode = text;
     draft.step = 'full_name';
     await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askFullName, [
@@ -2245,6 +2580,25 @@ export async function handleRegistrationMessage(
       ]);
       return;
     }
+    if (deps.checkEnrollmentFieldDuplicate) {
+      const dup = await deps
+        .checkEnrollmentFieldDuplicate(env, 'oebStuCode', text)
+        .catch(() => ({exists: false, source: null, severity: null} as DuplicateCheckResult));
+      if (dup.exists && dup.severity === 'BLOCK') {
+        const src = dup.source === 'STUDENT_ROSTER' ? c.dupSourceRoster : c.dupSourcePending;
+        await sendWizardPrompt(
+          botToken,
+          chatId,
+          draft,
+          deps,
+          persistDraft,
+          c.dupBlockOeb.replace('{source}', src),
+          [[{text: c.btnSwitchReturning, callback_data: 'reg:warn_switch_returning'}], cancelButtonRow(lang)],
+        );
+        return;
+      }
+    }
+    draft.pendingWarn = undefined;
     draft.oebStuCode = text;
     draft.step = 'prev_school';
     await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askPrevSchool, [
@@ -2270,7 +2624,27 @@ export async function handleRegistrationMessage(
   }
 
   if (draft.step === 'transfer_cert_no') {
-    draft.transferCertNo = text.slice(0, 64) || undefined;
+    const cleanedCert = text.slice(0, 64);
+    if (cleanedCert && deps.checkEnrollmentFieldDuplicate) {
+      const dup = await deps
+        .checkEnrollmentFieldDuplicate(env, 'transferCertNo', cleanedCert)
+        .catch(() => ({exists: false, source: null, severity: null} as DuplicateCheckResult));
+      if (dup.exists && dup.severity === 'BLOCK') {
+        const src = dup.source === 'STUDENT_ROSTER' ? c.dupSourceRoster : c.dupSourcePending;
+        await sendWizardPrompt(
+          botToken,
+          chatId,
+          draft,
+          deps,
+          persistDraft,
+          c.dupBlockTransferCert.replace('{source}', src),
+          [[{text: c.btnSkip, callback_data: 'reg:skip_tcert'}], cancelButtonRow(lang)],
+        );
+        return;
+      }
+    }
+    draft.pendingWarn = undefined;
+    draft.transferCertNo = cleanedCert || undefined;
     draft.step = 'last_grade';
     await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askLastGrade, [
       cancelButtonRow(lang),
@@ -2317,6 +2691,33 @@ export async function handleRegistrationMessage(
       ]);
       return;
     }
+    if (deps.checkEnrollmentFieldDuplicate) {
+      const dup = await deps
+        .checkEnrollmentFieldDuplicate(env, 'fullName', text)
+        .catch(() => ({exists: false, source: null, severity: null} as DuplicateCheckResult));
+      if (dup.exists) {
+        const src = dup.source === 'STUDENT_ROSTER' ? c.dupSourceRoster : c.dupSourcePending;
+        draft.pendingWarn = {field: 'fullName', step: 'full_name', value: text.slice(0, 120)};
+        await sendWizardPrompt(
+          botToken,
+          chatId,
+          draft,
+          deps,
+          persistDraft,
+          c.dupWarnName.replace('{source}', src),
+          [
+            [{text: c.btnSwitchReturning, callback_data: 'reg:warn_switch_returning'}],
+            [
+              {text: c.btnChangeInput, callback_data: 'reg:warn_edit'},
+              {text: c.btnContinueAnyway, callback_data: 'reg:warn_continue'},
+            ],
+            cancelButtonRow(lang),
+          ],
+        );
+        return;
+      }
+    }
+    draft.pendingWarn = undefined;
     draft.fullName = text.slice(0, 120);
     draft.step = 'mother_name';
     await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askMotherName, [
@@ -2333,6 +2734,32 @@ export async function handleRegistrationMessage(
       ]);
       return;
     }
+    if (deps.checkEnrollmentFieldDuplicate) {
+      const dup = await deps
+        .checkEnrollmentFieldDuplicate(env, 'motherName', text)
+        .catch(() => ({exists: false, source: null, severity: null} as DuplicateCheckResult));
+      if (dup.exists) {
+        const src = dup.source === 'STUDENT_ROSTER' ? c.dupSourceRoster : c.dupSourcePending;
+        draft.pendingWarn = {field: 'motherName', step: 'mother_name', value: text.slice(0, 120)};
+        await sendWizardPrompt(
+          botToken,
+          chatId,
+          draft,
+          deps,
+          persistDraft,
+          c.dupWarnMotherName.replace('{source}', src),
+          [
+            [
+              {text: c.btnChangeInput, callback_data: 'reg:warn_edit'},
+              {text: c.btnContinueAnyway, callback_data: 'reg:warn_continue'},
+            ],
+            cancelButtonRow(lang),
+          ],
+        );
+        return;
+      }
+    }
+    draft.pendingWarn = undefined;
     draft.motherName = text.slice(0, 120);
     draft.step = 'gender';
     await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askGender, [
@@ -2371,6 +2798,34 @@ export async function handleRegistrationMessage(
       ]);
       return;
     }
+    if (deps.checkEnrollmentFieldDuplicate) {
+      const dup = await deps
+        .checkEnrollmentFieldDuplicate(env, 'phone', text, {
+          excludeEnrollmentId: draft.enrollmentNumber,
+        })
+        .catch(() => ({exists: false, source: null, severity: null} as DuplicateCheckResult));
+      if (dup.exists) {
+        const src = dup.source === 'STUDENT_ROSTER' ? c.dupSourceRoster : c.dupSourcePending;
+        draft.pendingWarn = {field: 'phone', step: 'student_phone', value: text.slice(0, 40)};
+        await sendWizardPrompt(
+          botToken,
+          chatId,
+          draft,
+          deps,
+          persistDraft,
+          c.dupWarnPhone.replace('{source}', src),
+          [
+            [
+              {text: c.btnChangeInput, callback_data: 'reg:warn_edit'},
+              {text: c.btnContinueAnyway, callback_data: 'reg:warn_continue'},
+            ],
+            cancelButtonRow(lang),
+          ],
+        );
+        return;
+      }
+    }
+    draft.pendingWarn = undefined;
     draft.phone = text.slice(0, 40);
     if (draft.studentType !== 'New') {
       draft.step = draft.address ? 'portal_password' : 'address';
@@ -2404,6 +2859,25 @@ export async function handleRegistrationMessage(
       ]);
       return;
     }
+    if (deps.checkEnrollmentFieldDuplicate) {
+      const dup = await deps
+        .checkEnrollmentFieldDuplicate(env, 'fin', digits)
+        .catch(() => ({exists: false, source: null, severity: null} as DuplicateCheckResult));
+      if (dup.exists && dup.severity === 'BLOCK') {
+        const src = dup.source === 'STUDENT_ROSTER' ? c.dupSourceRoster : c.dupSourcePending;
+        await sendWizardPrompt(
+          botToken,
+          chatId,
+          draft,
+          deps,
+          persistDraft,
+          c.dupBlockFin.replace('{source}', src),
+          [[{text: c.btnSkip, callback_data: 'reg:skip_fin'}], cancelButtonRow(lang)],
+        );
+        return;
+      }
+    }
+    draft.pendingWarn = undefined;
     draft.fin = digits;
     draft.step = 'fan_opt';
     await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askFanOpt, [
@@ -2422,6 +2896,25 @@ export async function handleRegistrationMessage(
       ]);
       return;
     }
+    if (deps.checkEnrollmentFieldDuplicate) {
+      const dup = await deps
+        .checkEnrollmentFieldDuplicate(env, 'fan', digits)
+        .catch(() => ({exists: false, source: null, severity: null} as DuplicateCheckResult));
+      if (dup.exists && dup.severity === 'BLOCK') {
+        const src = dup.source === 'STUDENT_ROSTER' ? c.dupSourceRoster : c.dupSourcePending;
+        await sendWizardPrompt(
+          botToken,
+          chatId,
+          draft,
+          deps,
+          persistDraft,
+          c.dupBlockFan.replace('{source}', src),
+          [[{text: c.btnSkip, callback_data: 'reg:skip_fan'}], cancelButtonRow(lang)],
+        );
+        return;
+      }
+    }
+    draft.pendingWarn = undefined;
     draft.fan = digits;
     draft.step = 'address';
     await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askAddress, [
@@ -2477,6 +2970,38 @@ export async function handleRegistrationMessage(
       ]);
       return;
     }
+    if (deps.checkEnrollmentFieldDuplicate) {
+      const dup = await deps
+        .checkEnrollmentFieldDuplicate(env, 'emergencyContactNumber', text, {
+          excludeEnrollmentId: draft.enrollmentNumber,
+        })
+        .catch(() => ({exists: false, source: null, severity: null} as DuplicateCheckResult));
+      if (dup.exists) {
+        const src = dup.source === 'STUDENT_ROSTER' ? c.dupSourceRoster : c.dupSourcePending;
+        draft.pendingWarn = {
+          field: 'emergencyContactNumber',
+          step: 'emergency_phone',
+          value: text.slice(0, 40),
+        };
+        await sendWizardPrompt(
+          botToken,
+          chatId,
+          draft,
+          deps,
+          persistDraft,
+          c.dupWarnPhone.replace('{source}', src),
+          [
+            [
+              {text: c.btnChangeInput, callback_data: 'reg:warn_edit'},
+              {text: c.btnContinueAnyway, callback_data: 'reg:warn_continue'},
+            ],
+            cancelButtonRow(lang),
+          ],
+        );
+        return;
+      }
+    }
+    draft.pendingWarn = undefined;
     draft.emergencyContactNumber = text.slice(0, 40);
     draft.step = 'portal_password';
     await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askPortalPwd, [
@@ -2509,7 +3034,7 @@ export async function handleRegistrationMessage(
       slot: 'portrait',
       portraitOnly: true,
     });
-    if (msg.message_id) {
+    if (isPrivateChat && msg.message_id) {
       await cleanTrackedMessages(botToken, chatId, deps.deleteTelegramMessage, [msg.message_id]);
     }
     if (!res.ok) {
@@ -2560,7 +3085,7 @@ export async function handleRegistrationMessage(
       slot: 'ministryCard',
       portraitOnly: false,
     });
-    if (msg.message_id) {
+    if (isPrivateChat && msg.message_id) {
       await cleanTrackedMessages(botToken, chatId, deps.deleteTelegramMessage, [msg.message_id]);
     }
     if (!res.ok) {
@@ -2579,7 +3104,7 @@ export async function handleRegistrationMessage(
       slot: 'transcript',
       portraitOnly: false,
     });
-    if (msg.message_id) {
+    if (isPrivateChat && msg.message_id) {
       await cleanTrackedMessages(botToken, chatId, deps.deleteTelegramMessage, [msg.message_id]);
     }
     if (!res.ok) {
@@ -2595,6 +3120,27 @@ export async function handleRegistrationMessage(
 
   if (draft.step === 'tx_ref') {
     const cleanedRef = text.toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 64);
+    if (cleanedRef && deps.checkEnrollmentFieldDuplicate) {
+      const dup = await deps
+        .checkEnrollmentFieldDuplicate(env, 'paymentTxRef', cleanedRef, {
+          excludeEnrollmentId: draft.enrollmentNumber,
+        })
+        .catch(() => ({exists: false, source: null, severity: null} as DuplicateCheckResult));
+      if (dup.exists && dup.severity === 'BLOCK') {
+        const src = dup.source === 'STUDENT_ROSTER' ? c.dupSourceRoster : c.dupSourcePending;
+        await sendWizardPrompt(
+          botToken,
+          chatId,
+          draft,
+          deps,
+          persistDraft,
+          c.dupBlockTxRef.replace('{source}', src),
+          [[{text: c.btnSkip, callback_data: 'reg:skip_txref'}], cancelButtonRow(lang)],
+        );
+        return;
+      }
+    }
+    draft.pendingWarn = undefined;
     draft.paymentTxRef = cleanedRef || undefined;
     draft.step = 'upload_receipt';
     await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askReceipt, [
@@ -2608,7 +3154,7 @@ export async function handleRegistrationMessage(
       slot: 'receipt',
       portraitOnly: false,
     });
-    if (msg.message_id) {
+    if (isPrivateChat && msg.message_id) {
       await cleanTrackedMessages(botToken, chatId, deps.deleteTelegramMessage, [msg.message_id]);
     }
     if (!res.ok) {
