@@ -16,7 +16,7 @@ try {
       if (metaTheme) {
         metaTheme.setAttribute(
           'content',
-          savedTheme === 'dark' ? '#0D1628' : savedTheme === 'light' ? '#FFFFFF' : '#0B3B8C',
+          savedTheme === 'dark' ? '#0D1628' : savedTheme === 'light' ? '#FFFFFF' : '#0B2545',
         );
       }
     }
@@ -78,7 +78,19 @@ const isPublicEnrollSandbox = initialParams.get('enroll') === '1';
 const isPublicGuideSandbox = initialParams.get('guide') === '1';
 const isPublicAboutSandbox = initialParams.get('about') === '1';
 
+const isStandalonePwa =
+  typeof window !== 'undefined' &&
+  (Boolean(window.matchMedia?.('(display-mode: standalone)')?.matches) ||
+    (window.navigator as {standalone?: boolean}).standalone === true);
+
 const rootEl = document.getElementById('root')!;
+if (isStandalonePwa) {
+  document.documentElement.classList.add('bb-standalone');
+  const preMountSplash = document.getElementById('bb-boot-splash');
+  if (preMountSplash) {
+    preMountSplash.remove();
+  }
+}
 const root = createRoot(rootEl);
 
 async function renderLazyPublicPage(loader: () => Promise<{default: React.FC}>): Promise<void> {

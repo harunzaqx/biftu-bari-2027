@@ -44,9 +44,15 @@ export function getEffectiveSchoolLogo(settings?: SchoolSettings | null): string
   }
   const cached = readCachedSchoolLogo();
   if (cached?.logo) {
+    if (cached.logo === '/school-crest.png' || cached.logo.startsWith('/school-crest.png?')) {
+      return SCHOOL_CREST_URL;
+    }
     return cached.logo;
   }
-  return settingsLogo || SCHOOL_CREST_URL;
+  if (!settingsLogo || settingsLogo === '/school-crest.png' || settingsLogo.startsWith('/school-crest.png?')) {
+    return SCHOOL_CREST_URL;
+  }
+  return settingsLogo;
 }
 
 export function getPublicSchoolLogoUrl(endpointUrl?: string): string {

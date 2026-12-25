@@ -14,7 +14,7 @@ import {CANONICAL_SHARED_PRESETS} from './subjectPresets';
 import {getDefaultCloudSyncConfig} from '../utils/cloudSyncConfig';
 import defaultCampusPhoto from '../assets/images/biftu_bari_campus_1797686940303.jpg';
 
-export const SCHOOL_CREST_URL = '/school-crest.png';
+export const SCHOOL_CREST_URL = '/school-crest.png?v=2027';
 export const SCHOOL_CAMPUS_URL = defaultCampusPhoto;
 
 /**

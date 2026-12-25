@@ -598,7 +598,7 @@ textarea::placeholder,
 
 .bb-boot-splash {
   background-color: #0B2545;
-  transition: opacity 220ms ease;
+  transition: opacity 200ms ease;
   will-change: opacity;
 }
 

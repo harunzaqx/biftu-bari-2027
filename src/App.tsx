@@ -259,11 +259,18 @@ const WorkspaceRouter: React.FC = () => {
   // Show WelcomeBanner only after an interactive Sign-In transition (never on initial session restore).
   // Primed to false while on the hydrated Sign-In screen so zero workspace frame flashes before the banner.
   const [welcomeCompleted, setWelcomeCompleted] = useState(true);
-  // Hold the #0B2545 crest splash until both min 450ms entrance AND IndexedDB hydration finish (2500ms hard cap)
-  const [minDelayDone, setMinDelayDone] = useState(false);
+  const isStandalonePwa = useMemo(
+    () =>
+      typeof window !== 'undefined' &&
+      (Boolean(window.matchMedia?.('(display-mode: standalone)')?.matches) ||
+        (window.navigator as {standalone?: boolean}).standalone === true),
+    [],
+  );
+  // Skip redundant second splash in installed standalone PWAs (Android already showed the native #0B2545 splash).
+  // In regular browser tabs, keep the single crest entrance visible only while isHydrated === false (2500ms hard cap).
   const [forceDismiss, setForceDismiss] = useState(false);
-  const [crestVisible, setCrestVisible] = useState(true);
-  const [crestMounted, setCrestMounted] = useState(true);
+  const [crestVisible, setCrestVisible] = useState(() => !isStandalonePwa);
+  const [crestMounted, setCrestMounted] = useState(() => !isStandalonePwa);
 
   useEffect(() => {
     if (isHydrated && !session.isUnlocked) {
@@ -276,20 +283,20 @@ const WorkspaceRouter: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    const minTimer = window.setTimeout(() => setMinDelayDone(true), 450);
+    if (isStandalonePwa) return;
     const capTimer = window.setTimeout(() => setForceDismiss(true), 2500);
     return () => {
-      window.clearTimeout(minTimer);
       window.clearTimeout(capTimer);
     };
-  }, []);
+  }, [isStandalonePwa]);
 
   useEffect(() => {
-    if (!(forceDismiss || (minDelayDone && isHydrated))) return;
+    if (isStandalonePwa) return;
+    if (!(forceDismiss || isHydrated)) return;
     setCrestVisible(false);
-    const unmountTimer = window.setTimeout(() => setCrestMounted(false), 220);
+    const unmountTimer = window.setTimeout(() => setCrestMounted(false), 200);
     return () => window.clearTimeout(unmountTimer);
-  }, [minDelayDone, isHydrated, forceDismiss]);
+  }, [isStandalonePwa, isHydrated, forceDismiss]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {

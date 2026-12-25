@@ -72,7 +72,7 @@ const BUILD_TAG =
   typeof __BB_BUILD_VERSION__ === 'string' && __BB_BUILD_VERSION__.trim()
     ? __BB_BUILD_VERSION__.trim()
     : 'runtime';
-const CACHE_NAME = `biftu-bari-sw-${BUILD_TAG}-${computeManifestVersion(RAW_MANIFEST)}`;
+const CACHE_NAME = `biftu-bari-sw-v2027-${BUILD_TAG}-${computeManifestVersion(RAW_MANIFEST)}`;
 
 function isCacheableResponse(res: Response | null | undefined): res is Response {
   return Boolean(
