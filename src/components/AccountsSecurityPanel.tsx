@@ -1,4 +1,4 @@
-import React, {useCallback, useEffect, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   Ban,
   Check,
@@ -189,13 +189,55 @@ export const AccountsSecurityPanel: React.FC = () => {
   const [pwdBusy, setPwdBusy] = useState(false);
   const [pwdResult, setPwdResult] = useState<{ok: boolean; message: string} | null>(null);
 
+  const isDarkTheme =
+    settings.theme === 'dark' ||
+    settings.theme === 'sovereign-obsidian-gold' ||
+    settings.theme === 'sovereign-cyber-matrix';
+
+  const selectThemeStyle: React.CSSProperties = {
+    color: 'var(--text-primary)',
+    backgroundColor: 'var(--surface-elevated)',
+    colorScheme: isDarkTheme ? 'dark' : 'light',
+  };
+
+  const optionThemeStyle: React.CSSProperties = {
+    color: 'var(--text-primary)',
+    backgroundColor: 'var(--surface-elevated)',
+  };
+
+  const optgroupThemeStyle: React.CSSProperties = {
+    color: 'var(--text-secondary)',
+    backgroundColor: 'var(--surface-card)',
+    fontWeight: 700,
+  };
+
   // Restore / Reset password section — strictly hide MASTER_ADMIN from standard Admins
-  const activeAccounts = snapshot.credentials.filter(
-    (c) => !c.deletedAt && (isMasterAdmin || c.role !== 'MASTER_ADMIN'),
+  const activeAccounts = useMemo(
+    () =>
+      snapshot.credentials.filter(
+        (c) => !c.deletedAt && (isMasterAdmin || c.role !== 'MASTER_ADMIN'),
+      ),
+    [snapshot.credentials, isMasterAdmin],
   );
-  const adminAccounts = activeAccounts.filter((c) => c.role === 'Admin');
-  const teacherAccounts = activeAccounts.filter((c) => c.role === 'Teacher');
-  const studentAccounts = activeAccounts.filter((c) => c.role === 'Student');
+  const groupedAdminAccounts = useMemo(
+    () =>
+      activeAccounts.filter(
+        (c) => c.role === 'Admin' || (isMasterAdmin && c.role === 'MASTER_ADMIN'),
+      ),
+    [activeAccounts, isMasterAdmin],
+  );
+  const adminAccounts = useMemo(
+    () => activeAccounts.filter((c) => c.role === 'Admin'),
+    [activeAccounts],
+  );
+  const teacherAccounts = useMemo(
+    () => activeAccounts.filter((c) => c.role === 'Teacher'),
+    [activeAccounts],
+  );
+  const studentAccounts = useMemo(
+    () => activeAccounts.filter((c) => c.role === 'Student'),
+    [activeAccounts],
+  );
   const currentCredential = snapshot.credentials.find(
     (c) => c.accountId === session.accountId && !c.deletedAt,
   );
@@ -204,6 +246,8 @@ export const AccountsSecurityPanel: React.FC = () => {
   const [targetAccountId, setTargetAccountId] = useState<string>(
     () => activeAccounts[0]?.accountId || '',
   );
+  const [isAutoPullingAccounts, setIsAutoPullingAccounts] = useState(false);
+  const didAutoPullAccountsRef = useRef(false);
   const [resetPwd, setResetPwd] = useState('');
   const [showResetPwd, setShowResetPwd] = useState(false);
   const [resetConfirmPwd, setResetConfirmPwd] = useState('');
@@ -298,10 +342,34 @@ export const AccountsSecurityPanel: React.FC = () => {
   }, [hideAllSensitive]);
 
   useEffect(() => {
-    if (!targetAccountId && activeAccounts[0]?.accountId) {
-      setTargetAccountId(activeAccounts[0].accountId);
+    const isValidSelection =
+      Boolean(targetAccountId) &&
+      activeAccounts.some((a) => a.accountId === targetAccountId);
+    if (!isValidSelection) {
+      setTargetAccountId(activeAccounts[0]?.accountId || '');
     }
   }, [activeAccounts, targetAccountId]);
+
+  useEffect(() => {
+    if (
+      activeAccounts.length === 0 &&
+      isOnline &&
+      isWorkerCloudEnabled &&
+      !didAutoPullAccountsRef.current
+    ) {
+      didAutoPullAccountsRef.current = true;
+      setIsAutoPullingAccounts(true);
+      void pullCredentialsNow()
+        .then((res) => {
+          if (!res.ok) {
+            setRestoreResult({ok: false, message: res.message});
+          }
+        })
+        .finally(() => {
+          setIsAutoPullingAccounts(false);
+        });
+    }
+  }, [activeAccounts.length, isOnline, isWorkerCloudEnabled, pullCredentialsNow]);
 
   useEffect(() => {
     if (isAdmin && isOnline && isWorkerCloudEnabled) {
@@ -1770,14 +1838,100 @@ export const AccountsSecurityPanel: React.FC = () => {
                 id="reset-account-select"
                 value={targetAccountId}
                 onChange={(e) => setTargetAccountId(e.target.value)}
-                className="bb-input w-full text-[16px]"
+                disabled={activeAccounts.length === 0}
+                className="bb-input w-full text-[16px] disabled:opacity-60"
+                style={selectThemeStyle}
               >
-                {activeAccounts.map((acc) => (
-                  <option key={acc.accountId} value={acc.accountId}>
-                    {acc.displayName} ({acc.username}) — {acc.role}
+                {activeAccounts.length === 0 ? (
+                  <option value="" style={optionThemeStyle}>
+                    {isAutoPullingAccounts
+                      ? 'Loading accounts from cloud...'
+                      : 'No accounts loaded yet'}
                   </option>
-                ))}
+                ) : (
+                  <>
+                    {groupedAdminAccounts.length > 0 && (
+                      <optgroup label="School Administrators" style={optgroupThemeStyle}>
+                        {groupedAdminAccounts.map((acc) => (
+                          <option
+                            key={acc.accountId}
+                            value={acc.accountId}
+                            style={optionThemeStyle}
+                          >
+                            {acc.displayName} (@{acc.username}) — {acc.role}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {teacherAccounts.length > 0 && (
+                      <optgroup label="Teachers & Staff" style={optgroupThemeStyle}>
+                        {teacherAccounts.map((acc) => (
+                          <option
+                            key={acc.accountId}
+                            value={acc.accountId}
+                            style={optionThemeStyle}
+                          >
+                            {acc.displayName} (@{acc.username})
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {studentAccounts.length > 0 && (
+                      <optgroup label="Student Portal Accounts" style={optgroupThemeStyle}>
+                        {studentAccounts.map((acc) => (
+                          <option
+                            key={acc.accountId}
+                            value={acc.accountId}
+                            style={optionThemeStyle}
+                          >
+                            {acc.displayName} ({acc.username})
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                  </>
+                )}
               </select>
+
+              {activeAccounts.length === 0 && (
+                <div
+                  className="mt-2 rounded-xl border px-3 py-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
+                  style={{
+                    backgroundColor: 'var(--surface-elevated)',
+                    borderColor: 'var(--border-subtle)',
+                  }}
+                >
+                  <p className="text-xs" style={{color: 'var(--text-secondary)'}}>
+                    {isAutoPullingAccounts
+                      ? 'Pulling saved school accounts from Cloud D1...'
+                      : isOnline && isWorkerCloudEnabled
+                        ? 'No local accounts found yet. Pull accounts from Cloud D1 or create a Teacher/Admin account below.'
+                        : 'No accounts loaded yet. Connect to the internet to pull cloud accounts or create a Teacher/Admin account below.'}
+                  </p>
+                  {isOnline && isWorkerCloudEnabled && (
+                    <button
+                      type="button"
+                      disabled={isSyncing || isAutoPullingAccounts}
+                      onClick={async () => {
+                        setIsAutoPullingAccounts(true);
+                        try {
+                          await handleRestoreFromCloud();
+                        } finally {
+                          setIsAutoPullingAccounts(false);
+                        }
+                      }}
+                      className="bb-btn-secondary min-h-[44px] px-3 text-xs inline-flex items-center justify-center gap-1.5 shrink-0 disabled:opacity-60"
+                    >
+                      <CloudDownload
+                        className={`w-3.5 h-3.5 shrink-0 ${isAutoPullingAccounts ? 'animate-pulse' : ''}`}
+                      />
+                      <span>
+                        {isAutoPullingAccounts ? 'Pulling...' : 'Pull Accounts from Cloud'}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
@@ -1813,7 +1967,7 @@ export const AccountsSecurityPanel: React.FC = () => {
                 show={showResetPin}
                 onToggleShow={() => setShowResetPin((p) => !p)}
                 onBlurReset={hideAllSensitive}
-                placeholder="Leave blank to keep PIN"
+                placeholder="Leave blank to keep existing PIN"
               />
             </div>
 
@@ -1833,7 +1987,7 @@ export const AccountsSecurityPanel: React.FC = () => {
 
             <button
               type="submit"
-              disabled={resetBusy || !isAdmin}
+              disabled={resetBusy || !isAdmin || !targetAccountId || activeAccounts.length === 0}
               className="bb-btn-primary min-h-[44px] text-xs inline-flex items-center gap-1.5"
             >
               <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
@@ -1984,12 +2138,15 @@ export const AccountsSecurityPanel: React.FC = () => {
             }
           }}
           className="bb-input text-[16px]"
+          style={selectThemeStyle}
         >
-          <option value="">Link Teacher Profile</option>
+          <option value="" style={optionThemeStyle}>
+            Link Teacher Profile
+          </option>
           {snapshot.teachers
             .filter((t) => !t.deletedAt)
             .map((t) => (
-              <option key={t.id} value={t.id}>
+              <option key={t.id} value={t.id} style={optionThemeStyle}>
                 {t.fullName} ({t.id})
               </option>
             ))}
@@ -2332,13 +2489,16 @@ export const AccountsSecurityPanel: React.FC = () => {
             aria-label="Select Student"
             onChange={(e) => setSTargetId(e.target.value)}
             className="bb-input text-[16px]"
+            style={selectThemeStyle}
           >
-            <option value="">Select Student (ENR-...)</option>
+            <option value="" style={optionThemeStyle}>
+              Select Student (ENR-...)
+            </option>
             {snapshot.students
               .filter((s) => !s.deletedAt)
               .sort((a, b) => a.fullName.localeCompare(b.fullName))
               .map((s) => (
-                <option key={s.id} value={s.id}>
+                <option key={s.id} value={s.id} style={optionThemeStyle}>
                   {s.fullName} ({s.id})
                 </option>
               ))}
