@@ -11,6 +11,149 @@ import {readRelaxDeepLink} from './services/relaxService';
 import {getEffectiveSchoolLogo} from './utils/schoolLogo';
 import {DashboardView} from './views/DashboardView';
 
+type FallbackLang = 'en' | 'om' | 'am';
+
+const OFFLINE_FALLBACK_COPY: Record<
+  FallbackLang,
+  {title: string; body: string; backBtn: string; retryBtn: string; retrying: string}
+> = {
+  en: {
+    title: 'This module needs a quick connection',
+    body: 'You are currently offline and this view has not finished caching on this device yet. Return to Dashboard to keep working from local storage, or reconnect to load it automatically.',
+    backBtn: 'Return to Dashboard',
+    retryBtn: 'Retry Now',
+    retrying: 'Loading...',
+  },
+  om: {
+    title: 'Kutaan kun interneetii gabaabaa barbaada',
+    body: 'Amma offline jirtu; fuulli kun meeshaa kana irratti guutummaatti hin kuufamne. Gara Daashboordiitti deebi’aa ykn yeroo interneetiin deebi’u ofumaan ni banama.',
+    backBtn: 'Gara Daashboordiitti Deebi’i',
+    retryBtn: 'Ammuma Yaali',
+    retrying: 'Fe’aa jira...',
+  },
+  am: {
+    title: 'ይህ ክፍል አጭር የኢንተርኔት ግንኙነት ይፈልጋል',
+    body: 'አሁን ከመስመር ውጭ ነዎት እና ይህ ገጽ በዚህ መሣሪያ ላይ ገና አልተቀመጠም። በአካባቢያዊ ማከማቻ ለመቀጠል ወደ ዳሽቦርድ ይመለሱ ወይም ግንኙነት ሲመለስ በራስ-ሰር ይጫናል።',
+    backBtn: 'ወደ ዳሽቦርድ ተመለስ',
+    retryBtn: 'አሁን እንደገና ሞክር',
+    retrying: 'በመጫን ላይ...',
+  },
+};
+
+function isLikelyOfflineChunkError(error: unknown): boolean {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return true;
+  }
+  const msg = String(error instanceof Error ? `${error.name} ${error.message}` : error ?? '');
+  return /ChunkLoadError|Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module|NetworkError|Failed to fetch|Load failed/i.test(
+    msg,
+  );
+}
+
+function createOfflineModuleFallback<T extends React.ComponentType<any>>(
+  importFn: () => Promise<{default: T}>,
+): T {
+  const OfflineModuleFallback: React.FC<Record<string, unknown>> = (props) => {
+    const {navigate, settings} = useSchool();
+    const [retrying, setRetrying] = useState(false);
+    const [LoadedComp, setLoadedComp] = useState<T | null>(null);
+
+    const attemptLoad = useCallback(async () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        return;
+      }
+      setRetrying(true);
+      try {
+        const mod = await importFn();
+        setLoadedComp(() => mod.default);
+      } catch {
+        // Stay gracefully on fallback while connection remains unavailable
+      } finally {
+        setRetrying(false);
+      }
+    }, []);
+
+    useEffect(() => {
+      if (typeof window === 'undefined') return;
+      const onOnline = () => {
+        void attemptLoad();
+      };
+      window.addEventListener('online', onOnline);
+      return () => window.removeEventListener('online', onOnline);
+    }, [attemptLoad]);
+
+    if (LoadedComp) {
+      return <LoadedComp {...(props as any)} />;
+    }
+
+    const lang: FallbackLang =
+      settings?.uiLanguage === 'om'
+        ? 'om'
+        : settings?.uiLanguage === 'am'
+          ? 'am'
+          : 'en';
+    const copy = OFFLINE_FALLBACK_COPY[lang];
+
+    return (
+      <div className="bb-card rounded-2xl p-6 sm:p-8 max-w-lg mx-auto text-center space-y-4">
+        <div
+          className="w-12 h-12 rounded-full mx-auto flex items-center justify-center border"
+          style={{
+            backgroundColor: 'var(--status-warning-bg)',
+            borderColor: 'var(--status-warning-border)',
+            color: 'var(--status-warning-text)',
+          }}
+          aria-hidden="true"
+        >
+          <svg
+            className="w-6 h-6"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          >
+            <path d="M12 20h.01" />
+            <path d="M8.5 16.429a5 5 0 0 1 7 0" />
+            <path d="M5 12.859a10 10 0 0 1 5.17-2.69" />
+            <path d="M19 12.859a10 10 0 0 0-2.007-1.523" />
+            <path d="M2 8.82a15 15 0 0 1 4.177-2.643" />
+            <path d="M22 8.82a15 15 0 0 0-11.288-3.764" />
+            <path d="m2 2 20 20" />
+          </svg>
+        </div>
+        <div className="space-y-1.5">
+          <h2 className="text-base sm:text-lg font-bold" style={{color: 'var(--text-primary)'}}>
+            {copy.title}
+          </h2>
+          <p className="text-xs sm:text-sm leading-relaxed" style={{color: 'var(--text-muted)'}}>
+            {copy.body}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+          <button
+            type="button"
+            onClick={() => navigate('dashboard', {folderId: null, tab: null})}
+            className="bb-btn-primary text-xs sm:text-sm"
+          >
+            {copy.backBtn}
+          </button>
+          <button
+            type="button"
+            onClick={() => void attemptLoad()}
+            disabled={retrying}
+            className="bb-btn-secondary text-xs sm:text-sm"
+          >
+            {retrying ? copy.retrying : copy.retryBtn}
+          </button>
+        </div>
+      </div>
+    );
+  };
+  return OfflineModuleFallback as unknown as T;
+}
+
 function lazyWithRetry<T extends React.ComponentType<any>>(
   importFn: () => Promise<{default: T}>,
 ): React.LazyExoticComponent<T> {
@@ -23,7 +166,20 @@ function lazyWithRetry<T extends React.ComponentType<any>>(
       }
       return component;
     } catch (error) {
-      if (typeof window !== 'undefined') {
+      // Never unregister SW or reload while offline or on network ChunkLoadError
+      if (typeof window === 'undefined' || !navigator.onLine || isLikelyOfflineChunkError(error)) {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          return {default: createOfflineModuleFallback(importFn)};
+        }
+        // Even if navigator.onLine reports true, avoid SW unregister loop on flaky links:
+        // show the inline fallback with auto-retry on 'online' unless a genuine stale deployment hash happened.
+        const hasReloaded =
+          typeof window !== 'undefined' && window.sessionStorage.getItem(sessionStorageKey);
+        if (hasReloaded || isLikelyOfflineChunkError(error)) {
+          return {default: createOfflineModuleFallback(importFn)};
+        }
+      }
+      if (typeof window !== 'undefined' && navigator.onLine) {
         const hasReloaded = window.sessionStorage.getItem(sessionStorageKey);
         if (!hasReloaded) {
           window.sessionStorage.setItem(sessionStorageKey, 'true');
@@ -41,7 +197,7 @@ function lazyWithRetry<T extends React.ComponentType<any>>(
           return new Promise<{default: T}>(() => {});
         }
       }
-      throw error;
+      return {default: createOfflineModuleFallback(importFn)};
     }
   });
 }
@@ -103,7 +259,9 @@ const WorkspaceRouter: React.FC = () => {
   // Show WelcomeBanner only after an interactive Sign-In transition (never on initial session restore).
   // Primed to false while on the hydrated Sign-In screen so zero workspace frame flashes before the banner.
   const [welcomeCompleted, setWelcomeCompleted] = useState(true);
-  // Pure visual crest fade capped strictly at 250ms — never tied to async promises
+  // Hold the #0B2545 crest splash until both min 450ms entrance AND IndexedDB hydration finish (2500ms hard cap)
+  const [minDelayDone, setMinDelayDone] = useState(false);
+  const [forceDismiss, setForceDismiss] = useState(false);
   const [crestVisible, setCrestVisible] = useState(true);
   const [crestMounted, setCrestMounted] = useState(true);
 
@@ -118,13 +276,20 @@ const WorkspaceRouter: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    const fadeTimer = window.setTimeout(() => setCrestVisible(false), 120);
-    const unmountTimer = window.setTimeout(() => setCrestMounted(false), 250);
+    const minTimer = window.setTimeout(() => setMinDelayDone(true), 450);
+    const capTimer = window.setTimeout(() => setForceDismiss(true), 2500);
     return () => {
-      window.clearTimeout(fadeTimer);
-      window.clearTimeout(unmountTimer);
+      window.clearTimeout(minTimer);
+      window.clearTimeout(capTimer);
     };
   }, []);
+
+  useEffect(() => {
+    if (!(forceDismiss || (minDelayDone && isHydrated))) return;
+    setCrestVisible(false);
+    const unmountTimer = window.setTimeout(() => setCrestMounted(false), 220);
+    return () => window.clearTimeout(unmountTimer);
+  }, [minDelayDone, isHydrated, forceDismiss]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -414,19 +579,29 @@ const WorkspaceRouter: React.FC = () => {
       {crestMounted && (
         <div
           aria-hidden="true"
-          className="fixed inset-0 z-[100] pointer-events-none flex items-center justify-center transition-opacity duration-150"
+          className="bb-boot-splash fixed inset-0 z-[100] pointer-events-none flex flex-col items-center justify-center gap-3.5"
           style={{
             opacity: crestVisible ? 1 : 0,
-            backgroundColor: 'var(--app-canvas)',
+            backgroundColor: '#0B2545',
           }}
         >
-          <div className="w-16 h-16 rounded-full p-[3px] bg-[#0B2545] shadow-md">
+          <div className="relative w-[104px] h-[104px] flex items-center justify-center">
+            <div className="bb-boot-ring absolute inset-0 rounded-full" />
             <img
               src={effectiveLogo}
               alt=""
-              className="w-full h-full rounded-full bg-white object-cover"
+              width={88}
+              height={88}
+              className="bb-boot-crest w-[88px] h-[88px] rounded-full object-cover border-2"
+              style={{backgroundColor: '#0B2545', borderColor: '#D99B26'}}
             />
           </div>
+          <p className="text-[15px] font-bold tracking-[0.02em] text-white m-0 opacity-95">
+            Biftu Bari Secondary School
+          </p>
+          <p className="text-[11px] font-medium tracking-[0.08em] uppercase text-[#F6C453] m-0 opacity-90">
+            Kore • West Arsi • Oromia
+          </p>
         </div>
       )}
     </>

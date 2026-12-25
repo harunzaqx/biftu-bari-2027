@@ -31,6 +31,9 @@ try {
  * or localStorage), and reload once guarded by sessionStorage.
  */
 async function recoverFromStaleChunk(): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
   try {
     if (sessionStorage.getItem(PRELOAD_RELOAD_GUARD_KEY) === '1') {
       return false;

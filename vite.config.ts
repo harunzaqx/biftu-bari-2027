@@ -41,8 +41,8 @@ export default defineConfig(() => {
           short_name: 'Biftu Bari',
           description:
             'Offline-first school records, attendance, grading, ID verification, and sync PWA for Biftu Bari Secondary School.',
-          theme_color: '#0B3B8C',
-          background_color: '#EFF6FF',
+          theme_color: '#0B2545',
+          background_color: '#0B2545',
           display: 'standalone',
           start_url: '/',
           scope: '/',

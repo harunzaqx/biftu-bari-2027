@@ -1,5 +1,5 @@
-import React, {useMemo, useState} from 'react';
-import {AlertTriangle, CheckCircle2, Download, FileSpreadsheet, GraduationCap, Loader2, Sparkles} from 'lucide-react';
+import React, {useEffect, useMemo, useState} from 'react';
+import {AlertTriangle, CheckCircle2, Download, FileSpreadsheet, GraduationCap, Loader2, Sparkles, WifiOff} from 'lucide-react';
 import * as XLSX from 'xlsx';
 import {AdminAiStrategyChat} from '../components/AdminAiStrategyChat';
 import {TermReadinessBanner} from '../components/TermReadinessBanner';
@@ -72,9 +72,25 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   const settings = propSettings ?? school?.settings ?? ({} as SchoolSettings);
   const isAdmin = propRole ? propRole === 'Admin' || propRole === 'MASTER_ADMIN' : school?.isAdmin ?? true;
   const showToast = school?.showToast ?? (() => {});
+  const [browserOnline, setBrowserOnline] = useState<boolean>(() =>
+    typeof navigator === 'undefined' ? true : navigator.onLine !== false,
+  );
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onOnline = () => setBrowserOnline(true);
+    const onOffline = () => setBrowserOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
+  const isOnline = (school?.isOnline ?? true) && browserOnline;
 
   const [insightLang, setInsightLang] = useState<AdminAiLanguage>('om');
   const [insightText, setInsightText] = useState('');
+  const [insightSource, setInsightSource] = useState<'cloud' | 'local' | null>(null);
   const [insightLoading, setInsightLoading] = useState(false);
   const [insightError, setInsightError] = useState('');
   const [esslceFilter, setEsslceFilter] = useState<'flagged' | 'all'>('flagged');
@@ -254,7 +270,73 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     );
   }
 
+  const handleGenerateOfflineSummary = () => {
+    setInsightError('');
+    const stats = Array.isArray(data?.subjectStats) ? data.subjectStats : [];
+    const sortedByAvg = [...stats].sort((a, b) => b.avg - a.avg);
+    const topSubjects = sortedByAvg.slice(0, 3);
+    const lowSubjects = [...stats].sort((a, b) => a.avg - b.avg).slice(0, 3);
+    const termLabel = `${settings?.academicYear || ''} ${settings?.activeSemester || ''}`.trim() || 'Current Term';
+    const topLine = topSubjects.length
+      ? topSubjects.map((s) => `${s.code} (${s.avg}%, pass ${s.passRate}%)`).join(', ')
+      : '—';
+    const lowLine = lowSubjects.length
+      ? lowSubjects.map((s) => `${s.code} (${s.avg}%, pass ${s.passRate}%)`).join(', ')
+      : '—';
+    const g12Total = esslceReadiness?.totalG12 ?? 0;
+    const g12Ready = esslceReadiness?.readyCount ?? 0;
+    const g12MissingOeb = esslceReadiness?.missingOebCount ?? 0;
+    const g12MissingPhoto = esslceReadiness?.missingPortraitCount ?? 0;
+    const g12Weak = esslceReadiness?.weakSubjectStudentCount ?? 0;
+
+    if (insightLang === 'om') {
+      setInsightText(
+        [
+          `Guduunfaa Xiinxala Of-Danda'aa (Offline) — ${termLabel}`,
+          `• Barattoota sochii irra jiran: ${data.totalActive} (Dubartoota: ${data.femalePct}%)`,
+          `• Giddugaleessa qabxii waliigalaa: ${data.totalMarksAvg}% | Reetii darbiinsaa: ${data.overallPassRate}%`,
+          `• Gosoota barnootaa ol'aanoo: ${topLine}`,
+          `• Gosoota deeggarsa barbaadan: ${lowLine}`,
+          `• Qophii Qormaata Biyyaalessaa Kutaa 12 (ESSLCE): ${g12Ready}/${g12Total} qophaa'oo dha.`,
+          `  - OEB STU ID kan hin qabne: ${g12MissingOeb} | Suuraa kan hin qabne: ${g12MissingPhoto} | Gosa barnootaa <50%: ${g12Weak}`,
+          `• Tarkaanfii: Barattoota OEB/suuraa hir'atan guutaa, gosoota gadi-aanaa irratti gargaarsa dabalataa (tutorial) qopheessaa.`,
+        ].join('\n'),
+      );
+    } else if (insightLang === 'am') {
+      setInsightText(
+        [
+          `የአካባቢያዊ (Offline) ትንታኔ ማጠቃለያ — ${termLabel}`,
+          `• ንቁ ተማሪዎች: ${data.totalActive} (ሴቶች: ${data.femalePct}%)`,
+          `• አጠቃላይ አማካይ ውጤት: ${data.totalMarksAvg}% | የማለፊያ መጠን: ${data.overallPassRate}%`,
+          `• ከፍተኛ አፈጻጸም ያላቸው ትምህርቶች: ${topLine}`,
+          `• ተጨማሪ ድጋፍ የሚፈልጉ ትምህርቶች: ${lowLine}`,
+          `• የ12ኛ ክፍል ESSLCE ዝግጁነት: ${g12Ready}/${g12Total} ዝግጁ ናቸው።`,
+          `  - OEB STU ID የጎደላቸው: ${g12MissingOeb} | ፎቶ የጎደላቸው: ${g12MissingPhoto} | <50% ትምህርት ያላቸው: ${g12Weak}`,
+          `• እርምጃዎች: የጎደሉ OEB መለያዎችን እና ፎቶዎችን ያሟሉ፣ እንዲሁም ዝቅተኛ ውጤት ባላቸው ትምህርቶች ተጨማሪ ማጠናከሪያ ትምህርት ያዘጋጁ።`,
+        ].join('\n'),
+      );
+    } else {
+      setInsightText(
+        [
+          `Offline Local Analytics Summary — ${termLabel}`,
+          `• Active Students: ${data.totalActive} (Female Share: ${data.femalePct}%)`,
+          `• Overall Mean Score: ${data.totalMarksAvg}% | Overall Pass Rate: ${data.overallPassRate}%`,
+          `• Top-Performing Subjects: ${topLine}`,
+          `• Lowest-Performing Subjects (Priority Support): ${lowLine}`,
+          `• Grade 12 ESSLCE Readiness: ${g12Ready} of ${g12Total} students ready.`,
+          `  - Missing OEB STU ID: ${g12MissingOeb} | Missing Portrait: ${g12MissingPhoto} | Sub-50% Core Subjects: ${g12Weak}`,
+          `• Recommended Actions: Complete missing OEB IDs and portraits first, then schedule targeted tutorials for the lowest-performing subjects above.`,
+        ].join('\n'),
+      );
+    }
+    setInsightSource('local');
+  };
+
   const handleGenerateInsight = async () => {
+    if (!isOnline || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+      setInsightError('Offline — Cloud AI paused. Use "Generate Offline Local Summary" below.');
+      return;
+    }
     setInsightLoading(true);
     setInsightError('');
     const res = await requestAdminAiAssist(settings.cloudSync ?? {provider: 'none', endpointUrl: '', publicKey: ''}, settings.deviceId ?? 'device', {
@@ -282,6 +364,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       return;
     }
     setInsightText(res.text);
+    setInsightSource('cloud');
   };
 
   const handleExportEsslceCsv = () => {
@@ -570,12 +653,27 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       <section className="bb-card rounded-2xl p-5 sm:p-6 space-y-3">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
-            <h2 className="text-base font-bold inline-flex items-center gap-2">
+            <h2 className="text-base font-bold inline-flex flex-wrap items-center gap-2">
               <Sparkles className="w-4 h-4" style={{color: 'var(--brand-primary)'}} />
               <span>Analytics Insights (Aggregate Only)</span>
+              {!isOnline && (
+                <span
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] font-semibold"
+                  style={{
+                    backgroundColor: 'var(--status-warning-bg)',
+                    borderColor: 'var(--status-warning-border)',
+                    color: 'var(--status-warning-text)',
+                  }}
+                >
+                  <WifiOff className="w-3 h-3" aria-hidden="true" />
+                  <span>Offline — Cloud AI paused</span>
+                </span>
+              )}
             </h2>
             <p className="text-xs mt-0.5" style={{color: 'var(--text-muted)'}}>
-              Only anonymous grade/subject totals and pass rates are sent to the server AI endpoint.
+              {isOnline
+                ? 'Only anonymous grade/subject totals and pass rates are sent to the server AI endpoint. Local summary works anytime offline.'
+                : 'Cloud AI is paused while offline. Generate an instant on-device summary directly from local IndexedDB data.'}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -591,16 +689,33 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             </select>
             <button
               type="button"
+              onClick={handleGenerateOfflineSummary}
+              className={`${!isOnline ? 'bb-btn-primary' : 'bb-btn-secondary'} inline-flex items-center gap-1.5 text-xs min-h-[40px] whitespace-nowrap`}
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>Generate Offline Local Summary</span>
+            </button>
+            <button
+              type="button"
               onClick={() => void handleGenerateInsight()}
-              disabled={insightLoading}
-              className="bb-btn-primary inline-flex items-center gap-1.5 text-xs min-h-[40px] whitespace-nowrap"
+              disabled={insightLoading || !isOnline}
+              title={!isOnline ? 'Offline — Cloud AI paused' : 'Generate cloud AI insight'}
+              className={`${isOnline ? 'bb-btn-primary' : 'bb-btn-secondary'} inline-flex items-center gap-1.5 text-xs min-h-[40px] whitespace-nowrap disabled:opacity-60`}
             >
               {insightLoading ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : !isOnline ? (
+                <WifiOff className="w-3.5 h-3.5" />
               ) : (
                 <Sparkles className="w-3.5 h-3.5" />
               )}
-              <span>{insightLoading ? 'Analyzing...' : 'Generate Insights'}</span>
+              <span>
+                {insightLoading
+                  ? 'Analyzing...'
+                  : !isOnline
+                    ? 'Offline — Cloud AI paused'
+                    : 'Generate Insights'}
+              </span>
             </button>
           </div>
         </div>
@@ -611,13 +726,25 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
         )}
         {insightText && (
           <div
-            className="rounded-xl border p-4 text-sm whitespace-pre-wrap leading-relaxed"
+            className="rounded-xl border p-4 space-y-2"
             style={{
               backgroundColor: 'var(--surface-elevated)',
               borderColor: 'var(--border-subtle)',
             }}
           >
-            {insightText}
+            {insightSource === 'local' && (
+              <div
+                className="text-[11px] font-semibold inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border"
+                style={{
+                  backgroundColor: 'var(--status-warning-bg)',
+                  borderColor: 'var(--status-warning-border)',
+                  color: 'var(--status-warning-text)',
+                }}
+              >
+                <span>On-Device Local Summary</span>
+              </div>
+            )}
+            <div className="text-sm whitespace-pre-wrap leading-relaxed">{insightText}</div>
           </div>
         )}
       </section>

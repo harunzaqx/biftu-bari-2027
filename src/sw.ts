@@ -111,11 +111,19 @@ async function matchCached(
   request: Request,
   isNavigate: boolean,
 ): Promise<Response | undefined> {
-  return (
-    (await cache.match(request, {ignoreSearch: isNavigate})) ||
-    (isNavigate ? await cache.match('/index.html') : undefined) ||
-    (isNavigate ? await cache.match('/') : undefined)
-  );
+  const direct = await cache.match(request, {ignoreSearch: isNavigate});
+  if (direct) return direct;
+  try {
+    const reqUrl = new URL(request.url);
+    const byPath = await cache.match(reqUrl.pathname, {ignoreSearch: true});
+    if (byPath) return byPath;
+  } catch {
+    // ignore URL parse error
+  }
+  if (isNavigate) {
+    return (await cache.match('/index.html')) || (await cache.match('/'));
+  }
+  return undefined;
 }
 
 /**

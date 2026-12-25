@@ -61,6 +61,7 @@ import {getEffectiveSchoolLogo} from '../utils/schoolLogo';
 import {useTelegramBackButton, useTelegramWebApp} from '../utils/telegramWebApp';
 import {AdminChatSheet} from './AdminChatSheet';
 import {ChangePasswordModal} from './ChangePasswordModal';
+import {OfflineStatusBanner} from './OfflineStatusBanner';
 import {PWAInstallBanner} from './PWAInstallBanner';
 import {PWAInstallButton} from './PWAInstallButton';
 import {QrScannerModal} from './QrScannerModal';
@@ -1970,6 +1971,8 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
             </div>
           </div>
         </header>
+
+        <OfflineStatusBanner />
 
         <PWAInstallBanner />
 

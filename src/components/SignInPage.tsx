@@ -59,6 +59,7 @@ import {
   verifyTelegramWebAppInitData,
   type TelegramWebAppAuthResult,
 } from '../utils/telegramWebApp';
+import {OfflineStatusBanner} from './OfflineStatusBanner';
 
 type SignInLang = 'en' | 'om' | 'am';
 
@@ -640,6 +641,9 @@ export const SignInPage: React.FC = () => {
       className="relative min-h-[100dvh] w-full flex flex-col justify-between overflow-x-clip bg-[#F8FAFC]"
       style={{fontFamily: ethiopicFont}}
     >
+      <div className="relative z-20 w-full">
+        <OfflineStatusBanner />
+      </div>
       {/* Optional Dynamic Campus Photo Backdrop (skipped below md: unless enabled) */}
       {campusPhotoSrc && (
         <div

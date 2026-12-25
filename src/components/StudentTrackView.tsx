@@ -32,6 +32,7 @@ import {
   renderSanitizedStudentIsoIdFaces,
   savePdfCrossPlatform,
 } from '../utils/idCardPdf';
+import {OfflineStatusBanner} from './OfflineStatusBanner';
 
 interface StudentTrackViewProps {
   data: StudentTrackData;
@@ -333,6 +334,8 @@ export const StudentTrackView: React.FC<StudentTrackViewProps> = ({
           <span className="xs:hidden sm:hidden">Exit</span>
         </button>
       </header>
+
+      <OfflineStatusBanner compact={isModal} />
 
       <main
         className={

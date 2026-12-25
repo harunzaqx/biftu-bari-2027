@@ -601,6 +601,26 @@ export const AdminAiStrategyChat: React.FC<AdminAiStrategyChatProps> = ({
       return;
     }
 
+    if (!isOnline || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+      const offlineMsg =
+        language === 'om'
+          ? 'Offline — Cloud AI yeroo ammaa dhaabbateera. Yeroo interneetiin deebi’u irra deebi’aa yaalaa; xiinxala fi gabateewwan local IndexedDB irraa itti fufanii hojjetu.'
+          : language === 'am'
+            ? 'ከመስመር ውጭ — የክላውድ AI ጊዜያዊ ቆሟል። ኢንተርኔት ሲመለስ እንደገና ይሞክሩ፤ አካባቢያዊ ገበታዎችና ማጠቃለያዎች ከIndexedDB መሥራታቸውን ይቀጥላሉ።'
+            : 'Offline — Cloud AI paused. Reconnect to send AI strategy prompts; all local charts, tables, and on-device summaries continue working from IndexedDB.';
+      setError(offlineMsg);
+      setMessages([
+        ...baseHistory,
+        userMsg,
+        {
+          id: `m-${Date.now() + 1}`,
+          role: 'model',
+          text: offlineMsg,
+        },
+      ]);
+      return;
+    }
+
     const modelId = `m-${Date.now() + 1}`;
     const nextHistory = [...baseHistory, userMsg];
     setMessages(nextHistory);
