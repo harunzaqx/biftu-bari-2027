@@ -57,6 +57,7 @@ import type {
 } from '../types/school';
 import {OPEN_ASSISTANT_EVENT} from '../utils/assistantContext';
 import {formatShortTime} from '../utils/ethiopianDate';
+import {MasterLockoutOverrideCard} from '../components/MasterLockoutOverrideCard';
 import {RelaxLoungePanel} from '../components/RelaxLoungePanel';
 import {clearRelaxDeepLinkParams, readRelaxDeepLink} from '../services/relaxService';
 
@@ -1022,7 +1023,9 @@ export const SovereignCommandView: React.FC = () => {
 
       {/* TAB 2: STANDARD ADMINS (#1, #2...) */}
       {tab === 'admins' && (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+        <div className="space-y-4">
+          <MasterLockoutOverrideCard />
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
           <section className="bb-card rounded-2xl p-4 lg:col-span-2 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <div>
@@ -1169,7 +1172,8 @@ export const SovereignCommandView: React.FC = () => {
             >
               Provision Admin #{admins.length + 1}
             </button>
-          </form>
+            </form>
+          </div>
         </div>
       )}
 

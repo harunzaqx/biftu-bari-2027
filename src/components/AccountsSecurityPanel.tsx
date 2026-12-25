@@ -25,6 +25,7 @@ import {
   X,
 } from 'lucide-react';
 import {useSchool} from '../context/SchoolContext';
+import {MasterLockoutOverrideCard} from './MasterLockoutOverrideCard';
 import {
   decryptCredentialBundle,
   encryptCredentialBundle,
@@ -969,6 +970,9 @@ export const AccountsSecurityPanel: React.FC = () => {
           </div>
         </section>
       )}
+
+      {/* 0.5. MASTER_ADMIN ONLY: Lockout & Reset Cooldown Override */}
+      {isMasterAdmin && <MasterLockoutOverrideCard />}
 
       {/* 1. Admin Connected Devices & Login Activity */}
       {isAdmin && (

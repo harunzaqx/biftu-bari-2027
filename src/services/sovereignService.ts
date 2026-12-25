@@ -688,3 +688,47 @@ export async function changeMasterAdminPassword(
   }
 }
 
+export async function clearCloudAuthLockout(
+  cloudSync: CloudSyncConfig,
+  deviceId: string,
+  payload: {
+    username?: string;
+    clearSignInLockout?: boolean;
+    clearResetCooldown?: boolean;
+    customCooldownMinutes?: number;
+  },
+): Promise<{
+  ok: boolean;
+  message?: string;
+  updatedTokenRows?: number;
+  cooldownMinutes?: number | null;
+  error?: string;
+}> {
+  const base = getBase(cloudSync);
+  if (!base) return {ok: false, error: 'Cloud sync is not configured.'};
+  try {
+    const res = await fetch(`${base}/admin/auth/clear-lockout`, {
+      method: 'POST',
+      headers: masterHeaders(cloudSync, deviceId, true),
+      body: JSON.stringify(payload),
+    });
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      message?: string;
+      updatedTokenRows?: number;
+      cooldownMinutes?: number | null;
+      error?: string;
+    } | null;
+    if (!res.ok || !data?.ok) {
+      return {ok: false, error: data?.error || `HTTP ${res.status}`};
+    }
+    return {
+      ok: true,
+      message: data.message,
+      updatedTokenRows: data.updatedTokenRows,
+      cooldownMinutes: data.cooldownMinutes,
+    };
+  } catch {
+    return {ok: false, error: 'Could not reach cloud server to clear lockout.'};
+  }
+}

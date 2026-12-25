@@ -700,6 +700,39 @@ export async function clearOfflineAuthLockout(username: string): Promise<void> {
   await writeLockoutMap(map);
 }
 
+export interface LockedSignInAccountEntry {
+  username: string;
+  attempts: number;
+  lockedUntil: number;
+  remainingSeconds: number;
+}
+
+export async function getAllOfflineAuthLockouts(): Promise<LockedSignInAccountEntry[]> {
+  const map = await readLockoutMap();
+  const now = Date.now();
+  return Object.entries(map)
+    .map(([username, entry]) => {
+      const lockedUntil = Number(entry?.lockedUntil || 0);
+      const remainingMs = lockedUntil > now ? lockedUntil - now : 0;
+      return {
+        username,
+        attempts: Number(entry?.attempts || 0),
+        lockedUntil,
+        remainingSeconds: remainingMs > 0 ? Math.ceil(remainingMs / 1000) : 0,
+      };
+    })
+    .filter((item) => item.remainingSeconds > 0 || item.attempts > 0)
+    .sort((a, b) => b.remainingSeconds - a.remainingSeconds || b.attempts - a.attempts);
+}
+
+export async function clearAllOfflineAuthLockouts(): Promise<number> {
+  const map = await readLockoutMap();
+  const count = Object.keys(map).length;
+  if (count === 0) return 0;
+  await writeLockoutMap({});
+  return count;
+}
+
 export interface ReadOnlyRegistryLookup {
   hasLocalDb: boolean;
   exists: boolean;

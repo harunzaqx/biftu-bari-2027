@@ -10350,6 +10350,149 @@ function checkMasterLoginRateLimit(clientKey: string, nowMs: number): boolean {
   return true;
 }
 
+async function handlePostAdminClearLockout(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  const denied = await enforceMasterOnlyRequest(request, env, corsHeaders);
+  if (denied) return denied;
+
+  let body: {
+    username?: string;
+    clearSignInLockout?: boolean;
+    clearResetCooldown?: boolean;
+    customCooldownMinutes?: number;
+  } = {};
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return jsonResponse({ok: false, error: 'Invalid JSON body.'}, 400, corsHeaders);
+  }
+
+  const rawUsername = typeof body.username === 'string' ? body.username.trim() : '';
+  const cleanUsername = rawUsername.toLowerCase();
+  const clearSignIn = Boolean(body.clearSignInLockout);
+  const clearResetCooldown = Boolean(body.clearResetCooldown);
+
+  if (!clearSignIn && !clearResetCooldown) {
+    return jsonResponse(
+      {ok: false, error: 'Specify clearSignInLockout or clearResetCooldown.'},
+      400,
+      corsHeaders,
+    );
+  }
+
+  const nowMs = Date.now();
+  const actions: string[] = [];
+  let updatedTokenRows = 0;
+  let clearedRateKeys = 0;
+
+  if (clearSignIn) {
+    if (cleanUsername) {
+      for (const k of Array.from(masterLoginRateLimitMap.keys())) {
+        if (k.toLowerCase().includes(cleanUsername)) {
+          masterLoginRateLimitMap.delete(k);
+          clearedRateKeys += 1;
+        }
+      }
+      // Also clear global isolate IP rate-limit buckets so accidental testing doesn't block
+      if (clearedRateKeys === 0) {
+        clearedRateKeys = masterLoginRateLimitMap.size;
+        masterLoginRateLimitMap.clear();
+      }
+      try {
+        const res = await env.DB.prepare(
+          `UPDATE password_reset_tokens SET failed_attempts = 0 WHERE LOWER(username) = ?`,
+        )
+          .bind(cleanUsername)
+          .run();
+        updatedTokenRows += Number((res as {meta?: {changes?: number}}).meta?.changes || 0);
+      } catch {
+        // ignore if table absent
+      }
+      actions.push(`Cleared sign-in lockout for ${rawUsername}`);
+    } else {
+      clearedRateKeys = masterLoginRateLimitMap.size;
+      masterLoginRateLimitMap.clear();
+      try {
+        const res = await env.DB.prepare(`UPDATE password_reset_tokens SET failed_attempts = 0`).run();
+        updatedTokenRows += Number((res as {meta?: {changes?: number}}).meta?.changes || 0);
+      } catch {
+        // ignore if table absent
+      }
+      actions.push('Cleared all cloud sign-in lockouts');
+    }
+  }
+
+  let appliedCooldownMinutes: number | null = null;
+  let nextResendAtIso: string | null = null;
+
+  if (clearResetCooldown) {
+    if (!cleanUsername) {
+      return jsonResponse(
+        {ok: false, error: 'Username is required to adjust password-reset resend cooldown.'},
+        400,
+        corsHeaders,
+      );
+    }
+    const rawMins = body.customCooldownMinutes;
+    const mins =
+      typeof rawMins === 'number' && Number.isFinite(rawMins)
+        ? Math.max(0, Math.min(60, Math.round(rawMins)))
+        : 0;
+    appliedCooldownMinutes = mins;
+    nextResendAtIso = new Date(nowMs + mins * 60_000).toISOString();
+
+    const res = await env.DB.prepare(
+      `UPDATE password_reset_tokens
+       SET next_resend_at = ?
+       WHERE LOWER(username) = ?`,
+    )
+      .bind(nextResendAtIso, cleanUsername)
+      .run();
+    const changed = Number((res as {meta?: {changes?: number}}).meta?.changes || 0);
+    updatedTokenRows += changed;
+    actions.push(
+      mins === 0
+        ? `Allowed immediate password-reset resend for ${rawUsername}`
+        : `Set password-reset resend cooldown to ${mins} minute(s) for ${rawUsername}`,
+    );
+  }
+
+  const summary = actions.join(' • ');
+  await recordAuditEvent(env, {
+    actionType: 'UPDATED',
+    collection: 'credentials',
+    recordId: cleanUsername || 'ALL_ACCOUNTS',
+    summary,
+    actorId: 'master-harun-zaqx',
+    actorName: env.MASTER_ADMIN_USERNAME || 'Harun_ZaqX',
+    actorRole: 'MASTER_ADMIN',
+    afterJson: JSON.stringify({
+      username: rawUsername || 'All accounts',
+      signInLockoutCleared: clearSignIn,
+      resetCooldownAdjusted: clearResetCooldown,
+      cooldownMinutes: appliedCooldownMinutes,
+      updatedRecords: updatedTokenRows,
+    }),
+  });
+
+  return jsonResponse(
+    {
+      ok: true,
+      username: rawUsername || null,
+      clearedRateKeys,
+      updatedTokenRows,
+      cooldownMinutes: appliedCooldownMinutes,
+      nextResendAt: nextResendAtIso,
+      message: summary,
+    },
+    200,
+    corsHeaders,
+  );
+}
+
 function buildExactMasterLoginCors(
   request: Request,
   env: Env,
@@ -12063,6 +12206,13 @@ export default {
       if (pathname === '/devices/manage') {
         if (request.method === 'POST') {
           return await handlePostDevicesManage(request, env, corsHeaders);
+        }
+        return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
+      }
+
+      if (pathname === '/admin/auth/clear-lockout') {
+        if (request.method === 'POST') {
+          return await handlePostAdminClearLockout(request, env, corsHeaders);
         }
         return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
       }

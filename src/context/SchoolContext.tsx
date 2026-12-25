@@ -14,7 +14,9 @@ import {
   buildDemoSeedData,
 } from '../data/defaults';
 import {
+  clearAllOfflineAuthLockouts,
   clearOfflineAuthLockout,
+  getAllOfflineAuthLockouts,
   getOfflineAuthLockoutStatus,
   loadDecryptedCredentialsVault,
   loadSnapshotFromStorageWithStatus,
@@ -24,6 +26,7 @@ import {
   recordOfflineAuthFailure,
   saveEncryptedCredentialsVault,
   saveSnapshotToStorage,
+  type LockedSignInAccountEntry,
 } from '../services/indexedDb';
 import {
   purgeRemoteRecycleBinItem,
@@ -873,6 +876,10 @@ interface SchoolContextValue {
     signOutOtherDevices?: boolean;
   }) => Promise<{ok: boolean; message: string}>;
   verifyActiveMasterPassword: (password: string) => Promise<{ok: boolean; message: string}>;
+  getLockedSignInAccounts: () => Promise<LockedSignInAccountEntry[]>;
+  clearSignInLockout: (
+    targetUsername?: string,
+  ) => Promise<{ok: boolean; clearedCount: number; message: string}>;
   // Connected Devices (Admin)
   connectedDevices: DeviceSessionRecord[];
   deviceCounts: {active: number; loggedOut: number; banned: number};
@@ -2374,13 +2381,15 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         return {ok: false, message: 'Invalid credentials.'};
       }
 
-      // Persistent offline brute-force lockout check
-      const lockout = await getOfflineAuthLockoutStatus(cleanUser);
-      if (lockout.remainingSeconds > 0) {
-        return {
-          ok: false,
-          message: `Too many failed attempts. Offline sign-in is locked: ${formatLockoutCountdown(lockout.remainingSeconds)}.`,
-        };
+      // Persistent offline brute-force lockout check (MASTER_ADMIN harun_zaqx is never locally locked out)
+      if (cleanUser !== 'harun_zaqx') {
+        const lockout = await getOfflineAuthLockoutStatus(cleanUser);
+        if (lockout.remainingSeconds > 0) {
+          return {
+            ok: false,
+            message: `Too many failed attempts. Offline sign-in is locked: ${formatLockoutCountdown(lockout.remainingSeconds)}.`,
+          };
+        }
       }
 
       // Decrypt credentials vault strictly in memory on demand if locked
@@ -5854,6 +5863,32 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     [enforceDeviceBan],
   );
 
+  const getLockedSignInAccounts = useCallback(async (): Promise<LockedSignInAccountEntry[]> => {
+    return await getAllOfflineAuthLockouts();
+  }, []);
+
+  const clearSignInLockout = useCallback(
+    async (
+      targetUsername?: string,
+    ): Promise<{ok: boolean; clearedCount: number; message: string}> => {
+      const clean = (targetUsername || '').trim();
+      if (clean) {
+        await clearOfflineAuthLockout(clean);
+        const msg = `Cleared local sign-in lockout for ${clean}.`;
+        showToast(msg);
+        return {ok: true, clearedCount: 1, message: msg};
+      }
+      const clearedCount = await clearAllOfflineAuthLockouts();
+      const msg =
+        clearedCount > 0
+          ? `Cleared ${clearedCount} local sign-in lockout(s).`
+          : 'No active local sign-in lockouts found.';
+      showToast(msg);
+      return {ok: true, clearedCount, message: msg};
+    },
+    [showToast],
+  );
+
   const toggleTeacherCanEnrollStudents = useCallback(
     async (
       accountId: string,
@@ -7953,6 +7988,8 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     changeCurrentPassword,
     adminResetAccountPassword,
     verifyActiveMasterPassword,
+    getLockedSignInAccounts,
+    clearSignInLockout,
     connectedDevices,
     deviceCounts,
     isLoadingDevices,
