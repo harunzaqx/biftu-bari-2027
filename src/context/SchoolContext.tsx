@@ -135,6 +135,7 @@ import {
   findDuplicateOebStuCode,
   isValidGrade8AdmissionCode,
   isValidOebStuCode,
+  isValidEthiopianPhone,
   normalizeFan,
   normalizeFin,
   normalizePhone,
@@ -836,6 +837,7 @@ interface SchoolContextValue {
     studentId?: string;
     password: string;
     recoveryPin?: string;
+    recoveryPhone?: string;
     canEnrollStudents?: boolean;
   }) => Promise<{ok: boolean; message: string; synced?: boolean}>;
   upsertStudentPortalCredential: (
@@ -847,6 +849,10 @@ interface SchoolContextValue {
     accountId: string,
     disabled: boolean,
   ) => Promise<{ok: boolean; message: string}>;
+  updateAccountRecoveryPhone: (
+    accountId: string,
+    recoveryPhone: string,
+  ) => Promise<{ok: boolean; message: string}>;
   toggleTeacherCanEnrollStudents: (
     accountId: string,
     allow: boolean,
@@ -857,13 +863,16 @@ interface SchoolContextValue {
     newPassword: string,
     newRecoveryPin?: string,
     signOutOtherDevices?: boolean,
+    recoveryPhone?: string,
   ) => Promise<{ok: boolean; message: string}>;
   adminResetAccountPassword: (params: {
     accountId: string;
     newPassword: string;
     newRecoveryPin?: string;
+    recoveryPhone?: string;
     signOutOtherDevices?: boolean;
   }) => Promise<{ok: boolean; message: string}>;
+  verifyActiveMasterPassword: (password: string) => Promise<{ok: boolean; message: string}>;
   // Connected Devices (Admin)
   connectedDevices: DeviceSessionRecord[];
   deviceCounts: {active: number; loggedOut: number; banned: number};
@@ -1289,8 +1298,10 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
 
   useEffect(() => {
     const rawTheme = snapshot.settings.theme || 'blue-white';
+    const isSovereignTheme =
+      rawTheme === 'sovereign-obsidian-gold' || rawTheme === 'sovereign-cyber-matrix';
     const theme: ThemeMode =
-      rawTheme === 'sovereign-crimson-emerald' &&
+      isSovereignTheme &&
       !(session.isUnlocked && session.role === 'MASTER_ADMIN' && !session.impersonatingRole)
         ? 'blue-white'
         : rawTheme;
@@ -1299,13 +1310,15 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     if (metaTheme) {
       metaTheme.setAttribute(
         'content',
-        theme === 'sovereign-crimson-emerald'
-          ? '#6E1419'
-          : theme === 'dark'
-            ? '#0D1628'
-            : theme === 'light'
-              ? '#FFFFFF'
-              : '#0B3B8C',
+        theme === 'sovereign-obsidian-gold'
+          ? '#050811'
+          : theme === 'sovereign-cyber-matrix'
+            ? '#020408'
+            : theme === 'dark'
+              ? '#0D1628'
+              : theme === 'light'
+                ? '#FFFFFF'
+                : '#0B3B8C',
       );
     }
   }, [snapshot.settings.theme, session.isUnlocked, session.role, session.impersonatingRole]);
@@ -1810,8 +1823,11 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     // Clear cached media thumbnails and wipe decrypted credentials from memory immediately
     void clearCachedMediaThumbnails().catch(() => {});
     wipeDecryptedCredentialsFromMemory();
-    // Revert exclusive Sovereign theme immediately when locking workspace
-    if (snapshotRef.current.settings.theme === 'sovereign-crimson-emerald') {
+    // Revert exclusive Sovereign themes immediately when locking workspace
+    if (
+      snapshotRef.current.settings.theme === 'sovereign-obsidian-gold' ||
+      snapshotRef.current.settings.theme === 'sovereign-cyber-matrix'
+    ) {
       setSnapshot((curr) => ({
         ...curr,
         settings: {...curr.settings, theme: 'blue-white'},
@@ -2177,7 +2193,10 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       activeAccountEpochRef.current = 0;
       void clearCachedMediaThumbnails().catch(() => {});
       wipeDecryptedCredentialsFromMemory();
-      if (snapshotRef.current.settings.theme === 'sovereign-crimson-emerald') {
+      if (
+        snapshotRef.current.settings.theme === 'sovereign-obsidian-gold' ||
+        snapshotRef.current.settings.theme === 'sovereign-cyber-matrix'
+      ) {
         setSnapshot((curr) => ({
           ...curr,
           settings: {...curr.settings, theme: 'blue-white'},
@@ -2540,8 +2559,15 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           credentials: availableCredentials,
           syncOutbox: upgradedOutbox,
           settings: isMaster
-            ? {...curr.settings, theme: 'sovereign-crimson-emerald'}
-            : curr.settings.theme === 'sovereign-crimson-emerald'
+            ? {
+                ...curr.settings,
+                theme:
+                  curr.settings.theme === 'sovereign-cyber-matrix'
+                    ? 'sovereign-cyber-matrix'
+                    : 'sovereign-obsidian-gold',
+              }
+            : curr.settings.theme === 'sovereign-obsidian-gold' ||
+                curr.settings.theme === 'sovereign-cyber-matrix'
               ? {...curr.settings, theme: 'blue-white'}
               : curr.settings,
         }));
@@ -2616,7 +2642,13 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           setSnapshot((curr) => ({
             ...curr,
             credentials: availableCredentials,
-            settings: {...curr.settings, theme: 'sovereign-crimson-emerald'},
+            settings: {
+              ...curr.settings,
+              theme:
+                curr.settings.theme === 'sovereign-cyber-matrix'
+                  ? 'sovereign-cyber-matrix'
+                  : 'sovereign-obsidian-gold',
+            },
           }));
           const nextSession: SessionState = {
             isUnlocked: true,
@@ -2668,8 +2700,11 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     activeAccountEpochRef.current = 0;
     void clearCachedMediaThumbnails().catch(() => {});
     wipeDecryptedCredentialsFromMemory();
-    // Revert exclusive Sovereign theme immediately on Sign Out
-    if (snapshotRef.current.settings.theme === 'sovereign-crimson-emerald') {
+    // Revert exclusive Sovereign themes immediately on Sign Out
+    if (
+      snapshotRef.current.settings.theme === 'sovereign-obsidian-gold' ||
+      snapshotRef.current.settings.theme === 'sovereign-cyber-matrix'
+    ) {
       setSnapshot((curr) => ({
         ...curr,
         settings: {...curr.settings, theme: 'blue-white'},
@@ -2939,10 +2974,9 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
 
   // Preferences
   const setTheme = useCallback((theme: ThemeMode) => {
-    if (
-      theme === 'sovereign-crimson-emerald' &&
-      sessionRef.current.role !== 'MASTER_ADMIN'
-    ) {
+    const isSovereignTheme =
+      theme === 'sovereign-obsidian-gold' || theme === 'sovereign-cyber-matrix';
+    if (isSovereignTheme && sessionRef.current.role !== 'MASTER_ADMIN') {
       return;
     }
     setSnapshot((curr) => ({...curr, settings: {...curr.settings, theme}}));
@@ -5469,10 +5503,14 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       studentId?: string;
       password: string;
       recoveryPin?: string;
+      recoveryPhone?: string;
       canEnrollStudents?: boolean;
     }): Promise<{ok: boolean; message: string; synced?: boolean}> => {
       if (!isAdmin) {
         return {ok: false, message: 'Only Admin accounts can manage user accounts.'};
+      }
+      if (params.role === 'Admin' && sessionRef.current.role !== 'MASTER_ADMIN') {
+        return {ok: false, message: 'Only Master Admin can create or edit Admin accounts.'};
       }
       const cleanUsername = params.username.trim().toLowerCase();
       if (!cleanUsername) {
@@ -5505,6 +5543,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         studentId: params.studentId,
         password: params.password,
         recoveryPin: params.recoveryPin?.trim() || undefined,
+        recoveryPhone: params.recoveryPhone?.trim() || existingById?.recoveryPhone || undefined,
         disabled: existingById?.disabled ?? false,
         canEnrollStudents:
           params.role === 'Teacher'
@@ -5615,6 +5654,9 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       if (target.accountId === sessionRef.current.accountId && disabled) {
         return {ok: false, message: 'You cannot disable the active Admin account.'};
       }
+      if (!isMasterAdmin && (target.role === 'Admin' || target.role === 'MASTER_ADMIN')) {
+        return {ok: false, message: 'Only Master Admin can disable or enable Admin accounts.'};
+      }
       const now = new Date().toISOString();
       const updated: SchoolCredential = {
         ...target,
@@ -5666,7 +5708,150 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       showToast(msg);
       return {ok: true, message: msg};
     },
-    [enforceDeviceBan, flushSaveNow, isAdmin, showToast],
+    [enforceDeviceBan, flushSaveNow, isAdmin, isMasterAdmin, showToast],
+  );
+
+  const updateAccountRecoveryPhone = useCallback(
+    async (
+      accountId: string,
+      recoveryPhone: string,
+    ): Promise<{ok: boolean; message: string}> => {
+      if (!isAdmin) {
+        return {ok: false, message: 'Only Admin accounts can update recovery phone numbers.'};
+      }
+      const target = snapshotRef.current.credentials.find(
+        (c) => c.accountId === accountId && !c.deletedAt,
+      );
+      if (!target) {
+        return {ok: false, message: 'Account not found.'};
+      }
+      if (!isMasterAdmin && (target.role === 'Admin' || target.role === 'MASTER_ADMIN')) {
+        return {
+          ok: false,
+          message: 'Only Master Admin can update recovery phone numbers for Admin accounts.',
+        };
+      }
+      const cleanPhone = recoveryPhone.trim() ? normalizePhone(recoveryPhone) : '';
+      if (cleanPhone && !isValidEthiopianPhone(cleanPhone)) {
+        return {
+          ok: false,
+          message: 'Enter a valid Ethiopian phone number (e.g., 0912345678 or +251912345678).',
+        };
+      }
+      const now = new Date().toISOString();
+      const updated: SchoolCredential = {
+        ...target,
+        recoveryPhone: cleanPhone || undefined,
+        updatedAt: now,
+        deviceId: deviceIdRef.current,
+      };
+      snapshotRef.current = {
+        ...snapshotRef.current,
+        credentials: snapshotRef.current.credentials.map((c) =>
+          c.accountId === updated.accountId ? updated : c,
+        ),
+        syncOutbox: enqueueOutbox(
+          snapshotRef.current.syncOutbox,
+          'credentials',
+          updated.accountId,
+          'upsert',
+          updated,
+        ),
+      };
+      setSnapshot(snapshotRef.current);
+      await flushSaveNow();
+
+      const cloudCfg = snapshotRef.current.settings.cloudSync;
+      if (navigator.onLine && cloudCfg.enabled && normalizeEndpoint(cloudCfg.endpointUrl)) {
+        const pushRes = await pushRemoteCredentials(cloudCfg, [updated], deviceIdRef.current);
+        if (pushRes.banned) {
+          await enforceDeviceBan(pushRes.banReason);
+          return {ok: false, message: 'This device has been banned by the school Admin.'};
+        }
+        if (pushRes.ok) {
+          setSnapshot((curr) => ({
+            ...curr,
+            syncOutbox: curr.syncOutbox.filter(
+              (item) => !(item.collection === 'credentials' && item.recordId === updated.accountId),
+            ),
+          }));
+          const msg = cleanPhone
+            ? 'Recovery phone updated • Synced to cloud'
+            : 'Recovery phone cleared • Synced to cloud';
+          showToast(msg);
+          return {ok: true, message: msg};
+        }
+      }
+      const msg = cleanPhone
+        ? 'Recovery phone updated • Saved offline'
+        : 'Recovery phone cleared • Saved offline';
+      showToast(msg);
+      return {ok: true, message: msg};
+    },
+    [enforceDeviceBan, flushSaveNow, isAdmin, isMasterAdmin, showToast],
+  );
+
+  const verifyActiveMasterPassword = useCallback(
+    async (password: string): Promise<{ok: boolean; message: string}> => {
+      if (
+        sessionRef.current.role !== 'MASTER_ADMIN' &&
+        sessionRef.current.username?.trim().toLowerCase() !== 'harun_zaqx'
+      ) {
+        return {ok: false, message: 'Master Admin access required.'};
+      }
+      if (!password) {
+        return {ok: false, message: 'Enter your Master Admin password.'};
+      }
+      const cloudCfg = snapshotRef.current.settings.cloudSync;
+      const masterEndpoint = normalizeEndpoint(
+        cloudCfg.endpointUrl ||
+          resolveCloudflareSyncUrl() ||
+          DEFAULT_CLOUDFLARE_SYNC_URL,
+      );
+      if (navigator.onLine && masterEndpoint) {
+        const res = await authenticateMasterAdmin(
+          masterEndpoint,
+          {
+            username: sessionRef.current.username || 'Harun_ZaqX',
+            password,
+            deviceId: deviceIdRef.current,
+            deviceLabel: getDefaultDeviceLabel(),
+            platformSummary: getDevicePlatformSummary(),
+          },
+          cloudCfg.publicKey,
+        );
+        if (res.banned) {
+          await enforceDeviceBan(res.banReason);
+          return {ok: false, message: 'This device has been banned by the school Admin.'};
+        }
+        if (res.ok) {
+          return {ok: true, message: 'Capture unlocked for 60 seconds.'};
+        }
+        if (res.rateLimited) {
+          return {ok: false, message: res.error || 'Too many attempts. Wait a minute.'};
+        }
+        // Only fall through to local check if network error is suspected; invalid credentials reject immediately
+        if (res.error && !/network|fetch|reach|timeout/i.test(res.error)) {
+          return {ok: false, message: res.error || 'Incorrect Master Admin password.'};
+        }
+      }
+      const localMaster = snapshotRef.current.credentials.find(
+        (c) =>
+          !c.deletedAt &&
+          (c.role === 'MASTER_ADMIN' ||
+            c.username.trim().toLowerCase() === 'harun_zaqx'),
+      );
+      if (localMaster && (await verifyCredentialPassword(localMaster, password))) {
+        return {ok: true, message: 'Capture unlocked for 60 seconds.'};
+      }
+      return {
+        ok: false,
+        message: navigator.onLine
+          ? 'Incorrect Master Admin password.'
+          : 'Connect online to verify Master Admin capture unlock.',
+      };
+    },
+    [enforceDeviceBan],
   );
 
   const toggleTeacherCanEnrollStudents = useCallback(
@@ -5756,6 +5941,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       newPassword: string,
       newRecoveryPin?: string,
       signOutOtherDevices = false,
+      recoveryPhone?: string,
     ) => {
       if (sessionRef.current.role === 'MASTER_ADMIN') {
         if (!navigator.onLine) {
@@ -5775,6 +5961,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           currentPassword,
           newPassword,
           newRecoveryPin: newRecoveryPin?.trim() ? newRecoveryPin.trim() : undefined,
+          recoveryPhone: typeof recoveryPhone === 'string' ? recoveryPhone.trim() : undefined,
           signOutOtherDevices,
         });
         if (!res.ok) {
@@ -5794,8 +5981,8 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         return {
           ok: true,
           message: signOutOtherDevices
-            ? 'Password updated securely on cloud • Other devices signed out.'
-            : 'Password updated securely on cloud.',
+            ? 'Password & recovery settings updated securely on cloud • Other devices signed out.'
+            : 'Password & recovery settings updated securely on cloud.',
         };
       }
 
@@ -5814,6 +6001,9 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         newPassword,
         deviceIdRef.current,
         newRecoveryPin?.trim() ? newRecoveryPin.trim() : undefined,
+        {
+          recoveryPhone: typeof recoveryPhone === 'string' ? recoveryPhone : undefined,
+        },
       );
       activeAccountEpochRef.current = Math.max(1, Number(updated.sessionEpoch || 1));
       snapshotRef.current = {
@@ -5871,6 +6061,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       accountId: string;
       newPassword: string;
       newRecoveryPin?: string;
+      recoveryPhone?: string;
       signOutOtherDevices?: boolean;
     }) => {
       if (!isAdmin) {
@@ -5889,6 +6080,9 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         params.newPassword,
         deviceIdRef.current,
         params.newRecoveryPin?.trim() ? params.newRecoveryPin.trim() : undefined,
+        {
+          recoveryPhone: typeof params.recoveryPhone === 'string' ? params.recoveryPhone : undefined,
+        },
       );
       if (target.accountId === sessionRef.current.accountId) {
         activeAccountEpochRef.current = Math.max(1, Number(updated.sessionEpoch || 1));
@@ -7753,10 +7947,12 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     upsertCredential,
     upsertStudentPortalCredential,
     toggleAccountDisabled,
+    updateAccountRecoveryPhone,
     toggleTeacherCanEnrollStudents,
     importCredentialsList,
     changeCurrentPassword,
     adminResetAccountPassword,
+    verifyActiveMasterPassword,
     connectedDevices,
     deviceCounts,
     isLoadingDevices,

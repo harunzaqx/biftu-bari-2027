@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS school_credentials (
   password_salt TEXT NOT NULL,
   password_hash TEXT NOT NULL,
   recovery_pin_hash TEXT NOT NULL,
+  recovery_phone TEXT,
   disabled INTEGER NOT NULL DEFAULT 0,
   can_enroll_students INTEGER NOT NULL DEFAULT 0,
   session_epoch INTEGER NOT NULL DEFAULT 1,

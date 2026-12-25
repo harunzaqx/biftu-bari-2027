@@ -62,6 +62,7 @@ export const SettingsView: React.FC = () => {
     snapshot,
     session,
     isAdmin,
+    isMasterAdmin,
     setTheme,
     setCalendarDisplayMode,
     updateSettings,
@@ -1134,12 +1135,18 @@ export const SettingsView: React.FC = () => {
         <div className="p-4 pt-2 grid grid-cols-1 md:grid-cols-2 gap-6">
           <div className="space-y-2">
             <span className="text-xs font-semibold">Application Theme</span>
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
               {(
                 [
-                  {id: 'blue-white', label: 'Blue & White'},
-                  {id: 'light', label: 'Light'},
-                  {id: 'dark', label: 'Dark'},
+                  ...(isMasterAdmin
+                    ? [
+                        {id: 'sovereign-obsidian-gold' as ThemeMode, label: 'Obsidian Gold'},
+                        {id: 'sovereign-cyber-matrix' as ThemeMode, label: 'Cyber Matrix'},
+                      ]
+                    : []),
+                  {id: 'blue-white' as ThemeMode, label: 'Blue & White'},
+                  {id: 'light' as ThemeMode, label: 'Light'},
+                  {id: 'dark' as ThemeMode, label: 'Dark'},
                 ] as Array<{id: ThemeMode; label: string}>
               ).map((t) => {
                 const active = settings.theme === t.id;

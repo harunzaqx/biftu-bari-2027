@@ -1,4 +1,9 @@
-export type ThemeMode = 'blue-white' | 'light' | 'dark' | 'sovereign-crimson-emerald';
+export type ThemeMode =
+  | 'blue-white'
+  | 'light'
+  | 'dark'
+  | 'sovereign-obsidian-gold'
+  | 'sovereign-cyber-matrix';
 
 export type CalendarDisplayMode = 'dual' | 'ec' | 'gc';
 
@@ -47,6 +52,7 @@ export interface SchoolCredential {
   passwordHash: string; // base64 PBKDF2-SHA256
   iterations?: number; // PBKDF2-SHA256 iteration count (defaults to 100000 for legacy records)
   recoveryPinHash: string; // base64 salted hash (salt:hash or salt:hash:iterations) or 'NONE'
+  recoveryPhone?: string; // Normalized Ethiopian phone (+251... or 09...) for cloud password reset
   disabled?: boolean;
   canEnrollStudents?: boolean;
   sessionEpoch?: number;

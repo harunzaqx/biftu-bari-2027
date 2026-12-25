@@ -1095,6 +1095,7 @@ export async function pushRemoteCredentials(
         ? {iterations: Math.floor(c.iterations)}
         : {}),
       recoveryPinHash: c.recoveryPinHash || 'NONE',
+      ...(c.recoveryPhone?.trim() ? {recoveryPhone: c.recoveryPhone.trim()} : {}),
       disabled: Boolean(c.disabled),
       ...(c.role === 'Teacher'
         ? {canEnrollStudents: Boolean(c.canEnrollStudents)}
@@ -1170,6 +1171,7 @@ export async function pushRemoteCredentials(
             password_salt: c.passwordSalt,
             password_hash: c.passwordHash,
             recovery_pin_hash: c.recoveryPinHash || 'NONE',
+            recovery_phone: c.recoveryPhone?.trim() || null,
             disabled: Boolean(c.disabled),
             session_epoch: Math.max(1, Number(c.sessionEpoch || 1)),
             password_updated_at: c.passwordUpdatedAt,

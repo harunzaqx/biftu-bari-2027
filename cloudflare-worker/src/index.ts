@@ -138,6 +138,7 @@ interface CredentialRow {
   password_hash: string;
   iterations?: number | null;
   recovery_pin_hash: string;
+  recovery_phone?: string | null;
   disabled: number | null;
   can_enroll_students?: number | null;
   session_epoch: number | null;
@@ -158,6 +159,7 @@ interface CredentialPayload {
   passwordHash: string;
   iterations?: number;
   recoveryPinHash: string;
+  recoveryPhone?: string;
   disabled?: boolean;
   canEnrollStudents?: boolean;
   sessionEpoch?: number;
@@ -472,6 +474,12 @@ async function ensureSchemaUpgrades(db: D1Database): Promise<void> {
     if (!(await tableHasColumn(db, 'school_credentials', 'iterations'))) {
       await db
         .prepare(`ALTER TABLE school_credentials ADD COLUMN iterations INTEGER`)
+        .run()
+        .catch(() => {});
+    }
+    if (!(await tableHasColumn(db, 'school_credentials', 'recovery_phone'))) {
+      await db
+        .prepare(`ALTER TABLE school_credentials ADD COLUMN recovery_phone TEXT`)
         .run()
         .catch(() => {});
     }
@@ -1266,7 +1274,7 @@ async function handleGetCredentials(
   const callerIsMaster = await isMasterCaller(request, env);
   const res = await env.DB.prepare(
     `SELECT account_id, username, display_name, role, teacher_id, student_id,
-            password_salt, password_hash, iterations, recovery_pin_hash,
+            password_salt, password_hash, iterations, recovery_pin_hash, recovery_phone,
             disabled, can_enroll_students, session_epoch,
             password_updated_at, device_id, updated_at, deleted_at
      FROM school_credentials
@@ -1286,6 +1294,7 @@ async function handleGetCredentials(
       ? {iterations: Math.floor(row.iterations)}
       : {}),
     recoveryPinHash: row.recovery_pin_hash,
+    ...(row.recovery_phone?.trim() ? {recoveryPhone: row.recovery_phone.trim()} : {}),
     disabled: Boolean(row.disabled),
     canEnrollStudents: row.role === 'Teacher' ? Number(row.can_enroll_students || 0) === 1 : false,
     sessionEpoch: Number(row.session_epoch || 1),
@@ -1341,6 +1350,10 @@ function validateCredentialRecord(raw: unknown): CredentialPayload | null {
   const recoveryPinHashRaw =
     typeof record.recoveryPinHash === 'string' ? record.recoveryPinHash.trim() : '';
   const recoveryPinHash = recoveryPinHashRaw || 'NONE';
+  const recoveryPhone =
+    typeof record.recoveryPhone === 'string' && record.recoveryPhone.trim()
+      ? record.recoveryPhone.trim().slice(0, 32)
+      : undefined;
   const disabled = Boolean(record.disabled);
   const canEnrollStudents =
     role === 'Teacher' ? Boolean(record.canEnrollStudents) : false;
@@ -1384,6 +1397,7 @@ function validateCredentialRecord(raw: unknown): CredentialPayload | null {
     passwordSalt,
     passwordHash,
     recoveryPinHash,
+    ...(recoveryPhone ? {recoveryPhone} : {}),
     disabled,
     canEnrollStudents,
     sessionEpoch,
@@ -1631,6 +1645,7 @@ async function handlePostCredentials(
       if (liveCols.has('teacher_id')) entries.push(['teacher_id', validated.teacherId ?? null]);
       if (liveCols.has('student_id')) entries.push(['student_id', validated.studentId ?? null]);
       if (liveCols.has('recovery_pin_hash')) entries.push(['recovery_pin_hash', validated.recoveryPinHash]);
+      if (liveCols.has('recovery_phone')) entries.push(['recovery_phone', validated.recoveryPhone ?? null]);
       if (liveCols.has('disabled')) entries.push(['disabled', validated.disabled ? 1 : 0]);
       if (hasCanEnroll) entries.push(['can_enroll_students', nextCanEnroll ? 1 : 0]);
       if (hasSessionEpoch) entries.push(['session_epoch', nextEpoch]);
@@ -9752,7 +9767,29 @@ async function resolveRegisteredCorePhonesForCredential(
     if (core) phones.add(core);
   };
 
-  if (cred.student_id) {
+  if (cred.role === 'MASTER_ADMIN' || cred.role === 'Admin') {
+    pushPhone(cred.recovery_phone);
+    if (phones.size === 0) {
+      const settingsRow = await env.DB.prepare(
+        `SELECT payload_json FROM sync_records
+         WHERE collection = 'settings' AND record_id = 'school-settings'
+         LIMIT 1`,
+      ).first<{payload_json: string}>();
+      if (settingsRow?.payload_json) {
+        try {
+          const obj = JSON.parse(settingsRow.payload_json) as Record<string, unknown>;
+          pushPhone(obj.directorPhone);
+          pushPhone(obj.recoveryPhone);
+          pushPhone(obj.schoolPhone);
+        } catch {
+          // ignore malformed JSON
+        }
+      }
+    }
+    return phones;
+  }
+
+  if (cred.role === 'Student' && cred.student_id) {
     const studentRow = await env.DB.prepare(
       `SELECT payload_json FROM sync_records
        WHERE collection = 'students' AND record_id = ? AND deleted_at IS NULL
@@ -9773,8 +9810,11 @@ async function resolveRegisteredCorePhonesForCredential(
         // ignore malformed JSON
       }
     }
+    return phones;
   }
 
+  // Teacher: check credential recovery_phone and linked teachers record
+  pushPhone(cred.recovery_phone);
   if (cred.teacher_id) {
     const teacherRow = await env.DB.prepare(
       `SELECT payload_json FROM sync_records
@@ -9792,24 +9832,6 @@ async function resolveRegisteredCorePhonesForCredential(
         pushPhone(obj.contactPhone);
         pushPhone(obj.emergencyContactNumber);
         pushPhone(obj.emergencyPhone);
-      } catch {
-        // ignore malformed JSON
-      }
-    }
-  }
-
-  if ((cred.role === 'Admin' || cred.role === 'MASTER_ADMIN') && phones.size === 0) {
-    const settingsRow = await env.DB.prepare(
-      `SELECT payload_json FROM sync_records
-       WHERE collection = 'settings' AND record_id = 'school-settings'
-       LIMIT 1`,
-    ).first<{payload_json: string}>();
-    if (settingsRow?.payload_json) {
-      try {
-        const obj = JSON.parse(settingsRow.payload_json) as Record<string, unknown>;
-        pushPhone(obj.directorPhone);
-        pushPhone(obj.recoveryPhone);
-        pushPhone(obj.schoolPhone);
       } catch {
         // ignore malformed JSON
       }
@@ -9945,7 +9967,7 @@ async function handlePostRequestPasswordReset(
   // Per-username failed verification throttle
   const cred = await env.DB.prepare(
     `SELECT account_id, username, display_name, role, teacher_id, student_id,
-            password_salt, password_hash, iterations, recovery_pin_hash,
+            password_salt, password_hash, iterations, recovery_pin_hash, recovery_phone,
             disabled, session_epoch, password_updated_at, device_id, updated_at, deleted_at
      FROM school_credentials
      WHERE deleted_at IS NULL
@@ -10624,6 +10646,7 @@ async function handlePostMasterChangePassword(
     currentPassword?: unknown;
     newPassword?: unknown;
     newRecoveryPin?: unknown;
+    recoveryPhone?: unknown;
     signOutOtherDevices?: unknown;
     deviceId?: unknown;
   };
@@ -10636,6 +10659,8 @@ async function handlePostMasterChangePassword(
   const currentPassword = typeof body?.currentPassword === 'string' ? body.currentPassword : '';
   const newPassword = typeof body?.newPassword === 'string' ? body.newPassword : '';
   const newRecoveryPin = typeof body?.newRecoveryPin === 'string' ? body.newRecoveryPin.trim() : '';
+  const hasRecoveryPhone = typeof body?.recoveryPhone === 'string';
+  const recoveryPhoneInput = hasRecoveryPhone ? String(body.recoveryPhone).trim().slice(0, 32) : '';
   const signOutOtherDevices = Boolean(body?.signOutOtherDevices);
   const reqDeviceId = resolveRequestDeviceId(request, body?.deviceId) || 'master-session';
 
@@ -10653,7 +10678,7 @@ async function handlePostMasterChangePassword(
   const configuredMasterName = env.MASTER_ADMIN_USERNAME?.trim() || 'Harun_ZaqX';
   const existing = await env.DB.prepare(
     `SELECT account_id, username, display_name, role, password_salt, password_hash,
-            recovery_pin_hash, disabled, session_epoch, password_updated_at,
+            recovery_pin_hash, recovery_phone, disabled, session_epoch, password_updated_at,
             device_id, updated_at, deleted_at
      FROM school_credentials
      WHERE role = 'MASTER_ADMIN'
@@ -10682,6 +10707,9 @@ async function handlePostMasterChangePassword(
     const pinHash = await derivePbkdf2HashServer(newRecoveryPin, pinSalt);
     nextRecoveryPinHash = `${pinSalt}:${pinHash}`;
   }
+  const nextRecoveryPhone = hasRecoveryPhone
+    ? recoveryPhoneInput || null
+    : existing.recovery_phone ?? null;
 
   const nextEpoch = Math.max(1, Number(existing.session_epoch || 1)) + 1;
   const now = new Date().toISOString();
@@ -10692,6 +10720,7 @@ async function handlePostMasterChangePassword(
          password_salt = ?,
          password_hash = ?,
          recovery_pin_hash = ?,
+         recovery_phone = ?,
          session_epoch = ?,
          password_updated_at = ?,
          device_id = ?,
@@ -10703,6 +10732,7 @@ async function handlePostMasterChangePassword(
       nextSalt,
       nextHash,
       nextRecoveryPinHash,
+      nextRecoveryPhone,
       nextEpoch,
       now,
       reqDeviceId,

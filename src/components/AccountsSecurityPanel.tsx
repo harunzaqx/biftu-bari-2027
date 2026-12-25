@@ -3,6 +3,7 @@ import {
   Ban,
   Check,
   CloudDownload,
+  Crown,
   Download,
   Eye,
   EyeOff,
@@ -10,6 +11,7 @@ import {
   Laptop,
   LogOut,
   Pencil,
+  Phone,
   RefreshCw,
   RotateCcw,
   Shield,
@@ -29,6 +31,22 @@ import {
   type EncryptedCredentialBundle,
 } from '../utils/crypto';
 import {formatDualDate, formatShortTime} from '../utils/ethiopianDate';
+import {isValidEthiopianPhone, normalizePhone} from '../utils/identity';
+
+function maskPhone(raw?: string): string {
+  const clean = (raw || '').trim();
+  if (!clean) return 'Not set';
+  const digits = clean.replace(/\D/g, '');
+  if (digits.length < 4) return '••••';
+  const last2 = digits.slice(-2);
+  if (digits.startsWith('251') && digits.length >= 12) {
+    return `+251 ${digits[3]}•• ••• ${last2}`;
+  }
+  if (digits.startsWith('0') && digits.length >= 10) {
+    return `+251 ${digits[1]}•• ••• ${last2}`;
+  }
+  return `•••• ••• ${last2}`;
+}
 
 interface PasswordInputRowProps {
   id: string;
@@ -135,6 +153,7 @@ export const AccountsSecurityPanel: React.FC = () => {
     upsertCredential,
     upsertStudentPortalCredential,
     toggleAccountDisabled,
+    updateAccountRecoveryPhone,
     toggleTeacherCanEnrollStudents,
     importCredentialsList,
     pullCredentialsNow,
@@ -165,6 +184,7 @@ export const AccountsSecurityPanel: React.FC = () => {
   const [newPin, setNewPin] = useState('');
   const [showNewPin, setShowNewPin] = useState(false);
   const [signOutOtherAfterChange, setSignOutOtherAfterChange] = useState(true);
+  const [recoveryPhoneDraft, setRecoveryPhoneDraft] = useState('');
   const [pwdBusy, setPwdBusy] = useState(false);
   const [pwdResult, setPwdResult] = useState<{ok: boolean; message: string} | null>(null);
 
@@ -172,8 +192,13 @@ export const AccountsSecurityPanel: React.FC = () => {
   const activeAccounts = snapshot.credentials.filter(
     (c) => !c.deletedAt && (isMasterAdmin || c.role !== 'MASTER_ADMIN'),
   );
+  const adminAccounts = activeAccounts.filter((c) => c.role === 'Admin');
   const teacherAccounts = activeAccounts.filter((c) => c.role === 'Teacher');
   const studentAccounts = activeAccounts.filter((c) => c.role === 'Student');
+  const currentCredential = snapshot.credentials.find(
+    (c) => c.accountId === session.accountId && !c.deletedAt,
+  );
+  const [recoveryPhoneTouched, setRecoveryPhoneTouched] = useState(false);
   const [restoreTab, setRestoreTab] = useState<'reset' | 'cloud' | 'bundle'>('reset');
   const [targetAccountId, setTargetAccountId] = useState<string>(
     () => activeAccounts[0]?.accountId || '',
@@ -220,6 +245,28 @@ export const AccountsSecurityPanel: React.FC = () => {
   const [sBusy, setSBusy] = useState(false);
   const [sFeedback, setSFeedback] = useState<{ok: boolean; message: string} | null>(null);
 
+  // Create School Administrator (Admin) — MASTER_ADMIN only
+  const [aName, setAName] = useState('');
+  const [aUser, setAUser] = useState('');
+  const [aPwd, setAPwd] = useState('');
+  const [showAPwd, setShowAPwd] = useState(false);
+  const [aPin, setAPin] = useState('');
+  const [showAPin, setShowAPin] = useState(false);
+  const [aPhone, setAPhone] = useState('');
+  const [aBusy, setABusy] = useState(false);
+  const [aFeedback, setAFeedback] = useState<{ok: boolean; message: string} | null>(null);
+
+  // Admin Directory & Lifecycle Controls — MASTER_ADMIN only
+  const [editingAdminPhoneId, setEditingAdminPhoneId] = useState<string | null>(null);
+  const [editingAdminPhoneDraft, setEditingAdminPhoneDraft] = useState('');
+  const [adminResetId, setAdminResetId] = useState<string | null>(null);
+  const [adminResetPwd, setAdminResetPwd] = useState('');
+  const [showAdminResetPwd, setShowAdminResetPwd] = useState(false);
+  const [adminResetPin, setAdminResetPin] = useState('');
+  const [showAdminResetPin, setShowAdminResetPin] = useState(false);
+  const [adminDirBusyId, setAdminDirBusyId] = useState<string | null>(null);
+  const [adminDirFeedback, setAdminDirFeedback] = useState<{ok: boolean; message: string} | null>(null);
+
   const hideAllSensitive = useCallback(() => {
     setShowCurrPwd(false);
     setShowNewPwd(false);
@@ -233,6 +280,10 @@ export const AccountsSecurityPanel: React.FC = () => {
     setShowTPin(false);
     setShowInlineResetPwd(false);
     setShowSPwd(false);
+    setShowAPwd(false);
+    setShowAPin(false);
+    setShowAdminResetPwd(false);
+    setShowAdminResetPin(false);
   }, []);
 
   useEffect(() => {
@@ -257,12 +308,26 @@ export const AccountsSecurityPanel: React.FC = () => {
     }
   }, [isAdmin, isOnline, isWorkerCloudEnabled, refreshConnectedDevices]);
 
+  useEffect(() => {
+    if (!recoveryPhoneTouched && currentCredential?.recoveryPhone !== undefined) {
+      setRecoveryPhoneDraft(currentCredential.recoveryPhone || '');
+    }
+  }, [currentCredential?.recoveryPhone, recoveryPhoneTouched]);
+
   const handlePasswordChange = async (e: React.FormEvent) => {
     e.preventDefault();
     hideAllSensitive();
     setPwdResult(null);
     if (newPwd !== confirmPwd) {
       setPwdResult({ok: false, message: 'New password and confirm password do not match.'});
+      return;
+    }
+    const cleanPhone = recoveryPhoneDraft.trim() ? normalizePhone(recoveryPhoneDraft) : '';
+    if (cleanPhone && !isValidEthiopianPhone(cleanPhone)) {
+      setPwdResult({
+        ok: false,
+        message: 'Enter a valid Ethiopian recovery phone number (e.g., 0912345678 or +251912345678).',
+      });
       return;
     }
     setPwdBusy(true);
@@ -272,6 +337,7 @@ export const AccountsSecurityPanel: React.FC = () => {
         newPwd,
         newPin.trim() || undefined,
         signOutOtherAfterChange,
+        cleanPhone || undefined,
       );
       setPwdResult(res);
       if (res.ok) {
@@ -279,6 +345,7 @@ export const AccountsSecurityPanel: React.FC = () => {
         setNewPwd('');
         setConfirmPwd('');
         setNewPin('');
+        setRecoveryPhoneTouched(false);
       }
     } finally {
       setPwdBusy(false);
@@ -413,6 +480,496 @@ export const AccountsSecurityPanel: React.FC = () => {
 
   return (
     <div className="p-4 pt-2 space-y-6">
+      {/* 0. MASTER_ADMIN ONLY: Create School Administrator (Admin) + Admin Directory */}
+      {isMasterAdmin && (
+        <section
+          className="rounded-2xl border p-4 space-y-4"
+          style={{
+            borderColor: 'var(--brand-accent, #D99B26)',
+            backgroundColor: 'var(--surface-card)',
+          }}
+        >
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              hideAllSensitive();
+              setAFeedback(null);
+              const cleanName = aName.trim();
+              const cleanUser = aUser.trim().toLowerCase();
+              const cleanPin = aPin.trim();
+              const cleanPhone = aPhone.trim() ? normalizePhone(aPhone) : '';
+              if (!cleanName || !cleanUser) {
+                setAFeedback({ok: false, message: 'Enter both Display Name and Username.'});
+                return;
+              }
+              if (aPwd.length < 8) {
+                setAFeedback({ok: false, message: 'Initial password must be at least 8 characters.'});
+                return;
+              }
+              if (cleanPin && !/^\d{4,8}$/.test(cleanPin)) {
+                setAFeedback({ok: false, message: 'Recovery PIN must be 4 to 8 digits.'});
+                return;
+              }
+              if (!cleanPhone || !isValidEthiopianPhone(cleanPhone)) {
+                setAFeedback({
+                  ok: false,
+                  message: 'Enter a valid Ethiopian recovery phone number (e.g., 0912345678 or +251912345678).',
+                });
+                return;
+              }
+              if (
+                activeAccounts.some(
+                  (acc) => acc.username.trim().toLowerCase() === cleanUser,
+                )
+              ) {
+                setAFeedback({
+                  ok: false,
+                  message: 'That username is already in use. Choose another username.',
+                });
+                return;
+              }
+              setABusy(true);
+              try {
+                const res = await upsertCredential({
+                  username: cleanUser,
+                  displayName: cleanName,
+                  role: 'Admin',
+                  password: aPwd,
+                  recoveryPin: cleanPin || undefined,
+                  recoveryPhone: cleanPhone,
+                });
+                setAFeedback({ok: res.ok, message: res.message});
+                if (res.ok) {
+                  setAName('');
+                  setAUser('');
+                  setAPwd('');
+                  setAPin('');
+                  setAPhone('');
+                }
+              } finally {
+                setABusy(false);
+              }
+            }}
+            className="space-y-3"
+            autoComplete="off"
+          >
+            <div className="space-y-0.5">
+              <h4 className="text-sm font-bold flex items-center gap-2">
+                <Crown className="w-4 h-4 shrink-0" style={{color: 'var(--brand-accent, #D99B26)'}} />
+                <span>Create School Administrator (Admin)</span>
+              </h4>
+              <p className="text-xs" style={{color: 'var(--text-secondary)'}}>
+                Master Admin only. Creates a standard Admin account secured with 310k PBKDF2-SHA256, optional Recovery PIN, and verified recovery phone for Telegram/WhatsApp resets.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              <div className="min-w-0">
+                <label
+                  htmlFor="create-admin-name"
+                  className="block text-xs font-semibold mb-1"
+                  style={{color: 'var(--text-secondary)'}}
+                >
+                  Admin Full Display Name
+                </label>
+                <input
+                  id="create-admin-name"
+                  type="text"
+                  value={aName}
+                  onChange={(e) => {
+                    const nextName = e.target.value;
+                    setAName(nextName);
+                    if (!aUser.trim()) {
+                      const suggested = suggestUsernameFromName(nextName);
+                      if (suggested) setAUser(suggested);
+                    }
+                  }}
+                  placeholder="e.g., Abebe Kebede"
+                  className="bb-input text-[16px]"
+                  required
+                />
+              </div>
+
+              <div className="min-w-0">
+                <label
+                  htmlFor="create-admin-user"
+                  className="block text-xs font-semibold mb-1"
+                  style={{color: 'var(--text-secondary)'}}
+                >
+                  Admin Username (lowercase)
+                </label>
+                <input
+                  id="create-admin-user"
+                  type="text"
+                  value={aUser}
+                  onChange={(e) => setAUser(e.target.value.toLowerCase().replace(/\s+/g, ''))}
+                  placeholder="e.g., abebe.admin"
+                  className="bb-input text-[16px] font-mono"
+                  required
+                />
+              </div>
+
+              <div className="min-w-0">
+                <label
+                  htmlFor="create-admin-phone"
+                  className="block text-xs font-semibold mb-1"
+                  style={{color: 'var(--text-secondary)'}}
+                >
+                  Admin Recovery Phone (+251 / 09)
+                </label>
+                <input
+                  id="create-admin-phone"
+                  type="tel"
+                  value={aPhone}
+                  onChange={(e) => setAPhone(e.target.value)}
+                  placeholder="0912345678 or +251912345678"
+                  className="bb-input text-[16px] tabular-data"
+                  required
+                />
+              </div>
+
+              <PasswordInputRow
+                id="create-admin-pwd"
+                label="Initial Password (min 8 chars)"
+                value={aPwd}
+                onChange={setAPwd}
+                show={showAPwd}
+                onToggleShow={() => setShowAPwd((p) => !p)}
+                onBlurReset={hideAllSensitive}
+                placeholder="Enter initial password"
+                minLength={8}
+                required
+              />
+
+              <PasswordInputRow
+                id="create-admin-pin"
+                label="Recovery PIN (4–8 digits)"
+                value={aPin}
+                onChange={(v) => setAPin(v.replace(/\D/g, '').slice(0, 8))}
+                show={showAPin}
+                onToggleShow={() => setShowAPin((p) => !p)}
+                onBlurReset={hideAllSensitive}
+                placeholder="4 to 8 digits"
+                minLength={4}
+              />
+
+              <div className="flex items-end">
+                <button
+                  type="submit"
+                  disabled={aBusy}
+                  className="bb-btn-primary w-full min-h-[44px] text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-60"
+                >
+                  <UserPlus className="w-3.5 h-3.5 shrink-0" />
+                  <span>{aBusy ? 'Creating Admin...' : 'Create Admin Account'}</span>
+                </button>
+              </div>
+            </div>
+
+            {aFeedback && (
+              <div
+                role="status"
+                className="px-3 py-2 rounded-xl border text-xs font-medium"
+                style={
+                  aFeedback.ok
+                    ? {
+                        backgroundColor: 'var(--status-success-bg)',
+                        color: 'var(--status-success-text)',
+                        borderColor: 'var(--status-success-border)',
+                      }
+                    : {
+                        backgroundColor: 'var(--status-danger-bg)',
+                        color: 'var(--status-danger-text)',
+                        borderColor: 'var(--status-danger-border)',
+                      }
+                }
+              >
+                {aFeedback.message}
+              </div>
+            )}
+          </form>
+
+          {/* Admin Directory & Lifecycle Controls */}
+          <div className="pt-3 border-t space-y-2.5" style={{borderColor: 'var(--border-subtle)'}}>
+            <div className="flex items-center justify-between gap-2">
+              <h5 className="text-xs font-bold uppercase tracking-wide" style={{color: 'var(--text-secondary)'}}>
+                School Administrator Directory ({adminAccounts.length})
+              </h5>
+              <span className="text-[11px]" style={{color: 'var(--text-muted)'}}>
+                MASTER_ADMIN hidden from standard Admins
+              </span>
+            </div>
+
+            {adminDirFeedback && (
+              <div
+                role="status"
+                className="px-3 py-2 rounded-xl border text-xs font-medium"
+                style={
+                  adminDirFeedback.ok
+                    ? {
+                        backgroundColor: 'var(--status-success-bg)',
+                        color: 'var(--status-success-text)',
+                        borderColor: 'var(--status-success-border)',
+                      }
+                    : {
+                        backgroundColor: 'var(--status-danger-bg)',
+                        color: 'var(--status-danger-text)',
+                        borderColor: 'var(--status-danger-border)',
+                      }
+                }
+              >
+                {adminDirFeedback.message}
+              </div>
+            )}
+
+            {adminAccounts.length === 0 ? (
+              <p className="text-xs" style={{color: 'var(--text-muted)'}}>
+                No standard Admin accounts created yet.
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {adminAccounts.map((acc) => {
+                  const isBusy = adminDirBusyId === acc.accountId;
+                  const hasPin = Boolean(acc.recoveryPinHash && acc.recoveryPinHash !== 'NONE');
+                  const isEditingPhone = editingAdminPhoneId === acc.accountId;
+                  const isResetting = adminResetId === acc.accountId;
+                  return (
+                    <div
+                      key={acc.accountId}
+                      className="rounded-xl border p-3 space-y-2.5"
+                      style={{
+                        backgroundColor: 'var(--surface-elevated)',
+                        borderColor: 'var(--border-subtle)',
+                      }}
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-bold truncate" style={{color: 'var(--text-primary)'}}>
+                              {acc.displayName}
+                            </span>
+                            <span
+                              className="px-2 py-0.5 rounded-md text-[11px] font-bold border"
+                              style={
+                                acc.disabled
+                                  ? {
+                                      backgroundColor: 'var(--status-danger-bg)',
+                                      color: 'var(--status-danger-text)',
+                                      borderColor: 'var(--status-danger-border)',
+                                    }
+                                  : {
+                                      backgroundColor: 'var(--status-success-bg)',
+                                      color: 'var(--status-success-text)',
+                                      borderColor: 'var(--status-success-border)',
+                                    }
+                              }
+                            >
+                              {acc.disabled ? 'Disabled' : 'Active'}
+                            </span>
+                            <span
+                              className="px-2 py-0.5 rounded-md text-[11px] font-bold border"
+                              style={
+                                hasPin
+                                  ? {
+                                      backgroundColor: 'var(--brand-soft)',
+                                      color: 'var(--brand-primary)',
+                                      borderColor: 'var(--border-strong)',
+                                    }
+                                  : {
+                                      backgroundColor: 'var(--surface-card)',
+                                      color: 'var(--text-muted)',
+                                      borderColor: 'var(--border-subtle)',
+                                    }
+                              }
+                            >
+                              {hasPin ? 'PIN Set' : 'No PIN'}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs" style={{color: 'var(--text-secondary)'}}>
+                            <span className="font-mono">{acc.username}</span>
+                            <span className="inline-flex items-center gap-1 tabular-data">
+                              <Phone className="w-3 h-3 shrink-0" />
+                              {maskPhone(acc.recoveryPhone)}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => {
+                              setAdminDirFeedback(null);
+                              setAdminResetId(null);
+                              if (isEditingPhone) {
+                                setEditingAdminPhoneId(null);
+                                setEditingAdminPhoneDraft('');
+                              } else {
+                                setEditingAdminPhoneId(acc.accountId);
+                                setEditingAdminPhoneDraft(acc.recoveryPhone || '');
+                              }
+                            }}
+                            className="bb-btn-secondary min-h-[44px] px-3 text-xs"
+                          >
+                            Edit Recovery Phone
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => {
+                              hideAllSensitive();
+                              setAdminDirFeedback(null);
+                              setEditingAdminPhoneId(null);
+                              setAdminResetId(isResetting ? null : acc.accountId);
+                              setAdminResetPwd('');
+                              setAdminResetPin('');
+                            }}
+                            className="bb-btn-secondary min-h-[44px] px-3 text-xs"
+                          >
+                            Reset Password / PIN
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={async () => {
+                              hideAllSensitive();
+                              setAdminDirFeedback(null);
+                              setAdminDirBusyId(acc.accountId);
+                              try {
+                                const res = await toggleAccountDisabled(acc.accountId, !acc.disabled);
+                                setAdminDirFeedback(res);
+                              } finally {
+                                setAdminDirBusyId(null);
+                              }
+                            }}
+                            className="bb-btn-secondary min-h-[44px] px-3 text-xs"
+                          >
+                            {acc.disabled ? 'Enable Admin' : 'Disable Admin'}
+                          </button>
+                        </div>
+                      </div>
+
+                      {isEditingPhone && (
+                        <div className="flex flex-col sm:flex-row gap-2 pt-2 border-t" style={{borderColor: 'var(--border-subtle)'}}>
+                          <input
+                            type="tel"
+                            value={editingAdminPhoneDraft}
+                            onChange={(e) => setEditingAdminPhoneDraft(e.target.value)}
+                            placeholder="0912345678 or +251912345678"
+                            className="bb-input text-[16px] flex-1 tabular-data"
+                            aria-label="New Admin Recovery Phone"
+                          />
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={async () => {
+                              setAdminDirBusyId(acc.accountId);
+                              try {
+                                const res = await updateAccountRecoveryPhone(
+                                  acc.accountId,
+                                  editingAdminPhoneDraft,
+                                );
+                                setAdminDirFeedback(res);
+                                if (res.ok) {
+                                  setEditingAdminPhoneId(null);
+                                  setEditingAdminPhoneDraft('');
+                                }
+                              } finally {
+                                setAdminDirBusyId(null);
+                              }
+                            }}
+                            className="bb-btn-primary min-h-[44px] px-4 text-xs"
+                          >
+                            Save Phone
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingAdminPhoneId(null);
+                              setEditingAdminPhoneDraft('');
+                            }}
+                            className="bb-btn-secondary min-h-[44px] px-3 text-xs"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      )}
+
+                      {isResetting && (
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t" style={{borderColor: 'var(--border-subtle)'}}>
+                          <PasswordInputRow
+                            id={`admin-reset-pwd-${acc.accountId}`}
+                            value={adminResetPwd}
+                            onChange={setAdminResetPwd}
+                            show={showAdminResetPwd}
+                            onToggleShow={() => setShowAdminResetPwd((p) => !p)}
+                            onBlurReset={hideAllSensitive}
+                            placeholder="New password (min 8)"
+                            minLength={8}
+                          />
+                          <PasswordInputRow
+                            id={`admin-reset-pin-${acc.accountId}`}
+                            value={adminResetPin}
+                            onChange={(v) => setAdminResetPin(v.replace(/\D/g, '').slice(0, 8))}
+                            show={showAdminResetPin}
+                            onToggleShow={() => setShowAdminResetPin((p) => !p)}
+                            onBlurReset={hideAllSensitive}
+                            placeholder="New PIN (4-8 digits, optional)"
+                          />
+                          <div className="flex gap-2">
+                            <button
+                              type="button"
+                              disabled={isBusy || adminResetPwd.trim().length < 8}
+                              onClick={async () => {
+                                hideAllSensitive();
+                                if (adminResetPin.trim() && !/^\d{4,8}$/.test(adminResetPin.trim())) {
+                                  setAdminDirFeedback({ok: false, message: 'Recovery PIN must be 4 to 8 digits.'});
+                                  return;
+                                }
+                                setAdminDirBusyId(acc.accountId);
+                                try {
+                                  const res = await adminResetAccountPassword({
+                                    accountId: acc.accountId,
+                                    newPassword: adminResetPwd,
+                                    newRecoveryPin: adminResetPin.trim() || undefined,
+                                    signOutOtherDevices: true,
+                                  });
+                                  setAdminDirFeedback(res);
+                                  if (res.ok) {
+                                    setAdminResetId(null);
+                                    setAdminResetPwd('');
+                                    setAdminResetPin('');
+                                  }
+                                } finally {
+                                  setAdminDirBusyId(null);
+                                }
+                              }}
+                              className="bb-btn-primary min-h-[44px] px-4 text-xs flex-1 disabled:opacity-60"
+                            >
+                              Apply Reset
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setAdminResetId(null);
+                                setAdminResetPwd('');
+                                setAdminResetPin('');
+                              }}
+                              className="bb-btn-secondary min-h-[44px] px-3 text-xs"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
       {/* 1. Admin Connected Devices & Login Activity */}
       {isAdmin && (
         <section
@@ -1006,6 +1563,39 @@ export const AccountsSecurityPanel: React.FC = () => {
             minLength={8}
             required
           />
+          <div className="min-w-0 md:col-span-2">
+            <label
+              htmlFor="chg-recovery-phone"
+              className="block text-xs font-semibold mb-1"
+              style={{color: 'var(--text-secondary)'}}
+            >
+              Recovery Phone Number (for Telegram / WhatsApp Password Reset)
+            </label>
+            <input
+              id="chg-recovery-phone"
+              type="tel"
+              value={recoveryPhoneDraft}
+              onChange={(e) => {
+                setRecoveryPhoneTouched(true);
+                setRecoveryPhoneDraft(e.target.value);
+              }}
+              placeholder="e.g., 0912345678 or +251912345678"
+              className="bb-input text-[16px] tabular-data"
+            />
+            <div
+              className="mt-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-medium"
+              style={{
+                backgroundColor: 'var(--surface-elevated)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text-secondary)',
+              }}
+            >
+              <Phone className="w-3 h-3 shrink-0" style={{color: 'var(--brand-accent)'}} />
+              <span>
+                Students automatically use their registered student phone number on file
+              </span>
+            </div>
+          </div>
         </div>
 
         {isWorkerCloudEnabled && (

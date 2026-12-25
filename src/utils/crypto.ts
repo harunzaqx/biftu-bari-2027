@@ -367,6 +367,7 @@ export async function createCredentialRecord(params: {
   studentId?: string;
   password: string;
   recoveryPin?: string;
+  recoveryPhone?: string;
   disabled?: boolean;
   canEnrollStudents?: boolean;
   sessionEpoch?: number;
@@ -378,6 +379,7 @@ export async function createCredentialRecord(params: {
   const recoveryPinHash = params.recoveryPin?.trim()
     ? await hashRecoveryPin(params.recoveryPin)
     : 'NONE';
+  const recoveryPhone = params.recoveryPhone?.trim() || undefined;
   return {
     accountId: params.accountId,
     username: params.username.trim().toLowerCase(),
@@ -389,6 +391,7 @@ export async function createCredentialRecord(params: {
     passwordHash,
     iterations: PBKDF2_ITERATIONS,
     recoveryPinHash,
+    ...(recoveryPhone ? {recoveryPhone} : {}),
     disabled: Boolean(params.disabled),
     ...(params.role === 'Teacher'
       ? {canEnrollStudents: Boolean(params.canEnrollStudents)}
@@ -405,7 +408,7 @@ export async function updateCredentialPassword(
   newPassword: string,
   deviceId: string,
   newRecoveryPin?: string,
-  options?: {keepEpoch?: boolean},
+  options?: {keepEpoch?: boolean; recoveryPhone?: string},
 ): Promise<SchoolCredential> {
   const now = new Date().toISOString();
   const passwordSalt = generateSaltBase64(16);
@@ -414,6 +417,10 @@ export async function updateCredentialPassword(
     typeof newRecoveryPin === 'string' && newRecoveryPin.trim()
       ? await hashRecoveryPin(newRecoveryPin)
       : credential.recoveryPinHash;
+  const recoveryPhone =
+    typeof options?.recoveryPhone === 'string'
+      ? options.recoveryPhone.trim() || undefined
+      : credential.recoveryPhone;
   const currentEpoch = Math.max(1, Number(credential.sessionEpoch || 1));
   const nextEpoch = options?.keepEpoch ? currentEpoch : currentEpoch + 1;
   return {
@@ -422,6 +429,7 @@ export async function updateCredentialPassword(
     passwordHash,
     iterations: PBKDF2_ITERATIONS,
     recoveryPinHash,
+    ...(recoveryPhone ? {recoveryPhone} : {recoveryPhone: undefined}),
     sessionEpoch: nextEpoch,
     passwordUpdatedAt: now,
     updatedAt: now,

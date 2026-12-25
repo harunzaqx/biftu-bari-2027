@@ -1,6 +1,7 @@
 import React, {Suspense, lazy, useCallback, useEffect, useMemo, useState} from 'react';
 import {AppShell} from './components/AppShell';
 import {GlobalSearchModal} from './components/GlobalSearchModal';
+import {MasterPrivacyProvider} from './components/MasterPrivacyShield';
 import {ModuleErrorBoundary} from './components/ModuleErrorBoundary';
 import {SignInPage} from './components/SignInPage';
 import {StudentTrackView} from './components/StudentTrackView';
@@ -575,7 +576,11 @@ const WorkspaceRouter: React.FC = () => {
     );
 
     if (isMasterAccount) {
-      return <RelaxPlayerProvider>{workspace}</RelaxPlayerProvider>;
+      return (
+        <MasterPrivacyProvider enabled={isMasterAccount}>
+          <RelaxPlayerProvider>{workspace}</RelaxPlayerProvider>
+        </MasterPrivacyProvider>
+      );
     }
     return workspace;
   };

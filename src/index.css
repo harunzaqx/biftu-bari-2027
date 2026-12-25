@@ -1,5 +1,5 @@
 @import "tailwindcss";
-@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *, [data-theme="sovereign-obsidian-gold"], [data-theme="sovereign-obsidian-gold"] *, [data-theme="sovereign-cyber-matrix"], [data-theme="sovereign-cyber-matrix"] *));
 
 :root,
 [data-theme="blue-white"] {
@@ -105,49 +105,116 @@
   color-scheme: dark;
 }
 
-[data-theme="sovereign-crimson-emerald"] {
-  --app-canvas: radial-gradient(circle at 12% 8%, rgba(139, 30, 36, 0.34), transparent 42%), radial-gradient(circle at 88% 12%, rgba(6, 78, 59, 0.42), transparent 46%), linear-gradient(155deg, #0D070A 0%, #14090D 48%, #041E17 100%);
-  --app-canvas-solid: #0F080B;
-  --surface-card: #1A0E12;
-  --surface-elevated: #0B261E;
-  --surface-muted: #130A0D;
-  --surface-header: #12080C;
-  --surface-sidebar: #0F070A;
-  --brand-primary: #8B1E24;
-  --brand-primary-hover: #B91C1C;
-  --brand-accent: #059669;
-  --brand-soft: rgba(139, 30, 36, 0.24);
-  --border-subtle: rgba(217, 155, 38, 0.34);
-  --border-strong: rgba(217, 155, 38, 0.65);
-  --text-primary: #FBF7F0;
-  --text-secondary: #E7DDD0;
-  --text-muted: #C4B4A2;
-  --placeholder-ink: #8C7A6B;
-  --text-on-brand: #FFFFFF;
-  --status-success-bg: #052E23;
-  --status-success-text: #6EE7B7;
-  --status-success-border: #059669;
-  --status-warning-bg: #362206;
+[data-theme="sovereign-obsidian-gold"] {
+  --app-canvas: radial-gradient(circle at 10% 6%, rgba(245, 158, 11, 0.14), transparent 40%), radial-gradient(circle at 90% 10%, rgba(16, 185, 129, 0.08), transparent 42%), linear-gradient(155deg, #050811 0%, #0B1221 55%, #070D1A 100%);
+  --app-canvas-solid: #050811;
+  --surface-card: #11192C;
+  --surface-elevated: #0D1526;
+  --surface-muted: #09101E;
+  --surface-header: rgba(11, 18, 33, 0.94);
+  --surface-sidebar: #080E1C;
+  --brand-primary: #F59E0B;
+  --brand-primary-hover: #FBBF24;
+  --brand-accent: #D99B26;
+  --brand-soft: rgba(245, 158, 11, 0.16);
+  --border-subtle: rgba(217, 155, 38, 0.28);
+  --border-strong: rgba(217, 155, 38, 0.56);
+  --text-primary: #F8FAFC;
+  --text-secondary: #CBD5E1;
+  --text-muted: #94A3B8;
+  --placeholder-ink: #64748B;
+  --text-on-brand: #050811;
+  --status-success-bg: rgba(16, 185, 129, 0.14);
+  --status-success-text: #34D399;
+  --status-success-border: rgba(16, 185, 129, 0.42);
+  --status-warning-bg: rgba(245, 158, 11, 0.16);
   --status-warning-text: #FCD34D;
-  --status-warning-border: #D99B26;
-  --status-danger-bg: #3B0D12;
+  --status-warning-border: rgba(245, 158, 11, 0.45);
+  --status-danger-bg: rgba(239, 68, 68, 0.16);
   --status-danger-text: #FCA5A5;
-  --status-danger-border: #B91C1C;
-  --shadow-card: 0 2px 10px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(217, 155, 38, 0.14);
-  --shadow-elevated: 0 18px 36px -8px rgba(0, 0, 0, 0.68), 0 0 0 1px rgba(217, 155, 38, 0.38);
-  --ring-focus: #D99B26;
+  --status-danger-border: rgba(239, 68, 68, 0.45);
+  --shadow-card: 0 4px 18px rgba(0, 0, 0, 0.46), 0 0 0 1px rgba(217, 155, 38, 0.12), inset 0 1px 0 rgba(245, 158, 11, 0.12);
+  --shadow-elevated: 0 18px 40px -8px rgba(0, 0, 0, 0.7), 0 0 24px rgba(245, 158, 11, 0.25);
+  --ring-focus: #F59E0B;
   color-scheme: dark;
 }
 
+[data-theme="sovereign-cyber-matrix"] {
+  --app-canvas: linear-gradient(rgba(0, 255, 136, 0.035) 1px, transparent 1px), linear-gradient(90deg, rgba(0, 255, 136, 0.035) 1px, transparent 1px), #020408;
+  --app-canvas-solid: #020408;
+  --surface-card: #07110E;
+  --surface-elevated: #040A08;
+  --surface-muted: #030706;
+  --surface-header: rgba(4, 10, 8, 0.96);
+  --surface-sidebar: #030806;
+  --brand-primary: #00FF88;
+  --brand-primary-hover: #34FFA0;
+  --brand-accent: #10B981;
+  --brand-soft: rgba(0, 255, 136, 0.12);
+  --border-subtle: rgba(0, 255, 136, 0.26);
+  --border-strong: rgba(0, 255, 136, 0.48);
+  --text-primary: #E2E8F0;
+  --text-secondary: #A7F3D0;
+  --text-muted: #6EE7B7;
+  --placeholder-ink: #3B735E;
+  --text-on-brand: #020408;
+  --status-success-bg: rgba(0, 255, 136, 0.12);
+  --status-success-text: #00FF88;
+  --status-success-border: rgba(0, 255, 136, 0.4);
+  --status-warning-bg: rgba(250, 204, 21, 0.12);
+  --status-warning-text: #FDE047;
+  --status-warning-border: rgba(250, 204, 21, 0.4);
+  --status-danger-bg: rgba(244, 63, 94, 0.15);
+  --status-danger-text: #FDA4AF;
+  --status-danger-border: rgba(244, 63, 94, 0.45);
+  --shadow-card: 0 2px 14px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(0, 255, 136, 0.15);
+  --shadow-elevated: 0 16px 38px -8px rgba(0, 0, 0, 0.8), 0 0 20px rgba(0, 255, 136, 0.18);
+  --ring-focus: #00FF88;
+  color-scheme: dark;
+}
+
+[data-theme="sovereign-cyber-matrix"] body {
+  background-size: 24px 24px, 24px 24px, 100% 100%;
+}
+
+[data-theme="sovereign-cyber-matrix"] .tabular-data,
+[data-theme="sovereign-cyber-matrix"] time,
+[data-theme="sovereign-cyber-matrix"] code {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
 .sovereign-banner {
-  background: linear-gradient(125deg, #8B1E24 0%, #561217 44%, #064E3B 100%);
-  border: 1px solid rgba(217, 155, 38, 0.65);
-  box-shadow: 0 12px 28px -8px rgba(0, 0, 0, 0.55);
+  background: linear-gradient(125deg, #0D1526 0%, #11192C 55%, #1F1A0F 100%);
+  border: 1px solid rgba(217, 155, 38, 0.55);
+  box-shadow: 0 14px 32px -10px rgba(0, 0, 0, 0.72), 0 0 24px rgba(245, 158, 11, 0.14);
+}
+
+[data-theme="sovereign-cyber-matrix"] .sovereign-banner {
+  background: linear-gradient(135deg, #040A08 0%, #071A14 60%, #04151B 100%);
+  border: 1px solid rgba(0, 255, 136, 0.42);
+  box-shadow: 0 14px 32px -10px rgba(0, 0, 0, 0.8), 0 0 22px rgba(0, 255, 136, 0.14);
 }
 
 .sovereign-filigree {
-  border: 1px solid rgba(217, 155, 38, 0.42);
-  box-shadow: inset 0 1px 0 rgba(217, 155, 38, 0.18);
+  border: 1px solid rgba(217, 155, 38, 0.4);
+  box-shadow: inset 0 1px 0 rgba(245, 158, 11, 0.16);
+}
+
+[data-theme="sovereign-cyber-matrix"] .sovereign-filigree {
+  border: 1px solid rgba(0, 255, 136, 0.35);
+  box-shadow: inset 0 1px 0 rgba(0, 255, 136, 0.14);
+}
+
+/* Sovereign Master Admin screen-privacy lock (active while capture permission is locked) */
+.master-privacy-locked {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.master-privacy-locked img {
+  -webkit-user-drag: none;
+  user-drag: none;
 }
 
 @layer base {
@@ -631,6 +698,8 @@ textarea::placeholder,
   html,
   body,
   [data-theme="dark"],
+  [data-theme="sovereign-obsidian-gold"],
+  [data-theme="sovereign-cyber-matrix"],
   [data-theme="blue-white"],
   [data-theme="light"] {
     background: #FFFFFF !important;

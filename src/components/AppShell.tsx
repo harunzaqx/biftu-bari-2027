@@ -40,11 +40,13 @@ import {
   ScanLine,
   Search,
   Settings,
+  Shield,
   ShieldCheck,
   Stamp,
   Sun,
   Trash2,
   Undo2,
+  Unlock,
   UserPlus,
   Users,
   WifiOff,
@@ -61,6 +63,7 @@ import {getEffectiveSchoolLogo} from '../utils/schoolLogo';
 import {useTelegramBackButton, useTelegramWebApp} from '../utils/telegramWebApp';
 import {AdminChatSheet} from './AdminChatSheet';
 import {ChangePasswordModal} from './ChangePasswordModal';
+import {useMasterPrivacy} from './MasterPrivacyShield';
 import {OfflineStatusBanner} from './OfflineStatusBanner';
 import {PWAInstallBanner} from './PWAInstallBanner';
 import {PWAInstallButton} from './PWAInstallButton';
@@ -146,6 +149,7 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
     autoLogoutWarningSeconds,
     staySignedIn,
   } = useSchool();
+  const masterPrivacy = useMasterPrivacy();
 
   const dedupedOutbox = useMemo(
     () => deduplicateOutboxItems(snapshot.syncOutbox || []),
@@ -350,7 +354,7 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
 
   const cycleTheme = () => {
     const order: ThemeMode[] = isMasterAdmin
-      ? ['sovereign-crimson-emerald', 'blue-white', 'light', 'dark']
+      ? ['sovereign-obsidian-gold', 'sovereign-cyber-matrix', 'blue-white', 'light', 'dark']
       : ['blue-white', 'light', 'dark'];
     const idx = order.indexOf(settings.theme);
     setTheme(order[(idx + 1) % order.length]);
@@ -1388,28 +1392,80 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
             {/* Right cluster — Sovereign Badge/Stealth + Admin Alerts Bell + Cloud Upload + ID Scanner + compact responsive controls */}
             <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
               {isMasterAdmin && !session.impersonatingRole && (
-                <button
-                  type="button"
-                  onClick={toggleMasterStealth}
-                  title={
-                    session.isAnonymousMaster !== false
-                      ? 'Stealth ON (appearing as System Registry to standard Admins)'
-                      : 'Stealth OFF (visible in standard Admin views)'
-                  }
-                  className="min-h-[44px] px-2.5 rounded-xl border text-[11px] font-bold inline-flex items-center gap-1 shrink-0"
-                  style={{
-                    backgroundColor: 'rgba(139, 30, 36, 0.2)',
-                    borderColor: '#D99B26',
-                    color: '#FDE68A',
-                  }}
-                >
-                  {session.isAnonymousMaster !== false ? (
-                    <EyeOff className="w-3.5 h-3.5 shrink-0" />
-                  ) : (
-                    <Eye className="w-3.5 h-3.5 shrink-0" />
-                  )}
-                  <span className="hidden md:inline">Sovereign</span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (masterPrivacy.isCaptureAllowed) {
+                        masterPrivacy.revokeCaptureImmediately();
+                      } else {
+                        masterPrivacy.openUnlockModal();
+                      }
+                    }}
+                    title={
+                      masterPrivacy.isCaptureAllowed
+                        ? 'Temporary 1-min capture access active — tap to re-lock immediately'
+                        : 'Screen privacy & screenshot lock active — tap to unlock for 60s with password'
+                    }
+                    aria-label={
+                      masterPrivacy.isCaptureAllowed
+                        ? `Capture Allowed for ${masterPrivacy.captureRemainingSec} seconds`
+                        : 'Capture Locked'
+                    }
+                    className="min-h-[44px] px-2.5 rounded-xl border text-[11px] font-bold inline-flex items-center gap-1 shrink-0 tabular-data"
+                    style={
+                      masterPrivacy.isCaptureAllowed
+                        ? {
+                            backgroundColor: 'rgba(16, 185, 129, 0.18)',
+                            borderColor: '#10B981',
+                            color: '#A7F3D0',
+                          }
+                        : {
+                            backgroundColor: 'rgba(217, 155, 38, 0.14)',
+                            borderColor: 'rgba(217, 155, 38, 0.72)',
+                            color: '#FDE68A',
+                          }
+                    }
+                  >
+                    {masterPrivacy.isCaptureAllowed ? (
+                      <Unlock className="w-3.5 h-3.5 shrink-0" />
+                    ) : (
+                      <Shield className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <span className="hidden lg:inline">
+                      {masterPrivacy.isCaptureAllowed
+                        ? `Capture Allowed (00:${String(masterPrivacy.captureRemainingSec).padStart(2, '0')})`
+                        : 'Capture Locked'}
+                    </span>
+                    <span className="lg:hidden">
+                      {masterPrivacy.isCaptureAllowed
+                        ? `00:${String(masterPrivacy.captureRemainingSec).padStart(2, '0')}`
+                        : 'Locked'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={toggleMasterStealth}
+                    title={
+                      session.isAnonymousMaster !== false
+                        ? 'Stealth ON (appearing as System Registry to standard Admins)'
+                        : 'Stealth OFF (visible in standard Admin views)'
+                    }
+                    className="min-h-[44px] px-2.5 rounded-xl border text-[11px] font-bold inline-flex items-center gap-1 shrink-0"
+                    style={{
+                      backgroundColor: 'rgba(15, 23, 42, 0.55)',
+                      borderColor: 'rgba(217, 155, 38, 0.6)',
+                      color: '#FDE68A',
+                    }}
+                  >
+                    {session.isAnonymousMaster !== false ? (
+                      <EyeOff className="w-3.5 h-3.5 shrink-0" />
+                    ) : (
+                      <Eye className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <span className="hidden md:inline">Sovereign</span>
+                  </button>
+                </>
               )}
               {showSovereignNav && (
                 <button
@@ -1961,13 +2017,15 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
                       )}
                       <span>
                         Theme:{' '}
-                        {settings.theme === 'sovereign-crimson-emerald'
-                          ? 'Crimson & Emerald'
-                          : settings.theme === 'blue-white'
-                            ? 'Blue & White'
-                            : settings.theme === 'light'
-                              ? 'Light'
-                              : 'Dark'}
+                        {settings.theme === 'sovereign-obsidian-gold'
+                          ? 'Obsidian Gold'
+                          : settings.theme === 'sovereign-cyber-matrix'
+                            ? 'Cyber Matrix'
+                            : settings.theme === 'blue-white'
+                              ? 'Blue & White'
+                              : settings.theme === 'light'
+                                ? 'Light'
+                                : 'Dark'}
                       </span>
                     </button>
 

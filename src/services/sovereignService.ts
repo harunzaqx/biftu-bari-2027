@@ -657,9 +657,10 @@ export async function changeMasterAdminPassword(
     currentPassword: string;
     newPassword: string;
     newRecoveryPin?: string;
+    recoveryPhone?: string;
     signOutOtherDevices?: boolean;
   },
-): Promise<{ok: boolean; sessionEpoch?: number; error?: string}> {
+): Promise<{ok: boolean; sessionEpoch?: number; recoveryPhone?: string; error?: string}> {
   const base = getBase(cloudSync);
   if (!base) return {ok: false, error: 'Cloud sync is not configured.'};
   try {
@@ -671,6 +672,7 @@ export async function changeMasterAdminPassword(
     const data = (await res.json().catch(() => null)) as {
       ok?: boolean;
       sessionEpoch?: number;
+      recoveryPhone?: string;
       error?: string;
     } | null;
     if (!res.ok || !data?.ok) {
@@ -679,6 +681,7 @@ export async function changeMasterAdminPassword(
     return {
       ok: true,
       sessionEpoch: typeof data.sessionEpoch === 'number' ? data.sessionEpoch : undefined,
+      recoveryPhone: typeof data.recoveryPhone === 'string' ? data.recoveryPhone : undefined,
     };
   } catch {
     return {ok: false, error: 'Could not reach server to update password.'};
