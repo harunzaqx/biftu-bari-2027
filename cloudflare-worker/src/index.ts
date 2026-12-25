@@ -10064,6 +10064,165 @@ async function handlePostMasterRecordRepair(
   return jsonResponse({ok: true, collection, recordId, updatedAt: now}, 200, corsHeaders);
 }
 
+async function handleGetAnalytics(
+  _request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  const safeStudents: Array<Record<string, unknown>> = [];
+  const safeMarks: Array<Record<string, unknown>> = [];
+  const safeLogs: Array<Record<string, unknown>> = [];
+  const registrations: Array<Record<string, unknown>> = [];
+
+  try {
+    const {results} = await env.DB.prepare(
+      `SELECT collection, record_id, payload_json, updated_at
+       FROM sync_records
+       WHERE deleted_at IS NULL
+         AND collection IN ('students', 'marks', 'directorLogs')`,
+    ).all<{collection: string; record_id: string; payload_json: string; updated_at: string}>();
+
+    for (const row of Array.isArray(results) ? results : []) {
+      try {
+        const parsed = JSON.parse(row.payload_json) as Record<string, unknown>;
+        if (!parsed || typeof parsed !== 'object') continue;
+        if (row.collection === 'students') {
+          safeStudents.push({...parsed, id: String(parsed.id ?? row.record_id)});
+        } else if (row.collection === 'marks') {
+          safeMarks.push({...parsed, id: String(parsed.id ?? row.record_id)});
+        } else if (row.collection === 'directorLogs') {
+          safeLogs.push({
+            id: String(parsed.id ?? row.record_id),
+            action: String(parsed.action ?? parsed.summary ?? 'Activity'),
+            timestamp: String(parsed.timestamp ?? parsed.createdAt ?? row.updated_at ?? ''),
+          });
+        }
+      } catch {
+        // Ignore malformed legacy payload JSON
+      }
+    }
+  } catch {
+    // Keep arrays empty if D1 read fails
+  }
+
+  try {
+    const {results: enrollRows} = await env.DB.prepare(
+      `SELECT application_code, student_type, expected_fee_etb, decision_status, submitted_at, applicant_json
+       FROM online_enrollments
+       ORDER BY submitted_at DESC
+       LIMIT 100`,
+    ).all<{
+      application_code: string;
+      student_type: string;
+      expected_fee_etb: number;
+      decision_status: string;
+      submitted_at: string;
+      applicant_json: string;
+    }>();
+
+    for (const row of Array.isArray(enrollRows) ? enrollRows : []) {
+      let fullName = '';
+      let grade: number | null = null;
+      try {
+        const app = JSON.parse(row.applicant_json) as Record<string, unknown>;
+        fullName = String(app?.fullName ?? '').trim();
+        const gNum = Number(app?.grade ?? app?.targetGrade ?? NaN);
+        grade = Number.isFinite(gNum) ? gNum : null;
+      } catch {
+        // Ignore malformed applicant_json
+      }
+      registrations.push({
+        applicationCode: String(row.application_code || ''),
+        fullName: fullName || String(row.application_code || 'Applicant'),
+        studentType: String(row.student_type || 'New'),
+        grade,
+        expectedFeeEtb: Number(row.expected_fee_etb || 0),
+        decisionStatus: String(row.decision_status || 'PENDING_APPROVAL'),
+        submittedAt: String(row.submitted_at || ''),
+      });
+    }
+  } catch {
+    // Keep registrations empty if table unavailable
+  }
+
+  const activeStudents = safeStudents.filter((s) => s.registrationStatus === 'Active');
+
+  const gradeDistribution = [9, 10, 11, 12].map((g) => {
+    const list = activeStudents.filter((s) => Number(s.grade) === g);
+    return {
+      grade: `Grade ${g}`,
+      male: list.filter((s) => s.gender === 'Male').length,
+      female: list.filter((s) => s.gender === 'Female').length,
+      total: list.length,
+    };
+  });
+
+  const studentScores = new Map<string, {sum: number; count: number}>();
+  for (const m of safeMarks) {
+    if (m.deletedAt) continue;
+    const sid = String(m.studentId ?? '').trim();
+    const total = Number(m.total ?? NaN);
+    if (!sid || !Number.isFinite(total)) continue;
+    const cur = studentScores.get(sid) ?? {sum: 0, count: 0};
+    cur.sum += total;
+    cur.count += 1;
+    studentScores.set(sid, cur);
+  }
+
+  const studentById = new Map<string, Record<string, unknown>>();
+  for (const s of activeStudents) {
+    studentById.set(String(s.id ?? ''), s);
+  }
+
+  const topStudents = Array.from(studentScores.entries())
+    .map(([id, agg]) => {
+      const stu = studentById.get(id);
+      const average = agg.count > 0 ? Number((agg.sum / agg.count).toFixed(1)) : 0;
+      return {
+        id,
+        fullName: String(stu?.fullName ?? id),
+        grade: Number(stu?.grade ?? 0) || null,
+        section: String(stu?.section ?? ''),
+        average,
+        subjectCount: agg.count,
+      };
+    })
+    .filter((item) => item.subjectCount > 0)
+    .sort((a, b) => b.average - a.average)
+    .slice(0, 10);
+
+  const monthlyMap = new Map<string, number>();
+  for (const reg of registrations) {
+    const rawDate = String(reg.submittedAt ?? '');
+    const month = /^\d{4}-\d{2}/.test(rawDate) ? rawDate.slice(0, 7) : 'Unknown';
+    monthlyMap.set(month, (monthlyMap.get(month) ?? 0) + 1);
+  }
+  const monthlyTrend = Array.from(monthlyMap.entries())
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([month, count]) => ({month, count}));
+
+  const recentRegistrations = registrations.slice(0, 10);
+  const activityLogs = safeLogs
+    .sort((a, b) => String(b.timestamp ?? '').localeCompare(String(a.timestamp ?? '')))
+    .slice(0, 25);
+
+  return jsonResponse(
+    {
+      ok: true,
+      totalActive: activeStudents.length,
+      totalRegistrations: registrations.length,
+      recentRegistrations: Array.isArray(recentRegistrations) ? recentRegistrations : [],
+      gradeDistribution: Array.isArray(gradeDistribution) ? gradeDistribution : [],
+      topStudents: Array.isArray(topStudents) ? topStudents : [],
+      monthlyTrend: Array.isArray(monthlyTrend) ? monthlyTrend : [],
+      activityLogs: Array.isArray(activityLogs) ? activityLogs : [],
+      registrations: Array.isArray(registrations) ? registrations : [],
+    },
+    200,
+    corsHeaders,
+  );
+}
+
 export default {
   async fetch(
     request: Request,
@@ -10570,6 +10729,15 @@ export default {
       if (pathname === '/admin/recycle-bin/purge') {
         if (request.method === 'POST') {
           return await handlePostRecycleBinPurge(request, env, corsHeaders);
+        }
+        return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
+      }
+
+      if (pathname === '/api/analytics') {
+        const denied = await enforceAdminOnlyRequest(request, env, corsHeaders);
+        if (denied) return denied;
+        if (request.method === 'GET') {
+          return await handleGetAnalytics(request, env, corsHeaders);
         }
         return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
       }

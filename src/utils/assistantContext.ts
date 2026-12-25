@@ -56,9 +56,10 @@ export function containsSensitiveMemoryData(raw: string): string | null {
   return null;
 }
 
-function scrubFreeTextForExternalAi(raw: string | undefined, maxLen = 120): string {
-  if (!raw) return '';
-  return raw
+function scrubFreeTextForExternalAi(raw: unknown, maxLen = 120): string {
+  const str = typeof raw === 'string' ? raw : raw == null ? '' : String(raw);
+  if (!str) return '';
+  return str
     .replace(/(\+?251[\s-]?[79]\d{8})|(\b0[79]\d{8}\b)/g, '[redacted-phone]')
     .replace(/\b(ENR|TCH)-\d{4}-\d+\b/gi, '[redacted-id]')
     .replace(/\b\d{12,16}\b/g, '[redacted-num]')
@@ -72,19 +73,20 @@ function scrubFreeTextForExternalAi(raw: string | undefined, maxLen = 120): stri
  * so the Admin sees only clean natural-language guidance inside the chat bubble.
  */
 export function stripAssistantActionBlock(rawText: string): string {
-  const markerIdx = rawText.indexOf('```assistant-actions');
+  const safeText = typeof rawText === 'string' ? rawText : '';
+  const markerIdx = safeText.indexOf('```assistant-actions');
   if (markerIdx !== -1) {
-    return rawText.slice(0, markerIdx).trimEnd();
+    return safeText.slice(0, markerIdx).trimEnd();
   }
   // Handle partial fence near end of stream like "```ass"
-  const tailFence = rawText.lastIndexOf('```');
-  if (tailFence !== -1 && rawText.length - tailFence < 24) {
-    const tail = rawText.slice(tailFence + 3).trimStart().toLowerCase();
+  const tailFence = safeText.lastIndexOf('```');
+  if (tailFence !== -1 && safeText.length - tailFence < 24) {
+    const tail = safeText.slice(tailFence + 3).trimStart().toLowerCase();
     if ('assistant-actions'.startsWith(tail)) {
-      return rawText.slice(0, tailFence).trimEnd();
+      return safeText.slice(0, tailFence).trimEnd();
     }
   }
-  return rawText;
+  return safeText;
 }
 
 export function extractAssistantActionBlock(rawText: string): Array<Record<string, unknown>> {
@@ -144,16 +146,22 @@ export function computeLocalTermReadiness(
   snapshot: SchoolDatabaseSnapshot,
   settings: SchoolSettings,
 ) {
-  const activeStudents = snapshot.students.filter(
-    (s) => !s.deletedAt && s.registrationStatus === 'Active',
+  const safeStudents = Array.isArray(snapshot?.students) ? snapshot.students : [];
+  const safeSubjects = Array.isArray(snapshot?.subjects) ? snapshot.subjects : [];
+  const safeMarks = Array.isArray(snapshot?.marks) ? snapshot.marks : [];
+  const safeFolders = Array.isArray(snapshot?.classFolders) ? snapshot.classFolders : [];
+  const safeTimetable = Array.isArray(snapshot?.timetable) ? snapshot.timetable : [];
+  const activeStudents = safeStudents.filter(
+    (s) => s && !s.deletedAt && s.registrationStatus === 'Active',
   );
-  const activeSubjects = snapshot.subjects.filter((s) => s.status !== 'archived');
+  const activeSubjects = safeSubjects.filter((s) => s && s.status !== 'archived');
   const markIndex = new Set<string>();
-  for (const m of snapshot.marks) {
+  for (const m of safeMarks) {
     if (
+      m &&
       !m.deletedAt &&
-      m.academicYear === settings.academicYear &&
-      m.semester === settings.activeSemester
+      m.academicYear === settings?.academicYear &&
+      m.semester === settings?.activeSemester
     ) {
       markIndex.add(`${m.folderId}::${m.subjectId}::${m.studentId}`);
     }
@@ -169,7 +177,8 @@ export function computeLocalTermReadiness(
     unstaffedSubjects: number;
   }> = [];
 
-  for (const folder of snapshot.classFolders) {
+  for (const folder of safeFolders) {
+    if (!folder) continue;
     const stList = activeStudents.filter((s) => s.folderId === folder.id);
     const applicableSubs = activeSubjects.filter((sub) =>
       subjectAppliesToFolder(sub, folder.grade, folder.stream, folder.id),
@@ -189,8 +198,8 @@ export function computeLocalTermReadiness(
     }
 
     const assignedSubIds = new Set<string>();
-    for (const slot of snapshot.timetable) {
-      if (slot.folderId === folder.id && slot.teacherId && slot.subjectId) {
+    for (const slot of safeTimetable) {
+      if (slot && slot.folderId === folder.id && slot.teacherId && slot.subjectId) {
         assignedSubIds.add(slot.subjectId);
       }
     }
@@ -237,22 +246,31 @@ export function buildLiveSchoolContext(
   context: Record<string, unknown>;
   privacyChips: string[];
 } {
-  const activeStudents = snapshot.students.filter(
-    (s) => !s.deletedAt && s.registrationStatus === 'Active',
+  const safeStudents = Array.isArray(snapshot?.students) ? snapshot.students : [];
+  const safeTeachers = Array.isArray(snapshot?.teachers) ? snapshot.teachers : [];
+  const safeSubjects = Array.isArray(snapshot?.subjects) ? snapshot.subjects : [];
+  const safeFolders = Array.isArray(snapshot?.classFolders) ? snapshot.classFolders : [];
+  const safeTimetable = Array.isArray(snapshot?.timetable) ? snapshot.timetable : [];
+  const safeAttendance = Array.isArray(snapshot?.attendance) ? snapshot.attendance : [];
+  const safeMarks = Array.isArray(snapshot?.marks) ? snapshot.marks : [];
+
+  const activeStudents = safeStudents.filter(
+    (s) => s && !s.deletedAt && s.registrationStatus === 'Active',
   );
-  const activeTeachers = snapshot.teachers.filter(
-    (t) => !t.deletedAt && t.registrationStatus === 'Active',
+  const activeTeachers = safeTeachers.filter(
+    (t) => t && !t.deletedAt && t.registrationStatus === 'Active',
   );
-  const activeSubjects = snapshot.subjects.filter((s) => s.status !== 'archived');
+  const activeSubjects = safeSubjects.filter((s) => s && s.status !== 'archived');
   const todayGc = todayISO();
   const todayEc = gcToEc(todayGc);
-  const passMark = Number(settings.passMark || 50);
+  const passMark = Number(settings?.passMark || 50);
 
   // Anonymized section code lookup map
   const folderCodeMap = new Map<string, string>();
-  const sectionTree = snapshot.classFolders
+  const sectionTree = safeFolders
+    .filter((f): f is NonNullable<typeof f> => Boolean(f))
     .slice()
-    .sort((a, b) => a.grade - b.grade || a.section.localeCompare(b.section))
+    .sort((a, b) => Number(a?.grade ?? 0) - Number(b?.grade ?? 0) || String(a?.section ?? '').localeCompare(String(b?.section ?? '')))
     .slice(0, 40)
     .map((f) => {
       const code = `G${f.grade}${f.section}${
@@ -295,21 +313,21 @@ export function buildLiveSchoolContext(
   // Teacher roster summary (strictly anonymized T-01, T-02... codes)
   const subjectCodeMap = new Map<string, string>();
   for (const sub of activeSubjects) {
-    subjectCodeMap.set(sub.id, sub.code || sub.name.slice(0, 12));
+    subjectCodeMap.set(sub.id, sub.code || String(sub.name ?? '').slice(0, 12));
   }
   const periodCounts = new Map<string, number>();
-  for (const slot of snapshot.timetable) {
-    if (slot.teacherId) {
+  for (const slot of safeTimetable) {
+    if (slot && slot.teacherId) {
       periodCounts.set(slot.teacherId, (periodCounts.get(slot.teacherId) || 0) + 1);
     }
   }
   const teacherSummary = activeTeachers.slice(0, 50).map((t, idx) => {
-    const assignedCodes = (t.subjects || [])
+    const assignedCodes = (Array.isArray(t.subjects) ? t.subjects : [])
       .map((sid) => subjectCodeMap.get(sid))
       .filter((c): c is string => Boolean(c))
       .slice(0, 6);
-    const homeroomSections = snapshot.classFolders
-      .filter((f) => f.homeroomTeacherId === t.id)
+    const homeroomSections = safeFolders
+      .filter((f) => f && f.homeroomTeacherId === t.id)
       .map((f) => folderCodeMap.get(f.id) || `G${f.grade}${f.section}`);
     return {
       code: `T-${String(idx + 1).padStart(2, '0')}`,
@@ -323,8 +341,8 @@ export function buildLiveSchoolContext(
   let totalAttRecords = 0;
   let presentAttRecords = 0;
   const attByFolder = new Map<string, {present: number; total: number}>();
-  for (const a of snapshot.attendance) {
-    if (a.deletedAt) continue;
+  for (const a of safeAttendance) {
+    if (!a || a.deletedAt) continue;
     totalAttRecords += 1;
     const isPresent = a.status === 'Present' || a.status === 'Late';
     if (isPresent) presentAttRecords += 1;
@@ -349,11 +367,12 @@ export function buildLiveSchoolContext(
   let allMarksSum = 0;
   let allMarksPassed = 0;
   let allMarksCount = 0;
-  for (const m of snapshot.marks) {
+  for (const m of safeMarks) {
     if (
+      !m ||
       m.deletedAt ||
-      m.academicYear !== settings.academicYear ||
-      m.semester !== settings.activeSemester
+      m.academicYear !== settings?.academicYear ||
+      m.semester !== settings?.activeSemester
     ) {
       continue;
     }
@@ -408,7 +427,7 @@ export function buildLiveSchoolContext(
         ? Number(((femaleCount / activeStudents.length) * 100).toFixed(1))
         : 0,
     totalTeachers: activeTeachers.length,
-    totalFolders: snapshot.classFolders.length,
+    totalFolders: safeFolders.length,
     overallAttendanceRate,
     overallPassRate:
       allMarksCount > 0 ? Number(((allMarksPassed / allMarksCount) * 100).toFixed(1)) : null,

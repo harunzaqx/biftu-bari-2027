@@ -1,25 +1,5 @@
-
-function getStudentPortalInlineKeyboard(lang: string = "OM") {
-  const isAm = lang === "AM";
-  const isEn = lang === "EN";
-  return [
-    [
-      { text: isAm ? "🪪 መታወቂያ ካርድ" : isEn ? "🪪 ID Card" : "🪪 Kaardii Eenyummeessaa", callback_data: "stu_cmd:idcard" },
-      { text: isAm ? "📊 ውጤቶች" : isEn ? "📊 Marks" : "📊 Buusii Qabxii", callback_data: "stu_cmd:marks" }
-    ],
-    [
-      { text: isAm ? "📚 የቤት ስራዎች እና ማስታወሻዎች" : isEn ? "📚 Tasks & Notes" : "📚 Hojii Manaa & Hubachiisa", callback_data: "stu_cmd:tasks" },
-      { text: isAm ? "📢 ማስታወቂያዎች" : isEn ? "📢 Notices" : "📢 Beeksisa", callback_data: "stu_cmd:notices" }
-    ],
-    [
-      { text: isAm ? "🏠 ዋና ማውጫ" : isEn ? "🏠 Main Menu" : "🏠 Gurmuu Guddicha", callback_data: "menu:home" },
-      { text: isAm ? "🔓 ማሰሪያውን አቋርጥ" : isEn ? "🔓 Unlink Account" : "🔓 Hiikuu Walqabannoo", callback_data: "stu_cmd:unlink" }
-    ]
-  ];
-}
-
-
 import type {D1Database, R2Bucket} from './worker-types';
+import {buildStudentIdCardPdf} from './studentIdPdf';
 import {
   cleanTrackedMessages,
   cleanupDraftR2Files,
@@ -610,6 +590,41 @@ export async function sendTelegramPhotoBytes(
       form.set('reply_markup', JSON.stringify({inline_keyboard: inlineKeyboard}));
     }
     const res = await callTelegramFormApi<{message_id?: number}>(botToken, 'sendPhoto', form, 6000);
+    return {
+      ok: res.ok,
+      messageId: typeof res.result?.message_id === 'number' ? res.result.message_id : undefined,
+    };
+  } catch {
+    return {ok: false};
+  }
+}
+
+export async function sendTelegramDocumentBytes(
+  botToken: string,
+  chatId: string,
+  bytes: ArrayBuffer | Uint8Array,
+  filename: string,
+  contentType: string,
+  captionHtml?: string,
+  inlineKeyboard?: InlineButton[][],
+): Promise<{ok: boolean; messageId?: number}> {
+  if (!botToken.trim() || !chatId.trim()) return {ok: false};
+  try {
+    const form = new FormData();
+    form.set('chat_id', chatId.trim());
+    form.set(
+      'document',
+      new Blob([toBlobPart(bytes)], {type: contentType || 'application/pdf'}),
+      filename || 'Biftu-Bari-ID.pdf',
+    );
+    if (captionHtml) {
+      form.set('caption', captionHtml.slice(0, 1020));
+      form.set('parse_mode', 'HTML');
+    }
+    if (inlineKeyboard && inlineKeyboard.length > 0) {
+      form.set('reply_markup', JSON.stringify({inline_keyboard: inlineKeyboard}));
+    }
+    const res = await callTelegramFormApi<{message_id?: number}>(botToken, 'sendDocument', form, 12000);
     return {
       ok: res.ok,
       messageId: typeof res.result?.message_id === 'number' ? res.result.message_id : undefined,
@@ -1960,7 +1975,7 @@ const LABELS = {
     linkFailed:
       '❌ <b>Walqabsiisuun Hin Milkoofne</b>\nID/Username ykn jechi iccitii sirrii miti, ykn herregni cufameera. Irra deebi’uuf <code>/link</code> tuqaa.',
     linkSuccessStudent:
-      '✅ Poortaaliin Barataa Walqabateera\n\n📊 Qabxii: /marks\n📚 Hojiilee Manaa: /tasks\n📢 Beeksisa: /notices\n\n<blockquote>Herregni keessan sirriitti mirkanaa’eera. Ajaja armaan olii tuquun yeroo barbaaddan ilaalaa.</blockquote>',
+      '✅ Poortaaliin Barataa Walqabateera\n\n🪪 Waraqaa Eenyummaa (PDF): /idcard\n📊 Qabxii: /marks\n📚 Hojiilee Manaa: /tasks\n📢 Beeksisa: /notices\n\n<blockquote>Herregni keessan sirriitti mirkanaa’eera. Qabduu armaan gadii ykn ajaja tuquun yeroo barbaaddan ilaalaa.</blockquote>',
     linkSuccessTeacher:
       '✅ Poortaaliin Barsiisaa Walqabateera\n\n🏫 Kutaawwan Koo: /myclasses\n📢 Beeksisa: Ergaaleen hojii kallattiin isiniif dhufu.\n\n<blockquote>Herregni barsiisaa keessanii sirriitti mirkanaa’eera.</blockquote>',
     linkSuccessAdmin:
@@ -2045,7 +2060,7 @@ const LABELS = {
     linkFailed:
       '❌ <b>ማገናኘት አልተቻለም</b>\nመለያ ወይም የይለፍ ቃል ትክክል አይደለም ወይም መለያው ታግዷል። <code>/link</code> በመንካት እንደገና ይሞክሩ።',
     linkSuccessStudent:
-      '✅ የተማሪ ፖርታል ተገናኝቷል\n\n📊 ውጤቴ: /marks\n📚 የቤት ስራዎች: /tasks\n📢 ማስታወቂያዎች: /notices\n\n<blockquote>መለያዎ በተሳካ ሁኔታ ተረጋግጧል። ከላይ ያሉትን ትዕዛዞች በመንካት በማንኛውም ጊዜ ይመልከቱ።</blockquote>',
+      '✅ የተማሪ ፖርታል ተገናኝቷል\n\n🪪 መታወቂያ (PDF): /idcard\n📊 ውጤቴ: /marks\n📚 የቤት ስራዎች: /tasks\n📢 ማስታወቂያዎች: /notices\n\n<blockquote>መለያዎ በተሳካ ሁኔታ ተረጋግጧል። ከታች ያሉትን ቁልፎች ወይም ትዕዛዞች በመንካት በማንኛውም ጊዜ ይመልከቱ።</blockquote>',
     linkSuccessTeacher:
       '✅ የመምህር ፖርታል ተገናኝቷል\n\n🏫 ክፍሎቼ: /myclasses\n📢 ማስታወቂያዎች: የስራ ማሳወቂያዎች በቀጥታ ይደርስዎታል።\n\n<blockquote>የመምህር መለያዎ በተሳካ ሁኔታ ተረጋግጧል።</blockquote>',
     linkSuccessAdmin:
@@ -2130,7 +2145,7 @@ const LABELS = {
     linkFailed:
       '❌ <b>Sign-In Failed</b>\nInvalid ID/username or password, or account is disabled. Tap <code>/link</code> to try again.',
     linkSuccessStudent:
-      '✅ <b>Student Portal Connected</b>\n\n📊 <b>Marks &amp; Grades:</b> <code>/marks</code>\n📚 <b>Class Tasks:</b> <code>/tasks</code>\n📢 <b>School Notices:</b> <code>/notices</code>\n\n<blockquote>Your account is verified. Use the commands above anytime for live updates.</blockquote>',
+      '✅ <b>Student Portal Connected</b>\n\n🪪 <b>ID Card (PDF):</b> /idcard\n📊 <b>Marks &amp; Grades:</b> /marks\n📚 <b>Class Tasks:</b> /tasks\n📢 <b>School Notices:</b> /notices\n\n<blockquote>Your account is verified. Tap the buttons below or use the commands anytime for live updates.</blockquote>',
     linkSuccessTeacher:
       '✅ <b>Teacher Portal Connected</b>\n\n🏫 <b>My Classes:</b> <code>/myclasses</code>\n📢 <b>Staff Notices:</b> Delivered directly to this chat.\n\n<blockquote>Your teacher account is verified and active.</blockquote>',
     linkSuccessAdmin:
@@ -2638,6 +2653,55 @@ function resolveEnvPublicOrigin(env: TelegramBotEnv): string {
   return '';
 }
 
+function getStudentPortalInlineKeyboard(lang: TelegramLang): InlineButton[][] {
+  if (lang === 'AM') {
+    return [
+      [
+        {text: '🪪 መታወቂያ (PDF)', callback_data: 'stu_cmd:idpdf'},
+        {text: '📊 ውጤት (Marks)', callback_data: 'stu_cmd:marks'},
+      ],
+      [
+        {text: '📚 የቤት ስራዎች', callback_data: 'stu_cmd:tasks'},
+        {text: '📢 ማስታወቂያዎች', callback_data: 'stu_cmd:notices'},
+      ],
+      [
+        {text: '🏠 ዋና ማውጫ', callback_data: 'menu:home'},
+        {text: '🔓 አቋርጥ', callback_data: 'stu_cmd:unlink'},
+      ],
+    ];
+  }
+  if (lang === 'EN') {
+    return [
+      [
+        {text: '🪪 ID Card (PDF)', callback_data: 'stu_cmd:idpdf'},
+        {text: '📊 Marks', callback_data: 'stu_cmd:marks'},
+      ],
+      [
+        {text: '📚 Tasks & Notes', callback_data: 'stu_cmd:tasks'},
+        {text: '📢 Notices', callback_data: 'stu_cmd:notices'},
+      ],
+      [
+        {text: '🏠 Main Menu', callback_data: 'menu:home'},
+        {text: '🔓 Unlink', callback_data: 'stu_cmd:unlink'},
+      ],
+    ];
+  }
+  return [
+    [
+      {text: '🪪 ID Card (PDF)', callback_data: 'stu_cmd:idpdf'},
+      {text: '📊 Qabxii (Marks)', callback_data: 'stu_cmd:marks'},
+    ],
+    [
+      {text: '📚 Hojiilee Manaa', callback_data: 'stu_cmd:tasks'},
+      {text: '📢 Beeksisa', callback_data: 'stu_cmd:notices'},
+    ],
+    [
+      {text: '🏠 Menu Guddaa', callback_data: 'menu:home'},
+      {text: '🔓 Addaan Kuti', callback_data: 'stu_cmd:unlink'},
+    ],
+  ];
+}
+
 function buildMainMenuKeyboard(
   lang: TelegramLang,
   publicOrigin: string,
@@ -2673,14 +2737,17 @@ function buildMainMenuKeyboard(
   }
 
   if (isVerifiedStudentLink(link)) {
+    const idBtnLabel =
+      lang === 'AM' ? '🪪 መታወቂያ (PDF)' : lang === 'EN' ? '🪪 ID Card' : '🪪 ID Card (PDF)';
     rows.push([
-      {text: t.btnMarks, callback_data: 'action:marks'},
-      {text: t.btnTasks, callback_data: 'action:tasks'},
+      {text: idBtnLabel, callback_data: 'stu_cmd:idpdf'},
+      {text: t.btnMarks, callback_data: 'stu_cmd:marks'},
     ]);
     rows.push([
-      {text: t.btnNotices, callback_data: 'action:notices'},
-      {text: t.btnUnlink, callback_data: 'action:unlink'},
+      {text: t.btnTasks, callback_data: 'stu_cmd:tasks'},
+      {text: t.btnNotices, callback_data: 'stu_cmd:notices'},
     ]);
+    rows.push([{text: t.btnUnlink, callback_data: 'stu_cmd:unlink'}]);
   } else if (isVerifiedTeacherLink(link)) {
     rows.push([
       {text: t.btnMyClasses, callback_data: 'action:myclasses'},
@@ -2872,7 +2939,7 @@ async function sendStudentMarks(
   ]);
 
   if (!studentRes || studentRes.deleted_at) {
-    await sendTelegramMessage(botToken, chatId, t.noMarks);
+    await sendTelegramMessage(botToken, chatId, t.noMarks, getStudentPortalInlineKeyboard(lang));
     return;
   }
 
@@ -2928,7 +2995,7 @@ async function sendStudentMarks(
   }
 
   if (semMarks.length === 0) {
-    await sendTelegramMessage(botToken, chatId, t.noMarks);
+    await sendTelegramMessage(botToken, chatId, t.noMarks, getStudentPortalInlineKeyboard(lang));
     return;
   }
 
@@ -3000,10 +3067,19 @@ async function sendStudentMarks(
     lines.push(t.detailedHiddenNote);
   }
 
-  await renderBotCard(botToken, chatId, env, 'student_marks', lines.join('\n'), undefined, undefined, {
-    allowLongSplit: true,
-    headerCaption: studentHeader,
-  });
+  await renderBotCard(
+    botToken,
+    chatId,
+    env,
+    'student_marks',
+    lines.join('\n'),
+    getStudentPortalInlineKeyboard(lang),
+    undefined,
+    {
+      allowLongSplit: true,
+      headerCaption: studentHeader,
+    },
+  );
 }
 
 async function sendStudentTasks(
@@ -3016,7 +3092,7 @@ async function sendStudentTasks(
 ): Promise<void> {
   const t = LABELS[lang];
   if (!sectionId) {
-    await sendTelegramMessage(botToken, chatId, t.noTasks);
+    await sendTelegramMessage(botToken, chatId, t.noTasks, getStudentPortalInlineKeyboard(lang));
     return;
   }
 
@@ -3067,7 +3143,7 @@ async function sendStudentTasks(
 
   const rows = matsRes.results || [];
   if (rows.length === 0) {
-    await sendTelegramMessage(botToken, chatId, t.noTasks);
+    await sendTelegramMessage(botToken, chatId, t.noTasks, getStudentPortalInlineKeyboard(lang));
     return;
   }
 
@@ -3094,10 +3170,19 @@ async function sendStudentTasks(
     `🏫 <b>Class:</b> ${escapeHtml(classLabel)} • <b>Items:</b> ${rows.length}`,
   ].join('\n');
 
-  await renderBotCard(botToken, chatId, env, 'student_tasks', `${header}\n\n${cards.join('\n')}`, undefined, undefined, {
-    allowLongSplit: true,
-    headerCaption: header,
-  });
+  await renderBotCard(
+    botToken,
+    chatId,
+    env,
+    'student_tasks',
+    `${header}\n\n${cards.join('\n')}`,
+    getStudentPortalInlineKeyboard(lang),
+    undefined,
+    {
+      allowLongSplit: true,
+      headerCaption: header,
+    },
+  );
 }
 
 async function sendStudentNotices(
@@ -3173,7 +3258,7 @@ async function sendStudentNotices(
   }
 
   if (combined.length === 0) {
-    await sendTelegramMessage(botToken, chatId, t.noNotices);
+    await sendTelegramMessage(botToken, chatId, t.noNotices, getStudentPortalInlineKeyboard(lang));
     return;
   }
 
@@ -3181,6 +3266,254 @@ async function sendStudentNotices(
     botToken,
     chatId,
     `📢 <b>School &amp; Class Notices</b>\n────────────────────\n${combined.slice(0, 8).join('\n\n')}`,
+    getStudentPortalInlineKeyboard(lang),
+  );
+}
+
+async function resolveLinkedStudentMeta(
+  env: TelegramBotEnv,
+  studentId: string,
+  fallbackSectionId: string | null,
+): Promise<{
+  found: boolean;
+  fullName: string;
+  grade: string;
+  section: string;
+  classLabel: string;
+  stream: string;
+  academicYear: string;
+  portraitR2Key: string | null;
+}> {
+  const [studentRes, settingsRes, foldersRes] = await Promise.all([
+    env.DB.prepare(
+      `SELECT payload_json, deleted_at FROM sync_records WHERE collection = 'students' AND record_id = ? LIMIT 1`,
+    )
+      .bind(studentId)
+      .first<{payload_json: string; deleted_at: string | null}>(),
+    env.DB.prepare(
+      `SELECT payload_json FROM sync_records WHERE collection = 'settings' AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 1`,
+    ).first<{payload_json: string}>(),
+    env.DB.prepare(
+      `SELECT record_id, payload_json FROM sync_records WHERE collection = 'classFolders' AND deleted_at IS NULL`,
+    ).all<{record_id: string; payload_json: string}>(),
+  ]);
+
+  const settings = safeParseJson<Record<string, unknown>>(settingsRes?.payload_json, {});
+  const defaultYear =
+    typeof settings.academicYear === 'string' && settings.academicYear.trim()
+      ? settings.academicYear.trim()
+      : '2019';
+
+  if (!studentRes || studentRes.deleted_at) {
+    return {
+      found: false,
+      fullName: studentId,
+      grade: '—',
+      section: '—',
+      classLabel: fallbackSectionId || '—',
+      stream: 'General',
+      academicYear: defaultYear,
+      portraitR2Key: null,
+    };
+  }
+
+  const stu = safeParseJson<Record<string, unknown>>(studentRes.payload_json, {});
+  const fullName = String(stu.fullName || studentId).trim().slice(0, 80);
+  const gradeRaw = String(stu.grade ?? '').trim();
+  const sectionRaw = String(stu.section ?? '').trim();
+  const stream =
+    typeof stu.stream === 'string' && stu.stream.trim()
+      ? stu.stream.trim()
+      : Number(stu.grade) >= 11
+        ? 'Natural Science'
+        : 'General';
+  const academicYear =
+    typeof stu.academicYear === 'string' && stu.academicYear.trim()
+      ? stu.academicYear.trim()
+      : defaultYear;
+  const folderId =
+    typeof stu.folderId === 'string' && stu.folderId.trim()
+      ? stu.folderId.trim()
+      : fallbackSectionId || '';
+
+  let classLabel = gradeRaw ? `Grade ${gradeRaw}${sectionRaw ? ` - ${sectionRaw}` : ''}` : folderId || '—';
+  if (folderId) {
+    for (const r of foldersRes.results || []) {
+      if (r.record_id === folderId) {
+        const f = safeParseJson<{label?: unknown}>(r.payload_json, {});
+        if (typeof f.label === 'string' && f.label.trim()) {
+          classLabel = f.label.trim();
+        }
+        break;
+      }
+    }
+  }
+
+  const portraitR2Key =
+    typeof stu.portraitR2Key === 'string' && stu.portraitR2Key.trim()
+      ? stu.portraitR2Key.trim()
+      : null;
+
+  return {
+    found: true,
+    fullName,
+    grade: gradeRaw || '—',
+    section: sectionRaw || '—',
+    classLabel,
+    stream,
+    academicYear,
+    portraitR2Key,
+  };
+}
+
+async function sendStudentPortalHome(
+  botToken: string,
+  chatId: string,
+  lang: TelegramLang,
+  env: TelegramBotEnv,
+  link: TelegramLinkRow,
+  targetMessageId?: number,
+  isCaptionMessage?: boolean,
+): Promise<void> {
+  const meta = await resolveLinkedStudentMeta(env, link.linked_record_id, link.section_id);
+  const studentId = link.linked_record_id;
+
+  const lines =
+    lang === 'AM'
+      ? [
+          '🎓 <b>የተማሪ ፖርታል • Biftu Bari</b>',
+          '',
+          `👤 <b>ሙሉ ስም:</b> ${escapeHtml(meta.fullName)}`,
+          `🆔 <b>መለያ ቁጥር:</b> <code>${escapeHtml(studentId)}</code>`,
+          `🏫 <b>ክፍል:</b> ${escapeHtml(meta.classLabel)} (${escapeHtml(meta.academicYear)} E.C.)`,
+          '',
+          '🪪 መታወቂያ (PDF): /idcard',
+          '📊 ውጤት: /marks',
+          '📚 የቤት ስራዎች: /tasks',
+          '📢 ማስታወቂያዎች: /notices',
+          '',
+          '<blockquote>ፈጣን አገልግሎት ለማግኘት ከታች ያሉትን ቁልፎች ይንኩ።</blockquote>',
+        ]
+      : lang === 'EN'
+        ? [
+            '🎓 <b>STUDENT PORTAL • Biftu Bari</b>',
+            '',
+            `👤 <b>Full Name:</b> ${escapeHtml(meta.fullName)}`,
+            `🆔 <b>Official ID:</b> <code>${escapeHtml(studentId)}</code>`,
+            `🏫 <b>Grade &amp; Section:</b> ${escapeHtml(meta.classLabel)} (${escapeHtml(meta.academicYear)} E.C.)`,
+            '',
+            '🪪 ID Card (PDF): /idcard',
+            '📊 Marks &amp; Grades: /marks',
+            '📚 Class Tasks: /tasks',
+            '📢 School Notices: /notices',
+            '',
+            '<blockquote>Tap any button below for instant access to your student services.</blockquote>',
+          ]
+        : [
+            '🎓 <b>POORTAALII BARATAA • Biftu Bari</b>',
+            '',
+            `👤 <b>Maqaa Guutuu:</b> ${escapeHtml(meta.fullName)}`,
+            `🆔 <b>ID Barataa:</b> <code>${escapeHtml(studentId)}</code>`,
+            `🏫 <b>Kutaa &amp; Section:</b> ${escapeHtml(meta.classLabel)} (${escapeHtml(meta.academicYear)} E.C.)`,
+            '',
+            '🪪 Waraqaa Eenyummaa (PDF): /idcard',
+            '📊 Qabxii: /marks',
+            '📚 Hojiilee Manaa: /tasks',
+            '📢 Beeksisa: /notices',
+            '',
+            '<blockquote>Tajaajila barbaaddan battalumatti argachuuf qabduuwwan armaan gadii tuqaa.</blockquote>',
+          ];
+
+  await renderBotCard(
+    botToken,
+    chatId,
+    env,
+    'student_marks',
+    lines.join('\n'),
+    getStudentPortalInlineKeyboard(lang),
+    targetMessageId,
+    {
+      isCaptionMessage,
+      allowLongSplit: false,
+    },
+  );
+}
+
+async function sendStudentIdCardPdf(
+  botToken: string,
+  chatId: string,
+  lang: TelegramLang,
+  env: TelegramBotEnv,
+  link: TelegramLinkRow,
+  publicOrigin: string,
+): Promise<void> {
+  const studentId = link.linked_record_id.trim();
+  const meta = await resolveLinkedStudentMeta(env, studentId, link.section_id);
+  const keyboard = getStudentPortalInlineKeyboard(lang);
+
+  if (!meta.found) {
+    const missingMsg =
+      lang === 'AM'
+        ? '❌ የተማሪ መረጃ አልተገኘም። እባክዎ ትምህርት ቤቱን ያነጋግሩ።'
+        : lang === 'EN'
+          ? '❌ Student record not found. Please contact the Registrar Office.'
+          : '❌ Ragaan barataa hin argamne. Maaloo waajjira mana barumsaa qunnamaa.';
+    await sendTelegramMessage(botToken, chatId, missingMsg, keyboard);
+    return;
+  }
+
+  // Safely attempt to read portrait JPEG bytes from private R2 env.MEDIA
+  let portraitBytes: Uint8Array | null = null;
+  if (meta.portraitR2Key) {
+    try {
+      const cleanKey = meta.portraitR2Key.replace(/^\/+/, '');
+      const obj =
+        (await env.MEDIA.get(cleanKey)) ??
+        (cleanKey.startsWith('media/') ? null : await env.MEDIA.get(`media/${cleanKey}`));
+      if (obj) {
+        const ab = await obj.arrayBuffer();
+        if (ab.byteLength > 16 && ab.byteLength <= 2 * 1024 * 1024) {
+          portraitBytes = new Uint8Array(ab);
+        }
+      }
+    } catch {
+      portraitBytes = null;
+    }
+  }
+
+  const cleanOrigin = publicOrigin.trim().replace(/\/+$/, '');
+  const verifyUrl = cleanOrigin
+    ? `${cleanOrigin}/?verify=1&id=${encodeURIComponent(studentId)}`
+    : `/?verify=1&id=${encodeURIComponent(studentId)}`;
+
+  const pdfBytes = buildStudentIdCardPdf({
+    enrollmentId: studentId,
+    fullName: meta.fullName,
+    grade: meta.grade,
+    section: meta.section,
+    stream: meta.stream,
+    academicYear: meta.academicYear,
+    verifyUrl,
+    portraitJpegBytes: portraitBytes,
+  });
+
+  const safeFilenameId = studentId.replace(/[^A-Za-z0-9_-]/g, '_');
+  const filename = `Biftu-Bari-ID-${safeFilenameId}.pdf`;
+  const caption =
+    lang === 'AM'
+      ? `🪪 <b>የተማሪ መታወቂያ ካርድ (PDF)</b>\n👤 ${escapeHtml(meta.fullName)}\n🆔 <code>${escapeHtml(studentId)}</code> • ${escapeHtml(meta.classLabel)}\n📅 ${escapeHtml(meta.academicYear)} E.C. • QR ማረጋገጫ ተካትቷል`
+      : lang === 'EN'
+        ? `🪪 <b>Official Student ID Card (PDF)</b>\n👤 ${escapeHtml(meta.fullName)}\n🆔 <code>${escapeHtml(studentId)}</code> • ${escapeHtml(meta.classLabel)}\n📅 ${escapeHtml(meta.academicYear)} E.C. • Print-ready with QR verification`
+        : `🪪 <b>Waraqaa Eenyummaa Barataa (PDF)</b>\n👤 ${escapeHtml(meta.fullName)}\n🆔 <code>${escapeHtml(studentId)}</code> • ${escapeHtml(meta.classLabel)}\n📅 ${escapeHtml(meta.academicYear)} E.C. • QR mirkaneessaa wajjin qophaa’eera`;
+
+  await sendTelegramDocumentBytes(
+    botToken,
+    chatId,
+    pdfBytes,
+    filename,
+    'application/pdf',
+    caption,
+    keyboard,
   );
 }
 
@@ -3529,7 +3862,12 @@ async function handleLinkPasswordAttempt(
         : t.linkSuccessAdmin;
   // Send celebration sticker (non-blocking) right alongside permanent Linked Account Confirmation
   await sendCelebrationMedia(botToken, chatId, env).catch(() => {});
-  await sendTelegramMessage(botToken, chatId, successMsg);
+  await sendTelegramMessage(
+    botToken,
+    chatId,
+    successMsg,
+    tgRole === 'STUDENT' ? getStudentPortalInlineKeyboard(lang) : undefined,
+  );
 }
 
 async function handleFindIdFinalCheck(
@@ -3848,35 +4186,56 @@ export async function handlePostTelegramWebhook(
           ctx.state,
           cq.message?.message_id,
         );
+      } else if (data === 'menu:home') {
+        await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
+        await saveChatState(
+          env.DB,
+          chatId,
+          ctx.lang,
+          {findIdAttempts: ctx.state.findIdAttempts},
+          ctx.link,
+        );
+        await restoreMainMenuInPlace(
+          botToken,
+          env,
+          chatId,
+          ctx.lang,
+          publicOrigin,
+          ctx.link,
+          isAdminChat,
+          cq.message?.message_id ?? ctx.state.activeWizardMessageId,
+          undefined,
+          cq.message?.caption !== undefined,
+        );
       } else if (data === 'menu:student') {
         if (isVerifiedStudentLink(ctx.link)) {
+          await sendStudentPortalHome(
+            botToken,
+            chatId,
+            ctx.lang,
+            env,
+            ctx.link!,
+            cq.message?.message_id,
+            cq.message?.caption !== undefined,
+          );
+        } else {
+          await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
+          const nextState: TelegramConversationState = {
+            step: 'link_id',
+            pendingLinkRoleHint: 'STUDENT',
+            findIdAttempts: ctx.state.findIdAttempts,
+            activeWizardMessageId: cq.message?.message_id,
+          };
+          await saveChatState(env.DB, chatId, ctx.lang, nextState, ctx.link);
           await renderBotCard(
             botToken,
             chatId,
             env,
             'student_login',
-            `${t.schoolTitle}\n`,
-            buildMainMenuKeyboard(ctx.lang, publicOrigin, ctx.link, isAdminChat),
-            cq.message?.message_id,
-            {isCaptionMessage: cq.message?.caption !== undefined},
-          );
-        } else {
-          await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
-          await sendBotTransientPrompt(
-            botToken,
-            env,
-            chatId,
-            ctx.lang,
-            {
-              step: 'link_id',
-              pendingLinkRoleHint: 'STUDENT',
-              findIdAttempts: ctx.state.findIdAttempts,
-            },
-            ctx.link,
             t.linkPromptId,
             [[{text: t.btnCancel, callback_data: 'action:cancel'}]],
-            ctx.state,
             cq.message?.message_id,
+            {isCaptionMessage: cq.message?.caption !== undefined},
           );
         }
       } else if (data === 'menu:teacher') {
@@ -3901,13 +4260,19 @@ export async function handlePostTelegramWebhook(
             cq.message?.message_id,
           );
         }
-      } else if (data === 'action:marks') {
+      } else if (data === 'stu_cmd:idpdf' || data === 'stu_cmd:idcard') {
+        if (isVerifiedStudentLink(ctx.link)) {
+          await sendStudentIdCardPdf(botToken, chatId, ctx.lang, env, ctx.link!, publicOrigin);
+        } else {
+          await sendTelegramMessage(botToken, chatId, t.notLinkedStudent);
+        }
+      } else if (data === 'stu_cmd:marks' || data === 'action:marks') {
         if (isVerifiedStudentLink(ctx.link)) {
           await sendStudentMarks(botToken, chatId, ctx.lang, env, ctx.link!.linked_record_id);
         } else {
           await sendTelegramMessage(botToken, chatId, t.notLinkedStudent);
         }
-      } else if (data === 'action:tasks') {
+      } else if (data === 'stu_cmd:tasks' || data === 'action:tasks') {
         if (isVerifiedStudentLink(ctx.link)) {
           await sendStudentTasks(
             botToken,
@@ -3920,7 +4285,7 @@ export async function handlePostTelegramWebhook(
         } else {
           await sendTelegramMessage(botToken, chatId, t.notLinkedStudent);
         }
-      } else if (data === 'action:notices') {
+      } else if (data === 'stu_cmd:notices' || data === 'action:notices') {
         if (isVerifiedStudentLink(ctx.link)) {
           await sendStudentNotices(
             botToken,
@@ -3933,6 +4298,18 @@ export async function handlePostTelegramWebhook(
         } else {
           await sendTelegramMessage(botToken, chatId, t.notLinkedStudent);
         }
+      } else if (data === 'stu_cmd:unlink') {
+        await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, collectBotTransientIds(ctx.state));
+        await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
+        await env.DB.prepare(`DELETE FROM telegram_links WHERE chat_id = ?`).bind(chatId).run();
+        await saveChatState(
+          env.DB,
+          chatId,
+          ctx.lang,
+          {findIdAttempts: ctx.state.findIdAttempts},
+          null,
+        );
+        await sendTelegramMessage(botToken, chatId, t.unlinked);
       } else if (data === 'action:myclasses') {
         if (isVerifiedTeacherLink(ctx.link)) {
           await sendTeacherClasses(botToken, chatId, env, ctx.link!.linked_record_id);
@@ -4486,6 +4863,7 @@ export async function handlePostTelegramWebhook(
       '/about',
       '/link',
       '/unlink',
+      '/idcard',
       '/marks',
       '/tasks',
       '/notices',
@@ -4962,6 +5340,12 @@ export async function handlePostTelegramWebhook(
           null,
         );
         await sendTelegramMessage(botToken, chatId, t.unlinked);
+      } else if (cmd === '/idcard') {
+        if (isVerifiedStudentLink(ctx.link)) {
+          await sendStudentIdCardPdf(botToken, chatId, ctx.lang, env, ctx.link!, publicOrigin);
+        } else {
+          await sendTelegramMessage(botToken, chatId, t.notLinkedStudent);
+        }
       } else if (cmd === '/marks') {
         if (isVerifiedStudentLink(ctx.link)) {
           await sendStudentMarks(botToken, chatId, ctx.lang, env, ctx.link!.linked_record_id);
@@ -5570,7 +5954,12 @@ export async function pushSectionMaterialTelegramAlerts(
     if (params.dueDateEc) {
       lines.push(`📅 <b>Due (E.C.):</b> <code>${escapeHtml(params.dueDateEc)}</code>`);
     }
-    await sendTelegramMessage(botToken, row.chat_id, lines.join('\n'));
+    await sendTelegramMessage(
+      botToken,
+      row.chat_id,
+      lines.join('\n'),
+      getStudentPortalInlineKeyboard(lang),
+    );
   }
 }
 

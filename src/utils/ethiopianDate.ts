@@ -410,10 +410,10 @@ export function getEthiopianHolidaysForEcYear(
 export function compareStudentsByRollThenName<
   T extends {rollNumber?: number; fullName: string; id: string},
 >(a: T, b: T): number {
-  const ra = typeof a.rollNumber === 'number' && a.rollNumber > 0 ? a.rollNumber : Number.MAX_SAFE_INTEGER;
-  const rb = typeof b.rollNumber === 'number' && b.rollNumber > 0 ? b.rollNumber : Number.MAX_SAFE_INTEGER;
+  const ra = typeof a?.rollNumber === 'number' && a.rollNumber > 0 ? a.rollNumber : Number.MAX_SAFE_INTEGER;
+  const rb = typeof b?.rollNumber === 'number' && b.rollNumber > 0 ? b.rollNumber : Number.MAX_SAFE_INTEGER;
   if (ra !== rb) return ra - rb;
-  const cmp = a.fullName.localeCompare(b.fullName, undefined, {sensitivity: 'base'});
-  return cmp !== 0 ? cmp : a.id.localeCompare(b.id);
+  const cmp = String(a?.fullName ?? '').localeCompare(String(b?.fullName ?? ''), undefined, {sensitivity: 'base'});
+  return cmp !== 0 ? cmp : String(a?.id ?? '').localeCompare(String(b?.id ?? ''));
 }
 

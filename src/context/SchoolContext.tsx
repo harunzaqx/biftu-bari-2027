@@ -2502,33 +2502,37 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
   }, [session.role, currentTeacher]);
 
   const visibleFolders = useMemo(() => {
-    if (isAdmin) return snapshot.classFolders;
+    const folders = Array.isArray(snapshot?.classFolders) ? snapshot.classFolders : [];
+    if (isAdmin) return folders;
     if (isStudent || !teacherScope) return [];
-    return snapshot.classFolders.filter((f) => teacherScope.allowedFolderIds.has(f.id));
-  }, [isAdmin, isStudent, teacherScope, snapshot.classFolders]);
+    return folders.filter((f) => f && teacherScope.allowedFolderIds.has(f.id));
+  }, [isAdmin, isStudent, teacherScope, snapshot?.classFolders]);
 
   const visibleStudents = useMemo(() => {
-    const active = snapshot.students.filter((s) => !s.deletedAt);
+    const students = Array.isArray(snapshot?.students) ? snapshot.students : [];
+    const active = students.filter((s) => s && !s.deletedAt);
     if (isAdmin) return active;
     if (isStudent || !teacherScope) return [];
     return active.filter((s) => teacherScope.allowedFolderIds.has(s.folderId));
-  }, [isAdmin, isStudent, teacherScope, snapshot.students]);
+  }, [isAdmin, isStudent, teacherScope, snapshot?.students]);
 
   const visibleSubjects = useMemo(() => {
-    if (isAdmin) return snapshot.subjects;
+    const subjects = Array.isArray(snapshot?.subjects) ? snapshot.subjects : [];
+    if (isAdmin) return subjects;
     if (isStudent || !teacherScope) return [];
-    return snapshot.subjects.filter((sub) => teacherScope.allowedSubjectIds.has(sub.id));
-  }, [isAdmin, isStudent, teacherScope, snapshot.subjects]);
+    return subjects.filter((sub) => sub && teacherScope.allowedSubjectIds.has(sub.id));
+  }, [isAdmin, isStudent, teacherScope, snapshot?.subjects]);
 
   const getAllowedSubjectsForFolder = useCallback(
     (folderId: string): Subject[] => {
-      if (isAdmin) return snapshot.subjects.filter((s) => s.status !== 'archived');
+      const subjects = Array.isArray(snapshot?.subjects) ? snapshot.subjects : [];
+      if (isAdmin) return subjects.filter((s) => s && s.status !== 'archived');
       if (isStudent || !teacherScope || !folderId) return [];
       const set = teacherScope.subjectsByFolder.get(folderId);
       if (!set || set.size === 0) return [];
-      return snapshot.subjects.filter((s) => s.status !== 'archived' && set.has(s.id));
+      return subjects.filter((s) => s && s.status !== 'archived' && set.has(s.id));
     },
-    [isAdmin, isStudent, teacherScope, snapshot.subjects],
+    [isAdmin, isStudent, teacherScope, snapshot?.subjects],
   );
 
   const isHomeroomForFolder = useCallback(

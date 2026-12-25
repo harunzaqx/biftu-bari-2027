@@ -320,7 +320,7 @@ export function subjectAppliesToFolder(
   stream?: StreamType | string,
   folderId?: string,
 ): boolean {
-  if (sub.status === 'archived') return false;
+  if (!sub || sub.status === 'archived') return false;
 
   if (folderId && Array.isArray(sub.excludedSectionIds) && sub.excludedSectionIds.includes(folderId)) {
     return false;
@@ -345,10 +345,10 @@ export function subjectAppliesToFolder(
     return sub.applicableScopes.includes(scopeStr);
   }
 
-  if (sub.targetFolderIds && sub.targetFolderIds.length > 0) {
+  if (Array.isArray(sub.targetFolderIds) && sub.targetFolderIds.length > 0) {
     return folderId ? sub.targetFolderIds.includes(folderId) : false;
   }
-  if (!sub.grades?.includes(grade)) return false;
+  if (!Array.isArray(sub.grades) || !sub.grades.includes(grade)) return false;
   if (grade <= 10) return true;
   if (sub.stream === 'All') return true;
   if (!stream) return true;

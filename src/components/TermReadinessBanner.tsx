@@ -16,16 +16,21 @@ export const TermReadinessBanner: React.FC<TermReadinessBannerProps> = ({compact
 
   const summary = useMemo(() => {
     if (!isAdmin) return null;
-    const activeStudents = snapshot.students.filter(
-      (s) => !s.deletedAt && s.registrationStatus === 'Active',
+    const rawStudents = Array.isArray(snapshot?.students) ? snapshot.students : [];
+    const rawSubjects = Array.isArray(snapshot?.subjects) ? snapshot.subjects : [];
+    const rawMarks = Array.isArray(snapshot?.marks) ? snapshot.marks : [];
+    const rawFolders = Array.isArray(snapshot?.classFolders) ? snapshot.classFolders : [];
+    const activeStudents = rawStudents.filter(
+      (s) => s && !s.deletedAt && s.registrationStatus === 'Active',
     );
-    const activeSubjects = snapshot.subjects.filter((s) => s.status !== 'archived');
+    const activeSubjects = rawSubjects.filter((s) => s && s.status !== 'archived');
     const markIndex = new Set<string>();
-    snapshot.marks.forEach((m) => {
+    rawMarks.forEach((m) => {
       if (
+        m &&
         !m.deletedAt &&
-        m.academicYear === settings.academicYear &&
-        m.semester === settings.activeSemester
+        m.academicYear === settings?.academicYear &&
+        m.semester === settings?.activeSemester
       ) {
         markIndex.add(`${m.folderId}::${m.subjectId}::${m.studentId}`);
       }
@@ -35,7 +40,8 @@ export const TermReadinessBanner: React.FC<TermReadinessBannerProps> = ({compact
     let recordedSlots = 0;
     const sectionGaps: Array<{folderId: string; label: string; missingCount: number}> = [];
 
-    snapshot.classFolders.forEach((folder) => {
+    rawFolders.forEach((folder) => {
+      if (!folder) return;
       const stList = activeStudents.filter((s) => s.folderId === folder.id);
       if (stList.length === 0) return;
       const applicableSubs = activeSubjects.filter((sub) =>

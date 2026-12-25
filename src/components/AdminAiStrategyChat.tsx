@@ -283,19 +283,22 @@ export const AdminAiStrategyChat: React.FC<AdminAiStrategyChatProps> = ({
       ]);
       if (cancelled) return;
       const actionCounts: Record<string, number> = {};
-      if (ledgerRes.ok) {
-        for (const e of ledgerRes.entries) {
-          actionCounts[e.actionType] = (actionCounts[e.actionType] || 0) + 1;
+      const ledgerEntries = Array.isArray(ledgerRes?.entries) ? ledgerRes.entries : [];
+      if (ledgerRes?.ok) {
+        for (const e of ledgerEntries) {
+          if (e?.actionType) {
+            actionCounts[e.actionType] = (actionCounts[e.actionType] || 0) + 1;
+          }
         }
       }
       setSovereignContext({
         sovereignMode: true,
-        auditLedgerSummary: ledgerRes.ok
+        auditLedgerSummary: ledgerRes?.ok
           ? {
-              recentEventCount: ledgerRes.entries.length,
+              recentEventCount: ledgerEntries.length,
               byActionType: actionCounts,
               recentCollections: Array.from(
-                new Set(ledgerRes.entries.map((e) => e.collection)),
+                new Set(ledgerEntries.map((e) => e?.collection).filter(Boolean)),
               ).slice(0, 12),
             }
           : null,

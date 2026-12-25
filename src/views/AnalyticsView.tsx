@@ -33,6 +33,10 @@ function escapeCsvCell(raw: string): string {
   return safe;
 }
 
+function ensureArray<T>(value: unknown): T[] {
+  return Array.isArray(value) ? (value as T[]) : [];
+}
+
 export interface AnalyticsViewProps {
   students?: StudentRecord[];
   teachers?: TeacherRecord[];
@@ -55,11 +59,17 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   role: propRole,
 }) => {
   const school = useSchool();
-  const snapshot = school?.snapshot ?? {};
-  const visibleStudents = propStudents ?? school?.visibleStudents ?? [];
-  const subjects = propSubjects ?? snapshot?.subjects ?? [];
-  const marks = propMarks ?? snapshot?.marks ?? [];
-  const settings = propSettings ?? school?.settings ?? {};
+  const snapshot = school?.snapshot ?? ({} as Record<string, unknown>);
+  const visibleStudents = Array.isArray(propStudents)
+    ? propStudents
+    : ensureArray<StudentRecord>(school?.visibleStudents);
+  const subjects = Array.isArray(propSubjects)
+    ? propSubjects
+    : ensureArray<Subject>(snapshot?.subjects);
+  const marks = Array.isArray(propMarks)
+    ? propMarks
+    : ensureArray<MarkRecord>(snapshot?.marks);
+  const settings = propSettings ?? school?.settings ?? ({} as SchoolSettings);
   const isAdmin = propRole ? propRole === 'Admin' || propRole === 'MASTER_ADMIN' : school?.isAdmin ?? true;
   const showToast = school?.showToast ?? (() => {});
 
@@ -71,7 +81,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   const [esslceStreamFilter, setEsslceStreamFilter] = useState<'all' | 'Natural Science' | 'Social Science'>('all');
 
   const data = useMemo(() => {
-    const students = visibleStudents ?? [];
+    const students = ensureArray<StudentRecord>(visibleStudents);
     const active = students.filter((s) => s && s.registrationStatus === 'Active');
     const byGrade = [9, 10, 11, 12].map((g) => {
       const list = active.filter((s) => Number(s?.grade) === g);
@@ -83,14 +93,14 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       };
     });
 
-    const activeMarks = (marks ?? []).filter(
+    const activeMarks = ensureArray<MarkRecord>(marks).filter(
       (m) =>
         m &&
         m.academicYear === settings?.academicYear &&
         m.semester === settings?.activeSemester &&
         !m.deletedAt,
     );
-    const activeSubjects = subjects ?? [];
+    const activeSubjects = ensureArray<Subject>(subjects);
     const subjectStats = activeSubjects
       .filter((sub) => sub && sub.status !== 'archived')
       .map((sub) => {
@@ -160,13 +170,13 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       };
     }
 
-    const students = visibleStudents ?? [];
+    const students = ensureArray<StudentRecord>(visibleStudents);
     const g12Students = students
       .filter((s) => s && s.registrationStatus === 'Active' && Number(s.grade) === 12)
       .sort(compareStudentsByRollThenName);
 
-    const activeSubjects = (subjects ?? []).filter((sub) => sub && sub.status !== 'archived');
-    const yearMarks = (marks ?? []).filter(
+    const activeSubjects = ensureArray<Subject>(subjects).filter((sub) => sub && sub.status !== 'archived');
+    const yearMarks = ensureArray<MarkRecord>(marks).filter(
       (m) => m && m.academicYear === settings?.academicYear && !m.deletedAt,
     );
 
