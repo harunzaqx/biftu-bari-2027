@@ -1,10 +1,12 @@
-import React, {useEffect, useMemo, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   Award,
   Ban,
   CalendarDays,
   CheckCircle2,
   ClipboardList,
+  Cloud,
+  CloudOff,
   Copy,
   Download,
   FileSpreadsheet,
@@ -22,7 +24,12 @@ import {QrScannerModal} from '../components/QrScannerModal';
 import {HighlightText, SearchBox} from '../components/SearchBox';
 import {TermReadinessBanner} from '../components/TermReadinessBanner';
 import {useSchool} from '../context/SchoolContext';
-import {uploadStudentIdPdfToR2} from '../services/syncEngine';
+import {
+  flushPendingIdCardPdfQueue,
+  getPendingIdCardPdfIds,
+  queuePendingIdCardPdfUpload,
+  uploadStudentIdPdfToR2,
+} from '../services/syncEngine';
 import type {StudentRecord, TeacherRecord} from '../types/school';
 import {
   buildMonthlyAttendanceRegister,
@@ -447,6 +454,9 @@ export const PrintCenterView: React.FC = () => {
   const [filenameDraft, setFilenameDraft] = useState('');
   const [previewFaces, setPreviewFaces] = useState<{front: string; back: string} | null>(null);
   const [batchProgress, setBatchProgress] = useState<{done: number; total: number} | null>(null);
+  const [cloudSyncProgress, setCloudSyncProgress] = useState<{done: number; total: number} | null>(null);
+  const [queuedPdfIds, setQueuedPdfIds] = useState<string[]>([]);
+  const autoSyncedKeysRef = useRef<Set<string>>(new Set());
   const [scannerOpen, setScannerOpen] = useState(false);
   const [printQuery, setPrintQuery] = useState('');
   const [editingHolder, setEditingHolder] = useState(false);
@@ -556,6 +566,79 @@ export const PrintCenterView: React.FC = () => {
       ? activePerson.student?.fullName || ''
       : activePerson?.teacher?.fullName || '';
 
+  const refreshQueuedPdfIds = useCallback(() => {
+    void getPendingIdCardPdfIds().then((ids) => setQueuedPdfIds(ids));
+  }, []);
+
+  const syncStudentIdPdfToR2 = useCallback(
+    async (student: StudentRecord, blob: Blob, forceShowResult = false): Promise<'uploaded' | 'queued' | 'skipped'> => {
+      if (!isAdmin && !isHomeroomForFolder(student.folderId)) return 'skipped';
+      const canCloudUpload =
+        Boolean(settings.cloudSync?.enabled) &&
+        settings.cloudSync.provider === 'cloudflare-worker' &&
+        (typeof navigator === 'undefined' || navigator.onLine);
+      if (!canCloudUpload) {
+        await queuePendingIdCardPdfUpload(student.id, blob);
+        refreshQueuedPdfIds();
+        return 'queued';
+      }
+      try {
+        const res = await uploadStudentIdPdfToR2(settings.cloudSync, settings.deviceId, student.id, blob);
+        if (res.ok && res.uploaded && res.r2Key) {
+          upsertStudent({
+            ...student,
+            idCardPdfR2Key: res.r2Key,
+            idCardPdfUpdatedAt: res.updatedAt || new Date().toISOString(),
+          });
+          setQueuedPdfIds((prev) => prev.filter((id) => id !== student.id));
+          return 'uploaded';
+        }
+        await queuePendingIdCardPdfUpload(student.id, blob);
+        refreshQueuedPdfIds();
+        if (forceShowResult && res.error) {
+          showToast(res.error);
+        }
+        return 'queued';
+      } catch {
+        await queuePendingIdCardPdfUpload(student.id, blob);
+        refreshQueuedPdfIds();
+        return 'queued';
+      }
+    },
+    [isAdmin, isHomeroomForFolder, settings.cloudSync, settings.deviceId, upsertStudent, refreshQueuedPdfIds, showToast],
+  );
+
+  // Flush offline queued ID PDFs on mount and whenever connectivity returns
+  useEffect(() => {
+    refreshQueuedPdfIds();
+    const runFlush = () => {
+      if (!settings.cloudSync?.enabled || settings.cloudSync.provider !== 'cloudflare-worker') return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      void flushPendingIdCardPdfQueue(
+        settings.cloudSync,
+        settings.deviceId,
+        (enrollmentId, r2Key, updatedAt) => {
+          const target = visibleStudents.find((s) => s.id === enrollmentId);
+          if (target) {
+            upsertStudent({
+              ...target,
+              idCardPdfR2Key: r2Key,
+              idCardPdfUpdatedAt: updatedAt,
+            });
+          }
+        },
+      ).then((summary) => {
+        refreshQueuedPdfIds();
+        if (summary.uploaded > 0) {
+          showToast(`Synced ${summary.uploaded} queued ID PDF(s) to Cloud for @BiftuBariSchoolBot`);
+        }
+      });
+    };
+    runFlush();
+    window.addEventListener('online', runFlush);
+    return () => window.removeEventListener('online', runFlush);
+  }, [settings.cloudSync, settings.deviceId, visibleStudents, upsertStudent, refreshQueuedPdfIds, showToast]);
+
   useEffect(() => {
     if (!activePerson || workspaceTab !== 'id-cards') {
       setPreviewFaces(null);
@@ -570,10 +653,31 @@ export const PrintCenterView: React.FC = () => {
         }
       })
       .catch(() => {});
+
+    // Automatically export & sync previewed student's full two-sided ID PDF to R2 (or queue offline)
+    if (activePerson.kind === 'Student' && activePerson.student) {
+      const stu = activePerson.student;
+      const syncVersionKey = `${stu.id}::${stu.cardVersion || 1}::${stu.updatedAt || ''}`;
+      const alreadySynced = Boolean(stu.idCardPdfR2Key && stu.idCardPdfR2Key === `id-cards/${stu.id}.pdf`);
+      if (!alreadySynced && !autoSyncedKeysRef.current.has(syncVersionKey)) {
+        autoSyncedKeysRef.current.add(syncVersionKey);
+        void buildIsoIdCardPdfBlob(activePerson, snapshot)
+          .then(({blob}) => {
+            if (!cancelled) {
+              return syncStudentIdPdfToR2(stu, blob);
+            }
+            return undefined;
+          })
+          .catch(() => {
+            autoSyncedKeysRef.current.delete(syncVersionKey);
+          });
+      }
+    }
+
     return () => {
       cancelled = true;
     };
-  }, [activePerson, snapshot, workspaceTab]);
+  }, [activePerson, snapshot, workspaceTab, syncStudentIdPdfToR2]);
 
   const toggleCardLifecycle = (
     item: StudentRecord | TeacherRecord,
@@ -613,30 +717,11 @@ export const PrintCenterView: React.FC = () => {
     return isDup ? `${clean} (${id}).pdf` : `${clean}.pdf`;
   };
 
-  const syncStudentIdPdfToR2 = (student: StudentRecord, blob: Blob) => {
-    if (!settings.cloudSync?.enabled || settings.cloudSync.provider !== 'cloudflare-worker') return;
-    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-    if (!isAdmin && !isHomeroomForFolder(student.folderId)) return;
-    void uploadStudentIdPdfToR2(settings.cloudSync, settings.deviceId, student.id, blob)
-      .then((res) => {
-        if (res.ok && res.uploaded && res.r2Key) {
-          upsertStudent({
-            ...student,
-            idCardPdfR2Key: res.r2Key,
-            idCardPdfUpdatedAt: res.updatedAt || new Date().toISOString(),
-          });
-        }
-      })
-      .catch(() => {
-        // Non-fatal background cache sync
-      });
-  };
-
   const handleSinglePdf = async (preferShare = false) => {
     if (!activePerson) return;
     const {blob} = await buildIsoIdCardPdfBlob(activePerson, snapshot);
     if (activePerson.kind === 'Student' && activePerson.student) {
-      syncStudentIdPdfToR2(activePerson.student, blob);
+      void syncStudentIdPdfToR2(activePerson.student, blob);
     }
     const name =
       filenameDraft.trim() ||
@@ -675,7 +760,7 @@ export const PrintCenterView: React.FC = () => {
           : {kind: 'Teacher', teacher: p as TeacherRecord};
       const {blob} = await buildIsoIdCardPdfBlob(input, snapshot);
       if (input.kind === 'Student' && input.student) {
-        syncStudentIdPdfToR2(input.student, blob);
+        void syncStudentIdPdfToR2(input.student, blob);
       }
       const fname = resolveUniqueFilename(p.fullName, p.id);
       await savePdfCrossPlatform(blob, fname, dirHandle);
@@ -709,12 +794,58 @@ export const PrintCenterView: React.FC = () => {
       );
       await savePdfCrossPlatform(blob, filename);
       showToast(`Saved ${filename} (${list.length} page${list.length === 1 ? '' : 's'})`);
+      // Also export & sync each individual student's full two-sided PDF to R2 for @BiftuBariSchoolBot
+      if (mode === 'students') {
+        void handleSyncAllIssuedIdsToCloud(students);
+      }
     } catch {
       showToast('Could not generate combined batch PDF.');
     } finally {
       setBatchProgress(null);
     }
   };
+
+  const handleSyncAllIssuedIdsToCloud = async (targetStudents?: StudentRecord[]) => {
+    const scope = (targetStudents ?? students).filter(
+      (s) => !s.deletedAt && (isAdmin || isHomeroomForFolder(s.folderId)),
+    );
+    if (scope.length === 0 || cloudSyncProgress) return;
+    setCloudSyncProgress({done: 0, total: scope.length});
+    let uploaded = 0;
+    let queued = 0;
+    try {
+      for (let i = 0; i < scope.length; i++) {
+        const stu = scope[i];
+        try {
+          const {blob} = await buildIsoIdCardPdfBlob({kind: 'Student', student: stu}, snapshot);
+          const result = await syncStudentIdPdfToR2(stu, blob);
+          if (result === 'uploaded') uploaded++;
+          else if (result === 'queued') queued++;
+        } catch {
+          // Continue syncing remaining student cards
+        }
+        setCloudSyncProgress({done: i + 1, total: scope.length});
+      }
+      if (uploaded > 0 && queued === 0) {
+        showToast(`Synced ${uploaded} official ID PDF(s) to Cloud for @BiftuBariSchoolBot`);
+      } else if (queued > 0) {
+        showToast(`Uploaded ${uploaded}, queued ${queued} ID PDF(s) offline for sync`);
+      }
+    } finally {
+      setCloudSyncProgress(null);
+    }
+  };
+
+  const cloudReadyCount = useMemo(
+    () =>
+      students.filter((s) => Boolean(s.idCardPdfR2Key && s.idCardPdfR2Key === `id-cards/${s.id}.pdf`))
+        .length,
+    [students],
+  );
+  const queuedInSectionCount = useMemo(
+    () => students.filter((s) => queuedPdfIds.includes(s.id)).length,
+    [students, queuedPdfIds],
+  );
 
   // Report card data
   const sectionReportCards = useMemo(() => {
@@ -993,17 +1124,77 @@ export const PrintCenterView: React.FC = () => {
                   <span>Failing Students PDF</span>
                 </button>
               )}
+              {mode === 'students' && (
+                <button
+                  type="button"
+                  disabled={Boolean(cloudSyncProgress) || Boolean(batchProgress) || students.length === 0}
+                  onClick={() => void handleSyncAllIssuedIdsToCloud()}
+                  className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs"
+                >
+                  <RefreshCw className={`w-4 h-4 ${cloudSyncProgress ? 'animate-spin' : ''}`} />
+                  <span>
+                    {cloudSyncProgress
+                      ? `Syncing Cloud IDs ${cloudSyncProgress.done}/${cloudSyncProgress.total}...`
+                      : `Sync All Issued IDs to Cloud (Telegram Bot)`}
+                  </span>
+                </button>
+              )}
             </div>
 
-            {batchProgress && (
+            {mode === 'students' && students.length > 0 && (
+              <div
+                className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl border text-xs"
+                style={{
+                  backgroundColor:
+                    cloudReadyCount === students.length
+                      ? 'var(--status-success-bg)'
+                      : 'var(--brand-soft)',
+                  borderColor:
+                    cloudReadyCount === students.length
+                      ? 'var(--status-success-border)'
+                      : 'var(--border-subtle)',
+                  color:
+                    cloudReadyCount === students.length
+                      ? 'var(--status-success-text)'
+                      : 'var(--text-primary)',
+                }}
+              >
+                <span className="inline-flex items-center gap-1.5 font-semibold tabular-data">
+                  {cloudReadyCount === students.length ? (
+                    <Cloud className="w-4 h-4 shrink-0" />
+                  ) : (
+                    <CloudOff className="w-4 h-4 shrink-0" />
+                  )}
+                  <span>
+                    {cloudReadyCount} / {students.length} Official ID PDFs stored in Cloud (R2) for @BiftuBariSchoolBot
+                    {queuedInSectionCount > 0 ? ` · ${queuedInSectionCount} queued offline` : ''}
+                  </span>
+                </span>
+                <span className="text-[11px] font-medium" style={{color: 'var(--text-muted)'}}>
+                  {cloudReadyCount === students.length
+                    ? 'All issued IDs ready for instant bot download'
+                    : 'Students without uploaded PDFs see an awaiting-issue notice'}
+                </span>
+              </div>
+            )}
+
+            {(batchProgress || cloudSyncProgress) && (
               <div className="space-y-1">
                 <div className="text-xs font-medium tabular-data">
-                  Generating PDF {batchProgress.done} / {batchProgress.total}...
+                  {cloudSyncProgress
+                    ? `Uploading Official ID PDF ${cloudSyncProgress.done} / ${cloudSyncProgress.total} to Cloud (R2)...`
+                    : `Generating PDF ${batchProgress?.done} / ${batchProgress?.total}...`}
                 </div>
                 <div className="w-full h-2 rounded-full bg-slate-200 overflow-hidden">
                   <div
                     className="h-full bg-[#0B3B8C] transition-all"
-                    style={{width: `${(batchProgress.done / batchProgress.total) * 100}%`}}
+                    style={{
+                      width: `${
+                        cloudSyncProgress
+                          ? (cloudSyncProgress.done / cloudSyncProgress.total) * 100
+                          : ((batchProgress?.done || 0) / (batchProgress?.total || 1)) * 100
+                      }%`,
+                    }}
                   />
                 </div>
               </div>
@@ -1065,8 +1256,38 @@ export const PrintCenterView: React.FC = () => {
                         <div className="text-sm font-semibold truncate">
                           <HighlightText text={p.fullName} query={printQuery} />
                         </div>
-                        <div className="text-[11px] tabular-data" style={{color: 'var(--text-muted)'}}>
-                          {p.id} · Card {p.cardStatus}
+                        <div className="text-[11px] tabular-data flex flex-wrap items-center gap-1.5" style={{color: 'var(--text-muted)'}}>
+                          <span>{p.id} · Card {p.cardStatus}</span>
+                          {mode === 'students' && (() => {
+                            const stu = p as StudentRecord;
+                            const inCloud = Boolean(stu.idCardPdfR2Key && stu.idCardPdfR2Key === `id-cards/${stu.id}.pdf`);
+                            const isQueued = queuedPdfIds.includes(stu.id);
+                            if (inCloud) {
+                              return (
+                                <span
+                                  className="inline-flex items-center gap-1 font-semibold"
+                                  style={{color: 'var(--status-success-text)'}}
+                                >
+                                  <Cloud className="w-3 h-3" /> Cloud Ready
+                                </span>
+                              );
+                            }
+                            if (isQueued) {
+                              return (
+                                <span
+                                  className="inline-flex items-center gap-1 font-semibold"
+                                  style={{color: 'var(--status-warning-text)'}}
+                                >
+                                  <RefreshCw className="w-3 h-3" /> Queued
+                                </span>
+                              );
+                            }
+                            return (
+                              <span className="inline-flex items-center gap-1 font-medium">
+                                <CloudOff className="w-3 h-3" /> Not in Cloud
+                              </span>
+                            );
+                          })()}
                         </div>
                       </div>
                       <span

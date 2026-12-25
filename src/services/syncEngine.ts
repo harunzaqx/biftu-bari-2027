@@ -850,6 +850,159 @@ export async function uploadStudentIdPdfToR2(
   }
 }
 
+const ID_CARD_PDF_QUEUE_DB = 'biftu-bari-idcard-pdf-queue-v1';
+const ID_CARD_PDF_QUEUE_STORE = 'pendingPdfs';
+
+interface PendingIdCardPdfEntry {
+  enrollmentId: string;
+  blob: Blob;
+  queuedAt: string;
+}
+
+function openIdCardPdfQueueDb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(ID_CARD_PDF_QUEUE_DB, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(ID_CARD_PDF_QUEUE_STORE)) {
+          db.createObjectStore(ID_CARD_PDF_QUEUE_STORE, {keyPath: 'enrollmentId'});
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export async function queuePendingIdCardPdfUpload(
+  enrollmentId: string,
+  pdfBlob: Blob,
+): Promise<boolean> {
+  const safeId = (enrollmentId || '').trim();
+  if (!/^[A-Za-z0-9_-]{3,40}$/.test(safeId) || !pdfBlob || pdfBlob.size === 0) return false;
+  const db = await openIdCardPdfQueueDb();
+  if (!db) return false;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(ID_CARD_PDF_QUEUE_STORE, 'readwrite');
+      const entry: PendingIdCardPdfEntry = {
+        enrollmentId: safeId,
+        blob: pdfBlob,
+        queuedAt: new Date().toISOString(),
+      };
+      tx.objectStore(ID_CARD_PDF_QUEUE_STORE).put(entry);
+      tx.oncomplete = () => {
+        db.close();
+        resolve(true);
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve(false);
+      };
+    } catch {
+      db.close();
+      resolve(false);
+    }
+  });
+}
+
+export async function getPendingIdCardPdfIds(): Promise<string[]> {
+  const db = await openIdCardPdfQueueDb();
+  if (!db) return [];
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(ID_CARD_PDF_QUEUE_STORE, 'readonly');
+      const req = tx.objectStore(ID_CARD_PDF_QUEUE_STORE).getAllKeys();
+      req.onsuccess = () => {
+        db.close();
+        const keys = Array.isArray(req.result) ? req.result.map((k) => String(k)) : [];
+        resolve(keys);
+      };
+      req.onerror = () => {
+        db.close();
+        resolve([]);
+      };
+    } catch {
+      db.close();
+      resolve([]);
+    }
+  });
+}
+
+async function removePendingIdCardPdfEntry(enrollmentId: string): Promise<void> {
+  const db = await openIdCardPdfQueueDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(ID_CARD_PDF_QUEUE_STORE, 'readwrite');
+      tx.objectStore(ID_CARD_PDF_QUEUE_STORE).delete(enrollmentId);
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+    } catch {
+      db.close();
+      resolve();
+    }
+  });
+}
+
+export async function flushPendingIdCardPdfQueue(
+  config: CloudSyncConfig,
+  deviceId: string | undefined,
+  onUploaded?: (enrollmentId: string, r2Key: string, updatedAt: string) => void,
+): Promise<{uploaded: number; remaining: number}> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    const ids = await getPendingIdCardPdfIds();
+    return {uploaded: 0, remaining: ids.length};
+  }
+  if (!config.enabled || config.provider !== 'cloudflare-worker' || !normalizeEndpoint(config.endpointUrl)) {
+    const ids = await getPendingIdCardPdfIds();
+    return {uploaded: 0, remaining: ids.length};
+  }
+  const db = await openIdCardPdfQueueDb();
+  if (!db) return {uploaded: 0, remaining: 0};
+  const entries = await new Promise<PendingIdCardPdfEntry[]>((resolve) => {
+    try {
+      const tx = db.transaction(ID_CARD_PDF_QUEUE_STORE, 'readonly');
+      const req = tx.objectStore(ID_CARD_PDF_QUEUE_STORE).getAll();
+      req.onsuccess = () => {
+        db.close();
+        resolve(Array.isArray(req.result) ? (req.result as PendingIdCardPdfEntry[]) : []);
+      };
+      req.onerror = () => {
+        db.close();
+        resolve([]);
+      };
+    } catch {
+      db.close();
+      resolve([]);
+    }
+  });
+
+  let uploaded = 0;
+  let remaining = 0;
+  for (const entry of entries) {
+    const res = await uploadStudentIdPdfToR2(config, deviceId, entry.enrollmentId, entry.blob);
+    if (res.ok && res.uploaded && res.r2Key) {
+      await removePendingIdCardPdfEntry(entry.enrollmentId);
+      uploaded++;
+      onUploaded?.(entry.enrollmentId, res.r2Key, res.updatedAt || new Date().toISOString());
+    } else {
+      remaining++;
+    }
+  }
+  return {uploaded, remaining};
+}
+
 export async function checkPublicAdminBootstrapStatus(
   endpointUrl: string,
   timeoutMs = 4000,
