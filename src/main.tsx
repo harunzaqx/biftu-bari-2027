@@ -70,6 +70,41 @@ window.addEventListener('vite:preloadError', (event) => {
   void recoverFromStaleChunk();
 });
 
+// Explicit production Service Worker registration guard.
+// Never unregisters or clears Cache Storage while offline.
+if (import.meta.env.PROD && 'serviceWorker' in navigator) {
+  const hadInitialController = Boolean(navigator.serviceWorker.controller);
+  window.addEventListener('load', () => {
+    navigator.serviceWorker
+      .register('/sw.js', {scope: '/'})
+      .then((registration) => {
+        registration.addEventListener('updatefound', () => {
+          const installing = registration.installing;
+          if (!installing) return;
+          installing.addEventListener('statechange', () => {
+            if (
+              installing.state === 'installed' &&
+              navigator.serviceWorker.controller
+            ) {
+              installing.postMessage({type: 'SKIP_WAITING'});
+            }
+          });
+        });
+      })
+      .catch(() => {
+        // Keep silent if offline or blocked; never unregister existing SW.
+      });
+  });
+
+  let swRefreshing = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadInitialController || swRefreshing) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    swRefreshing = true;
+    window.location.reload();
+  });
+}
+
 // Check for standalone public sandboxes BEFORE importing or mounting auth,
 // sidebar, header, or IndexedDB write hooks.
 const initialParams = new URLSearchParams(window.location.search);
@@ -93,6 +128,106 @@ if (isStandalonePwa) {
 }
 const root = createRoot(rootEl);
 
+function detectFallbackLang(): 'en' | 'om' | 'am' {
+  try {
+    const paramLang = new URLSearchParams(window.location.search).get('lang')?.toLowerCase();
+    if (paramLang === 'om' || paramLang === 'am' || paramLang === 'en') return paramLang;
+    const rawMirror = localStorage.getItem(MIRROR_LS_KEY);
+    if (rawMirror) {
+      const parsed = JSON.parse(rawMirror) as {settings?: {uiLanguage?: string}};
+      const saved = parsed?.settings?.uiLanguage?.toLowerCase();
+      if (saved === 'om' || saved === 'am' || saved === 'en') return saved;
+    }
+  } catch {
+    // ignore storage parse errors
+  }
+  return 'en';
+}
+
+const OFFLINE_FALLBACK_COPY = {
+  en: {
+    title: 'Connect Once for Offline Use',
+    body: 'Connect to the internet once to download Biftu Bari Portal for offline use',
+    retry: 'Retry',
+  },
+  om: {
+    title: 'Haala Offline Fayyadamuuf Walqabsiisaa',
+    body: 'Biftu Bari Portal haala offline itti fayyadamuuf si’a tokko interneetiitti walqabsiisaa',
+    retry: 'Irra Deebi’ii Yaali',
+  },
+  am: {
+    title: 'ከመስመር ውጭ ለመጠቀም ይገናኙ',
+    body: 'ቢፍቱ ባሪ ፖርታልን ከመስመር ውጭ ለመጠቀም አንድ ጊዜ ከኢንተርኔት ጋር ይገናኙ',
+    retry: 'እንደገና ሞክር',
+  },
+} as const;
+
+function renderOfflineOrLoadError(): void {
+  const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+  if (isOffline) {
+    const lang = detectFallbackLang();
+    const primary = OFFLINE_FALLBACK_COPY[lang];
+    const others = (['en', 'om', 'am'] as const).filter((k) => k !== lang);
+    root.render(
+      <div
+        className="min-h-[100dvh] flex items-center justify-center p-6"
+        style={{background: 'var(--app-canvas)'}}
+      >
+        <div
+          className="bb-card max-w-md w-full rounded-2xl p-6 text-center space-y-4 border"
+          style={{borderColor: 'var(--border-subtle)'}}
+        >
+          <h1 className="text-lg font-bold" style={{color: 'var(--brand-primary)'}}>
+            {primary.title}
+          </h1>
+          <p className="text-sm font-medium" style={{color: 'var(--text-primary)'}}>
+            {primary.body}
+          </p>
+          <div className="space-y-1.5 pt-1 text-xs" style={{color: 'var(--text-secondary)'}}>
+            {others.map((k) => (
+              <p key={k}>{OFFLINE_FALLBACK_COPY[k].body}</p>
+            ))}
+          </div>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="bb-btn-primary min-h-[44px] px-5 text-sm font-semibold"
+          >
+            {primary.retry}
+          </button>
+        </div>
+      </div>,
+    );
+    return;
+  }
+
+  root.render(
+    <div
+      className="min-h-[100dvh] flex items-center justify-center p-6"
+      style={{background: 'var(--app-canvas)'}}
+    >
+      <div
+        className="bb-card max-w-md w-full rounded-2xl p-6 text-center space-y-4 border"
+        style={{borderColor: 'var(--border-subtle)'}}
+      >
+        <h1 className="text-lg font-bold" style={{color: 'var(--brand-primary)'}}>
+          Unable to Load Biftu Bari Portal
+        </h1>
+        <p className="text-sm" style={{color: 'var(--text-secondary)'}}>
+          A required application file could not be loaded. Please reload the page to retry.
+        </p>
+        <button
+          type="button"
+          onClick={() => window.location.reload()}
+          className="bb-btn-primary min-h-[44px] px-5 text-sm font-semibold"
+        >
+          Retry
+        </button>
+      </div>
+    </div>,
+  );
+}
+
 async function renderLazyPublicPage(loader: () => Promise<{default: React.FC}>): Promise<void> {
   try {
     const mod = await loader();
@@ -101,17 +236,7 @@ async function renderLazyPublicPage(loader: () => Promise<{default: React.FC}>):
   } catch {
     const reloaded = await recoverFromStaleChunk();
     if (reloaded) return;
-    root.render(
-      <div className="min-h-[100dvh] flex items-center justify-center p-6 bg-[#F8FAFC]">
-        <button
-          type="button"
-          onClick={() => window.location.reload()}
-          className="min-h-[44px] px-5 rounded-xl bg-[#0B2545] text-white text-sm font-semibold"
-        >
-          Reload Page
-        </button>
-      </div>,
-    );
+    renderOfflineOrLoadError();
   }
 }
 
@@ -136,31 +261,7 @@ async function loadAppWithRetry(attempts = 2): Promise<void> {
   const triggeredReload = await recoverFromStaleChunk();
   if (triggeredReload) return;
 
-  root.render(
-    <div
-      className="min-h-[100dvh] flex items-center justify-center p-6"
-      style={{background: 'var(--app-canvas)'}}
-    >
-      <div
-        className="bb-card max-w-md w-full rounded-2xl p-6 text-center space-y-4 border"
-        style={{borderColor: 'var(--border-subtle)'}}
-      >
-        <h1 className="text-lg font-bold" style={{color: 'var(--brand-primary)'}}>
-          Unable to Load Biftu Bari Portal
-        </h1>
-        <p className="text-sm" style={{color: 'var(--text-secondary)'}}>
-          A required application file could not be loaded. Please reload the page to retry.
-        </p>
-        <button
-          type="button"
-          onClick={() => window.location.reload()}
-          className="bb-btn-primary min-h-[44px] px-5 text-sm font-semibold"
-        >
-          Reload Page
-        </button>
-      </div>
-    </div>,
-  );
+  renderOfflineOrLoadError();
 }
 
 if (isPublicVerifySandbox) {

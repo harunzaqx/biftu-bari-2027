@@ -1557,15 +1557,19 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
 
               {!isOnline && (
                 <span
-                  className="hidden sm:inline-flex items-center gap-1 text-xs font-medium px-2.5 py-1 rounded-lg border whitespace-nowrap"
+                  role="status"
+                  aria-live="polite"
+                  title="Offline — Working from local device cache"
+                  className="inline-flex items-center gap-1.5 text-[11px] sm:text-xs font-semibold px-2.5 py-1 rounded-full border whitespace-nowrap shrink-0"
                   style={{
                     backgroundColor: 'var(--status-warning-bg)',
                     color: 'var(--status-warning-text)',
                     borderColor: 'var(--status-warning-border)',
                   }}
                 >
-                  <WifiOff className="w-3.5 h-3.5" />
-                  Offline
+                  <WifiOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span className="hidden lg:inline">Offline — Working from local device cache</span>
+                  <span className="lg:hidden">Offline</span>
                 </span>
               )}
 

@@ -73,6 +73,10 @@ const BUILD_TAG =
     ? __BB_BUILD_VERSION__.trim()
     : 'runtime';
 const CACHE_NAME = `biftu-bari-sw-v2027-${BUILD_TAG}-${computeManifestVersion(RAW_MANIFEST)}`;
+const FONT_CACHE_NAME = 'biftu-bari-google-fonts-v1';
+const DEFAULT_FONT_STYLESHEETS = [
+  'https://fonts.googleapis.com/css2?family=Noto+Sans+Ethiopic:wght@400;500;600;700&display=swap',
+];
 
 function isCacheableResponse(res: Response | null | undefined): res is Response {
   return Boolean(
@@ -81,6 +85,19 @@ function isCacheableResponse(res: Response | null | undefined): res is Response 
       res.status >= 200 &&
       res.status < 300 &&
       (res.type === 'basic' || res.type === 'default'),
+  );
+}
+
+function isCacheableFontResponse(res: Response | null | undefined): res is Response {
+  return Boolean(
+    res && (res.type === 'opaque' || (res.ok && res.status >= 200 && res.status < 300)),
+  );
+}
+
+function isGoogleFontUrl(url: URL): boolean {
+  return (
+    url.hostname === 'fonts.googleapis.com' ||
+    url.hostname === 'fonts.gstatic.com'
   );
 }
 
@@ -95,15 +112,13 @@ function isHtmlOrManifestRequest(request: Request, url: URL): boolean {
   );
 }
 
+function isImmutableBundle(url: URL): boolean {
+  return url.pathname.startsWith('/assets/');
+}
+
 function isNetworkFirstAsset(request: Request, url: URL): boolean {
-  if (isHtmlOrManifestRequest(request, url)) return true;
-  if (request.destination === 'script' || request.destination === 'style') {
-    return true;
-  }
-  if (/\.(?:js|mjs|css)$/i.test(url.pathname)) {
-    return true;
-  }
-  return false;
+  if (isImmutableBundle(url)) return false;
+  return isHtmlOrManifestRequest(request, url);
 }
 
 async function matchCached(
@@ -127,7 +142,7 @@ async function matchCached(
 }
 
 /**
- * Race network fetch with a 1s timeout for HTML, manifest, JS, and CSS.
+ * Race network fetch with a 1s timeout strictly for HTML navigation and manifest.
  * - Online & fast (<1s): return fresh network response and update cache.
  * - Offline, failed, or slower than 1s: return cached copy immediately and
  *   refresh the cache silently in the background via event.waitUntil.
@@ -192,7 +207,9 @@ async function networkFirstWithTimeout(
 
 async function staleWhileRevalidate(event: SWFetchEvent, request: Request): Promise<Response> {
   const cache = await caches.open(CACHE_NAME);
-  const cached = await cache.match(request);
+  const cached =
+    (await cache.match(request)) ||
+    (await matchCached(cache, request, false));
 
   const networkPromise = fetch(request)
     .then(async (res) => {
@@ -217,18 +234,137 @@ async function staleWhileRevalidate(event: SWFetchEvent, request: Request): Prom
   throw new Error('Offline and static asset not cached.');
 }
 
+async function cacheFirstFont(event: SWFetchEvent, request: Request): Promise<Response> {
+  const cache = await caches.open(FONT_CACHE_NAME);
+  const cached = await cache.match(request);
+  if (cached) {
+    return cached;
+  }
+  const networkPromise = fetch(request)
+    .then(async (res) => {
+      if (isCacheableFontResponse(res)) {
+        try {
+          await cache.put(request, res.clone());
+        } catch {
+          // ignore cache quota errors
+        }
+      }
+      return res;
+    })
+    .catch(() => null);
+  event.waitUntil(networkPromise.then(() => undefined));
+  const fresh = await networkPromise;
+  if (fresh) return fresh;
+  return new Response('', {status: 504, statusText: 'Font unavailable offline'});
+}
+
+function discoverAssetUrlsFromHtml(html: string): {
+  sameOriginAssets: string[];
+  fontStylesheets: string[];
+} {
+  const sameOriginAssets = new Set<string>();
+  const fontStylesheets = new Set<string>(DEFAULT_FONT_STYLESHEETS);
+  const attrRegex = /<(?:script|link)\b[^>]*?\b(?:src|href)\s*=\s*["']([^"']+)["']/gi;
+  let match: RegExpExecArray | null;
+  while ((match = attrRegex.exec(html)) !== null) {
+    const raw = match[1]?.trim();
+    if (!raw || raw.startsWith('data:') || raw.startsWith('mailto:') || raw.startsWith('#')) {
+      continue;
+    }
+    try {
+      const resolved = new URL(raw, sw.location.origin);
+      if (resolved.origin === sw.location.origin) {
+        if (resolved.pathname !== '/sw.js' && resolved.pathname !== '/registerSW.js') {
+          sameOriginAssets.add(`${resolved.pathname}${resolved.search}`);
+        }
+      } else if (resolved.hostname === 'fonts.googleapis.com') {
+        fontStylesheets.add(resolved.href);
+      }
+    } catch {
+      // ignore malformed URLs
+    }
+  }
+  return {
+    sameOriginAssets: Array.from(sameOriginAssets),
+    fontStylesheets: Array.from(fontStylesheets),
+  };
+}
+
+async function warmGoogleFonts(fontStylesheets: string[]): Promise<void> {
+  if (fontStylesheets.length === 0) return;
+  const fontCache = await caches.open(FONT_CACHE_NAME);
+  const woffUrls = new Set<string>();
+
+  await Promise.allSettled(
+    fontStylesheets.map(async (cssUrl) => {
+      try {
+        const res = await fetch(cssUrl);
+        if (!isCacheableFontResponse(res)) return;
+        const cloneForText = res.clone();
+        await fontCache.put(cssUrl, res);
+        if (cloneForText.type !== 'opaque') {
+          const cssText = await cloneForText.text();
+          const urlRegex = /url\((["']?)(https:\/\/fonts\.gstatic\.com\/[^)"']+)\1\)/gi;
+          let m: RegExpExecArray | null;
+          while ((m = urlRegex.exec(cssText)) !== null) {
+            if (m[2]) woffUrls.add(m[2]);
+          }
+        }
+      } catch {
+        // Never block SW install if Google Fonts are unreachable
+      }
+    }),
+  );
+
+  if (woffUrls.size === 0) return;
+  await Promise.allSettled(
+    Array.from(woffUrls).map(async (fontUrl) => {
+      try {
+        const res = await fetch(fontUrl);
+        if (isCacheableFontResponse(res)) {
+          await fontCache.put(fontUrl, res);
+        }
+      } catch {
+        // ignore individual font download errors
+      }
+    }),
+  );
+}
+
 sw.addEventListener('install', (event) => {
   void sw.skipWaiting();
   event.waitUntil(
     (async () => {
       const cache = await caches.open(CACHE_NAME);
-      const urlsToWarm =
-        MANIFEST_URLS.length > 0
-          ? MANIFEST_URLS
-          : ['/', '/index.html', '/manifest.webmanifest'];
+      const urlsToWarm = new Set<string>(['/', '/index.html', '/manifest.webmanifest']);
+      for (const u of MANIFEST_URLS) {
+        urlsToWarm.add(u);
+      }
+
+      let discoveredFonts: string[] = [...DEFAULT_FONT_STYLESHEETS];
+      try {
+        const indexRes = await fetch('/index.html', {cache: 'reload'});
+        if (isCacheableResponse(indexRes)) {
+          const htmlText = await indexRes.clone().text();
+          await cache.put('/index.html', indexRes.clone());
+          await cache.put('/', indexRes);
+          const discovered = discoverAssetUrlsFromHtml(htmlText);
+          for (const assetUrl of discovered.sameOriginAssets) {
+            urlsToWarm.add(assetUrl);
+          }
+          discoveredFonts = discovered.fontStylesheets;
+        }
+      } catch {
+        // Fall back to MANIFEST_URLS if /index.html fetch fails
+      }
+
       await Promise.allSettled(
-        urlsToWarm.map(async (assetUrl) => {
+        Array.from(urlsToWarm).map(async (assetUrl) => {
           try {
+            if (assetUrl === '/index.html' || assetUrl === '/') {
+              const existing = await cache.match(assetUrl);
+              if (existing) return;
+            }
             const res = await fetch(assetUrl, {cache: 'reload'});
             if (isCacheableResponse(res)) {
               await cache.put(assetUrl, res);
@@ -238,6 +374,8 @@ sw.addEventListener('install', (event) => {
           }
         }),
       );
+
+      await warmGoogleFonts(discoveredFonts);
     })(),
   );
 });
@@ -245,11 +383,12 @@ sw.addEventListener('install', (event) => {
 sw.addEventListener('activate', (event) => {
   event.waitUntil(
     (async () => {
-      // Only remove stale Cache Storage entries; never touch indexedDB or localStorage
+      // Only remove stale Cache Storage entries; keep current bundle + font caches.
+      // Never touch indexedDB or localStorage.
       const existingCaches = await caches.keys();
       await Promise.all(
         existingCaches
-          .filter((name) => name !== CACHE_NAME)
+          .filter((name) => name !== CACHE_NAME && name !== FONT_CACHE_NAME)
           .map((oldName) => caches.delete(oldName)),
       );
       await sw.clients.claim();
@@ -268,6 +407,11 @@ sw.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
 
   const url = new URL(request.url);
+  if (isGoogleFontUrl(url)) {
+    event.respondWith(cacheFirstFont(event, request));
+    return;
+  }
+
   if (url.origin !== sw.location.origin) return;
   if (url.pathname === '/sw.js' || url.pathname === '/registerSW.js') return;
   if (url.pathname.startsWith('/api/')) return;
@@ -277,5 +421,6 @@ sw.addEventListener('fetch', (event) => {
     return;
   }
 
+  // Immutable /assets/* bundles and static assets serve cache-first (0ms offline & online)
   event.respondWith(staleWhileRevalidate(event, request));
 });
