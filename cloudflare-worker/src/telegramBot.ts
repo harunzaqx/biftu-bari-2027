@@ -1956,7 +1956,8 @@ async function sendGuidePreviewMedia(
   chatId: string,
   lang: TelegramLang,
   env: TelegramBotEnv,
-): Promise<void> {
+  inlineKeyboard?: InlineButton[][],
+): Promise<{ok: boolean; messageId?: number}> {
   try {
     const media = await readTelegramRichMediaSettings(env);
     const captionMap: Record<TelegramLang, string> = {
@@ -1965,13 +1966,15 @@ async function sendGuidePreviewMedia(
       EN: '🎬 <b>Biftu Bari Online Registration Preview</b>\nQuick 4-step walkthrough for online enrollment.',
     };
     const caption = captionMap[lang];
+    const kb = inlineKeyboard && inlineKeyboard.length > 0 ? inlineKeyboard : [mainMenuButtonRow(lang)];
 
     if (media.guideVideoFileId) {
-      const vidRes = await sendTelegramVideo(botToken, chatId, media.guideVideoFileId, caption);
-      if (!vidRes.ok) {
-        await sendTelegramAnimation(botToken, chatId, media.guideVideoFileId, caption);
+      const vidRes = await sendTelegramVideo(botToken, chatId, media.guideVideoFileId, caption, kb);
+      if (vidRes.ok) {
+        return {ok: true, messageId: vidRes.messageId};
       }
-      return;
+      const animRes = await sendTelegramAnimation(botToken, chatId, media.guideVideoFileId, caption, kb);
+      return {ok: animRes.ok, messageId: animRes.messageId};
     }
 
     if (media.guideVideoR2Key) {
@@ -1979,28 +1982,32 @@ async function sendGuidePreviewMedia(
       const obj =
         (await env.MEDIA.get(key)) ??
         (key.startsWith('media/') ? null : await env.MEDIA.get(`media/${key}`));
-      if (!obj) return;
+      if (!obj) return {ok: false};
       const bytes = await obj.arrayBuffer();
-      if (bytes.byteLength === 0) return;
+      if (bytes.byteLength === 0) return {ok: false};
       const contentType = obj.httpMetadata?.contentType || 'video/mp4';
       if (contentType.includes('gif')) {
-        await sendTelegramAnimation(
+        const animRes = await sendTelegramAnimation(
           botToken,
           chatId,
           {bytes, contentType, filename: 'biftu_guide.gif'},
           caption,
+          kb,
         );
-      } else {
-        await sendTelegramVideo(
-          botToken,
-          chatId,
-          {bytes, contentType, filename: 'biftu_guide.mp4'},
-          caption,
-        );
+        return {ok: animRes.ok, messageId: animRes.messageId};
       }
+      const vidRes = await sendTelegramVideo(
+        botToken,
+        chatId,
+        {bytes, contentType, filename: 'biftu_guide.mp4'},
+        caption,
+        kb,
+      );
+      return {ok: vidRes.ok, messageId: vidRes.messageId};
     }
+    return {ok: false};
   } catch {
-    // Non-blocking guide preview
+    return {ok: false};
   }
 }
 
@@ -2016,7 +2023,13 @@ const LABELS = {
     btnFindId: '🆔 ID Barbaadi',
     btnStudentPortal: '🎓 Poortaalii Barataa',
     btnTeacherPortal: '👨‍🏫 Poortaalii Barsiisaa',
-    btnGuide: '📘 Qajeelfama',
+    btnGuide: '🎬 Tutorial (Viidiyoo Leenjii)',
+    btnTutorial: '🎬 Tutorial (Viidiyoo Leenjii)',
+    btnTutorialCompact: '🎬 Tutorial',
+    btnWatchTutorialVideo: '▶️ Viidiyoo Leenjii Ilaali',
+    btnResumeReg: '↩️ Galmee Itti Fufi',
+    tutorialVideoMissing:
+      '🎬 <b>Viidiyoon Leenjii Ammaaf Hin Olkaa’amne</b>\n<i>Qajeelfama barreeffamaa fi seera "Hin Godhinaa" armaan olii dubbisuun tarkaanfii 4n galmee xumuraa.</i>',
     btnAbout: '🏛 Mana Barumsaa',
     btnEnrollOnline: '📝 Galmee Online',
     btnEnroll: '🌐 Marsariitii',
@@ -2064,7 +2077,7 @@ const LABELS = {
     linkFailed:
       '❌ <b>Walqabsiisuun Hin Milkoofne</b>\nID/Username ykn jechi iccitii sirrii miti, ykn herregni cufameera. Irra deebi’uuf <code>/link</code> tuqaa.',
     linkSuccessStudent:
-      '✅ Poortaaliin Barataa Walqabateera\n\n🪪 Waraqaa Eenyummaa (PDF): /idcard\n📊 Qabxii: /marks\n📚 Hojiilee Manaa: /tasks\n📢 Beeksisa: /notices\n\n<blockquote>Herregni keessan sirriitti mirkanaa’eera. Qabduu armaan gadii ykn ajaja tuquun yeroo barbaaddan ilaalaa.</blockquote>',
+      '✅ Poortaaliin Barataa Walqabateera\n\n🪪 Waraqaa Eenyummaa (PDF): /idcard\n📊 Qabxii: /marks\n📚 Hojiilee Manaa: /tasks\n📢 Beeksisa: /notices\n🎬 Tutorial: /tutorial\n\n<blockquote>Herregni keessan sirriitti mirkanaa’eera. Qabduu armaan gadii ykn <code>/tutorial</code> tuquun ID Card PDF buufachuu fi tajaajila ilaalaa.</blockquote>',
     linkSuccessTeacher:
       '✅ Poortaaliin Barsiisaa Walqabateera\n\n🏫 Kutaawwan Koo: /myclasses\n📢 Beeksisa: Ergaaleen hojii kallattiin isiniif dhufu.\n\n<blockquote>Herregni barsiisaa keessanii sirriitti mirkanaa’eera.</blockquote>',
     linkSuccessAdmin:
@@ -2077,13 +2090,19 @@ const LABELS = {
     adminOnly: '⛔ Ajajni kun Admin Mana Barumsaa qofaaf hayyamame.',
     cancelled: '✅ Adeemsi haqameera.',
     guideMsg:
-      '📘 <b>Qajeelfama Galmee Toora Interneetii</b>\n' +
+      '🎬 <b>Tutorial — Qajeelfama Galmee Online (Tarkaanfii 4)</b>\n' +
       '<i>Mana Barumsaa Sadarkaa 2ffaa Biiftuu Barii</i>\n\n' +
       '<b>1. Gosa Barataa:</b> Haaraa (Grade 9 / Jijjiirraa) ykn Deebi’aa (ENR ID)\n' +
-      '<b>2. Odeeffannoo Barnootaa:</b> Koodii Kutaa 8ffaa (dijitii 7) ykn ID OEB/STU\n' +
+      '<b>2. Odeeffannoo Barnootaa:</b> Koodii Kutaa 8ffaa (dijitii 7) ykn ID OEB/STU (lakkoofsa qofa)\n' +
       '<b>3. Odeeffannoo Dhuunfaa:</b> Maqaa guutuu, guyyaa dhalootaa E.C., teessoo fi bilbila maatii\n' +
-      '<b>4. Faayiloota &amp; Kaffaltii:</b> Suuraa fuulaa, kaardii/tiraansikriiptii fi nagahee CBE\n\n' +
-      '<blockquote>✅ Yeroo xumurtan koodii hordoffii <code>APP-...</code> ni argattu. Akkuma mirkanaa’een ID ENR keessan kallattiin isiniif ergama.</blockquote>',
+      '<b>4. Suuraa, Kaardii &amp; Nagahee CBE:</b> Suuraa fuulaa, kaardii/tiraansikriiptii fi nagahee FT...\n\n' +
+      '🚫 <b>Hin Godhinaa (Dogoggora Beekamoo):</b>\n' +
+      '• Yoo barataa Biiftuu Barii duraanii taatan gonkumaa <b>Haaraa (New)</b> hin filatinaa — <b>Darbaa/Irra Deebi’aa</b> + ENR ID fayyadamaa.\n' +
+      '• Koodii Kutaa 8ffaa irraa zeeroo jalqabaa hin haqinaa (fakkeenyaaf <code>0054391</code>).\n' +
+      '• ID OEB/STU keessa qubee ykn <code>STU-</code> hin dabaliinaa (dijitii qofa).\n' +
+      '• Suuraa barataa bakkatti nagahee, PDF ykn sticker hin erginaa — suuraa fuulaa qulqulluu qofa.\n' +
+      '• Nagahee CBE yeroo tokko fayyadame (FT...) irra deebitanii hin erginaa.\n\n' +
+      '<blockquote>✅ Erga mirkanaa’ee booda <code>/link</code> + ENR ID keessaniin walqabsiisuun Waraqaa Eenyummaa (PDF) <code>/id</code> irratti buufachuu dandeessu.</blockquote>',
     noTasks: '📚 Ammaaf hojiin manaa ykn yaadannoon kutaaf ergame hin jiru.',
     noNotices: '📢 Ammaaf beeksisni haaraan hin jiru.',
     noMarks: '📊 Qabxiin bara kanaa ammaaf hin galmoofne.',
@@ -2101,7 +2120,13 @@ const LABELS = {
     btnFindId: '🆔 ENR መፈለጊያ',
     btnStudentPortal: '🎓 የተማሪ ፖርታል',
     btnTeacherPortal: '👨‍🏫 የመምህር ፖርታል',
-    btnGuide: '📘 መመሪያ',
+    btnGuide: '🎬 ቲቶሪያል (Tutorial Video)',
+    btnTutorial: '🎬 ቲቶሪያል (Tutorial Video)',
+    btnTutorialCompact: '🎬 ቲቶሪያል',
+    btnWatchTutorialVideo: '▶️ የቲቶሪያል ቪዲዮ ይመልከቱ',
+    btnResumeReg: '↩️ ምዝገባውን ቀጥል',
+    tutorialVideoMissing:
+      '🎬 <b>የቲቶሪያል ቪዲዮ ገና አልተጫነም</b>\n<i>ከላይ ያሉትን 4 ደረጃዎች እና "አታድርጉ" መመሪያዎች በመከተል ምዝገባዎን በትክክል ያጠናቅቁ።</i>',
     btnAbout: '🏛 ስለ ትምህርት ቤቱ',
     btnEnrollOnline: '📝 ምዝገባ ጀምር',
     btnEnroll: '🌐 ድረ-ገጽ',
@@ -2149,7 +2174,7 @@ const LABELS = {
     linkFailed:
       '❌ <b>ማገናኘት አልተቻለም</b>\nመለያ ወይም የይለፍ ቃል ትክክል አይደለም ወይም መለያው ታግዷል። <code>/link</code> በመንካት እንደገና ይሞክሩ።',
     linkSuccessStudent:
-      '✅ የተማሪ ፖርታል ተገናኝቷል\n\n🪪 መታወቂያ (PDF): /idcard\n📊 ውጤቴ: /marks\n📚 የቤት ስራዎች: /tasks\n📢 ማስታወቂያዎች: /notices\n\n<blockquote>መለያዎ በተሳካ ሁኔታ ተረጋግጧል። ከታች ያሉትን ቁልፎች ወይም ትዕዛዞች በመንካት በማንኛውም ጊዜ ይመልከቱ።</blockquote>',
+      '✅ የተማሪ ፖርታል ተገናኝቷል\n\n🪪 መታወቂያ (PDF): /idcard\n📊 ውጤቴ: /marks\n📚 የቤት ስራዎች: /tasks\n📢 ማስታወቂያዎች: /notices\n🎬 ቲቶሪያል: /tutorial\n\n<blockquote>መለያዎ በተሳካ ሁኔታ ተረጋግጧል። መታወቂያ (PDF) ለማውረድና አገልግሎቶችን ለማየት ከታች ያሉትን ቁልፎች ወይም <code>/tutorial</code> ይንኩ።</blockquote>',
     linkSuccessTeacher:
       '✅ የመምህር ፖርታል ተገናኝቷል\n\n🏫 ክፍሎቼ: /myclasses\n📢 ማስታወቂያዎች: የስራ ማሳወቂያዎች በቀጥታ ይደርስዎታል።\n\n<blockquote>የመምህር መለያዎ በተሳካ ሁኔታ ተረጋግጧል።</blockquote>',
     linkSuccessAdmin:
@@ -2162,13 +2187,19 @@ const LABELS = {
     adminOnly: '⛔ ይህ ትዕዛዝ ለትምህርት ቤቱ አድሚን ብቻ የተፈቀደ ነው።',
     cancelled: '✅ ሂደቱ ተሰርዟል።',
     guideMsg:
-      '📘 <b>የመስመር ላይ ምዝገባ መመሪያ</b>\n' +
+      '🎬 <b>ቲቶሪያል — የመስመር ላይ ምዝገባ መመሪያ (4 ደረጃዎች)</b>\n' +
       '<i>ቢፍቱ ባሪ ሁለተኛ ደረጃ ትምህርት ቤት</i>\n\n' +
       '<b>1. የተማሪ ምድብ:</b> አዲስ (9ኛ ክፍል / ዝውውር) ወይም ነባር (ENR መለያ)\n' +
-      '<b>2. የትምህርት መረጃ:</b> የ8ኛ ክፍል ኮድ (7 አሃዞች) ወይም የOEB/STU መለያ\n' +
+      '<b>2. የትምህርት መረጃ:</b> የ8ኛ ክፍል ኮድ (7 አሃዞች) ወይም የOEB/STU መለያ (ቁጥር ብቻ)\n' +
       '<b>3. የግል መረጃ:</b> ሙሉ ስም፣ የልደት ቀን (E.C.)፣ አድራሻ እና የቤተሰብ ስልክ\n' +
-      '<b>4. ሰነዶችና ክፍያ:</b> የተማሪ ፎቶ፣ ካርድ/ትራንስክሪፕት እና የCBE ደረሰኝ\n\n' +
-      '<blockquote>✅ ሲጨርሱ <code>APP-...</code> የመከታተያ ኮድ ያገኛሉ። እንዳጸደቀን የቋሚ ENR መለያዎ በቀጥታ ይላክልዎታል።</blockquote>',
+      '<b>4. ፎቶ፣ ሰነድና የCBE ደረሰኝ:</b> ግልጽ ፎቶ፣ ካርድ/ትራንስክሪፕት እና FT... ደረሰኝ\n\n' +
+      '🚫 <b>አታድርጉ (የተለመዱ ስህተቶች):</b>\n' +
+      '• ነባር የቢፍቱ ባሪ ተማሪ ከሆኑ በፍጹም <b>አዲስ (New)</b> አይምረጡ — <b>Darbaa/Irra Deebi’aa</b> + ENR ID ይጠቀሙ።\n' +
+      '• ከ8ኛ ክፍል ኮድ መጀመሪያ ያሉ ዜሮዎችን አይዝለሉ (ለምሳሌ <code>0054391</code>)።\n' +
+      '• በOEB/STU መለያ ውስጥ ፊደል ወይም <code>STU-</code> አይጨምሩ (ቁጥር ብቻ)።\n' +
+      '• በተማሪ ፎቶ ቦታ ደረሰኝ፣ PDF ወይም ስቲከር አይላኩ — ግልጽ የፊት ፎቶ ብቻ።\n' +
+      '• ከዚህ በፊት የተጠቀሙበትን የCBE FT... ደረሰኝ ደግመው አይላኩ።\n\n' +
+      '<blockquote>✅ ሲጸድቅ በ <code>/link</code> + ENR መለያዎ በመገናኘት ባለሁለት ገጽ መታወቂያ (PDF) በ <code>/id</code> ማውረድ ይችላሉ።</blockquote>',
     noTasks: '📚 ለአሁኑ ለክፍልዎ የተላከ የቤት ስራ ወይም ማስታወቂያ የለም።',
     noNotices: '📢 ለአሁኑ አዲስ ማስታወቂያ የለም።',
     noMarks: '📊 ለዚህ የትምህርት ዘመን የተመዘገበ ውጤት ገና የለም።',
@@ -2186,7 +2217,13 @@ const LABELS = {
     btnFindId: '🆔 Find ENR ID',
     btnStudentPortal: '🎓 Student Portal',
     btnTeacherPortal: '👨‍🏫 Teacher Portal',
-    btnGuide: '📘 Guide',
+    btnGuide: '🎬 Tutorial',
+    btnTutorial: '🎬 Tutorial',
+    btnTutorialCompact: '🎬 Tutorial',
+    btnWatchTutorialVideo: '▶️ Watch Tutorial Video',
+    btnResumeReg: '↩️ Resume Registration',
+    tutorialVideoMissing:
+      '🎬 <b>Tutorial Video Not Uploaded Yet</b>\n<i>Follow the 4-step guide and "Do Not Do" checklist above to complete your registration smoothly.</i>',
     btnAbout: '🏛 School Info',
     btnEnrollOnline: '📝 Register',
     btnEnroll: '🌐 Web Form',
@@ -2234,7 +2271,7 @@ const LABELS = {
     linkFailed:
       '❌ <b>Sign-In Failed</b>\nInvalid ID/username or password, or account is disabled. Tap <code>/link</code> to try again.',
     linkSuccessStudent:
-      '✅ <b>Student Portal Connected</b>\n\n🪪 <b>ID Card (PDF):</b> /idcard\n📊 <b>Marks &amp; Grades:</b> /marks\n📚 <b>Class Tasks:</b> /tasks\n📢 <b>School Notices:</b> /notices\n\n<blockquote>Your account is verified. Tap the buttons below or use the commands anytime for live updates.</blockquote>',
+      '✅ <b>Student Portal Connected</b>\n\n🪪 <b>ID Card (PDF):</b> /idcard\n📊 <b>Marks &amp; Grades:</b> /marks\n📚 <b>Class Tasks:</b> /tasks\n📢 <b>School Notices:</b> /notices\n🎬 <b>Tutorial:</b> /tutorial\n\n<blockquote>Your account is verified. Tap the buttons below to download your official two-sided ID PDF or open <code>/tutorial</code> anytime for help.</blockquote>',
     linkSuccessTeacher:
       '✅ <b>Teacher Portal Connected</b>\n\n🏫 <b>My Classes:</b> <code>/myclasses</code>\n📢 <b>Staff Notices:</b> Delivered directly to this chat.\n\n<blockquote>Your teacher account is verified and active.</blockquote>',
     linkSuccessAdmin:
@@ -2247,13 +2284,19 @@ const LABELS = {
     adminOnly: '⛔ This command is restricted to verified School Admin accounts.',
     cancelled: '✅ Action cancelled.',
     guideMsg:
-      '📘 <b>Online Registration Guide</b>\n' +
+      '🎬 <b>Tutorial — 4-Step Online Registration Guide</b>\n' +
       '<i>Biftu Bari Secondary School</i>\n\n' +
-      '<b>1. Admission Category:</b> New (Grade 9 or Transferred) or Returning (ENR ID)\n' +
-      '<b>2. Academic Details:</b> Grade 8 code (7 digits with leading zeros) or OEB/STU ID\n' +
-      '<b>3. Student Profile:</b> Full name, E.C. date of birth, address &amp; emergency contact\n' +
-      '<b>4. Documents &amp; Payment:</b> Portrait photo, ministry card/transcript &amp; CBE receipt\n\n' +
-      '<blockquote>✅ After submitting, you receive an <code>APP-...</code> tracking code. Once verified by our office, your official ENR ID will arrive directly here.</blockquote>',
+      '<b>1. Admission Category:</b> New (Grade 9 / Transferred) or Returning (Promoted / Repeated with ENR ID)\n' +
+      '<b>2. Academic Details:</b> Grade 8 code (7 digits with leading zeros) or OEB/STU ID (digits only)\n' +
+      '<b>3. Student Profile:</b> Full name, Mother’s name, E.C. DOB, 5-part address &amp; emergency contact\n' +
+      '<b>4. Portrait, Docs &amp; CBE Receipt:</b> Clear front-facing portrait, Ministry Card/Transcript &amp; FT... receipt\n\n' +
+      '🚫 <b>Do Not Do (Avoid Common Mistakes):</b>\n' +
+      '• Returning Biftu Bari students must NEVER choose <b>New</b> — choose <b>Promoted / Repeated</b> + your <code>ENR-...</code> ID.\n' +
+      '• Keep leading zeros on your 7-digit Grade 8 code (e.g., <code>0054391</code>).\n' +
+      '• Enter digits only for OEB STU ID — do not include letters or <code>STU-</code>.\n' +
+      '• Never upload a bank receipt, PDF, or sticker as your portrait photo — upload a clear front-facing photo.\n' +
+      '• Never reuse an already-submitted CBE FT... receipt.\n\n' +
+      '<blockquote>✅ Once approved, use <code>/link</code> with your ENR ID &amp; password to download your two-sided Student ID PDF via <code>/id</code>.</blockquote>',
     noTasks: '📚 No assignments, worksheets, or notes posted for your section yet.',
     noNotices: '📢 No active announcements right now.',
     noMarks: '📊 No marks have been recorded for the active academic year yet.',
@@ -2269,6 +2312,8 @@ const TRILINGUAL_START_PROMPT = [
   '<b>Baga nagaan dhuftan!</b> • <b>እንኳን በደህና መጡ!</b> • <b>Welcome!</b>',
   '',
   '<blockquote>Maaloo afaan keessan filadhaa\nቋንቋ ይምረጡ\nChoose your language:</blockquote>',
+  '',
+  '<i>🎬 Yeroo jalqabaatiif? Menu irraa <b>🎬 Tutorial</b> ilaalaa · ለመጀመሪያ ጊዜ? በዋናው ማውጫ <b>🎬 ቲቶሪያል</b> ይመልከቱ · First time? Watch <b>🎬 Tutorial</b> on the Main Menu.</i>',
 ].join('\n');
 
 const TRILINGUAL_LANG_BUTTONS: InlineButton[][] = [
@@ -2785,6 +2830,7 @@ function getStudentPortalInlineKeyboard(lang: TelegramLang): InlineButton[][] {
         {text: '📢 ማስታወቂያዎች', callback_data: 'stu_cmd:notices'},
       ],
       [
+        {text: '🎬 ቲቶሪያል', callback_data: 'menu:tutorial'},
         {text: '🏠 ዋና ማውጫ', callback_data: 'menu:home'},
         {text: '🔓 አቋርጥ', callback_data: 'stu_cmd:unlink'},
       ],
@@ -2801,6 +2847,7 @@ function getStudentPortalInlineKeyboard(lang: TelegramLang): InlineButton[][] {
         {text: '📢 Notices', callback_data: 'stu_cmd:notices'},
       ],
       [
+        {text: '🎬 Tutorial', callback_data: 'menu:tutorial'},
         {text: '🏠 Main Menu', callback_data: 'menu:home'},
         {text: '🔓 Unlink', callback_data: 'stu_cmd:unlink'},
       ],
@@ -2816,6 +2863,7 @@ function getStudentPortalInlineKeyboard(lang: TelegramLang): InlineButton[][] {
       {text: '📢 Beeksisa', callback_data: 'stu_cmd:notices'},
     ],
     [
+      {text: '🎬 Tutorial', callback_data: 'menu:tutorial'},
       {text: '🏠 Menu Guddaa', callback_data: 'menu:home'},
       {text: '🔓 Addaan Kuti', callback_data: 'stu_cmd:unlink'},
     ],
@@ -2847,13 +2895,15 @@ function buildMainMenuKeyboard(
 
   if (cleanOrigin) {
     rows.push([
-      {text: t.btnGuide, url: `${cleanOrigin}/?guide=1`},
+      {text: t.btnTutorial, callback_data: 'menu:tutorial'},
       {text: t.btnAbout, url: `${cleanOrigin}/?about=1`},
     ]);
     rows.push([
       {text: t.btnEnroll, url: `${cleanOrigin}/?enroll=1`},
       {text: t.btnVerify, url: `${cleanOrigin}/?verify=1`},
     ]);
+  } else {
+    rows.push([{text: t.btnTutorial, callback_data: 'menu:tutorial'}]);
   }
 
   if (isVerifiedStudentLink(link)) {
@@ -3013,7 +3063,7 @@ async function sendApplicationStatusResult(
       );
     }
     lines.push(
-      `\n<blockquote>✅ Your Student ID is ready! Tap <code>/link</code> with your ENR ID and password to access marks, class tasks, and notices.</blockquote>`,
+      `\n<blockquote>✅ Your Student ID is ready! Tap <code>/link</code> with your ENR ID and password to download your two-sided ID PDF (<code>/id</code>) — see 🎬 Tutorial (<code>/tutorial</code>) if you need help.</blockquote>`,
     );
   } else if (row.decision_status === 'REJECTED') {
     const note = row.admin_feedback?.trim()
@@ -3028,13 +3078,21 @@ async function sendApplicationStatusResult(
     );
   }
 
+  const statusKb: InlineButton[][] =
+    row.decision_status === 'APPROVED'
+      ? [
+          [{text: t.btnTutorialCompact, callback_data: 'menu:tutorial'}],
+          mainMenuButtonRow(lang),
+        ]
+      : [mainMenuButtonRow(lang)];
+
   await renderBotCard(
     botToken,
     chatId,
     env,
     'status_tracker',
     lines.join('\n'),
-    [mainMenuButtonRow(lang)],
+    statusKb,
     undefined,
     {allowLongSplit: true},
   );
@@ -3579,8 +3637,9 @@ async function sendStudentPortalHome(
           '📊 ውጤት: /marks',
           '📚 የቤት ስራዎች: /tasks',
           '📢 ማስታወቂያዎች: /notices',
+          '🎬 ቲቶሪያል: /tutorial',
           '',
-          '<blockquote>ፈጣን አገልግሎት ለማግኘት ከታች ያሉትን ቁልፎች ይንኩ።</blockquote>',
+          '<blockquote>ፈጣን አገልግሎት እና የID ካርድ PDF (/id) ለማውረድ ከታች ያሉትን ቁልፎች ወይም <b>🎬 ቲቶሪያል</b> ይንኩ።</blockquote>',
         ]
       : lang === 'EN'
         ? [
@@ -3594,8 +3653,9 @@ async function sendStudentPortalHome(
             '📊 Marks &amp; Grades: /marks',
             '📚 Class Tasks: /tasks',
             '📢 School Notices: /notices',
+            '🎬 Tutorial: /tutorial',
             '',
-            '<blockquote>Tap any button below for instant access to your student services.</blockquote>',
+            '<blockquote>Tap any button below to download your official two-sided ID PDF (<code>/id</code>) or check <b>🎬 Tutorial</b> for help.</blockquote>',
           ]
         : [
             '🎓 <b>POORTAALII BARATAA • Biftu Bari</b>',
@@ -3608,8 +3668,9 @@ async function sendStudentPortalHome(
             '📊 Qabxii: /marks',
             '📚 Hojiilee Manaa: /tasks',
             '📢 Beeksisa: /notices',
+            '🎬 Tutorial: /tutorial',
             '',
-            '<blockquote>Tajaajila barbaaddan battalumatti argachuuf qabduuwwan armaan gadii tuqaa.</blockquote>',
+            '<blockquote>Waraqaa Eenyummaa (PDF) buufachuuf (<code>/id</code>) ykn gargaarsaaf qabduu armaan gadii fi <b>🎬 Tutorial</b> tuqaa.</blockquote>',
           ];
 
   const rendered = await renderBotCard(
@@ -4422,6 +4483,98 @@ export async function handlePostTelegramWebhook(
           ctx.state,
           cq.message?.message_id,
         );
+      } else if (data === 'menu:tutorial' || data === 'menu:guide') {
+        const cleanOrigin = publicOrigin.trim().replace(/\/+$/, '');
+        const buttons: InlineButton[][] = [
+          [{text: t.btnWatchTutorialVideo, callback_data: 'menu:tutorial_video'}],
+          ctx.state.reg
+            ? [{text: t.btnResumeReg, callback_data: 'reg:resume'}]
+            : [{text: t.btnEnrollOnline, callback_data: 'reg:start'}],
+        ];
+        if (cleanOrigin) {
+          buttons.push([{text: '🌐 Web Guide', url: `${cleanOrigin}/?guide=1`}]);
+        }
+        buttons.push(mainMenuButtonRow(ctx.lang));
+
+        const targetId = cq.message?.message_id ?? ctx.state.activeWizardMessageId;
+        const rendered = await renderBotCard(
+          botToken,
+          chatId,
+          env,
+          'guide',
+          t.guideMsg,
+          buttons,
+          targetId,
+          {allowLongSplit: true, isCaptionMessage: cq.message?.caption !== undefined},
+        );
+        const videoRes = await sendGuidePreviewMedia(botToken, chatId, ctx.lang, env, [
+          [
+            ctx.state.reg
+              ? {text: t.btnResumeReg, callback_data: 'reg:resume'}
+              : {text: t.btnEnrollOnline, callback_data: 'reg:start'},
+            ...mainMenuButtonRow(ctx.lang),
+          ],
+        ]).catch(() => ({ok: false}));
+        const transientIds = [
+          rendered.messageId,
+          rendered.secondaryMessageId,
+          videoRes && 'messageId' in videoRes ? videoRes.messageId : undefined,
+        ].filter((id): id is number => typeof id === 'number' && id > 0);
+        await saveChatState(
+          env.DB,
+          chatId,
+          ctx.lang,
+          {
+            findIdAttempts: ctx.state.findIdAttempts,
+            ...(ctx.state.reg ? {reg: ctx.state.reg} : {}),
+            ...(rendered.messageId ? {activeWizardMessageId: rendered.messageId, lastPromptMessageId: rendered.messageId} : {}),
+            transientPromptIds: Array.from(new Set([...collectBotTransientIds(ctx.state), ...transientIds])),
+          },
+          ctx.link,
+        );
+      } else if (data === 'menu:tutorial_video') {
+        const videoKb: InlineButton[][] = [
+          [
+            ctx.state.reg
+              ? {text: t.btnResumeReg, callback_data: 'reg:resume'}
+              : {text: t.btnEnrollOnline, callback_data: 'reg:start'},
+            ...mainMenuButtonRow(ctx.lang),
+          ],
+        ];
+        const videoRes = await sendGuidePreviewMedia(botToken, chatId, ctx.lang, env, videoKb).catch(() => ({
+          ok: false,
+        }));
+        if (videoRes.ok) {
+          const vId = 'messageId' in videoRes ? videoRes.messageId : undefined;
+          if (vId) {
+            await saveChatState(
+              env.DB,
+              chatId,
+              ctx.lang,
+              {
+                ...ctx.state,
+                transientPromptIds: Array.from(new Set([...collectBotTransientIds(ctx.state), vId])),
+              },
+              ctx.link,
+            );
+          }
+        } else {
+          await renderBotCard(
+            botToken,
+            chatId,
+            env,
+            'guide',
+            `${t.guideMsg}\n\n${t.tutorialVideoMissing}`,
+            [
+              ctx.state.reg
+                ? [{text: t.btnResumeReg, callback_data: 'reg:resume'}]
+                : [{text: t.btnEnrollOnline, callback_data: 'reg:start'}],
+              mainMenuButtonRow(ctx.lang),
+            ],
+            cq.message?.message_id ?? ctx.state.activeWizardMessageId,
+            {allowLongSplit: true, isCaptionMessage: cq.message?.caption !== undefined},
+          );
+        }
       } else if (data === 'menu:status') {
         await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
         await sendBotTransientPrompt(
@@ -5353,6 +5506,7 @@ export async function handlePostTelegramWebhook(
       '/findid',
       '/register',
       '/enroll',
+      '/tutorial',
       '/guide',
       '/verify',
       '/about',
@@ -5782,30 +5936,75 @@ export async function handlePostTelegramWebhook(
         );
         await startRegistrationWizard(botToken, chatId, ctx.lang, env, wizardDeps, persistDraft);
       } else if (
+        cmd === '/tutorial' ||
         cmd === '/guide' ||
         cmd === '/verify' ||
         cmd === '/about'
       ) {
+        if (userMsgIdToDelete) {
+          await cleanTrackedMessages(botToken, chatId, deleteTelegramMessage, [
+            ...collectBotTransientIds(ctx.state),
+            userMsgIdToDelete,
+          ]);
+        }
         const buttons: InlineButton[][] = [];
-        if (cmd === '/guide') {
-          await sendGuidePreviewMedia(botToken, chatId, ctx.lang, env).catch(() => {});
-          buttons.push([{text: t.btnEnrollOnline, callback_data: 'reg:start'}]);
-          if (publicOrigin) buttons.push([{text: t.btnGuide, url: `${publicOrigin}/?guide=1`}]);
+        const isTutorialCmd = cmd === '/tutorial' || cmd === '/guide';
+        let videoMessageId: number | undefined;
+        if (isTutorialCmd) {
+          buttons.push([{text: t.btnWatchTutorialVideo, callback_data: 'menu:tutorial_video'}]);
+          buttons.push(
+            ctx.state.reg
+              ? [{text: t.btnResumeReg, callback_data: 'reg:resume'}]
+              : [{text: t.btnEnrollOnline, callback_data: 'reg:start'}],
+          );
+          if (publicOrigin) buttons.push([{text: '🌐 Web Guide', url: `${publicOrigin}/?guide=1`}]);
         } else if (publicOrigin) {
           if (cmd === '/verify') buttons.push([{text: t.btnVerify, url: `${publicOrigin}/?verify=1`}]);
           if (cmd === '/about') buttons.push([{text: t.btnAbout, url: `${publicOrigin}/?about=1`}]);
         }
         buttons.push(mainMenuButtonRow(ctx.lang));
-        await renderBotCard(
+        const rendered = await renderBotCard(
           botToken,
           chatId,
           env,
-          cmd === '/guide' ? 'guide' : 'about',
+          isTutorialCmd ? 'guide' : 'about',
           t.guideMsg,
           buttons,
           undefined,
           {allowLongSplit: true},
         );
+        if (isTutorialCmd) {
+          const videoRes = await sendGuidePreviewMedia(botToken, chatId, ctx.lang, env, [
+            [
+              ctx.state.reg
+                ? {text: t.btnResumeReg, callback_data: 'reg:resume'}
+                : {text: t.btnEnrollOnline, callback_data: 'reg:start'},
+              ...mainMenuButtonRow(ctx.lang),
+            ],
+          ]).catch(() => ({ok: false}));
+          if (videoRes && 'messageId' in videoRes) {
+            videoMessageId = videoRes.messageId;
+          }
+          const transientIds = [
+            rendered.messageId,
+            rendered.secondaryMessageId,
+            videoMessageId,
+          ].filter((id): id is number => typeof id === 'number' && id > 0);
+          if (transientIds.length > 0) {
+            await saveChatState(
+              env.DB,
+              chatId,
+              ctx.lang,
+              {
+                findIdAttempts: ctx.state.findIdAttempts,
+                ...(ctx.state.reg ? {reg: ctx.state.reg} : {}),
+                ...(rendered.messageId ? {activeWizardMessageId: rendered.messageId, lastPromptMessageId: rendered.messageId} : {}),
+                transientPromptIds: transientIds,
+              },
+              ctx.link,
+            );
+          }
+        }
       } else if (cmd === '/link') {
         await cleanupDraftR2Files(env.MEDIA, ctx.state.reg);
         if (argText) {
@@ -6932,7 +7131,8 @@ export async function handleAdminTelegramSetup(
       commands: [
         {command: 'start', description: 'Main menu (Afaan Oromo / Amharic / EN)'},
         {command: 'enroll', description: 'Start online self-registration inside Telegram'},
-        {command: 'guide', description: 'View registration steps & preview guide'},
+        {command: 'tutorial', description: 'Watch registration tutorial video & guide'},
+        {command: 'guide', description: 'View registration steps & Do-Not-Do tips'},
         {command: 'status', description: 'Check online application status (APP-...)'},
         {command: 'findid', description: 'Find returning student ENR ID'},
         {command: 'link', description: 'Link Student or Staff portal account'},
