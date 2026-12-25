@@ -55,6 +55,7 @@ import {
   gcToEc,
   todayISO,
 } from '../utils/ethiopianDate';
+import {uploadStudentIdPdfToR2} from '../services/syncEngine';
 import {buildIsoIdCardPdfBlob, savePdfCrossPlatform} from '../utils/idCardPdf';
 import {
   collectAllPersonIds,
@@ -1584,6 +1585,28 @@ export const EnrollmentModal: React.FC<EnrollmentModalProps> = ({
             : null;
       if (!person) return;
       const {blob, filenameBase} = await buildIsoIdCardPdfBlob(person, snapshot);
+      if (
+        person.kind === 'Student' &&
+        person.student &&
+        settings.cloudSync?.enabled &&
+        settings.cloudSync.provider === 'cloudflare-worker' &&
+        (typeof navigator === 'undefined' || navigator.onLine)
+      ) {
+        const stu = person.student;
+        void uploadStudentIdPdfToR2(settings.cloudSync, settings.deviceId, stu.id, blob)
+          .then((res) => {
+            if (res.ok && res.uploaded && res.r2Key) {
+              upsertStudent({
+                ...stu,
+                idCardPdfR2Key: res.r2Key,
+                idCardPdfUpdatedAt: res.updatedAt || new Date().toISOString(),
+              });
+            }
+          })
+          .catch(() => {
+            // Non-fatal background cache sync
+          });
+      }
       await savePdfCrossPlatform(blob, `${filenameBase}.pdf`);
       showToast(`Saved ${filenameBase}.pdf`);
     } catch {

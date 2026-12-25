@@ -3283,6 +3283,29 @@ async function resolveLinkedStudentMeta(
   stream: string;
   academicYear: string;
   portraitR2Key: string | null;
+  idCardPdfR2Key: string | null;
+  gender: string;
+  dateOfBirth: string;
+  guardianName: string;
+  motherName: string;
+  fin: string;
+  address: string;
+  addressParts: {
+    region?: string;
+    zone?: string;
+    woreda?: string;
+    town?: string;
+    kebele?: string;
+  } | null;
+  emergencyContactName: string;
+  emergencyContactNumber: string;
+  issuedAt: string;
+  validUntil: string;
+  cardStatus: string;
+  registrationStatus: string;
+  schoolName: string;
+  directorName: string;
+  directorTitle: string;
 }> {
   const [studentRes, settingsRes, foldersRes] = await Promise.all([
     env.DB.prepare(
@@ -3303,6 +3326,18 @@ async function resolveLinkedStudentMeta(
     typeof settings.academicYear === 'string' && settings.academicYear.trim()
       ? settings.academicYear.trim()
       : '2019';
+  const schoolName =
+    typeof settings.schoolName === 'string' && settings.schoolName.trim()
+      ? settings.schoolName.trim()
+      : 'Biftu Bari Secondary School';
+  const directorName =
+    typeof settings.directorName === 'string' && settings.directorName.trim()
+      ? settings.directorName.trim()
+      : 'School Director';
+  const directorTitle =
+    typeof settings.directorTitle === 'string' && settings.directorTitle.trim()
+      ? settings.directorTitle.trim()
+      : 'Authorized School Director';
 
   if (!studentRes || studentRes.deleted_at) {
     return {
@@ -3314,6 +3349,23 @@ async function resolveLinkedStudentMeta(
       stream: 'General',
       academicYear: defaultYear,
       portraitR2Key: null,
+      idCardPdfR2Key: null,
+      gender: '',
+      dateOfBirth: '',
+      guardianName: '',
+      motherName: '',
+      fin: '',
+      address: '',
+      addressParts: null,
+      emergencyContactName: '',
+      emergencyContactNumber: '',
+      issuedAt: '',
+      validUntil: '',
+      cardStatus: 'Active',
+      registrationStatus: 'Active',
+      schoolName,
+      directorName,
+      directorTitle,
     };
   }
 
@@ -3353,6 +3405,26 @@ async function resolveLinkedStudentMeta(
     typeof stu.portraitR2Key === 'string' && stu.portraitR2Key.trim()
       ? stu.portraitR2Key.trim()
       : null;
+  const idCardPdfR2Key =
+    typeof stu.idCardPdfR2Key === 'string' && /^id-cards\/[A-Za-z0-9_-]{3,40}\.pdf$/.test(stu.idCardPdfR2Key.trim())
+      ? stu.idCardPdfR2Key.trim()
+      : null;
+
+  const rawParts =
+    stu.addressParts && typeof stu.addressParts === 'object'
+      ? (stu.addressParts as Record<string, unknown>)
+      : null;
+  const addressParts = rawParts
+    ? {
+        region: typeof rawParts.region === 'string' ? rawParts.region.trim() : undefined,
+        zone: typeof rawParts.zone === 'string' ? rawParts.zone.trim() : undefined,
+        woreda: typeof rawParts.woreda === 'string' ? rawParts.woreda.trim() : undefined,
+        town: typeof rawParts.town === 'string' ? rawParts.town.trim() : undefined,
+        kebele: typeof rawParts.kebele === 'string' ? rawParts.kebele.trim() : undefined,
+      }
+    : null;
+
+  const str = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
 
   return {
     found: true,
@@ -3363,6 +3435,24 @@ async function resolveLinkedStudentMeta(
     stream,
     academicYear,
     portraitR2Key,
+    idCardPdfR2Key,
+    gender: str(stu.gender),
+    dateOfBirth: str(stu.dateOfBirth),
+    guardianName: str(stu.guardianName),
+    motherName: str(stu.motherName),
+    fin: str(stu.fin),
+    address: str(stu.address),
+    addressParts,
+    emergencyContactName: str(stu.emergencyContactName) || str(stu.guardianName),
+    emergencyContactNumber:
+      str(stu.emergencyContactNumber) || str(stu.emergencyPhone) || str(stu.phone),
+    issuedAt: str(stu.cardIssuedAt) || str(stu.enrolledAt),
+    validUntil: str(stu.cardValidUntil),
+    cardStatus: str(stu.cardStatus) || 'Active',
+    registrationStatus: str(stu.registrationStatus) || 'Active',
+    schoolName,
+    directorName,
+    directorTitle,
   };
 }
 
@@ -3462,49 +3552,119 @@ async function sendStudentIdCardPdf(
     return;
   }
 
-  // Safely attempt to read portrait JPEG bytes from private R2 env.MEDIA
-  let portraitBytes: Uint8Array | null = null;
-  if (meta.portraitR2Key) {
+  const safeFilenameId = studentId.replace(/[^A-Za-z0-9_-]/g, '_');
+  const filename = `Biftu-Bari-ID-${safeFilenameId}.pdf`;
+  const canonicalPdfKey = `id-cards/${studentId}.pdf`;
+  let pdfBytes: Uint8Array | null = null;
+
+  // 1) Look up pre-generated canonical full two-sided PDF in R2 first
+  const candidateKeys = Array.from(
+    new Set(
+      [meta.idCardPdfR2Key, canonicalPdfKey].filter(
+        (k): k is string => Boolean(k && /^id-cards\/[A-Za-z0-9_-]{3,40}\.pdf$/.test(k)),
+      ),
+    ),
+  );
+  for (const key of candidateKeys) {
     try {
-      const cleanKey = meta.portraitR2Key.replace(/^\/+/, '');
-      const obj =
-        (await env.MEDIA.get(cleanKey)) ??
-        (cleanKey.startsWith('media/') ? null : await env.MEDIA.get(`media/${cleanKey}`));
-      if (obj) {
-        const ab = await obj.arrayBuffer();
-        if (ab.byteLength > 16 && ab.byteLength <= 2 * 1024 * 1024) {
-          portraitBytes = new Uint8Array(ab);
+      const cached = await env.MEDIA.get(key);
+      if (cached) {
+        const ab = await cached.arrayBuffer();
+        const bytes = new Uint8Array(ab);
+        if (
+          bytes.byteLength > 100 &&
+          bytes[0] === 0x25 &&
+          bytes[1] === 0x50 &&
+          bytes[2] === 0x44 &&
+          bytes[3] === 0x46 &&
+          bytes[4] === 0x2d
+        ) {
+          pdfBytes = bytes;
+          break;
         }
       }
     } catch {
-      portraitBytes = null;
+      // Proceed to on-demand generation if R2 lookup fails
     }
   }
 
-  const cleanOrigin = publicOrigin.trim().replace(/\/+$/, '');
-  const verifyUrl = cleanOrigin
-    ? `${cleanOrigin}/?verify=1&id=${encodeURIComponent(studentId)}`
-    : `/?verify=1&id=${encodeURIComponent(studentId)}`;
+  // 2) Fallback: generate matching two-sided ISO/IEC 7810 ID-1 A4 print sheet and auto-cache to R2
+  if (!pdfBytes) {
+    let portraitBytes: Uint8Array | null = null;
+    if (meta.portraitR2Key) {
+      try {
+        const cleanKey = meta.portraitR2Key.replace(/^\/+/, '');
+        const obj =
+          (await env.MEDIA.get(cleanKey)) ??
+          (cleanKey.startsWith('media/') ? null : await env.MEDIA.get(`media/${cleanKey}`));
+        if (obj) {
+          const ab = await obj.arrayBuffer();
+          if (ab.byteLength > 16 && ab.byteLength <= 2 * 1024 * 1024) {
+            portraitBytes = new Uint8Array(ab);
+          }
+        }
+      } catch {
+        portraitBytes = null;
+      }
+    }
 
-  const pdfBytes = buildStudentIdCardPdf({
-    enrollmentId: studentId,
-    fullName: meta.fullName,
-    grade: meta.grade,
-    section: meta.section,
-    stream: meta.stream,
-    academicYear: meta.academicYear,
-    verifyUrl,
-    portraitJpegBytes: portraitBytes,
-  });
+    const cleanOrigin = publicOrigin.trim().replace(/\/+$/, '');
+    const verifyUrl = cleanOrigin
+      ? `${cleanOrigin}/?verify=1&id=${encodeURIComponent(studentId)}`
+      : `/?verify=1&id=${encodeURIComponent(studentId)}`;
 
-  const safeFilenameId = studentId.replace(/[^A-Za-z0-9_-]/g, '_');
-  const filename = `Biftu-Bari-ID-${safeFilenameId}.pdf`;
+    pdfBytes = buildStudentIdCardPdf({
+      enrollmentId: studentId,
+      fullName: meta.fullName,
+      grade: meta.grade,
+      section: meta.section,
+      stream: meta.stream,
+      academicYear: meta.academicYear,
+      verifyUrl,
+      portraitJpegBytes: portraitBytes,
+      gender: meta.gender,
+      dateOfBirth: meta.dateOfBirth,
+      guardianName: meta.guardianName,
+      motherName: meta.motherName,
+      fin: meta.fin,
+      address: meta.address,
+      addressParts: meta.addressParts,
+      emergencyContactName: meta.emergencyContactName,
+      emergencyContactNumber: meta.emergencyContactNumber,
+      issuedAt: meta.issuedAt,
+      validUntil: meta.validUntil,
+      cardStatus: meta.cardStatus,
+      registrationStatus: meta.registrationStatus,
+      schoolName: meta.schoolName,
+      directorName: meta.directorName,
+      directorTitle: meta.directorTitle,
+    });
+
+    if (/^id-cards\/[A-Za-z0-9_-]{3,40}\.pdf$/.test(canonicalPdfKey)) {
+      try {
+        await env.MEDIA.put(canonicalPdfKey, pdfBytes, {
+          httpMetadata: {
+            contentType: 'application/pdf',
+            cacheControl: 'private, max-age=3600',
+          },
+          customMetadata: {
+            assetKey: canonicalPdfKey,
+            source: 'telegram-bot',
+            updatedAt: new Date().toISOString(),
+          },
+        });
+      } catch {
+        // Non-fatal: still deliver PDF to the linked student
+      }
+    }
+  }
+
   const caption =
     lang === 'AM'
-      ? `🪪 <b>የተማሪ መታወቂያ ካርድ (PDF)</b>\n👤 ${escapeHtml(meta.fullName)}\n🆔 <code>${escapeHtml(studentId)}</code> • ${escapeHtml(meta.classLabel)}\n📅 ${escapeHtml(meta.academicYear)} E.C. • QR ማረጋገጫ ተካትቷል`
+      ? `🪪 <b>የተማሪ መታወቂያ ካርድ (ISO ID-1 PDF)</b>\n👤 ${escapeHtml(meta.fullName)}\n🆔 <code>${escapeHtml(studentId)}</code> • ${escapeHtml(meta.classLabel)}\n📅 ${escapeHtml(meta.academicYear)} E.C. • ፊትና ጀርባ + QR ማረጋገጫ + 50mm መለኪያ`
       : lang === 'EN'
-        ? `🪪 <b>Official Student ID Card (PDF)</b>\n👤 ${escapeHtml(meta.fullName)}\n🆔 <code>${escapeHtml(studentId)}</code> • ${escapeHtml(meta.classLabel)}\n📅 ${escapeHtml(meta.academicYear)} E.C. • Print-ready with QR verification`
-        : `🪪 <b>Waraqaa Eenyummaa Barataa (PDF)</b>\n👤 ${escapeHtml(meta.fullName)}\n🆔 <code>${escapeHtml(studentId)}</code> • ${escapeHtml(meta.classLabel)}\n📅 ${escapeHtml(meta.academicYear)} E.C. • QR mirkaneessaa wajjin qophaa’eera`;
+        ? `🪪 <b>Official Student ID Card (ISO ID-1 PDF)</b>\n👤 ${escapeHtml(meta.fullName)}\n🆔 <code>${escapeHtml(studentId)}</code> • ${escapeHtml(meta.classLabel)}\n📅 ${escapeHtml(meta.academicYear)} E.C. • Front & Back sheet with QR + 50mm ruler`
+        : `🪪 <b>Waraqaa Eenyummaa Barataa (ISO ID-1 PDF)</b>\n👤 ${escapeHtml(meta.fullName)}\n🆔 <code>${escapeHtml(studentId)}</code> • ${escapeHtml(meta.classLabel)}\n📅 ${escapeHtml(meta.academicYear)} E.C. • Fuula & Duuba + QR mirkaneessaa + safartuu 50mm`;
 
   await sendTelegramDocumentBytes(
     botToken,
@@ -4863,6 +5023,7 @@ export async function handlePostTelegramWebhook(
       '/about',
       '/link',
       '/unlink',
+      '/id',
       '/idcard',
       '/marks',
       '/tasks',
@@ -5340,7 +5501,7 @@ export async function handlePostTelegramWebhook(
           null,
         );
         await sendTelegramMessage(botToken, chatId, t.unlinked);
-      } else if (cmd === '/idcard') {
+      } else if (cmd === '/idcard' || cmd === '/id') {
         if (isVerifiedStudentLink(ctx.link)) {
           await sendStudentIdCardPdf(botToken, chatId, ctx.lang, env, ctx.link!, publicOrigin);
         } else {

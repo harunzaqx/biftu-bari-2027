@@ -360,7 +360,32 @@ function sanitizeAssetKey(rawKey: string): string | null {
 
 const PRIVATE_ENROLLMENT_MEDIA_RE =
   /^enrollment(?:Receipt|Portrait|Transcript|MinistryCard)\/APP-\d{4}-\d{4,6}$/;
+const ID_CARD_PDF_KEY_RE = /^id-cards\/([A-Za-z0-9_-]{3,40})\.pdf$/;
 const APPLICATION_CODE_RE = /^APP-\d{4}-\d{4,6}$/;
+
+function sanitizeIdCardPdfKey(rawKey: string): string | null {
+  let decoded = '';
+  try {
+    decoded = decodeURIComponent(rawKey).trim();
+  } catch {
+    return null;
+  }
+  if (!decoded || decoded.includes('\0') || decoded.includes('..') || decoded.startsWith('/')) {
+    return null;
+  }
+  return ID_CARD_PDF_KEY_RE.test(decoded) ? decoded : null;
+}
+
+function hasPdfMagicHeader(bytes: Uint8Array): boolean {
+  return (
+    bytes.byteLength >= 5 &&
+    bytes[0] === 0x25 && // %
+    bytes[1] === 0x50 && // P
+    bytes[2] === 0x44 && // D
+    bytes[3] === 0x46 && // F
+    bytes[4] === 0x2d // -
+  );
+}
 const OEB_STU_CODE_RE = /^\d{4,20}$/;
 const GRADE8_CODE_RE = /^\d{7}$/;
 const PUBLIC_UPLOAD_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
@@ -1737,6 +1762,127 @@ async function handleGetMedia(
     headers['Content-Security-Policy'] = 'sandbox';
   }
   return new Response(obj.body, {status: 200, headers});
+}
+
+async function handlePutIdCardPdf(
+  request: Request,
+  env: Env,
+  r2Key: string,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  const headerBanned = await getBannedDeviceResponse(
+    env.DB,
+    resolveRequestDeviceId(request),
+    corsHeaders,
+  );
+  if (headerBanned) return headerBanned;
+
+  const rawType = (request.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+  let pdfBytes: Uint8Array;
+  let updatedAt = new Date().toISOString();
+
+  if (rawType === 'multipart/form-data') {
+    let formData: FormData;
+    try {
+      formData = await request.formData();
+    } catch {
+      return jsonResponse({error: 'Invalid multipart PDF payload'}, 400, corsHeaders);
+    }
+    const entry = formData.get('file') ?? formData.get('pdf');
+    if (!entry || typeof entry === 'string') {
+      return jsonResponse({error: 'Missing PDF file'}, 400, corsHeaders);
+    }
+    const fileLike = entry as unknown as {
+      type?: string;
+      arrayBuffer?: () => Promise<ArrayBuffer>;
+    };
+    if (typeof fileLike.arrayBuffer !== 'function') {
+      return jsonResponse({error: 'Invalid PDF file entry'}, 400, corsHeaders);
+    }
+    const inferredType = (fileLike.type || '').split(';')[0].trim().toLowerCase();
+    if (inferredType && inferredType !== 'application/pdf' && inferredType !== 'application/octet-stream') {
+      return jsonResponse({error: 'Unsupported Content-Type; expected application/pdf'}, 415, corsHeaders);
+    }
+    const buf = await fileLike.arrayBuffer();
+    pdfBytes = new Uint8Array(buf);
+    const rawUpdatedAt = formData.get('updatedAt');
+    if (typeof rawUpdatedAt === 'string' && rawUpdatedAt.trim()) {
+      updatedAt = normalizeIsoTimestamp(rawUpdatedAt, updatedAt);
+    }
+  } else {
+    if (rawType !== 'application/pdf' && rawType !== 'application/octet-stream') {
+      return jsonResponse({error: 'Unsupported Content-Type; expected application/pdf'}, 415, corsHeaders);
+    }
+    const buf = await request.arrayBuffer();
+    pdfBytes = new Uint8Array(buf);
+  }
+
+  if (pdfBytes.byteLength === 0) {
+    return jsonResponse({error: 'Empty PDF payload'}, 400, corsHeaders);
+  }
+  if (pdfBytes.byteLength > MAX_MEDIA_BYTES) {
+    return jsonResponse({error: 'PDF exceeds 5 MB limit'}, 413, corsHeaders);
+  }
+  if (!hasPdfMagicHeader(pdfBytes)) {
+    return jsonResponse({error: 'Invalid PDF file signature'}, 400, corsHeaders);
+  }
+
+  await env.MEDIA.put(r2Key, pdfBytes, {
+    httpMetadata: {
+      contentType: 'application/pdf',
+      cacheControl: 'private, max-age=3600',
+    },
+    customMetadata: {
+      assetKey: r2Key,
+      updatedAt,
+    },
+  });
+
+  const actor = await resolveAuditActor(request, env, null);
+  await recordAuditEvent(env, {
+    actionType: 'STORED_MEDIA',
+    collection: 'media',
+    recordId: r2Key,
+    summary: `Stored official ID Card PDF ${r2Key} (${pdfBytes.byteLength} bytes)`,
+    actorId: actor.actorId,
+    actorName: actor.actorName,
+    actorRole: actor.actorRole,
+    beforeJson: null,
+    afterJson: JSON.stringify({r2Key, contentType: 'application/pdf', size: pdfBytes.byteLength}),
+  });
+
+  return jsonResponse(
+    {
+      ok: true,
+      r2Key,
+      contentType: 'application/pdf',
+      size: pdfBytes.byteLength,
+      updatedAt,
+    },
+    200,
+    corsHeaders,
+  );
+}
+
+async function handleGetIdCardPdf(
+  env: Env,
+  r2Key: string,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  const obj = await env.MEDIA.get(r2Key);
+  if (!obj) {
+    return jsonResponse({error: 'ID Card PDF not found'}, 404, corsHeaders);
+  }
+  return new Response(obj.body, {
+    status: 200,
+    headers: {
+      ...corsHeaders,
+      'Content-Type': 'application/pdf',
+      ETag: obj.httpEtag,
+      'Cache-Control': 'private, max-age=3600',
+      'X-Content-Type-Options': 'nosniff',
+    },
+  });
 }
 
 const MAX_TELEGRAM_GUIDE_MEDIA_BYTES = 12 * 1024 * 1024;
@@ -10924,6 +11070,16 @@ export default {
         if (privateEnrollKey) {
           if (request.method === 'GET') {
             return await handleGetMedia(env, privateEnrollKey, corsHeaders);
+          }
+          return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
+        }
+        const idCardPdfKey = sanitizeIdCardPdfKey(rawKey);
+        if (idCardPdfKey) {
+          if (request.method === 'PUT' || request.method === 'POST') {
+            return await handlePutIdCardPdf(request, env, idCardPdfKey, corsHeaders);
+          }
+          if (request.method === 'GET') {
+            return await handleGetIdCardPdf(env, idCardPdfKey, corsHeaders);
           }
           return jsonResponse({error: 'Method not allowed'}, 405, corsHeaders);
         }

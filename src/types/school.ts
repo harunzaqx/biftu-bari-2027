@@ -385,6 +385,8 @@ export interface StudentRecord {
   transcriptR2Key?: string;
   ministryCardR2Key?: string;
   portraitR2Key?: string;
+  idCardPdfR2Key?: string;
+  idCardPdfUpdatedAt?: string;
   onlineEnrollmentHistory?: Array<{
     applicationCode: string;
     studentType: StudentAdmissionType;

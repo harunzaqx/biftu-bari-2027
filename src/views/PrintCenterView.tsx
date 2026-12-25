@@ -22,6 +22,7 @@ import {QrScannerModal} from '../components/QrScannerModal';
 import {HighlightText, SearchBox} from '../components/SearchBox';
 import {TermReadinessBanner} from '../components/TermReadinessBanner';
 import {useSchool} from '../context/SchoolContext';
+import {uploadStudentIdPdfToR2} from '../services/syncEngine';
 import type {StudentRecord, TeacherRecord} from '../types/school';
 import {
   buildMonthlyAttendanceRegister,
@@ -612,9 +613,31 @@ export const PrintCenterView: React.FC = () => {
     return isDup ? `${clean} (${id}).pdf` : `${clean}.pdf`;
   };
 
+  const syncStudentIdPdfToR2 = (student: StudentRecord, blob: Blob) => {
+    if (!settings.cloudSync?.enabled || settings.cloudSync.provider !== 'cloudflare-worker') return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    if (!isAdmin && !isHomeroomForFolder(student.folderId)) return;
+    void uploadStudentIdPdfToR2(settings.cloudSync, settings.deviceId, student.id, blob)
+      .then((res) => {
+        if (res.ok && res.uploaded && res.r2Key) {
+          upsertStudent({
+            ...student,
+            idCardPdfR2Key: res.r2Key,
+            idCardPdfUpdatedAt: res.updatedAt || new Date().toISOString(),
+          });
+        }
+      })
+      .catch(() => {
+        // Non-fatal background cache sync
+      });
+  };
+
   const handleSinglePdf = async (preferShare = false) => {
     if (!activePerson) return;
     const {blob} = await buildIsoIdCardPdfBlob(activePerson, snapshot);
+    if (activePerson.kind === 'Student' && activePerson.student) {
+      syncStudentIdPdfToR2(activePerson.student, blob);
+    }
     const name =
       filenameDraft.trim() ||
       resolveUniqueFilename(
@@ -651,6 +674,9 @@ export const PrintCenterView: React.FC = () => {
           ? {kind: 'Student', student: p as StudentRecord}
           : {kind: 'Teacher', teacher: p as TeacherRecord};
       const {blob} = await buildIsoIdCardPdfBlob(input, snapshot);
+      if (input.kind === 'Student' && input.student) {
+        syncStudentIdPdfToR2(input.student, blob);
+      }
       const fname = resolveUniqueFilename(p.fullName, p.id);
       await savePdfCrossPlatform(blob, fname, dirHandle);
       setBatchProgress({done: i + 1, total: list.length});

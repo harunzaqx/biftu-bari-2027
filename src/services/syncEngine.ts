@@ -792,6 +792,64 @@ export async function pushMediaAssetImmediately(
   }
 }
 
+export async function uploadStudentIdPdfToR2(
+  config: CloudSyncConfig,
+  deviceId: string | undefined,
+  enrollmentId: string,
+  pdfBlob: Blob,
+  timeoutMs = WORKER_REQUEST_TIMEOUT_MS,
+): Promise<{ok: boolean; uploaded: boolean; r2Key?: string; updatedAt?: string; error?: string}> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return {ok: false, uploaded: false, error: 'Offline'};
+  }
+  const base = normalizeEndpoint(config.endpointUrl);
+  const safeId = (enrollmentId || '').trim();
+  if (!/^[A-Za-z0-9_-]{3,40}$/.test(safeId)) {
+    return {ok: false, uploaded: false, error: 'Invalid enrollment ID for PDF cache key'};
+  }
+  if (!config.enabled || config.provider !== 'cloudflare-worker' || !base || !pdfBlob || pdfBlob.size === 0) {
+    return {ok: false, uploaded: false, error: 'Cloud media sync unavailable'};
+  }
+  const r2Key = `id-cards/${safeId}.pdf`;
+  const updatedAt = new Date().toISOString();
+  try {
+    const headers = buildRawAuthHeaders(config, deviceId);
+    const formData = new FormData();
+    formData.append('file', pdfBlob, `Biftu-Bari-ID-${safeId}.pdf`);
+    formData.append('updatedAt', updatedAt);
+    const res = await fetchWithTimeout(
+      `${base}/media/id-cards/${encodeURIComponent(safeId)}.pdf`,
+      {
+        method: 'PUT',
+        headers,
+        body: formData,
+      },
+      timeoutMs,
+    );
+    if (!res.ok) {
+      const errInfo = await readHttpErrorInfo(res);
+      return {
+        ok: false,
+        uploaded: false,
+        error: `ID Card PDF upload (${r2Key}) failed: ${errInfo.detail}`,
+      };
+    }
+    const json = (await res.json().catch(() => null)) as {r2Key?: string; updatedAt?: string} | null;
+    return {
+      ok: true,
+      uploaded: true,
+      r2Key: typeof json?.r2Key === 'string' && json.r2Key ? json.r2Key : r2Key,
+      updatedAt: typeof json?.updatedAt === 'string' && json.updatedAt ? json.updatedAt : updatedAt,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      uploaded: false,
+      error: formatSyncNetworkError(err, 'ID Card PDF upload failed', Math.round(timeoutMs / 1000)),
+    };
+  }
+}
+
 export async function checkPublicAdminBootstrapStatus(
   endpointUrl: string,
   timeoutMs = 4000,
