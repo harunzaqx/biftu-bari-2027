@@ -32,7 +32,7 @@ import {useSchool} from '../context/SchoolContext';
 import {SCHOOL_CAMPUS_URL, SCHOOL_CREST_URL} from '../data/defaults';
 import {subjectAppliesToFolder} from '../data/subjectPresets';
 import type {CalendarDisplayMode, SyncProvider, ThemeMode} from '../types/school';
-import {normalizeEndpoint} from '../services/syncEngine';
+import {normalizeEndpoint, pushMediaAssetImmediately} from '../services/syncEngine';
 import {clampScrimOpacity, getEffectiveCampusPhoto} from '../utils/campusPhoto';
 import {stripTrailingSlash} from '../utils/cloudSyncConfig';
 import {getEffectiveSchoolLogo} from '../utils/schoolLogo';
@@ -447,6 +447,20 @@ export const SettingsView: React.FC = () => {
       updateSettings({media: {...settings.media, schoolLogo: result.dataUrl}});
       setLogoSizeNote(result.summary);
       showToast(`Updated school crest logo (${result.summary})`);
+      if (settings.cloudSync?.enabled && (typeof navigator === 'undefined' || navigator.onLine)) {
+        void pushMediaAssetImmediately(
+          settings.cloudSync,
+          'schoolLogo',
+          result.dataUrl,
+          settings.deviceId,
+        ).then((res) => {
+          if (res.ok && res.uploaded) {
+            showToast('School crest logo synced to Cloud');
+          } else if (res.error) {
+            showToast(`Logo saved locally (cloud sync queued: ${res.error})`);
+          }
+        });
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Could not process school logo image.';
       setLogoUploadError(msg);
@@ -479,6 +493,20 @@ export const SettingsView: React.FC = () => {
       });
       setCampusSizeNote(result.summary);
       showToast(`Updated campus background photo (${result.summary})`);
+      if (settings.cloudSync?.enabled && (typeof navigator === 'undefined' || navigator.onLine)) {
+        void pushMediaAssetImmediately(
+          settings.cloudSync,
+          'campusPhoto',
+          result.dataUrl,
+          settings.deviceId,
+        ).then((res) => {
+          if (res.ok && res.uploaded) {
+            showToast('Campus photo synced to Cloud');
+          } else if (res.error) {
+            showToast(`Campus photo saved locally (cloud sync queued: ${res.error})`);
+          }
+        });
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Could not process campus photo.';
       setCampusUploadError(msg);

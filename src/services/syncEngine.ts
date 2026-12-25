@@ -1832,6 +1832,20 @@ async function fetchMediaAssetAsDataUrl(
   }
 }
 
+export async function fetchAuthenticatedMediaDataUrl(
+  config: CloudSyncConfig | undefined,
+  deviceId: string | undefined,
+  assetKey: string | undefined,
+): Promise<string | null> {
+  const cleanKey = (assetKey || '').trim().replace(/^\/+/, '').replace(/^media\//, '');
+  if (!cleanKey || cleanKey.includes('..')) return null;
+  if (!config || !config.enabled || config.provider !== 'cloudflare-worker') return null;
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return null;
+  const base = normalizeEndpoint(config.endpointUrl);
+  if (!base) return null;
+  return fetchMediaAssetAsDataUrl(base, config, cleanKey, deviceId);
+}
+
 async function hydrateRemoteMediaFromR2(
   base: string,
   config: CloudSyncConfig,

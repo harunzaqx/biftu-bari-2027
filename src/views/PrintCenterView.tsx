@@ -657,9 +657,16 @@ export const PrintCenterView: React.FC = () => {
     // Automatically export & sync previewed student's full two-sided ID PDF to R2 (or queue offline)
     if (activePerson.kind === 'Student' && activePerson.student) {
       const stu = activePerson.student;
-      const syncVersionKey = `${stu.id}::${stu.cardVersion || 1}::${stu.updatedAt || ''}`;
-      const alreadySynced = Boolean(stu.idCardPdfR2Key && stu.idCardPdfR2Key === `id-cards/${stu.id}.pdf`);
-      if (!alreadySynced && !autoSyncedKeysRef.current.has(syncVersionKey)) {
+      const stuExt = stu as StudentRecord & {photoR2Key?: string; photoDataUrl?: string};
+      const hasPortraitSignal = Boolean(
+        stu.identityPhotoRaw || stuExt.photoDataUrl || stu.portraitR2Key || stuExt.photoR2Key,
+      );
+      const syncVersionKey = `${stu.id}::v2::${stu.cardVersion || 1}::${stu.updatedAt || ''}::${hasPortraitSignal ? 'p1' : 'p0'}::${stu.portraitR2Key || stuExt.photoR2Key || ''}`;
+      const stalePdf =
+        !stu.idCardPdfR2Key ||
+        stu.idCardPdfR2Key !== `id-cards/${stu.id}.pdf` ||
+        !autoSyncedKeysRef.current.has(syncVersionKey);
+      if (stalePdf && !autoSyncedKeysRef.current.has(syncVersionKey)) {
         autoSyncedKeysRef.current.add(syncVersionKey);
         void buildIsoIdCardPdfBlob(activePerson, snapshot)
           .then(({blob}) => {

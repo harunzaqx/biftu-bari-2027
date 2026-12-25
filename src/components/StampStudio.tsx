@@ -13,6 +13,7 @@ import {
 import {resolveDirectorSignatory} from '../utils/identity';
 import {compressImageForUpload} from '../utils/imageCompression';
 import {NumericInput} from './NumericInput';
+import {pushMediaAssetImmediately} from '../services/syncEngine';
 
 const sanitizeSignedInt = (raw: string) => raw.replace(/(?!^-)-|[^0-9-]/g, '');
 const sanitizeSignedDecimal = (raw: string) => {
@@ -132,6 +133,18 @@ export const StampStudio: React.FC = () => {
         [key]: nextTransform,
       },
     });
+    if (
+      nextDataUrl &&
+      settings.cloudSync?.enabled &&
+      (typeof navigator === 'undefined' || navigator.onLine)
+    ) {
+      void pushMediaAssetImmediately(
+        settings.cloudSync,
+        activeTarget,
+        nextDataUrl,
+        settings.deviceId,
+      );
+    }
     if (activeTarget === 'schoolStamp') {
       rebuildAllStampedPhotos(nextDataUrl, nextTransform);
     }
@@ -319,9 +332,18 @@ export const StampStudio: React.FC = () => {
   const saveDrawnSignatureAndClose = () => {
     const canvas = sigCanvasRef.current;
     if (canvas) {
+      const sigDataUrl = canvas.toDataURL('image/png');
       updateSettings({
-        media: {...settings.media, directorSignature: canvas.toDataURL('image/png')},
+        media: {...settings.media, directorSignature: sigDataUrl},
       });
+      if (settings.cloudSync?.enabled && (typeof navigator === 'undefined' || navigator.onLine)) {
+        void pushMediaAssetImmediately(
+          settings.cloudSync,
+          'directorSignature',
+          sigDataUrl,
+          settings.deviceId,
+        );
+      }
       showToast('Director signature saved');
     }
     setSigStrokes([]);
@@ -353,6 +375,14 @@ export const StampStudio: React.FC = () => {
         sigTilt,
       );
       updateSettings({media: {...settings.media, directorSignature: cleaned}});
+      if (settings.cloudSync?.enabled && (typeof navigator === 'undefined' || navigator.onLine)) {
+        void pushMediaAssetImmediately(
+          settings.cloudSync,
+          'directorSignature',
+          cleaned,
+          settings.deviceId,
+        );
+      }
       setSigSizeNote(result.summary);
       showToast(`Cleaned & straightened signature (${result.summary})`);
     } catch (err) {

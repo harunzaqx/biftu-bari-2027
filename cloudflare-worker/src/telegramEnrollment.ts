@@ -30,12 +30,19 @@ export interface TelegramRegDraft {
     | 'oeb_id_opt'
     | 'oeb_id_req'
     | 'prev_school'
+    | 'transfer_cert_no'
     | 'last_grade'
     | 'target_grade'
     | 'target_stream'
+    | 'prev_stream'
+    | 'returning_oeb_opt'
     | 'full_name'
+    | 'mother_name'
     | 'gender'
     | 'dob_ec'
+    | 'student_phone'
+    | 'fin_opt'
+    | 'fan_opt'
     | 'address'
     | 'emergency_name'
     | 'emergency_phone'
@@ -54,19 +61,26 @@ export interface TelegramRegDraft {
   grade?: number;
   section?: string;
   stream?: 'General' | 'Natural Science' | 'Social Science';
+  previousStream?: 'General' | 'Natural Science' | 'Social Science';
   grade8AdmissionCode?: string;
   oebStuCode?: string;
   previousSchool?: string;
+  transferCertNo?: string;
   lastGradeCompleted?: string;
   fullName?: string;
+  motherName?: string;
   gender?: 'Male' | 'Female';
   dateOfBirthIso?: string;
   dateOfBirthDisplay?: string;
+  phone?: string;
+  fin?: string;
+  fan?: string;
   address?: string;
   addressParts?: {
     region: string;
     zone: string;
     woreda: string;
+    town: string;
     kebele: string;
   };
   emergencyContactName?: string;
@@ -381,13 +395,20 @@ function mapRegStepToCardSlot(draft: TelegramRegDraft): TelegramCardSlot {
     case 'oeb_id_opt':
     case 'oeb_id_req':
     case 'prev_school':
+    case 'transfer_cert_no':
     case 'last_grade':
     case 'target_grade':
     case 'target_stream':
+    case 'prev_stream':
+    case 'returning_oeb_opt':
       return 'register_step2_codes';
     case 'full_name':
+    case 'mother_name':
     case 'gender':
     case 'dob_ec':
+    case 'student_phone':
+    case 'fin_opt':
+    case 'fan_opt':
     case 'address':
     case 'emergency_name':
     case 'emergency_phone':
@@ -538,7 +559,7 @@ export function parseEthiopianDobInput(
 
 function parseAddressPartsInput(raw: string): {
   address: string;
-  addressParts: {region: string; zone: string; woreda: string; kebele: string};
+  addressParts: {region: string; zone: string; woreda: string; town: string; kebele: string};
 } | null {
   const clean = raw.trim().replace(/\s+/g, ' ');
   if (clean.length < 3) return null;
@@ -549,10 +570,11 @@ function parseAddressPartsInput(raw: string): {
   const region = parts[0] || clean.slice(0, 80);
   const zone = parts[1] || '';
   const woreda = parts[2] || '';
-  const kebele = parts[3] || '';
+  const town = parts.length >= 5 ? parts[3] : '';
+  const kebele = parts.length >= 5 ? parts[4] : parts[3] || '';
   return {
     address: clean.slice(0, 240),
-    addressParts: {region, zone, woreda, kebele},
+    addressParts: {region, zone, woreda, town, kebele},
   };
 }
 
@@ -590,30 +612,54 @@ const REG_COPY = {
       '⚠️ <b>ID OEB / STU Sirrii Miti</b>\nLakkoofsa qofa (dijitii 4–20) ta’uu qaba; qubee ykn <code>STU-</code> hin dabaliinaa.',
     askPrevSchool:
       '🏫 <b>Tarkaanfii 2.2/4 • Maqaa Mana Barumsaa Duraanii</b>\nTiraansikriiptii keessan mirkaneessuuf maqaa guutuu mana barumsaa itti barachaa turtan barreessaa.\n<i>Fakkeenya:</i> Kore Secondary School',
+    askTransferCertNo:
+      '📄 <b>Tarkaanfii 2.2.1/4 • Lakkoofsa Ragaa Jijjiirraa (Dirqama Miti)</b>\nWaraqaa jijjiirraa mana barumsaa duraanii irraa yoo qabaattan lakkoofsa isaa barreessaa, ykn <b>Irra Darbi</b> tuqaa.\n<i>Fakkeenya:</i> <code>TC-2018-0412</code>',
+    askPrevStream:
+      '🧭 <b>Tarkaanfii 2.5.1/4 • Stream Mana Barumsaa Duraanii</b>\nKutaa 11–12 irraa kan jijjiiramtan yoo ta’e, Stream mana barumsaa duraanii itti barachaa turtan filadhaa:',
+    btnStreamNat: '🔬 Natural Science',
+    btnStreamSoc: '⚖️ Social Science',
+    btnStreamGen: '📚 General',
+    askReturningOebOpt:
+      '🆔 <b>Tarkaanfii 1.2/4 • ID Barataa OEB / STU (Dirqama Miti)</b>\nYoo ID OEB/STU haaromsitan ykn galchuu barbaaddan lakkoofsa 4–20 qofa ergaa, ykn tuqaa itti fufaa.',
+    btnKeepOeb: '✅ Isa Duraanii Eegi',
     askLastGrade:
       '🎓 <b>Tarkaanfii 2.3/4 • Kutaa Xumurame</b>\nKutaa itti aanutti sirriitti isin ramaduuf kutaa xumurtanii fi Stream yoo jiraate barreessaa.\n<i>Fakkeenya:</i> Grade 10 ykn Grade 11 Natural Science',
     askTargetGrade: 'Kutaa galmaa’uu barbaaddan filadhaa:',
     askTargetStream: 'Stream (Kutaa 11–12) filadhaa:',
     askFullName:
-      '👤 <b>Tarkaanfii 3/4 (1/3) • Maqaa Guutuu Barataa</b>\nGalmee fi kaardii eenyummaa irratti akka bahuuf maqaa guutuu barataa (Maqaa, Abbaa, Akaakayyuu) barreessaa.\n<i>Fakkeenya:</i> Tolaa Gammachuu Bultuu',
+      '👤 <b>Tarkaanfii 3/4 • Maqaa Guutuu Barataa</b>\nGalmee fi kaardii eenyummaa irratti akka bahuuf maqaa guutuu barataa (Maqaa, Abbaa, Akaakayyuu) barreessaa.\n<i>Fakkeenya:</i> Tolaa Gammachuu Bultuu',
     invalidFullName:
       '⚠️ <b>Maqaan Guutuu Miti</b>\nMaaloo maqaa guutuu barataa (yoo xiqqaate maqaa 2–3) sirriitti barreessaa.',
+    askMotherName:
+      '👩 <b>Tarkaanfii 3/4 • Maqaa Guutuu Haadhaa (Dirqama)</b>\nGalmee fi duuba kaardii eenyummaa irratti akka bahuuf maqaa guutuu haadhaa (yoo xiqqaate maqaa 2) barreessaa.\n<i>Fakkeenya:</i> Caaltuu Baqqalaa Tolaa',
+    invalidMotherName:
+      '⚠️ <b>Maqaan Haadhaa Guutuu Miti</b>\nMaaloo maqaa guutuu haadhaa (yoo xiqqaate maqaa 2) sirriitti barreessaa.',
     askGender:
-      '⚧️ <b>Tarkaanfii 3/4 (2/3) • Saala (Gender)</b>\nGalmee barataa guutuuf saala barataa armaan gaditti filadhaa.',
+      '⚧️ <b>Tarkaanfii 3/4 • Saala (Gender)</b>\nGalmee barataa guutuuf saala barataa armaan gaditti filadhaa.',
     btnMale: '👨 Dhiira (Male)',
     btnFemale: '👩 Dubara (Female)',
     askDob:
-      '🎂 <b>Tarkaanfii 3/4 (3/3) • Guyyaa Dhalootaa (E.C.)</b>\nUmurii barataa galmeessuuf guyyaa dhalootaa Itoophiyaa (E.C.) bifa DD/MM/YYYY tiin ergaa.\n<i>Fakkeenya:</i> <code>14/05/2002</code>',
+      '🎂 <b>Tarkaanfii 3/4 • Guyyaa Dhalootaa (E.C.)</b>\nUmurii barataa galmeessuuf guyyaa dhalootaa Itoophiyaa (E.C.) bifa DD/MM/YYYY tiin ergaa.\n<i>Fakkeenya:</i> <code>14/05/2002</code>',
     invalidDob:
       '⚠️ <b>Guyyaan Dhalootaa Sirrii Miti</b>\nMaaloo guyyaa dhalootaa E.C. bifa DD/MM/YYYY tiin galchaa.\n<i>Fakkeenya:</i> <code>14/05/2002</code>',
+    askStudentPhone:
+      '📱 <b>Tarkaanfii 3/4 • Bilbila Barataa (Dirqama Miti)</b>\nBarataan bilbila dhuunfaa yoo qabaate ergaa (kun bilbila yeroo hatattamaa irraa adda), ykn <b>Irra Darbi</b> tuqaa.\n<i>Fakkeenya:</i> <code>0912345678</code> ykn <code>+251912345678</code>',
+    askFinOpt:
+      '🪪 <b>Tarkaanfii 3/4 • Fayda FIN (Lakkoofsa 12 • Dirqama Miti)</b>\nYoo kaardii Fayda qabaattan lakkoofsa 12 galchaa, ykn <b>Irra Darbi</b> tuqaa.\n<i>Fakkeenya:</i> <code>123456789012</code>',
+    invalidFin:
+      '⚠️ <b>FIN Sirrii Miti</b>\nFayda FIN lakkoofsa 12 qofa ta’uu qaba, ykn <b>Irra Darbi</b> tuqaa.',
+    askFanOpt:
+      '🪪 <b>Tarkaanfii 3/4 • Fayda FAN (Lakkoofsa 16 • Dirqama Miti)</b>\nYoo lakkoofsa FAN qabaattan lakkoofsa 16 galchaa, ykn <b>Irra Darbi</b> tuqaa.\n<i>Fakkeenya:</i> <code>1234567890123456</code>',
+    invalidFan:
+      '⚠️ <b>FAN Sirrii Miti</b>\nFayda FAN lakkoofsa 16 qofa ta’uu qaba, ykn <b>Irra Darbi</b> tuqaa.',
     askAddress:
-      '📍 <b>Tarkaanfii 3.1/4 • Teessoo Barataa</b>\nIddoo jireenyaa barataa galmeessuuf Naannoo / Godina / Aanaa / Ganda barreessaa.\n<i>Fakkeenya:</i> Oromia / West Arsi / Kore / Kore 01',
+      '📍 <b>Tarkaanfii 3.1/4 • Teessoo Barataa (Kutaa 5)</b>\nIddoo jireenyaa barataa Naannoo / Godina / Aanaa / Magaalaa / Ganda bifa kanaan barreessaa.\n<i>Fakkeenya:</i> Oromia / West Arsi / Kore / Kore / Kore 01',
     askEmName:
       '📞 <b>Tarkaanfii 3.2/4 • Maqaa Nama Yeroo Hatattamaa</b>\nYeroo barbaachisutti maatii qunnamuuf maqaa guutuu abbaa, haadha ykn guddistuu barreessaa.\n<i>Fakkeenya:</i> Gammachuu Bultuu Waqoo',
     askEmPhone:
       '📱 <b>Tarkaanfii 3.3/4 • Bilbila Nama Yeroo Hatattamaa</b>\nKutaa bulchiinsaa yeroo haalli hatattamaa uumamu akka bilbiluuf lakkoofsa bilbilaa hojjetu ergaa.\n<i>Fakkeenya:</i> <code>0912345678</code> ykn <code>+251912345678</code>',
     invalidPhone:
-      '⚠️ <b>Lakkoofsi Bilbilaa Sirrii Miti</b>\nMaaloo lakkoofsa bilbilaa Itoophiyaa sirrii (dijitii 9+) galchaa.',
+      '⚠️ <b>Lakkoofsi Bilbilaa Sirrii Miti</b>\nMaaloo lakkoofsa bilbilaa Itoophiyaa sirrii (09.../07.../+251..., dijitii 9+) galchaa.',
     askPortalPwd:
       '🔐 <b>Tarkaanfii 3.4/4 • Jecha Iccitii Poortaalii (Dirqama Miti)</b>\nBoodarra qabxii keessan marsariitii fi Telegram irratti ilaaluuf jecha iccitii (yoo xiqqaate arfii/lakkoofsa 6) filadhaa ykn <b>Irra Darbi</b> tuqaa.\n\n<blockquote>🔒 <i>Nageenya keessaniif ergaan password keessanii battalumatti haqama.</i></blockquote>',
     invalidPwd:
@@ -689,30 +735,54 @@ const REG_COPY = {
       '⚠️ <b>የOEB STU መለያ ትክክል አይደለም</b>\nቁጥር ብቻ (4–20 አሃዞች) መሆን አለበት፤ ፊደል ወይም <code>STU-</code> አይጠቀሙ።',
     askPrevSchool:
       '🏫 <b>ደረጃ 2.2/4 • የቀድሞ ትምህርት ቤት ስም</b>\nትራንስክሪፕትዎን ለማረጋገጥ ቀደም ሲል የተማሩበትን ትምህርት ቤት ሙሉ ስም ያስገቡ።\n<i>ምሳሌ:</i> Kore Secondary School',
+    askTransferCertNo:
+      '📄 <b>ደረጃ 2.2.1/4 • የዝውውር ማረጋገጫ ቁጥር (አማራጭ)</b>\nየዝውውር ደብዳቤ ወይም ሰርተፊኬት ቁጥር ካለዎት ያስገቡ፣ ወይም <b>እለፍ</b> ይንኩ።\n<i>ምሳሌ:</i> <code>TC-2018-0412</code>',
+    askPrevStream:
+      '🧭 <b>ደረጃ 2.5.1/4 • የቀድሞ ትምህርት ቤት Stream</b>\nከ11–12ኛ ክፍል የመጡ ከሆኑ፣ በቀድሞ ትምህርት ቤትዎ የተማሩትን Stream ይምረጡ:',
+    btnStreamNat: '🔬 Natural Science',
+    btnStreamSoc: '⚖️ Social Science',
+    btnStreamGen: '📚 General',
+    askReturningOebOpt:
+      '🆔 <b>ደረጃ 1.2/4 • የOEB / STU መለያ (አማራጭ)</b>\nየOEB/STU ቁጥርዎን ለማረጋገጥ ወይም ለማዘመን 4–20 አሃዞችን ያስገቡ፣ ወይም ቀጣዩን ይንኩ።',
+    btnKeepOeb: '✅ ያለውን አቆይ',
     askLastGrade:
       '🎓 <b>ደረጃ 2.3/4 • ያጠናቀቁት ክፍል</b>\nበትክክለኛው ክፍል ለመመደብ ያጠናቀቁትን ክፍልና Stream ካለ ያስገቡ።\n<i>ምሳሌ:</i> Grade 10 ወይም Grade 11 Natural Science',
     askTargetGrade: 'የሚመዘገቡበትን ክፍል ይምረጡ:',
     askTargetStream: 'Stream (ለ11–12ኛ ክፍል) ይምረጡ:',
     askFullName:
-      '👤 <b>ደረጃ 3/4 (1/3) • የተማሪው ሙሉ ስም</b>\nበመዝገብና በመታወቂያ ካርድ ላይ እንዲወጣ ሙሉ ስም (ስም፣ የአባት ስም፣ የአያት ስም) ያስገቡ።\n<i>ምሳሌ:</i> ቶላ ገመቹ ቡልቱ',
+      '👤 <b>ደረጃ 3/4 • የተማሪው ሙሉ ስም</b>\nበመዝገብና በመታወቂያ ካርድ ላይ እንዲወጣ ሙሉ ስም (ስም፣ የአባት ስም፣ የአያት ስም) ያስገቡ።\n<i>ምሳሌ:</i> ቶላ ገመቹ ቡልቱ',
     invalidFullName:
       '⚠️ <b>ሙሉ ስም አልተሟላም</b>\nእባክዎ ሙሉ ስም (ቢያንስ 2–3 ስሞች) በትክክል ያስገቡ።',
+    askMotherName:
+      '👩 <b>ደረጃ 3/4 • የእናት ሙሉ ስም (ግዴታ)</b>\nበመዝገብና በመታወቂያ ካርድ ጀርባ ላይ እንዲወጣ የእናት ሙሉ ስም (ቢያንስ 2 ስሞች) ያስገቡ።\n<i>ምሳሌ:</i> ጫልቱ በቀለ ቶላ',
+    invalidMotherName:
+      '⚠️ <b>የእናት ሙሉ ስም አልተሟላም</b>\nእባክዎ የእናት ሙሉ ስም (ቢያንስ 2 ስሞች) ያስገቡ።',
     askGender:
-      '⚧️ <b>ደረጃ 3/4 (2/3) • ጾታ (Gender)</b>\nየተማሪውን መረጃ ለማሟላት ከታች ጾታ ይምረጡ።',
+      '⚧️ <b>ደረጃ 3/4 • ጾታ (Gender)</b>\nየተማሪውን መረጃ ለማሟላት ከታች ጾታ ይምረጡ።',
     btnMale: '👨 ወንድ (Male)',
     btnFemale: '👩 ሴት (Female)',
     askDob:
-      '🎂 <b>ደረጃ 3/4 (3/3) • የልደት ቀን (E.C.)</b>\nዕድሜን ለመመዝገብ የኢትዮጵያ የልደት ቀን (E.C.) በ DD/MM/YYYY መልክ ይላኩ።\n<i>ምሳሌ:</i> <code>14/05/2002</code>',
+      '🎂 <b>ደረጃ 3/4 • የልደት ቀን (E.C.)</b>\nዕድሜን ለመመዝገብ የኢትዮጵያ የልደት ቀን (E.C.) በ DD/MM/YYYY መልክ ይላኩ።\n<i>ምሳሌ:</i> <code>14/05/2002</code>',
     invalidDob:
       '⚠️ <b>የልደት ቀን ትክክል አይደለም</b>\nእባክዎ በ DD/MM/YYYY መልክ ያስገቡ።\n<i>ምሳሌ:</i> <code>14/05/2002</code>',
+    askStudentPhone:
+      '📱 <b>ደረጃ 3/4 • የተማሪ ስልክ ቁጥር (አማራጭ)</b>\nየተማሪ የግል ስልክ ቁጥር ካለ ያስገቡ (ከአደጋ ጊዜ ስልክ የተለየ)፣ ወይም <b>እለፍ</b> ይንኩ።\n<i>ምሳሌ:</i> <code>0912345678</code> ወይም <code>+251912345678</code>',
+    askFinOpt:
+      '🪪 <b>ደረጃ 3/4 • ፋይዳ FIN (12 አሃዝ • አማራጭ)</b>\nየፋይዳ መታወቂያ ቁጥር (FIN) ካለዎት 12 አሃዞችን ያስገቡ፣ ወይም <b>እለፍ</b> ይንኩ።\n<i>ምሳሌ:</i> <code>123456789012</code>',
+    invalidFin:
+      '⚠️ <b>FIN ትክክል አይደለም</b>\nየፋይዳ FIN ትክክለኛ 12 አሃዞች ብቻ መሆን አለበት፣ ወይም <b>እለፍ</b> ይንኩ።',
+    askFanOpt:
+      '🪪 <b>ደረጃ 3/4 • ፋይዳ FAN (16 አሃዝ • አማራጭ)</b>\nየፋይዳ FAN ቁጥር ካለዎት 16 አሃዞችን ያስገቡ፣ ወይም <b>እለፍ</b> ይንኩ።\n<i>ምሳሌ:</i> <code>1234567890123456</code>',
+    invalidFan:
+      '⚠️ <b>FAN ትክክል አይደለም</b>\nየፋይዳ FAN ትክክለኛ 16 አሃዞች ብቻ መሆን አለበት፣ ወይም <b>እለፍ</b> ይንኩ።',
     askAddress:
-      '📍 <b>ደረጃ 3.1/4 • መኖሪያ አድራሻ</b>\nየመኖሪያ አድራሻዎን በ ክልል / ዞን / ወረዳ / ቀበሌ መልክ ያስገቡ።\n<i>ምሳሌ:</i> Oromia / West Arsi / Kore / Kore 01',
+      '📍 <b>ደረጃ 3.1/4 • መኖሪያ አድራሻ (5 ክፍሎች)</b>\nአድራሻዎን በ ክልል / ዞን / ወረዳ / ከተማ / ቀበሌ መልክ ያስገቡ።\n<i>ምሳሌ:</i> Oromia / West Arsi / Kore / Kore / Kore 01',
     askEmName:
       '📞 <b>ደረጃ 3.2/4 • የአደጋ ጊዜ ተጠሪ ሙሉ ስም</b>\nአስፈላጊ ሲሆን ቤተሰብን ለማግኘት የወላጅ ወይም የአሳዳጊ ሙሉ ስም ያስገቡ።\n<i>ምሳሌ:</i> ገመቹ ቡልቱ ዋቆ',
     askEmPhone:
       '📱 <b>ደረጃ 3.3/4 • የአደጋ ጊዜ ተጠሪ ስልክ</b>\nትምህርት ቤቱ በአስቸኳይ ጊዜ መደወል እንዲችል የሚሰራ ስልክ ቁጥር ይላኩ።\n<i>ምሳሌ:</i> <code>0912345678</code> ወይም <code>+251912345678</code>',
     invalidPhone:
-      '⚠️ <b>ስልክ ቁጥሩ ትክክል አይደለም</b>\nትክክለኛ የስልክ ቁጥር (9+ አሃዞች) ያስገቡ።',
+      '⚠️ <b>ስልክ ቁጥሩ ትክክል አይደለም</b>\nትክክለኛ የኢትዮጵያ ስልክ ቁጥር (09.../07.../+251..., 9+ አሃዞች) ያስገቡ።',
     askPortalPwd:
       '🔐 <b>ደረጃ 3.4/4 • የፖርታል የይለፍ ቃል (አማራጭ)</b>\nወደፊት ውጤትዎን በድረ-ገጽና በቴሌግራም ለማየት የይለፍ ቃል (ቢያንስ 6 ቁምፊ) ይላኩ ወይም <b>እለፍ</b> ይንኩ።\n\n<blockquote>🔒 <i>ለደህንነትዎ የይለፍ ቃል መልዕክትዎ ወዲያውኑ ይሰረዛል።</i></blockquote>',
     invalidPwd:
@@ -788,30 +858,54 @@ const REG_COPY = {
       '⚠️ <b>Invalid OEB Student ID</b>\nEnter digits only (4–20 digits, no letters or <code>STU-</code> prefix).',
     askPrevSchool:
       '🏫 <b>Step 2.2 of 4 • Previous School Name</b>\nType the full name of the school you last attended so the Registrar can verify your transcript.\n<i>Example:</i> Kore Secondary School',
+    askTransferCertNo:
+      '📄 <b>Step 2.2.1 of 4 • Transfer Certificate No. (Optional)</b>\nEnter the reference number on your official transfer letter/certificate if available, or tap <b>Skip</b>.\n<i>Example:</i> <code>TC-2018-0412</code>',
+    askPrevStream:
+      '🧭 <b>Step 2.5.1 of 4 • Previous School Stream</b>\nSelect the academic stream you studied at your previous school (Grades 11–12):',
+    btnStreamNat: '🔬 Natural Science',
+    btnStreamSoc: '⚖️ Social Science',
+    btnStreamGen: '📚 General',
+    askReturningOebOpt:
+      '🆔 <b>Step 1.2 of 4 • OEB / STU Student ID (Optional)</b>\nEnter 4–20 digits to provide or update your OEB STU ID, or tap the button below to continue.',
+    btnKeepOeb: '✅ Keep Current ID',
     askLastGrade:
       '🎓 <b>Step 2.3 of 4 • Last Grade Completed</b>\nEnter the last grade (and stream if applicable) you completed so we can place you accurately.\n<i>Example:</i> Grade 10 or Grade 11 Natural Science',
     askTargetGrade: 'Select the grade you are enrolling in:',
     askTargetStream: 'Select your academic stream (Grades 11–12):',
     askFullName:
-      '👤 <b>Step 3 of 4 (1/3) • Student Full Name</b>\nEnter the student’s full name (First, Father’s, and Grandfather’s name) exactly as it should appear on official records and ID cards.\n<i>Example:</i> Tola Gemechu Bultu',
+      '👤 <b>Step 3 of 4 • Student Full Name</b>\nEnter the student’s full name (First, Father’s, and Grandfather’s name) exactly as it should appear on official records and ID cards.\n<i>Example:</i> Tola Gemechu Bultu',
     invalidFullName:
       '⚠️ <b>Full Name Required</b>\nPlease enter at least 2–3 names cleanly.',
+    askMotherName:
+      '👩 <b>Step 3 of 4 • Mother’s Full Name (Mandatory)</b>\nEnter the mother’s full name (at least 2 names) for official school records and the back of the ID card.\n<i>Example:</i> Chaltu Bekele Tola',
+    invalidMotherName:
+      '⚠️ <b>Mother’s Full Name Required</b>\nPlease enter at least 2 names for the mother’s full name.',
     askGender:
-      '⚧️ <b>Step 3 of 4 (2/3) • Gender</b>\nSelect the student’s gender to complete their official profile.',
+      '⚧️ <b>Step 3 of 4 • Gender</b>\nSelect the student’s gender to complete their official profile.',
     btnMale: '👨 Male',
     btnFemale: '👩 Female',
     askDob:
-      '🎂 <b>Step 3 of 4 (3/3) • Date of Birth (E.C.)</b>\nEnter the Ethiopian Calendar date of birth using DD/MM/YYYY format.\n<i>Example:</i> <code>14/05/2002</code>',
+      '🎂 <b>Step 3 of 4 • Date of Birth (E.C.)</b>\nEnter the Ethiopian Calendar date of birth using DD/MM/YYYY format.\n<i>Example:</i> <code>14/05/2002</code>',
     invalidDob:
       '⚠️ <b>Invalid Date of Birth</b>\nPlease use DD/MM/YYYY Ethiopian Calendar format.\n<i>Example:</i> <code>14/05/2002</code>',
+    askStudentPhone:
+      '📱 <b>Step 3 of 4 • Student Mobile Phone (Optional)</b>\nIf the student has a personal phone (separate from Emergency Contact), send it now, or tap <b>Skip</b>.\n<i>Example:</i> <code>0912345678</code> or <code>+251912345678</code>',
+    askFinOpt:
+      '🪪 <b>Step 3 of 4 • Fayda FIN (12 Digits • Optional)</b>\nEnter the 12-digit Fayda Identification Number if available, or tap <b>Skip</b>.\n<i>Example:</i> <code>123456789012</code>',
+    invalidFin:
+      '⚠️ <b>Invalid Fayda FIN</b>\nFIN must be exactly 12 digits, or tap <b>Skip</b>.',
+    askFanOpt:
+      '🪪 <b>Step 3 of 4 • Fayda FAN (16 Digits • Optional)</b>\nEnter the 16-digit Fayda Alias Number if available, or tap <b>Skip</b>.\n<i>Example:</i> <code>1234567890123456</code>',
+    invalidFan:
+      '⚠️ <b>Invalid Fayda FAN</b>\nFAN must be exactly 16 digits, or tap <b>Skip</b>.',
     askAddress:
-      '📍 <b>Step 3.1 of 4 • Residential Address</b>\nEnter the student’s current address as Region / Zone / Woreda / Kebele.\n<i>Example:</i> Oromia / West Arsi / Kore / Kore 01',
+      '📍 <b>Step 3.1 of 4 • Residential Address (5 Parts)</b>\nEnter the student’s current address as Region / Zone / Woreda / Town / Kebele.\n<i>Example:</i> Oromia / West Arsi / Kore / Kore / Kore 01',
     askEmName:
       '📞 <b>Step 3.2 of 4 • Emergency Contact Name</b>\nEnter the full name of a parent or guardian we can reach if needed.\n<i>Example:</i> Gemechu Bultu Wako',
     askEmPhone:
       '📱 <b>Step 3.3 of 4 • Emergency Contact Phone</b>\nProvide an active mobile number for the parent or guardian listed above.\n<i>Example:</i> <code>0912345678</code> or <code>+251912345678</code>',
     invalidPhone:
-      '⚠️ <b>Invalid Phone Number</b>\nPlease enter a valid Ethiopian phone number (9+ digits).',
+      '⚠️ <b>Invalid Phone Number</b>\nPlease enter a valid Ethiopian phone number (09.../07.../+251..., 9+ digits).',
     askPortalPwd:
       '🔐 <b>Step 3.4 of 4 • Student Portal Password (Optional)</b>\nChoose a password (at least 6 characters) so you can later sign in to view marks and notices, or tap <b>Skip</b>.\n\n<blockquote>🔒 <i>For your privacy, your password message is deleted immediately.</i></blockquote>',
     invalidPwd:
@@ -1124,6 +1218,7 @@ async function sendLivePreviewAndConfirm(
   ];
 
   const detailLines: string[] = [
+    draft.motherName ? `👩 <b>Mother’s Name:</b> ${escapeHtml(draft.motherName)}` : '',
     `⚧️ <b>Gender:</b> ${escapeHtml(draft.gender || '—')} • 🎂 <b>DOB (E.C.):</b> ${escapeHtml(
       draft.dateOfBirthDisplay || draft.dateOfBirthIso || '—',
     )}`,
@@ -1139,8 +1234,20 @@ async function sendLivePreviewAndConfirm(
     draft.previousSchool
       ? `🏫 <b>Previous School:</b> ${escapeHtml(draft.previousSchool)}`
       : '',
+    draft.transferCertNo
+      ? `📄 <b>Transfer Cert No.:</b> <code>${escapeHtml(draft.transferCertNo)}</code>`
+      : '',
     draft.lastGradeCompleted
       ? `🎓 <b>Last Grade Completed:</b> ${escapeHtml(draft.lastGradeCompleted)}`
+      : '',
+    draft.previousStream
+      ? `🧭 <b>Previous Stream:</b> ${escapeHtml(draft.previousStream)}`
+      : '',
+    draft.phone ? `📱 <b>Student Phone:</b> <code>${escapeHtml(draft.phone)}</code>` : '',
+    draft.fin || draft.fan
+      ? `🪪 <b>Fayda FIN:</b> ${draft.fin ? `<code>${escapeHtml(draft.fin)}</code>` : '—'} • <b>FAN:</b> ${
+          draft.fan ? `<code>${escapeHtml(draft.fan)}</code>` : '—'
+        }`
       : '',
     `📍 <b>Address:</b> ${escapeHtml(draft.address || '—')}`,
     `📞 <b>Emergency Contact:</b> ${escapeHtml(
@@ -1375,11 +1482,16 @@ async function finalizeAndSubmitTelegramEnrollment(
     ...(draft.enrollmentNumber ? {enrollmentNumber: draft.enrollmentNumber} : {}),
     ...(draft.existingFolderId ? {existingFolderId: draft.existingFolderId} : {}),
     fullName: draft.fullName || draft.enrollmentNumber || 'Applicant',
+    ...(draft.motherName ? {motherName: draft.motherName} : {}),
     gender: draft.gender === 'Female' ? 'Female' : 'Male',
     dateOfBirth: draft.dateOfBirthIso || '2010-01-01',
     grade,
     section: draft.section || 'A',
     stream,
+    ...(draft.previousStream ? {previousStream: draft.previousStream} : {}),
+    ...(draft.phone ? {phone: draft.phone} : {}),
+    ...(draft.fin ? {fin: draft.fin} : {}),
+    ...(draft.fan ? {fan: draft.fan} : {}),
     emergencyContactName: draft.emergencyContactName || '',
     emergencyContactNumber: draft.emergencyContactNumber || '',
     address: draft.address || '',
@@ -1387,6 +1499,7 @@ async function finalizeAndSubmitTelegramEnrollment(
     ...(draft.oebStuCode ? {oebStuCode: draft.oebStuCode} : {}),
     ...(draft.grade8AdmissionCode ? {grade8AdmissionCode: draft.grade8AdmissionCode} : {}),
     ...(draft.previousSchool ? {previousSchool: draft.previousSchool} : {}),
+    ...(draft.transferCertNo ? {transferCertNo: draft.transferCertNo} : {}),
     ...(draft.lastGradeCompleted
       ? {lastGrade: draft.lastGradeCompleted, lastGradeCompleted: draft.lastGradeCompleted}
       : {}),
@@ -1642,6 +1755,52 @@ export async function handleRegistrationCallback(
     return true;
   }
 
+  if (
+    (data === 'reg:skip_returning_oeb' || data === 'reg:keep_returning_oeb') &&
+    draft.step === 'returning_oeb_opt'
+  ) {
+    if (data === 'reg:skip_returning_oeb') {
+      draft.oebStuCode = undefined;
+    }
+    draft.step = 'target_grade';
+    const suggestedGrade = draft.grade || 9;
+    await sendWizardPrompt(
+      botToken,
+      chatId,
+      draft,
+      deps,
+      persistDraft,
+      `✅ <b>${escapeHtml(draft.fullName || draft.enrollmentNumber || '')}</b> (<code>${escapeHtml(
+        draft.enrollmentNumber || '',
+      )}</code>)${
+        draft.oebStuCode ? `\nOEB STU ID: <code>${escapeHtml(draft.oebStuCode)}</code>` : ''
+      }\nRecommended: Grade ${escapeHtml(suggestedGrade)}\n\n🎓 <b>${escapeHtml(
+        c.stepPrefix,
+      )} 2.1/4 · Target Grade</b>\n${c.askTargetGrade}`,
+      [
+        [
+          {text: 'Grade 9', callback_data: 'reg:grade:9'},
+          {text: 'Grade 10', callback_data: 'reg:grade:10'},
+        ],
+        [
+          {text: 'Grade 11', callback_data: 'reg:grade:11'},
+          {text: 'Grade 12', callback_data: 'reg:grade:12'},
+        ],
+        cancelButtonRow(lang),
+      ],
+    );
+    return true;
+  }
+
+  if (data === 'reg:skip_tcert' && draft.step === 'transfer_cert_no') {
+    draft.transferCertNo = undefined;
+    draft.step = 'last_grade';
+    await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askLastGrade, [
+      cancelButtonRow(lang),
+    ]);
+    return true;
+  }
+
   if (data.startsWith('reg:grade:') && draft.step === 'target_grade') {
     const g = Number(data.slice('reg:grade:'.length));
     if (Number.isInteger(g) && g >= 9 && g <= 12) {
@@ -1658,8 +1817,8 @@ export async function handleRegistrationCallback(
           `🎓 <b>${escapeHtml(c.stepPrefix)} ${streamCounter} · Stream</b>\n${c.askTargetStream}`,
           [
             [
-              {text: '🔬 Natural Science', callback_data: 'reg:stream:Natural Science'},
-              {text: '⚖️ Social Science', callback_data: 'reg:stream:Social Science'},
+              {text: c.btnStreamNat, callback_data: 'reg:stream:Natural Science'},
+              {text: c.btnStreamSoc, callback_data: 'reg:stream:Social Science'},
             ],
             cancelButtonRow(lang),
           ],
@@ -1672,17 +1831,23 @@ export async function handleRegistrationCallback(
             cancelButtonRow(lang),
           ]);
         } else {
-          draft.step = draft.address ? 'portal_password' : 'address';
+          draft.step = draft.phone ? (draft.address ? 'portal_password' : 'address') : 'student_phone';
           await sendWizardPrompt(
             botToken,
             chatId,
             draft,
             deps,
             persistDraft,
-            draft.step === 'address' ? c.askAddress : c.askPortalPwd,
-            draft.step === 'portal_password'
-              ? [[{text: c.btnSkip, callback_data: 'reg:skip_pwd'}], cancelButtonRow(lang)]
-              : [cancelButtonRow(lang)],
+            draft.step === 'student_phone'
+              ? c.askStudentPhone
+              : draft.step === 'address'
+                ? c.askAddress
+                : c.askPortalPwd,
+            draft.step === 'student_phone'
+              ? [[{text: c.btnSkip, callback_data: 'reg:skip_phone'}], cancelButtonRow(lang)]
+              : draft.step === 'portal_password'
+                ? [[{text: c.btnSkip, callback_data: 'reg:skip_pwd'}], cancelButtonRow(lang)]
+                : [cancelButtonRow(lang)],
           );
         }
       }
@@ -1694,11 +1859,73 @@ export async function handleRegistrationCallback(
     const s = data.slice('reg:stream:'.length);
     draft.stream = s === 'Social Science' ? 'Social Science' : 'Natural Science';
     if (draft.studentType === 'New') {
+      if (draft.newAdmissionSubtype === 'TRANSFERRED' && (draft.grade ?? 0) >= 11) {
+        draft.step = 'prev_stream';
+        await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askPrevStream, [
+          [
+            {text: c.btnStreamNat, callback_data: 'reg:prev_stream:Natural Science'},
+            {text: c.btnStreamSoc, callback_data: 'reg:prev_stream:Social Science'},
+          ],
+          [{text: c.btnStreamGen, callback_data: 'reg:prev_stream:General'}],
+          cancelButtonRow(lang),
+        ]);
+        return true;
+      }
       draft.step = 'full_name';
       await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askFullName, [
         cancelButtonRow(lang),
       ]);
     } else {
+      draft.step = draft.phone ? (draft.address ? 'portal_password' : 'address') : 'student_phone';
+      await sendWizardPrompt(
+        botToken,
+        chatId,
+        draft,
+        deps,
+        persistDraft,
+        draft.step === 'student_phone'
+          ? c.askStudentPhone
+          : draft.step === 'address'
+            ? c.askAddress
+            : c.askPortalPwd,
+        draft.step === 'student_phone'
+          ? [[{text: c.btnSkip, callback_data: 'reg:skip_phone'}], cancelButtonRow(lang)]
+          : draft.step === 'portal_password'
+            ? [[{text: c.btnSkip, callback_data: 'reg:skip_pwd'}], cancelButtonRow(lang)]
+            : [cancelButtonRow(lang)],
+      );
+    }
+    return true;
+  }
+
+  if (data.startsWith('reg:prev_stream:') && draft.step === 'prev_stream') {
+    const ps = data.slice('reg:prev_stream:'.length);
+    draft.previousStream =
+      ps === 'Social Science'
+        ? 'Social Science'
+        : ps === 'General'
+          ? 'General'
+          : 'Natural Science';
+    draft.step = 'full_name';
+    await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askFullName, [
+      cancelButtonRow(lang),
+    ]);
+    return true;
+  }
+
+  if (data.startsWith('reg:gender:') && draft.step === 'gender') {
+    const g = data.slice('reg:gender:'.length);
+    draft.gender = g === 'Female' ? 'Female' : 'Male';
+    draft.step = 'dob_ec';
+    await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askDob, [
+      cancelButtonRow(lang),
+    ]);
+    return true;
+  }
+
+  if (data === 'reg:skip_phone' && draft.step === 'student_phone') {
+    draft.phone = undefined;
+    if (draft.studentType !== 'New') {
       draft.step = draft.address ? 'portal_password' : 'address';
       await sendWizardPrompt(
         botToken,
@@ -1711,15 +1938,30 @@ export async function handleRegistrationCallback(
           ? [[{text: c.btnSkip, callback_data: 'reg:skip_pwd'}], cancelButtonRow(lang)]
           : [cancelButtonRow(lang)],
       );
+      return true;
     }
+    draft.step = 'fin_opt';
+    await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askFinOpt, [
+      [{text: c.btnSkip, callback_data: 'reg:skip_fin'}],
+      cancelButtonRow(lang),
+    ]);
     return true;
   }
 
-  if (data.startsWith('reg:gender:') && draft.step === 'gender') {
-    const g = data.slice('reg:gender:'.length);
-    draft.gender = g === 'Female' ? 'Female' : 'Male';
-    draft.step = 'dob_ec';
-    await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askDob, [
+  if (data === 'reg:skip_fin' && draft.step === 'fin_opt') {
+    draft.fin = undefined;
+    draft.step = 'fan_opt';
+    await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askFanOpt, [
+      [{text: c.btnSkip, callback_data: 'reg:skip_fan'}],
+      cancelButtonRow(lang),
+    ]);
+    return true;
+  }
+
+  if (data === 'reg:skip_fan' && draft.step === 'fan_opt') {
+    draft.fan = undefined;
+    draft.step = 'address';
+    await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askAddress, [
       cancelButtonRow(lang),
     ]);
     return true;
@@ -1859,16 +2101,53 @@ export async function handleRegistrationMessage(
         ? payload.section.trim().toUpperCase().slice(0, 12)
         : 'A';
     draft.address = typeof payload.address === 'string' ? payload.address.trim() : '';
+    if (payload.addressParts && typeof payload.addressParts === 'object') {
+      const ap = payload.addressParts as Record<string, unknown>;
+      draft.addressParts = {
+        region: typeof ap.region === 'string' ? ap.region : '',
+        zone: typeof ap.zone === 'string' ? ap.zone : '',
+        woreda: typeof ap.woreda === 'string' ? ap.woreda : '',
+        town: typeof ap.town === 'string' ? ap.town : '',
+        kebele: typeof ap.kebele === 'string' ? ap.kebele : '',
+      };
+    }
+    draft.motherName =
+      typeof payload.motherName === 'string' && payload.motherName.trim()
+        ? payload.motherName.trim()
+        : undefined;
+    draft.phone =
+      typeof payload.phone === 'string' && payload.phone.trim()
+        ? payload.phone.trim()
+        : undefined;
+    draft.fin =
+      typeof payload.fin === 'string' && /^\d{12}$/.test(payload.fin.replace(/\D/g, ''))
+        ? payload.fin.replace(/\D/g, '')
+        : undefined;
+    draft.fan =
+      typeof payload.fan === 'string' && /^\d{16}$/.test(payload.fan.replace(/\D/g, ''))
+        ? payload.fan.replace(/\D/g, '')
+        : undefined;
     draft.emergencyContactName = deps.extractEmergencyName(payload);
     draft.emergencyContactNumber = deps.extractEmergencyNumber(payload);
     draft.oebStuCode =
       typeof payload.oebStuCode === 'string' && /^\d{4,20}$/.test(payload.oebStuCode.trim())
         ? payload.oebStuCode.trim()
         : undefined;
-    draft.step = 'target_grade';
-
     const suggestedGrade =
       draft.studentType === 'Promoted' ? Math.min(12, existingGrade + 1) : existingGrade;
+    draft.grade = suggestedGrade;
+    draft.step = 'returning_oeb_opt';
+
+    const currentOebLine = draft.oebStuCode
+      ? `\nCurrent OEB STU ID: <code>${escapeHtml(draft.oebStuCode)}</code>`
+      : '\nNo OEB STU ID on file yet.';
+    const actionRow: InlineBtn[] = draft.oebStuCode
+      ? [
+          {text: c.btnKeepOeb, callback_data: 'reg:keep_returning_oeb'},
+          {text: c.btnSkip, callback_data: 'reg:skip_returning_oeb'},
+        ]
+      : [{text: c.btnSkip, callback_data: 'reg:skip_returning_oeb'}];
+
     await sendWizardPrompt(
       botToken,
       chatId,
@@ -1879,7 +2158,37 @@ export async function handleRegistrationMessage(
         draft.enrollmentNumber,
       )}</code>)\nCurrent: Grade ${escapeHtml(existingGrade)}${escapeHtml(
         draft.section,
-      )} · Recommended: Grade ${escapeHtml(suggestedGrade)}\n\n🎓 <b>${escapeHtml(
+      )} · Recommended: Grade ${escapeHtml(suggestedGrade)}${currentOebLine}\n\n${c.askReturningOebOpt}`,
+      [actionRow, cancelButtonRow(lang)],
+    );
+    return;
+  }
+
+  if (draft.step === 'returning_oeb_opt') {
+    if (!/^\d{4,20}$/.test(text)) {
+      const actionRow: InlineBtn[] = draft.oebStuCode
+        ? [
+            {text: c.btnKeepOeb, callback_data: 'reg:keep_returning_oeb'},
+            {text: c.btnSkip, callback_data: 'reg:skip_returning_oeb'},
+          ]
+        : [{text: c.btnSkip, callback_data: 'reg:skip_returning_oeb'}];
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.invalidOeb, [
+        actionRow,
+        cancelButtonRow(lang),
+      ]);
+      return;
+    }
+    draft.oebStuCode = text;
+    draft.step = 'target_grade';
+    await sendWizardPrompt(
+      botToken,
+      chatId,
+      draft,
+      deps,
+      persistDraft,
+      `✅ <b>${escapeHtml(draft.fullName || draft.enrollmentNumber || '')}</b> (<code>${escapeHtml(
+        draft.enrollmentNumber || '',
+      )}</code>)\nOEB STU ID: <code>${escapeHtml(draft.oebStuCode)}</code>\n\n🎓 <b>${escapeHtml(
         c.stepPrefix,
       )} 2.1/4 · Target Grade</b>\n${c.askTargetGrade}`,
       [
@@ -1952,6 +2261,16 @@ export async function handleRegistrationMessage(
       return;
     }
     draft.previousSchool = text.slice(0, 140);
+    draft.step = 'transfer_cert_no';
+    await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askTransferCertNo, [
+      [{text: c.btnSkip, callback_data: 'reg:skip_tcert'}],
+      cancelButtonRow(lang),
+    ]);
+    return;
+  }
+
+  if (draft.step === 'transfer_cert_no') {
+    draft.transferCertNo = text.slice(0, 64) || undefined;
     draft.step = 'last_grade';
     await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askLastGrade, [
       cancelButtonRow(lang),
@@ -1999,6 +2318,22 @@ export async function handleRegistrationMessage(
       return;
     }
     draft.fullName = text.slice(0, 120);
+    draft.step = 'mother_name';
+    await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askMotherName, [
+      cancelButtonRow(lang),
+    ]);
+    return;
+  }
+
+  if (draft.step === 'mother_name') {
+    const words = text.split(/\s+/).filter(Boolean);
+    if (text.length < 4 || words.length < 2) {
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.invalidMotherName, [
+        cancelButtonRow(lang),
+      ]);
+      return;
+    }
+    draft.motherName = text.slice(0, 120);
     draft.step = 'gender';
     await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askGender, [
       [
@@ -2020,6 +2355,74 @@ export async function handleRegistrationMessage(
     }
     draft.dateOfBirthIso = parsedDob.iso;
     draft.dateOfBirthDisplay = parsedDob.display;
+    draft.step = 'student_phone';
+    await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askStudentPhone, [
+      [{text: c.btnSkip, callback_data: 'reg:skip_phone'}],
+      cancelButtonRow(lang),
+    ]);
+    return;
+  }
+
+  if (draft.step === 'student_phone') {
+    if (deps.normalizePhoneComparable(text).length < 9) {
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.invalidPhone, [
+        [{text: c.btnSkip, callback_data: 'reg:skip_phone'}],
+        cancelButtonRow(lang),
+      ]);
+      return;
+    }
+    draft.phone = text.slice(0, 40);
+    if (draft.studentType !== 'New') {
+      draft.step = draft.address ? 'portal_password' : 'address';
+      await sendWizardPrompt(
+        botToken,
+        chatId,
+        draft,
+        deps,
+        persistDraft,
+        draft.step === 'address' ? c.askAddress : c.askPortalPwd,
+        draft.step === 'portal_password'
+          ? [[{text: c.btnSkip, callback_data: 'reg:skip_pwd'}], cancelButtonRow(lang)]
+          : [cancelButtonRow(lang)],
+      );
+      return;
+    }
+    draft.step = 'fin_opt';
+    await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askFinOpt, [
+      [{text: c.btnSkip, callback_data: 'reg:skip_fin'}],
+      cancelButtonRow(lang),
+    ]);
+    return;
+  }
+
+  if (draft.step === 'fin_opt') {
+    const digits = text.replace(/\D/g, '');
+    if (!/^\d{12}$/.test(digits)) {
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.invalidFin, [
+        [{text: c.btnSkip, callback_data: 'reg:skip_fin'}],
+        cancelButtonRow(lang),
+      ]);
+      return;
+    }
+    draft.fin = digits;
+    draft.step = 'fan_opt';
+    await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askFanOpt, [
+      [{text: c.btnSkip, callback_data: 'reg:skip_fan'}],
+      cancelButtonRow(lang),
+    ]);
+    return;
+  }
+
+  if (draft.step === 'fan_opt') {
+    const digits = text.replace(/\D/g, '');
+    if (!/^\d{16}$/.test(digits)) {
+      await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.invalidFan, [
+        [{text: c.btnSkip, callback_data: 'reg:skip_fan'}],
+        cancelButtonRow(lang),
+      ]);
+      return;
+    }
+    draft.fan = digits;
     draft.step = 'address';
     await sendWizardPrompt(botToken, chatId, draft, deps, persistDraft, c.askAddress, [
       cancelButtonRow(lang),

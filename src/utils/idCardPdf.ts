@@ -14,6 +14,7 @@ import {
   buildTeacherVerificationUrl,
 } from './qrVerify';
 import {getEffectiveSchoolLogo} from './schoolLogo';
+import {fetchAuthenticatedMediaDataUrl} from '../services/syncEngine';
 
 // ISO/IEC 7810 ID-1 dimensions in mm and 300 DPI canvas pixels
 const CARD_W_MM = 85.6;
@@ -21,15 +22,109 @@ const CARD_H_MM = 53.98;
 const CANVAS_W = 1011; // ~85.60mm @ 300 DPI
 const CANVAS_H = 638; // ~53.98mm @ 300 DPI
 
+const portraitDataUrlCache = new Map<string, string>();
+
 function loadImg(src?: string): Promise<HTMLImageElement | null> {
   if (!src) return Promise.resolve(null);
   return new Promise((resolve) => {
     const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.onload = () => resolve(img);
-    img.onerror = () => resolve(null);
+    if (!/^(data:|blob:)/i.test(src)) {
+      img.crossOrigin = 'anonymous';
+    }
+    const finish = (ok: boolean) => {
+      if (ok && img.complete && img.naturalWidth > 0) {
+        resolve(img);
+      } else {
+        resolve(null);
+      }
+    };
+    img.onload = () => finish(true);
+    img.onerror = () => finish(false);
     img.src = src;
+    if (img.complete) {
+      finish(img.naturalWidth > 0);
+    }
   });
+}
+
+function drawVectorOfficialSeal(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  radius: number,
+  primaryHex: string,
+  alpha = 0.56,
+) {
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate((-12 * Math.PI) / 180);
+  ctx.globalAlpha = alpha;
+  ctx.strokeStyle = primaryHex;
+  ctx.fillStyle = primaryHex;
+  ctx.lineWidth = Math.max(1.5, radius * 0.055);
+  ctx.beginPath();
+  ctx.arc(0, 0, radius, 0, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.lineWidth = Math.max(1, radius * 0.025);
+  ctx.beginPath();
+  ctx.arc(0, 0, radius * 0.86, 0, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.arc(0, 0, radius * 0.56, 0, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = `800 ${Math.round(radius * 0.21)}px system-ui, sans-serif`;
+  ctx.fillText('BIFTU BARI', 0, -radius * 0.22);
+  ctx.font = `700 ${Math.round(radius * 0.16)}px system-ui, sans-serif`;
+  ctx.fillText('OFFICIAL SEAL', 0, radius * 0.04);
+  ctx.font = `700 ${Math.round(radius * 0.14)}px system-ui, sans-serif`;
+  ctx.fillText('KORE • W. ARSI', 0, radius * 0.27);
+  ctx.restore();
+}
+
+async function resolvePortraitImage(
+  person: StudentRecord | TeacherRecord | undefined,
+  settings: SchoolSettings,
+): Promise<HTMLImageElement | null> {
+  if (!person) return null;
+  const extended = person as (StudentRecord | TeacherRecord) & {
+    photoDataUrl?: string;
+    portraitR2Key?: string;
+    photoR2Key?: string;
+  };
+  const localCandidates = [person.identityPhotoRaw, extended.photoDataUrl].filter(
+    (v): v is string => typeof v === 'string' && v.trim().length > 0,
+  );
+  for (const candidate of localCandidates) {
+    const img = await loadImg(candidate);
+    if (img) return img;
+  }
+
+  const r2Candidates = [extended.portraitR2Key, extended.photoR2Key].filter(
+    (v): v is string => typeof v === 'string' && v.trim().length > 0,
+  );
+  for (const rawKey of r2Candidates) {
+    const cached = portraitDataUrlCache.get(rawKey);
+    if (cached) {
+      const img = await loadImg(cached);
+      if (img) return img;
+    }
+    const fetched = await fetchAuthenticatedMediaDataUrl(
+      settings.cloudSync,
+      settings.deviceId,
+      rawKey,
+    );
+    if (fetched) {
+      portraitDataUrlCache.set(rawKey, fetched);
+      const img = await loadImg(fetched);
+      if (img) return img;
+    }
+  }
+  return null;
 }
 
 function groupDigits(raw: string | undefined, groupSize: number, targetLen: number): string {
@@ -181,7 +276,6 @@ export async function renderIdCardFaces(
   const cardStatus = isStudent ? st!.cardStatus : tc!.cardStatus;
   const gender = isStudent ? st!.gender : tc!.gender;
   const dob = isStudent ? st!.dateOfBirth : tc!.dateOfBirth;
-  const photoRaw = isStudent ? st!.identityPhotoRaw : tc!.identityPhotoRaw;
   const issuedIso =
     (isStudent ? st!.cardIssuedAt || st!.enrolledAt : tc!.cardIssuedAt || tc!.createdAt) ||
     new Date().toISOString().slice(0, 10);
@@ -198,7 +292,7 @@ export async function renderIdCardFaces(
 
   const [logoImg, photoImg, schoolStampImg, dirStampImg, dirSigImg] = await Promise.all([
     loadImg(getEffectiveSchoolLogo(settings)),
-    loadImg(photoRaw),
+    resolvePortraitImage(isStudent ? st : tc, settings),
     loadImg(settings.media.schoolStamp),
     loadImg(settings.media.directorStamp),
     loadImg(settings.media.directorSignature),
@@ -346,19 +440,21 @@ export async function renderIdCardFaces(
   fctx.strokeRect(px, py, pw, ph);
 
   // Overlapping circular schoolStamp strictly over bottom-right corner of photo mat (never enters FIN/FAN)
+  const frontStampT = settings.media.schoolStampTransform || DEFAULT_SCHOOL_STAMP_TRANSFORM;
+  const frontStampSize = Math.min(104, Math.max(76, 98 * frontStampT.scale));
+  const maxStampCenterX = 294 - frontStampSize / 2; // Strictly clear of right column starting at rx=312
+  const frontStampCx = Math.min(px + pw - 22 + frontStampT.offsetX * 0.4, maxStampCenterX);
+  const frontStampCy = Math.min(py + ph - 18 + frontStampT.offsetY * 0.4, py + ph + mat + 10);
   if (schoolStampImg) {
-    const t = settings.media.schoolStampTransform || DEFAULT_SCHOOL_STAMP_TRANSFORM;
-    const sSize = Math.min(104, Math.max(76, 98 * t.scale));
-    const maxStampCenterX = 294 - sSize / 2; // Strictly clear of right column starting at rx=312
-    const stampCx = Math.min(px + pw - 22 + t.offsetX * 0.4, maxStampCenterX);
-    const stampCy = Math.min(py + ph - 18 + t.offsetY * 0.4, py + ph + mat + 10);
     fctx.save();
-    fctx.globalAlpha = Math.max(0.36, Math.min(0.62, t.opacity * 0.72));
+    fctx.globalAlpha = Math.max(0.36, Math.min(0.62, frontStampT.opacity * 0.72));
     fctx.globalCompositeOperation = 'multiply';
-    fctx.translate(stampCx, stampCy);
-    fctx.rotate(((-12 + (t.rotationDeg + 12) * 0.25) * Math.PI) / 180);
-    fctx.drawImage(schoolStampImg, -sSize / 2, -sSize / 2, sSize, sSize);
+    fctx.translate(frontStampCx, frontStampCy);
+    fctx.rotate(((-12 + (frontStampT.rotationDeg + 12) * 0.25) * Math.PI) / 180);
+    fctx.drawImage(schoolStampImg, -frontStampSize / 2, -frontStampSize / 2, frontStampSize, frontStampSize);
     fctx.restore();
+  } else {
+    drawVectorOfficialSeal(fctx, frontStampCx, frontStampCy, frontStampSize * 0.46, primaryHex, 0.46);
   }
 
   // Sleek metallic-gold STUDENT / TEACHER badge below portrait
@@ -836,6 +932,8 @@ export async function renderIdCardFaces(
     bctx.rotate(((-8 + (stT.rotationDeg + 12) * 0.2) * Math.PI) / 180);
     drawContained(schoolStampImg, -stampSpan / 2, -stampSpan / 2, stampSpan, stampSpan, 1.0);
     bctx.restore();
+  } else {
+    drawVectorOfficialSeal(bctx, sealCx, sealCy, showDirStamp ? 42 : 48, primaryHex, 0.52);
   }
 
   // Optional Director Stamp layered neatly adjacent inside the seal zone (no box border)
@@ -872,6 +970,33 @@ export async function renderIdCardFaces(
     bctx.filter = 'contrast(1.32) brightness(0.86)';
     // Positioned above and slightly crossing the baseline for an authentic hand-signed look
     drawContained(dirSigImg, sigLeft + 12, authY + 14, sigW - 24, 108, 1.0);
+    bctx.restore();
+  } else {
+    bctx.save();
+    bctx.strokeStyle = primaryHex;
+    bctx.globalAlpha = 0.28;
+    bctx.lineWidth = 2.2;
+    bctx.lineCap = 'round';
+    bctx.lineJoin = 'round';
+    bctx.beginPath();
+    bctx.moveTo(sigLeft + sigW * 0.14, baseLineY - 12);
+    bctx.bezierCurveTo(
+      sigLeft + sigW * 0.26,
+      baseLineY - 46,
+      sigLeft + sigW * 0.34,
+      baseLineY - 4,
+      sigLeft + sigW * 0.48,
+      baseLineY - 26,
+    );
+    bctx.bezierCurveTo(
+      sigLeft + sigW * 0.58,
+      baseLineY - 42,
+      sigLeft + sigW * 0.68,
+      baseLineY - 10,
+      sigLeft + sigW * 0.86,
+      baseLineY - 18,
+    );
+    bctx.stroke();
     bctx.restore();
   }
 
@@ -951,13 +1076,19 @@ export async function buildIsoIdCardPdfBlob(
   const frontY = 64;
   const backY = frontY + CARD_H_MM + 18;
 
-  // Title header
+  // Title header — full A4 portrait (210mm × 297mm / 595.28 × 841.89 pt), safely centered with maxWidth
+  const sheetTitle = `${(snapshot.settings.schoolName || 'Biftu Bari Secondary School').trim()} — ISO/IEC 7810 ID-1 Print Sheet`;
+  doc.setFont('helvetica', 'bold');
   doc.setFontSize(11);
   doc.setTextColor(11, 37, 69);
-  doc.text(`${snapshot.settings.schoolName} — ISO/IEC 7810 ID-1 Print Sheet`, 105, 22, {align: 'center'});
+  doc.text(sheetTitle, 105, 22, {align: 'center', maxWidth: 184});
+  doc.setFont('helvetica', 'normal');
   doc.setFontSize(8.5);
   doc.setTextColor(100, 116, 139);
-  doc.text('Print at 100% / Actual Size (Do not scale to fit). Cut along dashed lines.', 105, 28, {align: 'center'});
+  doc.text('Print at 100% / Actual Size (Do not scale to fit). Cut along dashed lines.', 105, 29, {
+    align: 'center',
+    maxWidth: 184,
+  });
 
   const drawFrameWithCropTicks = (label: string, yTop: number, dataUrl: string) => {
     doc.setFontSize(8);
@@ -994,19 +1125,31 @@ export async function buildIsoIdCardPdfBlob(
   drawFrameWithCropTicks('FRONT SIDE (85.60mm × 53.98mm)', frontY, front);
   drawFrameWithCropTicks('BACK SIDE (85.60mm × 53.98mm)', backY, back);
 
-  // Bottom 50.0mm Scale Ruler
+  // Bottom 50.0mm Scale Ruler with 1mm / 5mm / 10mm ticks and labels
   const ry = 262;
   const rx = 80;
   doc.setDrawColor(15, 23, 42);
-  doc.setLineWidth(0.4);
+  doc.setLineWidth(0.35);
   doc.line(rx, ry, rx + 50, ry);
-  for (let mm = 0; mm <= 50; mm += 5) {
-    const h = mm % 10 === 0 ? 4 : 2.2;
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(6.5);
+  doc.setTextColor(51, 65, 85);
+  for (let mm = 0; mm <= 50; mm += 1) {
+    const isMajor = mm % 10 === 0;
+    const isMid = mm % 5 === 0;
+    const h = isMajor ? 4.4 : isMid ? 2.8 : 1.4;
+    doc.setLineWidth(isMajor ? 0.35 : 0.2);
     doc.line(rx + mm, ry, rx + mm, ry - h);
+    if (isMajor) {
+      doc.text(`${mm}${mm === 50 ? ' mm' : ''}`, rx + mm, ry - 5.6, {align: 'center'});
+    }
   }
   doc.setFontSize(7.5);
   doc.setTextColor(71, 85, 105);
-  doc.text('50.0mm Verification Ruler (check with physical ruler after printing)', 105, ry + 5, {align: 'center'});
+  doc.text('50.0mm Verification Ruler (check with physical ruler after printing)', 105, ry + 5.5, {
+    align: 'center',
+    maxWidth: 184,
+  });
 
   return {blob: doc.output('blob'), filenameBase};
 }

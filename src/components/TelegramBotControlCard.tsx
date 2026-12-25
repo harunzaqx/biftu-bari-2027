@@ -108,6 +108,17 @@ export const TelegramBotControlCard: React.FC = () => {
   const logoAnimInputRef = useRef<HTMLInputElement | null>(null);
   const celebrationStickerInputRef = useRef<HTMLInputElement | null>(null);
   const cardInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+  const [slotPreviews, setSlotPreviews] = useState<
+    Record<string, {url: string; isVideo: boolean}>
+  >({});
+  const slotPreviewUrlsRef = useRef<Record<string, string>>({});
+
+  useEffect(() => {
+    const urlMap = slotPreviewUrlsRef.current;
+    return () => {
+      Object.values(urlMap).forEach((u) => URL.revokeObjectURL(u));
+    };
+  }, []);
 
   const effectiveSync = resolveEffectiveCloudSyncConfig(settings.cloudSync);
   const syncReady =
@@ -542,6 +553,14 @@ export const TelegramBotControlCard: React.FC = () => {
           setSectionMedia(res.sectionMedia);
           updateSettings({telegramSectionMedia: res.sectionMedia});
         }
+        const prevUrl = slotPreviewUrlsRef.current[slot];
+        if (prevUrl) URL.revokeObjectURL(prevUrl);
+        const nextUrl = URL.createObjectURL(file);
+        slotPreviewUrlsRef.current[slot] = nextUrl;
+        setSlotPreviews((prev) => ({
+          ...prev,
+          [slot]: {url: nextUrl, isVideo: file.type === 'video/mp4'},
+        }));
         const msg = `Custom banner saved for ${slot}${res.primedOnTelegram ? ' & cached on Telegram CDN.' : '.'}`;
         setFeedback({ok: true, text: msg});
         showToast(msg);
@@ -570,6 +589,16 @@ export const TelegramBotControlCard: React.FC = () => {
           setSectionMedia(res.sectionMedia);
           updateSettings({telegramSectionMedia: res.sectionMedia});
         }
+        const prevUrl = slotPreviewUrlsRef.current[slot];
+        if (prevUrl) {
+          URL.revokeObjectURL(prevUrl);
+          delete slotPreviewUrlsRef.current[slot];
+        }
+        setSlotPreviews((prev) => {
+          const next = {...prev};
+          delete next[slot];
+          return next;
+        });
         const msg = `Restored automatic navy-and-gold banner for ${slot}.`;
         setFeedback({ok: true, text: msg});
         showToast(msg);
@@ -1124,6 +1153,30 @@ export const TelegramBotControlCard: React.FC = () => {
                             {item.description} · <code>{item.slot}</code>
                           </div>
                         </div>
+
+                        {slotPreviews[item.slot] && (
+                          <div
+                            className="rounded-md overflow-hidden border"
+                            style={{borderColor: 'var(--border-subtle)'}}
+                          >
+                            {slotPreviews[item.slot].isVideo ? (
+                              <video
+                                src={slotPreviews[item.slot].url}
+                                className="w-full h-24 object-cover"
+                                muted
+                                loop
+                                playsInline
+                                autoPlay
+                              />
+                            ) : (
+                              <img
+                                src={slotPreviews[item.slot].url}
+                                alt={`${item.label} preview`}
+                                className="w-full h-24 object-cover"
+                              />
+                            )}
+                          </div>
+                        )}
 
                         <div className="flex flex-wrap gap-2">
                           <input
