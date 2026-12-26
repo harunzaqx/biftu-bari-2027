@@ -115,6 +115,7 @@ const SIGNIN_COPY: Record<
     resetGuideTitle: string;
     resetGuideBody: string;
     resetGuideSteps: Array<{title: string; body: string}>;
+    resetGuideHelpNote: string;
     footerLine: string;
   }
 > = {
@@ -145,22 +146,23 @@ const SIGNIN_COPY: Record<
     resetGuideBody: 'Cloud-only recovery via Gmail, Telegram, or WhatsApp & 2-min link...',
     resetGuideSteps: [
       {
-        title: 'Sign In With Username or Gmail + Password',
-        body: 'You can log in anytime using either your Username/Student ID or your registered Gmail address together with your password.',
+        title: 'Sign in with Username or Gmail',
+        body: 'Use your Username, Student ID, or registered Gmail address with your password anytime.',
       },
       {
-        title: 'Connect to the Internet (Online Required)',
-        body: 'Password recovery only works online so your Recovery PIN, registered Gmail or phone number, and single-use link verify securely with the school cloud.',
+        title: 'Connect to the internet',
+        body: 'Password recovery requires an active connection to verify your details securely with the school cloud.',
       },
       {
-        title: 'Verify PIN + Choose Gmail, Telegram, or WhatsApp',
-        body: `Tap Forgot password?, enter your Username or Gmail, your Recovery PIN, and your Registered Gmail or Phone Number, then choose Send via Gmail, Send via Telegram Bot (${OFFICIAL_TELEGRAM_BOT_HANDLE}), or Send via WhatsApp.`,
+        title: 'Verify PIN & pick a delivery channel',
+        body: `Enter your account identifier and Recovery PIN, then choose Gmail, Telegram (${OFFICIAL_TELEGRAM_BOT_HANDLE}), or WhatsApp.`,
       },
       {
-        title: 'Open the 2-Minute Reset Link & Confirm PIN',
-        body: 'Open the single-use link within 2 minutes (with a 5-minute resend cooldown), re-enter your Recovery PIN, and set your new password.',
+        title: 'Open the 2-minute link & set a new password',
+        body: 'Tap the single-use link within 2 minutes, confirm your Recovery PIN, and save your new password.',
       },
     ],
+    resetGuideHelpNote: 'Need help? Visit the School Registrar or IT Office with your ID.',
     footerLine: 'Quality Education • Academic Excellence • Bright Future',
   },
   om: {
@@ -190,22 +192,23 @@ const SIGNIN_COPY: Record<
     resetGuideBody: "Gmail, Telegram ykn WhatsApp fi geessituu daqiiqaa 2 tiin...",
     resetGuideSteps: [
       {
-        title: 'Maqaa Fayyadamaa ykn Gmail + Jecha Icciitiitiin Seeni',
-        body: "Yeroo kamiyyuu Maqaa Fayyadamaa/ID Barataa ykn teessoo Gmail galmaa'e jecha icciitii kee waliin fayyadamtee seenuu dandeessa.",
+        title: 'Maqaa Fayyadamaa ykn Gmail tiin seeni',
+        body: "Maqaa fayyadamaa, ID barataa, ykn Gmail galmaa'e jecha icciitii kee waliin fayyadamuu dandeessa.",
       },
       {
-        title: 'Interneetii Waliin Walqabsiisi (Online Barbaachisaadha)',
-        body: "Deebisaan jecha icciitii online qofa hojjeta; Recovery PIN, Gmail ykn lakkoofsi bilbilaa galmaa'eefi geessituun yeroo tokkoo duumessa mana barumsaa waliin nageenyaan mirkanaa'u.",
+        title: 'Interneetii waliin walqabsiisi',
+        body: 'Deebisaan jecha icciitii odeeffannoo kee duumessa mana barumsaa waliin mirkaneessuuf interneetii barbaada.',
       },
       {
-        title: 'PIN Mirkaneessii Gmail, Telegram ykn WhatsApp Filadhu',
-        body: `\"Jecha icciitii irraanfattee?\" tuqi, Maqaa Fayyadamaa ykn Gmail, Recovery PIN fi Gmail ykn Lakkoofsa Bilbilaa galmaa'e galchi; itti aansuun Gmail, Telegram (${OFFICIAL_TELEGRAM_BOT_HANDLE}) ykn WhatsApp filadhu.`,
+        title: 'PIN mirkaneessii karaa ergaa filadhu',
+        body: `Maqaa herregaa fi Recovery PIN galchi, itti aansuun Gmail, Telegram (${OFFICIAL_TELEGRAM_BOT_HANDLE}), ykn WhatsApp filadhu.`,
       },
       {
-        title: 'Geessituu Daqiiqaa 2 Baniitii PIN Mirkaneessi',
-        body: "Geessituu yeroo tokkoof qofa tajaajilu daqiiqaa 2 keessatti bani (daqiiqaa 5 booda haarawa gaafachuu dandeessa), Recovery PIN irra deebi'ii galchiitii jecha icciitii haaraa kaa'i.",
+        title: 'Geessituu daqiiqaa 2 baniitii haaraa kaa\'i',
+        body: "Geessituu yeroo tokkoo daqiiqaa 2 keessatti bani, PIN irra deebi'ii mirkaneessiitii jecha icciitii haaraa kuusi.",
       },
     ],
+    resetGuideHelpNote: "Gargaarsa barbaadduu? Waraqaa eenyummaa (ID) keessan qabattanii Waajjira Galmeessaa ykn IT mana barumsaa daawwadhaa.",
     footerLine: 'Barnoota Qulqullina Qabu • Caalmaa Barnootaa • Egeree Ifa',
   },
   am: {
@@ -235,22 +238,23 @@ const SIGNIN_COPY: Record<
     resetGuideBody: 'በGmail፣ Telegram ወይም WhatsApp እና ባለ 2 ደቂቃ ሊንክ...',
     resetGuideSteps: [
       {
-        title: 'በተጠቃሚ ስም ወይም Gmail + የይለፍ ቃል ይግቡ',
-        body: 'በማንኛውም ጊዜ የተጠቃሚ ስምዎን/የተማሪ መለያዎን ወይም የተመዘገበውን Gmail አድራሻዎን ከይለፍ ቃልዎ ጋር ተጠቅመው መግባት ይችላሉ።',
+        title: 'በተጠቃሚ ስም ወይም Gmail ይግቡ',
+        body: 'የተጠቃሚ ስምዎን፣ የተማሪ መለያዎን ወይም የተመዘገበውን Gmail አድራሻ ከይለፍ ቃልዎ ጋር ይጠቀሙ።',
       },
       {
-        title: 'ከኢንተርኔት ጋር ይገናኙ (ኦንላይን ግዴታ ነው)',
-        body: 'የይለፍ ቃል መመለስ Recovery PIN፣ የተመዘገበው Gmail ወይም ስልክ ቁጥር እና አንድ ጊዜ ብቻ የሚያገለግለው ሊንክ ከት/ቤቱ ክላውድ ጋር በደህንነት እንዲረጋገጡ ኢንተርኔት ሲኖር ብቻ ይሰራል።',
+        title: 'ከኢንተርኔት ጋር ይገናኙ',
+        body: 'የይለፍ ቃል መመለስ መረጃዎን ከት/ቤቱ ክላውድ ጋር በደህንነት ለማረጋገጥ ንቁ ግንኙነት ያስፈልገዋል።',
       },
       {
-        title: 'PIN ያረጋግጡ እና Gmail፣ Telegram ወይም WhatsApp ይምረጡ',
-        body: `\"የይለፍ ቃል ረስተዋል?\" የሚለውን ይንኩ፣ የተጠቃሚ ስምዎን ወይም Gmail፣ Recovery PIN እና የተመዘገበውን Gmail ወይም ስልክ ቁጥር ያስገቡ፣ ከዚያ Gmail፣ Telegram (${OFFICIAL_TELEGRAM_BOT_HANDLE}) ወይም WhatsApp ይምረጡ።`,
+        title: 'PIN ያረጋግጡ እና መላኪያ ይምረጡ',
+        body: `መለያዎን እና Recovery PIN ያስገቡ፣ ከዚያ Gmail፣ Telegram (${OFFICIAL_TELEGRAM_BOT_HANDLE}) ወይም WhatsApp ይምረጡ።`,
       },
       {
-        title: 'ባለ 2 ደቂቃ ሊንክ ይክፈቱ እና PIN ያረጋግጡ',
-        body: 'አንድ ጊዜ ብቻ የሚያገለግለውን ሊንክ በ2 ደቂቃ ውስጥ ይክፈቱ (ከ5 ደቂቃ በኋላ አዲስ ሊንክ መጠየቅ ይቻላል)፣ Recovery PINዎን በድጋሚ ያስገቡ እና አዲስ የይለፍ ቃል ያዘጋጁ።',
+        title: 'ባለ 2 ደቂቃ ሊንክ ይክፈቱ',
+        body: 'አንድ ጊዜ የሚያገለግለውን ሊንክ በ2 ደቂቃ ውስጥ ይክፈቱ፣ PIN ያረጋግጡ እና አዲስ የይለፍ ቃል ያስቀምጡ።',
       },
     ],
+    resetGuideHelpNote: 'እርዳታ ይፈልጋሉ? መታወቂያዎን ይዘው የትምህርት ቤቱን ሬጅስትራር ወይም አይቲ ቢሮ ይጎብኙ።',
     footerLine: 'ጥራት ያለው ትምህርት • የትምህርት ልህቀት • ብሩህ ተስፋ',
   },
 };
@@ -927,9 +931,9 @@ export const SignInPage: React.FC = () => {
           setError('Unable to refresh credentials right now.');
         }
       } else if (res.count === 0) {
-        setError('No credential verifiers were found in the cloud database.');
+        setError('No active portal accounts found yet. Contact the School Administrator.');
       } else {
-        setSuccess(`Restored ${res.count} account credential verifier(s) from Cloud. Sign in now.`);
+        setSuccess('Account records updated. Ready to sign in.');
         setMode('signin');
       }
     } finally {
@@ -976,8 +980,8 @@ export const SignInPage: React.FC = () => {
         setShowCloudConnect(false);
         setSuccess(
           res.count > 0
-            ? `Cloud connected & restored ${res.count} account verifier(s). Sign in now.`
-            : 'Cloud sync connected. Sign in to load school records.',
+            ? 'Cloud connected. Account records updated. Ready to sign in.'
+            : 'No active portal accounts found yet. Contact the School Administrator.',
         );
       }
     } finally {
@@ -991,7 +995,12 @@ export const SignInPage: React.FC = () => {
     if (
       lower.includes('x-school-sync-key') ||
       lower.includes('not configured') ||
-      lower.includes('enter x-school-sync-key')
+      lower.includes('enter x-school-sync-key') ||
+      /pulled\s+\d+\s+credential/i.test(lastSyncMessage) ||
+      /restored\s+\d+\s+account/i.test(lastSyncMessage) ||
+      /merged\s+\d+\s+credential/i.test(lastSyncMessage) ||
+      lower.includes('credential record') ||
+      lower.includes('verifier')
     ) {
       return '';
     }
@@ -1829,20 +1838,23 @@ export const SignInPage: React.FC = () => {
                           <div className="space-y-3">
                             <div>
                               <label htmlFor="recover-username" className="block text-xs font-semibold mb-1 text-slate-800">
-                                Username or Gmail Address
+                                Username or Registered Gmail
                               </label>
-                              <input
-                                id="recover-username"
-                                type="text"
-                                value={username}
-                                onChange={(e) => setUsername(e.target.value)}
-                                disabled={!isOnline || busy}
-                                className="w-full min-h-[46px] px-3 rounded-lg border border-slate-300 bg-[#F8FAFC] text-[16px] text-slate-900 placeholder:italic placeholder:text-slate-400 outline-none focus:ring-2 focus:ring-[#0B3B8C]/30 focus:border-[#0B3B8C] disabled:opacity-60"
-                                placeholder="e.g., username or name@gmail.com"
-                                autoCapitalize="none"
-                                spellCheck={false}
-                                required
-                              />
+                              <div className="relative">
+                                <User className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
+                                <input
+                                  id="recover-username"
+                                  type="text"
+                                  value={username}
+                                  onChange={(e) => setUsername(e.target.value)}
+                                  disabled={!isOnline || busy}
+                                  className="w-full min-h-[46px] pl-9 pr-3 rounded-lg border border-slate-300 bg-[#F8FAFC] text-[16px] text-slate-900 placeholder:italic placeholder:text-slate-400 outline-none focus:ring-2 focus:ring-[#0B3B8C]/30 focus:border-[#0B3B8C] disabled:opacity-60"
+                                  placeholder="e.g., username or name@gmail.com"
+                                  autoCapitalize="none"
+                                  spellCheck={false}
+                                  required
+                                />
+                              </div>
                             </div>
 
                             <div>
@@ -1850,15 +1862,19 @@ export const SignInPage: React.FC = () => {
                                 Recovery PIN
                               </label>
                               <div className="relative">
+                                <KeyRound className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
                                 <input
                                   id="recover-code"
                                   type={showRecoveryCode ? 'text' : 'password'}
+                                  inputMode="numeric"
+                                  minLength={4}
+                                  maxLength={8}
                                   value={recoveryCode}
                                   onChange={(e) => setRecoveryCode(e.target.value)}
                                   onBlur={hideAllSensitive}
                                   disabled={!isOnline || busy}
-                                  className="w-full min-h-[46px] pl-3 pr-12 rounded-lg border border-slate-300 bg-[#F8FAFC] text-[16px] text-slate-900 placeholder:italic placeholder:text-slate-400 outline-none focus:ring-2 focus:ring-[#0B3B8C]/30 focus:border-[#0B3B8C] disabled:opacity-60"
-                                  placeholder="e.g., 1234"
+                                  className="w-full min-h-[46px] pl-9 pr-12 rounded-lg border border-slate-300 bg-[#F8FAFC] text-[16px] text-slate-900 placeholder:italic placeholder:text-slate-400 outline-none focus:ring-2 focus:ring-[#0B3B8C]/30 focus:border-[#0B3B8C] disabled:opacity-60"
+                                  placeholder="4–8 digit PIN"
                                   required
                                 />
                                 <button
@@ -1873,46 +1889,97 @@ export const SignInPage: React.FC = () => {
                             </div>
 
                             <div>
-                              <label htmlFor="recover-email" className="block text-xs font-semibold mb-1 text-slate-800">
-                                Registered Gmail Address (for Gmail Reset)
-                              </label>
-                              <div className="relative">
-                                <Mail className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
-                                <input
-                                  id="recover-email"
-                                  type="email"
-                                  value={resetEmail}
-                                  onChange={(e) => setResetEmail(e.target.value.toLowerCase())}
-                                  disabled={!isOnline || busy}
-                                  className="w-full min-h-[46px] pl-9 pr-3 rounded-lg border border-slate-300 bg-[#F8FAFC] text-[16px] text-slate-900 placeholder:italic placeholder:text-slate-400 outline-none focus:ring-2 focus:ring-[#0B3B8C]/30 focus:border-[#0B3B8C] disabled:opacity-60"
-                                  placeholder="e.g., name@gmail.com"
-                                  autoCapitalize="none"
-                                  spellCheck={false}
-                                />
+                              <span className="block text-xs font-semibold mb-1.5 text-slate-800">
+                                Delivery Channel
+                              </span>
+                              <div
+                                role="radiogroup"
+                                aria-label="Reset link delivery channel"
+                                className="grid grid-cols-3 gap-1 p-1 rounded-xl border border-slate-200 bg-[#F8FAFC]"
+                              >
+                                {(
+                                  [
+                                    {id: 'GMAIL', label: 'Gmail', icon: Mail},
+                                    {id: 'TELEGRAM', label: 'Telegram', icon: Send},
+                                    {id: 'WHATSAPP', label: 'WhatsApp', icon: MessageCircle},
+                                  ] as const
+                                ).map((opt) => {
+                                  const Icon = opt.icon;
+                                  const active = resetChannel === opt.id;
+                                  return (
+                                    <button
+                                      key={opt.id}
+                                      type="button"
+                                      role="radio"
+                                      aria-checked={active}
+                                      onClick={() => {
+                                        setResetChannel(opt.id);
+                                        setError('');
+                                      }}
+                                      className={`min-h-[40px] px-2 rounded-lg text-xs font-semibold transition-all inline-flex items-center justify-center gap-1.5 ${
+                                        active
+                                          ? 'bg-[#0B2545] text-white shadow-sm ring-1 ring-[#D99B26]/60'
+                                          : 'text-slate-600 hover:bg-slate-200/60'
+                                      }`}
+                                    >
+                                      <Icon
+                                        className={`w-3.5 h-3.5 shrink-0 ${
+                                          active ? 'text-[#F6C453]' : 'text-slate-500'
+                                        }`}
+                                        aria-hidden="true"
+                                      />
+                                      <span>{opt.label}</span>
+                                    </button>
+                                  );
+                                })}
                               </div>
                             </div>
 
-                            <div>
-                              <label htmlFor="recover-phone" className="block text-xs font-semibold mb-1 text-slate-800">
-                                Registered Phone Number (for Telegram / WhatsApp)
-                              </label>
-                              <div className="relative">
-                                <Phone className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
-                                <input
-                                  id="recover-phone"
-                                  type="tel"
-                                  value={resetPhone}
-                                  onChange={(e) => setResetPhone(e.target.value)}
-                                  disabled={!isOnline || busy}
-                                  className="w-full min-h-[46px] pl-9 pr-3 rounded-lg border border-slate-300 bg-[#F8FAFC] text-[16px] text-slate-900 placeholder:italic placeholder:text-slate-400 outline-none focus:ring-2 focus:ring-[#0B3B8C]/30 focus:border-[#0B3B8C] disabled:opacity-60"
-                                  placeholder="e.g., 0912345678"
-                                  inputMode="tel"
-                                />
+                            {resetChannel === 'GMAIL' ? (
+                              <div>
+                                <label htmlFor="recover-email" className="block text-xs font-semibold mb-1 text-slate-800">
+                                  Registered Gmail Address
+                                </label>
+                                <div className="relative">
+                                  <Mail className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
+                                  <input
+                                    id="recover-email"
+                                    type="email"
+                                    value={resetEmail}
+                                    onChange={(e) => setResetEmail(e.target.value.toLowerCase())}
+                                    disabled={!isOnline || busy}
+                                    className="w-full min-h-[46px] pl-9 pr-3 rounded-lg border border-slate-300 bg-[#F8FAFC] text-[16px] text-slate-900 placeholder:italic placeholder:text-slate-400 outline-none focus:ring-2 focus:ring-[#0B3B8C]/30 focus:border-[#0B3B8C] disabled:opacity-60"
+                                    placeholder="e.g., name@gmail.com"
+                                    autoCapitalize="none"
+                                    spellCheck={false}
+                                    required
+                                  />
+                                </div>
                               </div>
-                            </div>
+                            ) : (
+                              <div>
+                                <label htmlFor="recover-phone" className="block text-xs font-semibold mb-1 text-slate-800">
+                                  Registered Phone Number
+                                </label>
+                                <div className="relative">
+                                  <Phone className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
+                                  <input
+                                    id="recover-phone"
+                                    type="tel"
+                                    value={resetPhone}
+                                    onChange={(e) => setResetPhone(e.target.value)}
+                                    disabled={!isOnline || busy}
+                                    className="w-full min-h-[46px] pl-9 pr-3 rounded-lg border border-slate-300 bg-[#F8FAFC] text-[16px] text-slate-900 placeholder:italic placeholder:text-slate-400 outline-none focus:ring-2 focus:ring-[#0B3B8C]/30 focus:border-[#0B3B8C] disabled:opacity-60"
+                                    placeholder="e.g., 0912345678"
+                                    inputMode="tel"
+                                    required
+                                  />
+                                </div>
+                              </div>
+                            )}
 
                             <p className="text-[11px] leading-snug text-slate-600">
-                              Both your Recovery PIN and registered Gmail or phone number are verified in the cloud before sending a 2-minute single-use reset link.
+                              Your Recovery PIN and registered contact are verified securely before sending a 2-minute single-use reset link.
                             </p>
 
                             <TurnstileWidget
@@ -1922,58 +1989,40 @@ export const SignInPage: React.FC = () => {
                               theme="light"
                             />
 
-                            <div className="grid grid-cols-1 gap-2">
-                              <button
-                                type="button"
-                                disabled={!isOnline || busy || resetResendRemainingSec > 0}
-                                onClick={() => void handleRequestResetLink('GMAIL')}
-                                className="w-full min-h-[46px] px-4 rounded-lg text-sm font-semibold text-white bg-[#0B2545] hover:bg-[#0B3B8C] disabled:opacity-60 disabled:cursor-not-allowed inline-flex items-center justify-center gap-2"
-                              >
-                                {busy && resetChannel === 'GMAIL' ? (
-                                  <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-                                ) : (
-                                  <Mail className="w-4 h-4" aria-hidden="true" />
-                                )}
-                                <span>Send via Gmail</span>
-                              </button>
-
-                              <button
-                                type="button"
-                                disabled={!isOnline || busy || resetResendRemainingSec > 0}
-                                onClick={() => void handleRequestResetLink('TELEGRAM')}
-                                className="w-full min-h-[46px] px-4 rounded-lg text-sm font-semibold text-white bg-[#0B3B8C] hover:bg-[#0B2545] disabled:opacity-60 disabled:cursor-not-allowed inline-flex items-center justify-center gap-2"
-                              >
-                                {busy && resetChannel === 'TELEGRAM' ? (
-                                  <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-                                ) : (
-                                  <Send className="w-4 h-4" aria-hidden="true" />
-                                )}
-                                <span>Send via Telegram Bot</span>
-                              </button>
-
-                              <button
-                                type="button"
-                                disabled={!isOnline || busy || resetResendRemainingSec > 0}
-                                onClick={() => void handleRequestResetLink('WHATSAPP')}
-                                className="w-full min-h-[46px] px-4 rounded-lg text-sm font-semibold text-emerald-900 border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-60 disabled:cursor-not-allowed inline-flex items-center justify-center gap-2"
-                              >
-                                {busy && resetChannel === 'WHATSAPP' ? (
-                                  <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-                                ) : (
-                                  <MessageCircle className="w-4 h-4" aria-hidden="true" />
-                                )}
-                                <span>Send via WhatsApp</span>
-                              </button>
-                            </div>
+                            <button
+                              type="button"
+                              disabled={!isOnline || busy || resetResendRemainingSec > 0}
+                              onClick={() => void handleRequestResetLink(resetChannel)}
+                              className="w-full min-h-[48px] px-4 rounded-lg text-sm font-semibold text-white bg-[#0B3B8C] hover:bg-[#0B2545] active:scale-[0.99] disabled:opacity-60 disabled:cursor-not-allowed transition-[background-color,transform,opacity] inline-flex items-center justify-center gap-2"
+                            >
+                              {busy ? (
+                                <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                              ) : resetChannel === 'GMAIL' ? (
+                                <Mail className="w-4 h-4" aria-hidden="true" />
+                              ) : resetChannel === 'TELEGRAM' ? (
+                                <Send className="w-4 h-4" aria-hidden="true" />
+                              ) : (
+                                <MessageCircle className="w-4 h-4" aria-hidden="true" />
+                              )}
+                              <span>
+                                {resetChannel === 'GMAIL'
+                                  ? 'Send Reset Link to Gmail'
+                                  : resetChannel === 'TELEGRAM'
+                                    ? `Send Reset Link via ${OFFICIAL_TELEGRAM_BOT_HANDLE}`
+                                    : 'Send Reset Link via WhatsApp'}
+                              </span>
+                            </button>
 
                             {resetResendRemainingSec > 0 && (
-                              <div
-                                role="status"
-                                className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 flex items-center justify-center gap-2 tabular-nums"
-                              >
-                                <Clock className="w-3.5 h-3.5 text-[#0B3B8C]" aria-hidden="true" />
-                                <span>
-                                  Resend available in {formatCountdownMmSs(resetResendRemainingSec)}
+                              <div className="flex justify-center">
+                                <span
+                                  role="status"
+                                  className="inline-flex items-center gap-1.5 rounded-full border border-[#D99B26]/50 bg-[#FFFBEB] px-3 py-1 text-[11px] font-semibold text-[#0B2545] tabular-nums"
+                                >
+                                  <Clock className="w-3.5 h-3.5 text-[#D99B26] shrink-0" aria-hidden="true" />
+                                  <span>
+                                    Resend in {formatCountdownMmSs(resetResendRemainingSec)}
+                                  </span>
                                 </span>
                               </div>
                             )}
@@ -2005,21 +2054,23 @@ export const SignInPage: React.FC = () => {
                           </div>
                         ) : (
                           <form onSubmit={handleConfirmResetSubmit} className="space-y-3" autoComplete="off">
-                            <div
-                              role="status"
-                              className={`rounded-lg border px-3 py-2 text-xs font-semibold flex items-center justify-between gap-2 tabular-nums ${
-                                isResetLinkExpired
-                                  ? 'border-red-300 bg-red-50 text-red-900'
-                                  : resetLinkRemainingSec <= 30
-                                    ? 'border-amber-300 bg-amber-50 text-amber-900'
-                                    : 'border-blue-200 bg-blue-50 text-blue-900'
-                              }`}
-                            >
-                              <span className="inline-flex items-center gap-1.5">
+                            <div className="flex justify-center">
+                              <span
+                                role="status"
+                                className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1 text-xs font-semibold tabular-nums ${
+                                  isResetLinkExpired
+                                    ? 'border-red-300 bg-red-50 text-red-900'
+                                    : resetLinkRemainingSec <= 30
+                                      ? 'border-amber-300 bg-amber-50 text-amber-900'
+                                      : 'border-[#0B3B8C]/25 bg-[#EFF6FF] text-[#0B2545]'
+                                }`}
+                              >
                                 <Clock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                                {isResetLinkExpired
-                                  ? 'Link expired (00:00). Request a new link.'
-                                  : `Link expires in ${formatCountdownMmSs(resetLinkRemainingSec)}`}
+                                <span>
+                                  {isResetLinkExpired
+                                    ? 'Link expired (00:00)'
+                                    : `Link expires in ${formatCountdownMmSs(resetLinkRemainingSec)}`}
+                                </span>
                               </span>
                             </div>
 
@@ -2410,22 +2461,31 @@ export const SignInPage: React.FC = () => {
                 }`}
               >
                 <div className="overflow-hidden">
-                  <ol
-                    className="px-4 pb-3.5 pt-2 border-t border-slate-100 space-y-2.5 text-[11px] leading-snug text-slate-700"
-                    style={{fontFamily: ethiopicFont}}
-                  >
-                    {t.resetGuideSteps.map((step, idx) => (
-                      <li key={step.title} className="flex items-start gap-2.5">
-                        <span className="w-5 h-5 rounded-md bg-[#0B2545]/8 text-[#0B2545] text-[10px] font-bold inline-flex items-center justify-center shrink-0 mt-0.5 tabular-nums">
-                          {idx + 1}
-                        </span>
-                        <span className="min-w-0 flex-1">
-                          <span className="block font-bold text-[#0B2545]">{step.title}</span>
-                          <span className="block text-slate-600 mt-0.5">{step.body}</span>
-                        </span>
-                      </li>
-                    ))}
-                  </ol>
+                  <div className="px-4 pb-4 pt-3 border-t border-slate-100 space-y-3">
+                    <ol
+                      className="space-y-3 text-[11.5px] leading-snug text-slate-700"
+                      style={{fontFamily: ethiopicFont}}
+                    >
+                      {t.resetGuideSteps.map((step, idx) => (
+                        <li key={step.title} className="flex items-start gap-2.5">
+                          <span className="w-5 h-5 rounded-full bg-[#0B2545] text-white text-[10px] font-bold inline-flex items-center justify-center shrink-0 mt-0.5 tabular-nums shadow-sm">
+                            {idx + 1}
+                          </span>
+                          <span className="min-w-0 flex-1">
+                            <span className="block font-bold text-[#0B2545]">{step.title}</span>
+                            <span className="block text-slate-600 mt-0.5">{step.body}</span>
+                          </span>
+                        </li>
+                      ))}
+                    </ol>
+                    <p
+                      className="pt-2.5 border-t border-slate-100 text-[11px] text-slate-500 flex items-start gap-1.5"
+                      style={{fontFamily: ethiopicFont}}
+                    >
+                      <Info className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#D99B26]" aria-hidden="true" />
+                      <span>{t.resetGuideHelpNote}</span>
+                    </p>
+                  </div>
                 </div>
               </div>
             </div>

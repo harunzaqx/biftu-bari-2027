@@ -6782,7 +6782,12 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           };
         }
         const pull = await pullRemoteCredentials(effectiveCfg, deviceIdRef.current);
-        setLastSyncMessage(pull.message);
+        const friendlyPullMessage = pull.ok
+          ? pull.credentials.length > 0
+            ? 'Account records updated. Ready to sign in.'
+            : 'No active portal accounts found yet. Contact the School Administrator.'
+          : pull.message;
+        setLastSyncMessage(friendlyPullMessage);
         if (pull.ok) {
           const baseCreds =
             snapshotRef.current.credentials.length > 0
@@ -6809,13 +6814,13 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           setSnapshot(snapshotRef.current);
           await flushSaveNow();
           if (pull.credentials.length > 0) {
-            showToast(`Restored ${pull.credentials.length} account verifier(s) from Cloud.`);
+            showToast('Account records updated. Ready to sign in.');
           }
         }
         return {
           ok: pull.ok,
           count: pull.credentials.length,
-          message: pull.message,
+          message: friendlyPullMessage,
         };
       });
       return (
