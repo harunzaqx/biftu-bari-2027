@@ -43,6 +43,7 @@ import {
   Shield,
   ShieldCheck,
   Stamp,
+  Wallet,
   Sun,
   Trash2,
   Undo2,
@@ -81,6 +82,7 @@ const ROUTE_TITLES: Record<RouteId, string> = {
   timetable: 'Create Timetable',
   analytics: 'Analytics',
   director: 'Director Office',
+  finance: 'Fee & Receipt Ledger',
   print: 'Print Center',
   database: 'Database & Archives',
   'recycle-bin': 'Recycle Bin',
@@ -401,6 +403,7 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
     homeroomAllowed?: boolean;
   }> = [
     {id: 'director', label: 'Director Office', icon: <Building2 className="w-4 h-4" />, adminOnly: true},
+    {id: 'finance', label: 'Fee Ledger', icon: <Wallet className="w-4 h-4" />, adminOnly: true},
     {id: 'print', label: 'Print Center', icon: <Printer className="w-4 h-4" />, adminOnly: true, homeroomAllowed: true},
     {id: 'database', label: 'Database', icon: <Database className="w-4 h-4" />, adminOnly: true},
     {id: 'recycle-bin', label: 'Recycle Bin', icon: <Trash2 className="w-4 h-4" />, adminOnly: true},

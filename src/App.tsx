@@ -221,6 +221,9 @@ const TeachersView = lazyWithRetry(() =>
   import('./views/TeachersView').then((m) => ({default: m.TeachersView})),
 );
 const DirectorOfficeView = lazyWithRetry(() => import('./views/DirectorOfficeView'));
+const FinanceLedgerView = lazyWithRetry(() =>
+  import('./views/FinanceLedgerView').then((m) => ({default: m.FinanceLedgerView})),
+);
 const PrintCenterView = lazyWithRetry(() => import('./views/PrintCenterView'));
 const DatabaseView = lazyWithRetry(() => import('./views/DatabaseView'));
 const RecycleBinView = lazyWithRetry(() => import('./views/RecycleBinView'));
@@ -512,6 +515,15 @@ const WorkspaceRouter: React.FC = () => {
           content = isAdmin ? (
             <Suspense fallback={<ViewFallback />}>
               <DirectorOfficeView />
+            </Suspense>
+          ) : (
+            <DashboardView />
+          );
+          break;
+        case 'finance':
+          content = isAdmin ? (
+            <Suspense fallback={<ViewFallback />}>
+              <FinanceLedgerView />
             </Suspense>
           ) : (
             <DashboardView />

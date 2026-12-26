@@ -735,6 +735,10 @@ interface SchoolContextValue {
   setStudentSortMode: (mode: SortMode) => void;
   setTeacherSortMode: (mode: SortMode) => void;
   updateSettings: (patch: Partial<SchoolSettings>) => void;
+  consumeOfficialDocSerial: (kind: 'transcript' | 'leaving' | 'both') => {
+    transcriptSeq: number;
+    leavingSeq: number;
+  };
   // Class Folder CRUD (synced live everywhere)
   addClassFolder: (params: {grade: number; section: string; stream: StreamType; capacity?: number}) => ClassFolder;
   renameClassFolder: (folderId: string, label: string, capacity?: number) => void;
@@ -3216,6 +3220,24 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       };
     });
   }, [showToast]);
+
+  const consumeOfficialDocSerial = useCallback(
+    (kind: 'transcript' | 'leaving' | 'both') => {
+      const currSettings = snapshotRef.current.settings;
+      const transcriptSeq = Math.max(6055, Number(currSettings.nextTranscriptSeq || 6055));
+      const leavingSeq = Math.max(1, Number(currSettings.nextLeavingCertSeq || 1));
+      const patch: Partial<SchoolSettings> = {};
+      if (kind === 'transcript' || kind === 'both') {
+        patch.nextTranscriptSeq = transcriptSeq + 1;
+      }
+      if (kind === 'leaving' || kind === 'both') {
+        patch.nextLeavingCertSeq = leavingSeq + 1;
+      }
+      updateSettings(patch);
+      return {transcriptSeq, leavingSeq};
+    },
+    [updateSettings],
+  );
 
   // Shared classFolders live CRUD
   const addClassFolder = useCallback(
@@ -8407,6 +8429,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     setStudentSortMode,
     setTeacherSortMode,
     updateSettings,
+    consumeOfficialDocSerial,
     addClassFolder,
     renameClassFolder,
     deleteClassFolder,

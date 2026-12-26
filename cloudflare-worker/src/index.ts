@@ -13708,5 +13708,92 @@ export default {
 
   async scheduled(_event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(purgeExpiredRecycleBin(env).catch(() => 0));
+    ctx.waitUntil(runWeeklyR2Backup(env).catch(() => ({ok: false})));
   },
 };
+
+async function runWeeklyR2Backup(
+  env: Env,
+): Promise<{ok: boolean; skipped?: boolean; key?: string; pruned?: number}> {
+  const prefix = 'backups/weekly-';
+  const now = new Date();
+  const todayIso = now.toISOString().slice(0, 10);
+  const targetKey = `${prefix}${todayIso}.json`;
+
+  const existingList = await env.MEDIA.list({prefix, limit: 100});
+  const sortedKeys = (existingList.objects || [])
+    .map((o) => o.key)
+    .filter((k) => k.startsWith(prefix) && k.endsWith('.json'))
+    .sort((a, b) => b.localeCompare(a));
+
+  if (sortedKeys.length > 0) {
+    const latestKey = sortedKeys[0];
+    if (latestKey === targetKey) {
+      return {ok: true, skipped: true, key: latestKey};
+    }
+    const match = /weekly-(\d{4}-\d{2}-\d{2})\.json$/.exec(latestKey);
+    if (match) {
+      const latestMs = Date.parse(`${match[1]}T00:00:00Z`);
+      if (Number.isFinite(latestMs) && now.getTime() - latestMs < 7 * 24 * 60 * 60 * 1000) {
+        return {ok: true, skipped: true, key: latestKey};
+      }
+    }
+  }
+
+  const [syncRes, credsMetaRes, enrollRes] = await Promise.all([
+    env.DB.prepare(
+      `SELECT collection, record_id, payload_json, updated_at, device_id
+       FROM sync_records
+       WHERE deleted_at IS NULL`,
+    ).all<{
+      collection: string;
+      record_id: string;
+      payload_json: string;
+      updated_at: string;
+      device_id: string | null;
+    }>(),
+    // Safe metadata only — explicitly exclude password hashes, salts, and recovery PIN hashes
+    env.DB.prepare(
+      `SELECT account_id, username, display_name, role, teacher_id, student_id,
+              disabled, can_enroll_students, session_epoch, updated_at, deleted_at
+       FROM school_credentials`,
+    ).all<Record<string, unknown>>(),
+    env.DB.prepare(
+      `SELECT application_code, student_type, new_admission_subtype, decision_status,
+              assigned_enrollment_id, assigned_grade, assigned_section, payment_tx_ref,
+              applicant_json, admin_feedback, submitted_at, decided_at, updated_at
+       FROM online_enrollments`,
+    ).all<Record<string, unknown>>(),
+  ]);
+
+  const backupPayload = {
+    schemaVersion: 1,
+    school: 'Biftu Bari Secondary School',
+    createdAt: now.toISOString(),
+    counts: {
+      syncRecords: (syncRes.results || []).length,
+      credentialAccountsMeta: (credsMetaRes.results || []).length,
+      onlineEnrollments: (enrollRes.results || []).length,
+    },
+    syncRecords: syncRes.results || [],
+    credentialAccountsMeta: credsMetaRes.results || [],
+    onlineEnrollments: enrollRes.results || [],
+  };
+
+  await env.MEDIA.put(targetKey, JSON.stringify(backupPayload), {
+    httpMetadata: {contentType: 'application/json; charset=utf-8'},
+  });
+
+  // Retain only the 8 newest weekly backups
+  const refreshedKeys = [targetKey, ...sortedKeys.filter((k) => k !== targetKey)].sort((a, b) =>
+    b.localeCompare(a),
+  );
+  const toPrune = refreshedKeys.slice(8);
+  let pruned = 0;
+  for (const oldKey of toPrune) {
+    await env.MEDIA.delete(oldKey).catch(() => {});
+    pruned += 1;
+  }
+
+  return {ok: true, key: targetKey, pruned};
+}

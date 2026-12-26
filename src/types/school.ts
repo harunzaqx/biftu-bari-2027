@@ -21,6 +21,7 @@ export type RouteId =
   | 'timetable'
   | 'analytics'
   | 'director'
+  | 'finance'
   | 'print'
   | 'database'
   | 'recycle-bin'
@@ -828,6 +829,9 @@ export interface SchoolSettings {
   autoLockMinutes: number;
   nextStudentSeq: number;
   nextTeacherSeq: number;
+  nextTranscriptSeq?: number;
+  nextLeavingCertSeq?: number;
+  recordOfficerName?: string;
   demoDataPurgedAt?: string;
   isPureDemoSeed?: boolean;
   lockedSemesters: Record<string, boolean>;

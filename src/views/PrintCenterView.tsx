@@ -17,9 +17,13 @@ import {
   Printer,
   RefreshCw,
   ScanLine,
+  ScrollText,
   Share2,
+  Ticket,
 } from 'lucide-react';
 import {EnrollmentModal} from '../components/EnrollmentWorkspace';
+import {ExamHallTicketsStudio} from '../components/ExamHallTicketsStudio';
+import {OfficialTranscriptCertStudio} from '../components/OfficialTranscriptCertStudio';
 import {QrScannerModal} from '../components/QrScannerModal';
 import {HighlightText, SearchBox} from '../components/SearchBox';
 import {TermReadinessBanner} from '../components/TermReadinessBanner';
@@ -64,7 +68,12 @@ import {
 import {getEffectiveSchoolLogo} from '../utils/schoolLogo';
 import {formatOrdinalRank} from '../utils/transcriptPdf';
 
-type PrintWorkspaceTab = 'id-cards' | 'report-cards' | 'attendance-register';
+type PrintWorkspaceTab =
+  | 'id-cards'
+  | 'report-cards'
+  | 'official-transcript'
+  | 'exam-tickets'
+  | 'attendance-register';
 
 const ReportCardSheet: React.FC<{
   card: ComputedReportCard;
@@ -509,6 +518,8 @@ export const PrintCenterView: React.FC = () => {
   const [workspaceTab, setWorkspaceTab] = useState<PrintWorkspaceTab>(() => {
     if (!isAdmin) return 'report-cards';
     if (activeTab === 'report-cards') return 'report-cards';
+    if (activeTab === 'official-transcript') return 'official-transcript';
+    if (activeTab === 'exam-tickets') return 'exam-tickets';
     if (activeTab === 'attendance-register') return 'attendance-register';
     return 'id-cards';
   });
@@ -518,6 +529,10 @@ export const PrintCenterView: React.FC = () => {
       setWorkspaceTab('report-cards');
     } else if (activeTab === 'report-cards') {
       setWorkspaceTab('report-cards');
+    } else if (activeTab === 'official-transcript') {
+      setWorkspaceTab('official-transcript');
+    } else if (activeTab === 'exam-tickets') {
+      setWorkspaceTab('exam-tickets');
     } else if (activeTab === 'attendance-register') {
       setWorkspaceTab('attendance-register');
     }
@@ -1086,6 +1101,40 @@ export const PrintCenterView: React.FC = () => {
           >
             <Award className="w-4 h-4" />
             <span>Official Report Cards</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setWorkspaceTab('official-transcript')}
+            className="min-h-[44px] px-4 rounded-xl text-xs font-bold border inline-flex items-center gap-2 transition-colors"
+            style={
+              workspaceTab === 'official-transcript'
+                ? {
+                    backgroundColor: 'var(--brand-primary)',
+                    color: '#FFFFFF',
+                    borderColor: 'transparent',
+                  }
+                : {borderColor: 'var(--border-subtle)', color: 'var(--text-primary)'}
+            }
+          >
+            <ScrollText className="w-4 h-4" />
+            <span>Official Transcript &amp; Leaving Cert</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setWorkspaceTab('exam-tickets')}
+            className="min-h-[44px] px-4 rounded-xl text-xs font-bold border inline-flex items-center gap-2 transition-colors"
+            style={
+              workspaceTab === 'exam-tickets'
+                ? {
+                    backgroundColor: 'var(--brand-primary)',
+                    color: '#FFFFFF',
+                    borderColor: 'transparent',
+                  }
+                : {borderColor: 'var(--border-subtle)', color: 'var(--text-primary)'}
+            }
+          >
+            <Ticket className="w-4 h-4" />
+            <span>Exam Hall Tickets &amp; Seating Roster</span>
           </button>
           <button
             type="button"
@@ -1830,6 +1879,16 @@ export const PrintCenterView: React.FC = () => {
             </>
           )}
         </div>
+      )}
+
+      {/* TAB 2.5: OFFICIAL TRANSCRIPT & LEAVING CERTIFICATE STUDIO */}
+      {workspaceTab === 'official-transcript' && (
+        <OfficialTranscriptCertStudio scopedFolders={scopedAcademicFolders} />
+      )}
+
+      {/* TAB 2.75: EXAM ADMISSION CARDS & ROOM SEATING ROSTER */}
+      {workspaceTab === 'exam-tickets' && (
+        <ExamHallTicketsStudio scopedFolders={scopedAcademicFolders} />
       )}
 
       {/* TAB 3: MONTHLY CLASS ATTENDANCE REGISTER (Admin & Homeroom) */}

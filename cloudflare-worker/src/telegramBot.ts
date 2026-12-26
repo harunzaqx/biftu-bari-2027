@@ -4,6 +4,7 @@ import {
   cleanupDraftR2Files,
   handleRegistrationCallback,
   handleRegistrationMessage,
+  pushApplicantDecisionTelegramAlert,
   startRegistrationWizard,
   type DuplicateCheckField,
   type DuplicateCheckResult,
@@ -93,12 +94,14 @@ interface TelegramConversationState {
     | 'findid_dob'
     | 'findid_phone'
     | 'link_id'
-    | 'link_password';
+    | 'link_password'
+    | 'teacher_note_text';
   pendingFullName?: string;
   pendingDob?: string;
   pendingLinkRoleHint?: TelegramLinkRole;
   pendingLinkIdentifier?: string;
   pendingCardSlot?: TelegramCardSlot;
+  pendingNoteSectionId?: string;
   findIdAttempts?: number[];
   activeWizardMessageId?: number;
   lastPromptMessageId?: number;
@@ -2943,8 +2946,13 @@ function buildMainMenuKeyboard(
   } else if (isVerifiedTeacherLink(link)) {
     rows.push([
       {text: t.btnMyClasses, callback_data: 'action:myclasses'},
-      {text: t.btnUnlink, callback_data: 'action:unlink'},
+      {text: "📅 Today's Periods", callback_data: 'action:t_today'},
     ]);
+    rows.push([
+      {text: '📋 My Homeroom', callback_data: 'action:t_homeroom'},
+      {text: '📢 Quick Class Note', callback_data: 'action:t_note'},
+    ]);
+    rows.push([{text: t.btnUnlink, callback_data: 'action:unlink'}]);
   }
 
   if (isAdminChat || isVerifiedAdminLink(link)) {
@@ -4120,6 +4128,282 @@ async function sendTeacherClasses(
   return {messageId: rendered.messageId, secondaryMessageId: rendered.secondaryMessageId};
 }
 
+function getEatNowParts(): {weekday: 'Mon' | 'Tue' | 'Wed' | 'Thu' | 'Fri' | null; dateIso: string} {
+  const eat = new Date(Date.now() + 3 * 60 * 60 * 1000);
+  const dateIso = eat.toISOString().slice(0, 10);
+  const d = eat.getUTCDay();
+  const map: Record<number, 'Mon' | 'Tue' | 'Wed' | 'Thu' | 'Fri'> = {
+    1: 'Mon',
+    2: 'Tue',
+    3: 'Wed',
+    4: 'Thu',
+    5: 'Fri',
+  };
+  return {weekday: map[d] || null, dateIso};
+}
+
+async function sendTeacherTodayPeriods(
+  botToken: string,
+  chatId: string,
+  lang: TelegramLang,
+  env: TelegramBotEnv,
+  teacherId: string,
+  targetMessageId?: number,
+  isCaptionMessage?: boolean,
+): Promise<number | undefined> {
+  const {weekday, dateIso} = getEatNowParts();
+  const navRows: InlineButton[][] = [
+    [
+      {text: '📚 My Classes', callback_data: 'action:myclasses'},
+      {text: '📋 My Homeroom', callback_data: 'action:t_homeroom'},
+    ],
+    mainMenuButtonRow(lang),
+  ];
+
+  if (!weekday) {
+    return await editOrSendWithKeyboard(
+      botToken,
+      chatId,
+      `📅 <b>TODAY'S TEACHING PERIODS</b>\n<i>${escapeHtml(dateIso)} (EAT)</i>\n\n🎉 It's the weekend — no regular teaching periods scheduled today.`,
+      navRows,
+      targetMessageId,
+      isCaptionMessage,
+    );
+  }
+
+  const [slotsRes, foldersRes, subjectsRes] = await Promise.all([
+    env.DB.prepare(
+      `SELECT record_id, payload_json FROM sync_records WHERE collection = 'timetable' AND deleted_at IS NULL`,
+    ).all<{record_id: string; payload_json: string}>(),
+    env.DB.prepare(
+      `SELECT record_id, payload_json FROM sync_records WHERE collection = 'classFolders' AND deleted_at IS NULL`,
+    ).all<{record_id: string; payload_json: string}>(),
+    env.DB.prepare(
+      `SELECT record_id, payload_json FROM sync_records WHERE collection = 'subjects' AND deleted_at IS NULL`,
+    ).all<{record_id: string; payload_json: string}>(),
+  ]);
+
+  const folderMap = new Map<string, string>();
+  for (const r of foldersRes.results || []) {
+    const f = safeParseJson<{label?: unknown}>(r.payload_json, {});
+    folderMap.set(r.record_id, typeof f.label === 'string' ? f.label : r.record_id);
+  }
+  const subjectMap = new Map<string, string>();
+  for (const r of subjectsRes.results || []) {
+    const s = safeParseJson<{name?: unknown}>(r.payload_json, {});
+    subjectMap.set(r.record_id, typeof s.name === 'string' ? s.name : r.record_id);
+  }
+
+  const mySlots = (slotsRes.results || [])
+    .map((r) => safeParseJson<Record<string, unknown>>(r.payload_json, {}))
+    .filter(
+      (s) =>
+        !s.deletedAt &&
+        String(s.day || '') === weekday &&
+        (String(s.teacherId || '') === teacherId || String(s.substituteTeacherId || '') === teacherId),
+    )
+    .sort((a, b) => Number(a.period || 0) - Number(b.period || 0));
+
+  const lines: string[] = [
+    `📅 <b>TODAY'S TEACHING PERIODS</b>`,
+    `<i>${escapeHtml(weekday)} · ${escapeHtml(dateIso)} (EAT)</i>`,
+    '────────────────────',
+  ];
+
+  if (mySlots.length === 0) {
+    lines.push('No teaching periods scheduled for you today.');
+  } else {
+    for (const s of mySlots) {
+      const period = Number(s.period || 0);
+      const subj = subjectMap.get(String(s.subjectId || '')) || String(s.subjectId || 'Subject');
+      const sec = folderMap.get(String(s.folderId || '')) || String(s.folderId || 'Section');
+      const room = typeof s.room === 'string' && s.room.trim() ? ` • Room ${escapeHtml(s.room)}` : '';
+      lines.push(`• <b>Period ${period}:</b> ${escapeHtml(subj)} — <code>${escapeHtml(sec)}</code>${room}`);
+    }
+  }
+
+  return await editOrSendWithKeyboard(
+    botToken,
+    chatId,
+    lines.join('\n'),
+    navRows,
+    targetMessageId,
+    isCaptionMessage,
+  );
+}
+
+async function sendTeacherHomeroomSummary(
+  botToken: string,
+  chatId: string,
+  lang: TelegramLang,
+  env: TelegramBotEnv,
+  teacherId: string,
+  targetMessageId?: number,
+  isCaptionMessage?: boolean,
+): Promise<number | undefined> {
+  const navRows: InlineButton[][] = [
+    [
+      {text: "📅 Today's Periods", callback_data: 'action:t_today'},
+      {text: '📢 Quick Class Note', callback_data: 'action:t_note'},
+    ],
+    mainMenuButtonRow(lang),
+  ];
+
+  const teacherRes = await env.DB.prepare(
+    `SELECT payload_json FROM sync_records WHERE collection = 'teachers' AND record_id = ? AND deleted_at IS NULL`,
+  )
+    .bind(teacherId)
+    .first<{payload_json: string}>();
+
+  const teacher = safeParseJson<Record<string, unknown>>(teacherRes?.payload_json || '{}', {});
+  const homeroomId = typeof teacher.homeroomFolderId === 'string' ? teacher.homeroomFolderId : '';
+  if (!homeroomId) {
+    return await editOrSendWithKeyboard(
+      botToken,
+      chatId,
+      `📋 <b>MY HOMEROOM SUMMARY</b>\n\nYou are not currently assigned as a homeroom teacher.`,
+      navRows,
+      targetMessageId,
+      isCaptionMessage,
+    );
+  }
+
+  const {dateIso} = getEatNowParts();
+  const [folderRes, studentsRes, attendanceRes] = await Promise.all([
+    env.DB.prepare(
+      `SELECT payload_json FROM sync_records WHERE collection = 'classFolders' AND record_id = ? AND deleted_at IS NULL`,
+    )
+      .bind(homeroomId)
+      .first<{payload_json: string}>(),
+    env.DB.prepare(
+      `SELECT payload_json FROM sync_records WHERE collection = 'students' AND deleted_at IS NULL`,
+    ).all<{payload_json: string}>(),
+    env.DB.prepare(
+      `SELECT payload_json FROM sync_records WHERE collection = 'attendance' AND deleted_at IS NULL`,
+    ).all<{payload_json: string}>(),
+  ]);
+
+  const folder = safeParseJson<{label?: unknown}>(folderRes?.payload_json || '{}', {});
+  const sectionLabel = typeof folder.label === 'string' ? folder.label : homeroomId;
+
+  let totalStudents = 0;
+  let maleCount = 0;
+  let femaleCount = 0;
+  for (const r of studentsRes.results || []) {
+    const st = safeParseJson<Record<string, unknown>>(r.payload_json, {});
+    if (st.deletedAt || st.registrationStatus !== 'Active' || st.folderId !== homeroomId) continue;
+    totalStudents += 1;
+    if (st.gender === 'Female') femaleCount += 1;
+    else maleCount += 1;
+  }
+
+  let present = 0;
+  let absent = 0;
+  let late = 0;
+  let excused = 0;
+  for (const r of attendanceRes.results || []) {
+    const att = safeParseJson<Record<string, unknown>>(r.payload_json, {});
+    if (att.deletedAt || att.folderId !== homeroomId || att.date !== dateIso) continue;
+    if (att.status === 'Present') present += 1;
+    else if (att.status === 'Absent') absent += 1;
+    else if (att.status === 'Late') late += 1;
+    else if (att.status === 'Excused') excused += 1;
+  }
+
+  const lines = [
+    `📋 <b>MY HOMEROOM SUMMARY</b>`,
+    `<i>Section: <b>${escapeHtml(sectionLabel)}</b> • ${escapeHtml(dateIso)}</i>`,
+    '────────────────────',
+    `👥 <b>Active Students:</b> ${totalStudents} (M: ${maleCount} · F: ${femaleCount})`,
+    '',
+    `📊 <b>Today's Attendance:</b>`,
+    present + absent + late + excused === 0
+      ? '• No attendance records submitted for today yet.'
+      : `• ✅ Present: <b>${present}</b>  |  ❌ Absent: <b>${absent}</b>\n• ⏰ Late: <b>${late}</b>  |  📝 Excused: <b>${excused}</b>`,
+  ];
+
+  return await editOrSendWithKeyboard(
+    botToken,
+    chatId,
+    lines.join('\n'),
+    navRows,
+    targetMessageId,
+    isCaptionMessage,
+  );
+}
+
+async function getTeacherAllowedSectionIds(env: TelegramBotEnv, teacherId: string): Promise<string[]> {
+  const teacherRes = await env.DB.prepare(
+    `SELECT payload_json FROM sync_records WHERE collection = 'teachers' AND record_id = ? AND deleted_at IS NULL`,
+  )
+    .bind(teacherId)
+    .first<{payload_json: string}>();
+  const teacher = safeParseJson<Record<string, unknown>>(teacherRes?.payload_json || '{}', {});
+  const ids = new Set<string>();
+  if (typeof teacher.homeroomFolderId === 'string' && teacher.homeroomFolderId.trim()) {
+    ids.add(teacher.homeroomFolderId.trim());
+  }
+  if (Array.isArray(teacher.assignedFolderIds)) {
+    for (const f of teacher.assignedFolderIds) {
+      if (typeof f === 'string' && f.trim()) ids.add(f.trim());
+    }
+  }
+  return Array.from(ids);
+}
+
+async function sendTeacherQuickNotePicker(
+  botToken: string,
+  chatId: string,
+  lang: TelegramLang,
+  env: TelegramBotEnv,
+  teacherId: string,
+  targetMessageId?: number,
+  isCaptionMessage?: boolean,
+): Promise<number | undefined> {
+  const allowedIds = await getTeacherAllowedSectionIds(env, teacherId);
+  if (allowedIds.length === 0) {
+    return await editOrSendWithKeyboard(
+      botToken,
+      chatId,
+      `📢 <b>SEND QUICK CLASS NOTE</b>\n\nNo assigned sections found for your teacher profile.`,
+      [mainMenuButtonRow(lang)],
+      targetMessageId,
+      isCaptionMessage,
+    );
+  }
+
+  const foldersRes = await env.DB.prepare(
+    `SELECT record_id, payload_json FROM sync_records WHERE collection = 'classFolders' AND deleted_at IS NULL`,
+  ).all<{record_id: string; payload_json: string}>();
+  const folderMap = new Map<string, string>();
+  for (const r of foldersRes.results || []) {
+    const f = safeParseJson<{label?: unknown}>(r.payload_json, {});
+    folderMap.set(r.record_id, typeof f.label === 'string' ? f.label : r.record_id);
+  }
+
+  const buttons: InlineButton[][] = [];
+  for (let i = 0; i < allowedIds.length; i += 2) {
+    const row: InlineButton[] = [];
+    for (const secId of allowedIds.slice(i, i + 2)) {
+      row.push({
+        text: `🏫 ${folderMap.get(secId) || secId}`,
+        callback_data: `t_note_sec:${secId}`,
+      });
+    }
+    buttons.push(row);
+  }
+  buttons.push(mainMenuButtonRow(lang));
+
+  return await editOrSendWithKeyboard(
+    botToken,
+    chatId,
+    `📢 <b>SEND QUICK CLASS NOTE</b>\n\nChoose a section to post a quick notice (students linked to that section will receive an instant Telegram alert):`,
+    buttons,
+    targetMessageId,
+    isCaptionMessage,
+  );
+}
+
 async function sendAdminPendingApprovals(
   botToken: string,
   chatId: string,
@@ -4128,6 +4412,7 @@ async function sendAdminPendingApprovals(
   publicOrigin: string,
   targetMessageId?: number,
   isCaptionMessage?: boolean,
+  bannerNote?: string,
 ): Promise<number | undefined> {
   const [agg, latestRows] = await Promise.all([
     env.DB.prepare(
@@ -4149,11 +4434,12 @@ async function sendAdminPendingApprovals(
   ]);
 
   const count = Number(agg?.cnt || 0);
+  const banner = bannerNote ? `${bannerNote}\n\n` : '';
   if (count === 0) {
     return await editOrSendWithKeyboard(
       botToken,
       chatId,
-      `⏳ <b>PENDING REGISTRATIONS</b>\n<i>Biftu Bari Secondary School • Registrar’s Office</i>\n\n✅ There are currently no applications waiting for review.`,
+      `${banner}⏳ <b>PENDING REGISTRATIONS</b>\n<i>Biftu Bari Secondary School • Registrar’s Office</i>\n\n✅ There are currently no applications waiting for review.`,
       [mainMenuButtonRow(lang)],
       targetMessageId,
       isCaptionMessage,
@@ -4161,28 +4447,108 @@ async function sendAdminPendingApprovals(
   }
 
   const lines: string[] = [
-    `⏳ <b>PENDING REGISTRATIONS</b>`,
+    `${banner}⏳ <b>PENDING REGISTRATIONS (${count})</b>`,
     `<i>Biftu Bari Secondary School • Registrar’s Office</i>`,
     '',
     `📋 <b>Awaiting Review:</b> ${count} application${count === 1 ? '' : 's'}`,
     '',
   ];
-  const queueRows: string[] = [];
-  for (const row of latestRows.results || []) {
-    const app = safeParseJson<{grade?: unknown; stream?: unknown}>(row.applicant_json, {});
+  const reviewButtons: InlineButton[][] = [];
+  const rows = latestRows.results || [];
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i];
+    const app = safeParseJson<{fullName?: unknown; grade?: unknown}>(row.applicant_json, {});
     const cat = formatCategoryBadge(row.student_type, row.new_admission_subtype);
-    const grade = app.grade ? `Grade ${escapeHtml(app.grade)}` : 'Grade —';
-    queueRows.push(
-      `• <code>${escapeHtml(row.application_code)}</code> — ${escapeHtml(cat)} • ${grade}`,
+    const grade = app.grade ? `G${escapeHtml(app.grade)}` : 'G—';
+    const name = typeof app.fullName === 'string' && app.fullName.trim() ? ` — ${escapeHtml(app.fullName.trim().slice(0, 22))}` : '';
+    lines.push(
+      `• <code>${escapeHtml(row.application_code)}</code>${name} (${escapeHtml(cat)} • ${grade})`,
     );
+    const btn: InlineButton = {
+      text: `🔍 ${row.application_code}`,
+      callback_data: `adm_app:${row.application_code}`,
+    };
+    if (i % 2 === 0) reviewButtons.push([btn]);
+    else reviewButtons[reviewButtons.length - 1].push(btn);
   }
-  lines.push(queueRows.join('\n'));
-  lines.push('\n<blockquote>Open the Admin Dashboard to review documents and approve applications.</blockquote>');
+  lines.push('\n<blockquote>Tap an application button below to inspect details and Approve or Reject directly inside Telegram.</blockquote>');
 
   const dashBtn = buildPortalLaunchButton('🎓 Open Admin Dashboard', publicOrigin);
-  const buttons: InlineButton[][] = dashBtn
-    ? [[dashBtn], mainMenuButtonRow(lang)]
-    : [mainMenuButtonRow(lang)];
+  const buttons: InlineButton[][] = [
+    ...reviewButtons,
+    ...(dashBtn ? [[dashBtn]] : []),
+    mainMenuButtonRow(lang),
+  ];
+  return await editOrSendWithKeyboard(
+    botToken,
+    chatId,
+    lines.join('\n'),
+    buttons,
+    targetMessageId,
+    isCaptionMessage,
+  );
+}
+
+async function sendAdminApplicationReviewCard(
+  botToken: string,
+  chatId: string,
+  lang: TelegramLang,
+  env: TelegramBotEnv,
+  appCode: string,
+  targetMessageId?: number,
+  isCaptionMessage?: boolean,
+): Promise<number | undefined> {
+  const row = await env.DB.prepare(
+    `SELECT application_code, student_type, new_admission_subtype, decision_status, payment_tx_ref, applicant_json, submitted_at
+     FROM online_enrollments
+     WHERE application_code = ?`,
+  )
+    .bind(appCode)
+    .first<{
+      application_code: string;
+      student_type: string;
+      new_admission_subtype: string | null;
+      decision_status: string;
+      payment_tx_ref: string | null;
+      applicant_json: string;
+      submitted_at: string;
+    }>();
+
+  if (!row) {
+    return await editOrSendWithKeyboard(
+      botToken,
+      chatId,
+      `Application <code>${escapeHtml(appCode)}</code> was not found.`,
+      [[{text: '⬅️ Back to Pending', callback_data: 'action:pending'}], mainMenuButtonRow(lang)],
+      targetMessageId,
+      isCaptionMessage,
+    );
+  }
+
+  const app = safeParseJson<Record<string, unknown>>(row.applicant_json, {});
+  const cat = formatCategoryBadge(row.student_type, row.new_admission_subtype);
+  const lines = [
+    `📝 <b>APPLICATION REVIEW</b>`,
+    '────────────────────',
+    `🔖 <b>Code:</b> <code>${escapeHtml(row.application_code)}</code>`,
+    `👤 <b>Name:</b> ${escapeHtml(String(app.fullName || '—'))}`,
+    `🎓 <b>Track:</b> ${escapeHtml(cat)} • Grade ${escapeHtml(String(app.grade || '—'))}${app.stream && app.stream !== 'General' ? ` (${escapeHtml(String(app.stream))})` : ''}`,
+    `📱 <b>Phone:</b> ${escapeHtml(String(app.emergencyContactNumber || app.phone || '—'))}`,
+    `💳 <b>CBE TX Ref:</b> <code>${escapeHtml(row.payment_tx_ref || String(app.paymentTxRef || 'None'))}</code>`,
+    `📅 <b>Submitted:</b> ${escapeHtml(String(row.submitted_at || '').slice(0, 10))}`,
+    `📌 <b>Status:</b> <code>${escapeHtml(row.decision_status)}</code>`,
+  ];
+
+  const buttons: InlineButton[][] = [];
+  if (row.decision_status === 'PENDING_APPROVAL') {
+    buttons.push([
+      {text: '✅ Approve', callback_data: `adm_ok:${row.application_code}`},
+      {text: '❌ Reject', callback_data: `adm_no:${row.application_code}`},
+    ]);
+  }
+  buttons.push([{text: '⬅️ Back to Queue', callback_data: 'action:pending'}]);
+  buttons.push(mainMenuButtonRow(lang));
+
   return await editOrSendWithKeyboard(
     botToken,
     chatId,
@@ -5251,6 +5617,114 @@ export async function handlePostTelegramWebhook(
             cq.message?.caption !== undefined,
           );
         }
+      } else if (data === 'action:t_today') {
+        if (isVerifiedTeacherLink(ctx.link)) {
+          await sendTeacherTodayPeriods(
+            botToken,
+            chatId,
+            ctx.lang,
+            env,
+            ctx.link!.linked_record_id,
+            cq.message?.message_id,
+            cq.message?.caption !== undefined,
+          );
+        } else {
+          await editOrSendWithKeyboard(
+            botToken,
+            chatId,
+            t.notLinkedTeacher,
+            [mainMenuButtonRow(ctx.lang)],
+            cq.message?.message_id,
+            cq.message?.caption !== undefined,
+          );
+        }
+      } else if (data === 'action:t_homeroom') {
+        if (isVerifiedTeacherLink(ctx.link)) {
+          await sendTeacherHomeroomSummary(
+            botToken,
+            chatId,
+            ctx.lang,
+            env,
+            ctx.link!.linked_record_id,
+            cq.message?.message_id,
+            cq.message?.caption !== undefined,
+          );
+        } else {
+          await editOrSendWithKeyboard(
+            botToken,
+            chatId,
+            t.notLinkedTeacher,
+            [mainMenuButtonRow(ctx.lang)],
+            cq.message?.message_id,
+            cq.message?.caption !== undefined,
+          );
+        }
+      } else if (data === 'action:t_note') {
+        if (isVerifiedTeacherLink(ctx.link)) {
+          await sendTeacherQuickNotePicker(
+            botToken,
+            chatId,
+            ctx.lang,
+            env,
+            ctx.link!.linked_record_id,
+            cq.message?.message_id,
+            cq.message?.caption !== undefined,
+          );
+        } else {
+          await editOrSendWithKeyboard(
+            botToken,
+            chatId,
+            t.notLinkedTeacher,
+            [mainMenuButtonRow(ctx.lang)],
+            cq.message?.message_id,
+            cq.message?.caption !== undefined,
+          );
+        }
+      } else if (data.startsWith('t_note_sec:')) {
+        if (!isVerifiedTeacherLink(ctx.link)) {
+          await editOrSendWithKeyboard(
+            botToken,
+            chatId,
+            t.notLinkedTeacher,
+            [mainMenuButtonRow(ctx.lang)],
+            cq.message?.message_id,
+            cq.message?.caption !== undefined,
+          );
+        } else {
+          const secId = data.slice('t_note_sec:'.length).trim();
+          const allowedIds = await getTeacherAllowedSectionIds(env, ctx.link!.linked_record_id);
+          if (!allowedIds.includes(secId)) {
+            await editOrSendWithKeyboard(
+              botToken,
+              chatId,
+              '⚠️ You are not assigned to that section.',
+              [mainMenuButtonRow(ctx.lang)],
+              cq.message?.message_id,
+              cq.message?.caption !== undefined,
+            );
+          } else {
+            await saveChatState(
+              env.DB,
+              chatId,
+              ctx.lang,
+              {
+                ...ctx.state,
+                step: 'teacher_note_text',
+                pendingNoteSectionId: secId,
+                activeWizardMessageId: cq.message?.message_id,
+              },
+              ctx.link,
+            );
+            await editOrSendWithKeyboard(
+              botToken,
+              chatId,
+              `📢 <b>SEND QUICK CLASS NOTE</b>\n\nSection: <code>${escapeHtml(secId)}</code>\n\nReply with the announcement message you want to send to students in this section:`,
+              [mainMenuButtonRow(ctx.lang)],
+              cq.message?.message_id,
+              cq.message?.caption !== undefined,
+            );
+          }
+        }
       } else if (data === 'action:pending') {
         if (isAdminChat || isVerifiedAdminLink(ctx.link)) {
           await sendAdminPendingApprovals(
@@ -5270,6 +5744,88 @@ export async function handlePostTelegramWebhook(
             [mainMenuButtonRow(ctx.lang)],
             cq.message?.message_id,
             cq.message?.caption !== undefined,
+          );
+        }
+      } else if (data.startsWith('adm_app:')) {
+        if (isAdminChat || isVerifiedAdminLink(ctx.link)) {
+          const appCode = data.slice('adm_app:'.length).trim();
+          await sendAdminApplicationReviewCard(
+            botToken,
+            chatId,
+            ctx.lang,
+            env,
+            appCode,
+            cq.message?.message_id,
+            cq.message?.caption !== undefined,
+          );
+        } else {
+          await editOrSendWithKeyboard(
+            botToken,
+            chatId,
+            t.adminOnly,
+            [mainMenuButtonRow(ctx.lang)],
+            cq.message?.message_id,
+            cq.message?.caption !== undefined,
+          );
+        }
+      } else if (data.startsWith('adm_ok:') || data.startsWith('adm_no:')) {
+        if (!(isAdminChat || isVerifiedAdminLink(ctx.link))) {
+          await editOrSendWithKeyboard(
+            botToken,
+            chatId,
+            t.adminOnly,
+            [mainMenuButtonRow(ctx.lang)],
+            cq.message?.message_id,
+            cq.message?.caption !== undefined,
+          );
+        } else {
+          const isApprove = data.startsWith('adm_ok:');
+          const appCode = data.slice(isApprove ? 'adm_ok:'.length : 'adm_no:'.length).trim();
+          const decision: 'APPROVED' | 'REJECTED' = isApprove ? 'APPROVED' : 'REJECTED';
+          const nowIso = new Date().toISOString();
+          const feedback = isApprove
+            ? 'Approved via @BiftuBariSchoolBot Admin Desk.'
+            : 'Rejected via @BiftuBariSchoolBot Admin Desk.';
+          const upd = await env.DB.prepare(
+            `UPDATE online_enrollments
+             SET decision_status = ?, admin_feedback = ?, decided_at = ?, updated_at = ?
+             WHERE application_code = ? AND decision_status = 'PENDING_APPROVAL'`,
+          )
+            .bind(decision, feedback, nowIso, nowIso, appCode)
+            .run();
+          const changed = Number((upd as {meta?: {changes?: number}})?.meta?.changes || 0) > 0;
+          if (changed) {
+            await pushApplicantDecisionTelegramAlert(
+              env,
+              {
+                sendTelegramMessage,
+                resolvePublicSiteOrigin: (wEnv, req) =>
+                  deps.resolvePublicSiteOrigin(wEnv as unknown as TelegramBotEnv, req),
+                sendCelebrationMedia: async (bToken, cId, wEnv) =>
+                  sendCelebrationMedia(bToken, cId, wEnv as unknown as TelegramBotEnv),
+              },
+              {
+                applicationCode: appCode,
+                decision,
+                adminFeedback: feedback,
+                request,
+              },
+            ).catch(() => {});
+          }
+          const banner = changed
+            ? isApprove
+              ? `✅ <b>Approved</b> <code>${escapeHtml(appCode)}</code> and notified the applicant.`
+              : `❌ <b>Rejected</b> <code>${escapeHtml(appCode)}</code> and notified the applicant.`
+            : `ℹ️ <code>${escapeHtml(appCode)}</code> was already processed.`;
+          await sendAdminPendingApprovals(
+            botToken,
+            chatId,
+            ctx.lang,
+            env,
+            publicOrigin,
+            cq.message?.message_id,
+            cq.message?.caption !== undefined,
+            banner,
           );
         }
       } else if (data === 'action:summary') {
@@ -6952,6 +7508,80 @@ export async function handlePostTelegramWebhook(
         ctx.link,
         ctx.state.activeWizardMessageId,
       );
+    } else if (
+      ctx.state.step === 'teacher_note_text' &&
+      isVerifiedTeacherLink(ctx.link) &&
+      ctx.state.pendingNoteSectionId
+    ) {
+      const sectionId = ctx.state.pendingNoteSectionId;
+      const bodyText = text.trim().slice(0, 1200);
+      if (!bodyText) {
+        await editOrSendWithKeyboard(
+          botToken,
+          chatId,
+          '⚠️ Please send a non-empty class note message.',
+          [mainMenuButtonRow(ctx.lang)],
+          ctx.state.activeWizardMessageId,
+        );
+      } else {
+        const nowIso = new Date().toISOString();
+        const matId = `TNOTE-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const teacherRec = await env.DB.prepare(
+          `SELECT payload_json FROM sync_records WHERE collection = 'teachers' AND record_id = ? AND deleted_at IS NULL`,
+        )
+          .bind(ctx.link!.linked_record_id)
+          .first<{payload_json: string}>();
+        const tObj = safeParseJson<{fullName?: unknown}>(teacherRec?.payload_json || '{}', {});
+        const authorName =
+          typeof tObj.fullName === 'string' && tObj.fullName.trim()
+            ? tObj.fullName.trim()
+            : ctx.link!.linked_record_id || 'Teacher';
+        const title = bodyText.split('\n')[0].slice(0, 80);
+
+        await env.DB.prepare(
+          `INSERT INTO section_materials (
+            material_id, batch_id, section_id, subject_id,
+            author_account_id, author_name, author_role, category,
+            title, body_text, due_date_ec, due_date_gc,
+            attachment_r2_key, attachment_name, attachment_mime,
+            created_at, updated_at, deleted_at, purge_at
+          ) VALUES (?, ?, ?, NULL, ?, ?, 'Teacher', 'NOTICE', ?, ?, NULL, NULL, NULL, NULL, NULL, ?, ?, NULL, NULL)`,
+        )
+          .bind(
+            matId,
+            matId,
+            sectionId,
+            ctx.link!.linked_record_id,
+            authorName,
+            title,
+            bodyText,
+            nowIso,
+            nowIso,
+          )
+          .run();
+
+        await pushSectionMaterialTelegramAlerts(env, {
+          sectionIds: [sectionId],
+          category: 'NOTICE',
+          title,
+          authorName,
+        }).catch(() => {});
+
+        await saveChatState(
+          env.DB,
+          chatId,
+          ctx.lang,
+          {findIdAttempts: ctx.state.findIdAttempts},
+          ctx.link,
+        );
+        await editOrSendWithKeyboard(
+          botToken,
+          chatId,
+          `✅ <b>Class Note Sent!</b>\n\nPosted to section <code>${escapeHtml(sectionId)}</code> and alerted linked students.`,
+          buildMainMenuKeyboard(ctx.lang, publicOrigin, ctx.link, isAdminChat),
+          ctx.state.activeWizardMessageId,
+        );
+      }
     } else if (ctx.state.step === 'await_lang_pick') {
       await sendBotTransientPrompt(
         botToken,
