@@ -59,6 +59,7 @@ export interface Env {
   MASTER_ADMIN_BOOTSTRAP_HASH?: string;
   MASTER_ADMIN_BOOTSTRAP_SALT?: string;
   YOUTUBE_API_KEY?: string;
+  TURNSTILE_SECRET_KEY?: string;
 }
 
 const DEFAULT_ALLOWED_ORIGINS = [
@@ -144,6 +145,7 @@ interface CredentialRow {
   iterations?: number | null;
   recovery_pin_hash: string;
   recovery_phone?: string | null;
+  recovery_email?: string | null;
   disabled: number | null;
   can_enroll_students?: number | null;
   session_epoch: number | null;
@@ -215,7 +217,7 @@ function buildCorsHeaders(request: Request, env: Env): Record<string, string> {
     Vary: 'Origin',
     'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
     'Access-Control-Allow-Headers':
-      'Content-Type, X-School-Sync-Key, X-School-Device-Id, X-School-Role, X-Master-Admin, X-School-Session-Epoch, Cache-Control',
+      'Authorization, Content-Type, X-School-Sync-Key, X-School-Device-Id, X-School-Role, X-Master-Admin, X-School-Session-Epoch, Cache-Control',
     'Access-Control-Max-Age': '86400',
   };
   if (origin && origin !== '*' && allowed.has(origin)) {
@@ -254,7 +256,299 @@ async function constantTimeEqual(a: string, b: string): Promise<boolean> {
   return diff === 0;
 }
 
+interface SessionTokenClaims {
+  accountId: string;
+  username: string;
+  role: AccountRole;
+  teacherId: string | null;
+  studentId: string | null;
+  deviceId: string | null;
+  sessionEpoch: number;
+  exp: number;
+}
+
+const D1_LOCKOUT_TIER_1_ATTEMPTS = 5;
+const D1_LOCKOUT_TIER_1_MS = 5 * 60_000;
+const D1_LOCKOUT_TIER_2_ATTEMPTS = 8;
+const D1_LOCKOUT_TIER_2_MS = 15 * 60_000;
+const D1_LOCKOUT_WINDOW_MS = 60 * 60_000;
+const TELEGRAM_LINK_CODE_TTL_MS = 5 * 60_000;
+const UNIFORM_RESET_RESPONSE_MSG =
+  'If the account, Recovery PIN, and registered contact match, a 2-minute reset link has been sent.';
+
+function base64UrlEncodeBytes(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function base64UrlDecodeToBytes(input: string): Uint8Array | null {
+  try {
+    const normalized = input.replace(/-/g, '+').replace(/_/g, '/');
+    const padLen = (4 - (normalized.length % 4)) % 4;
+    const binary = atob(normalized + '='.repeat(padLen));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
+function getSessionSigningSecret(env: Env): string {
+  return typeof env.SCHOOL_SYNC_KEY === 'string' ? env.SCHOOL_SYNC_KEY.trim() : '';
+}
+
+async function computeHmacSha256Base64Url(secret: string, message: string): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    textEncoder.encode(secret),
+    {name: 'HMAC', hash: 'SHA-256'},
+    false,
+    ['sign'],
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, textEncoder.encode(message));
+  return base64UrlEncodeBytes(new Uint8Array(sig));
+}
+
+async function signSessionToken(env: Env, claims: SessionTokenClaims): Promise<string | null> {
+  const secret = getSessionSigningSecret(env);
+  if (!secret) return null;
+  const payloadB64 = base64UrlEncodeBytes(textEncoder.encode(JSON.stringify(claims)));
+  const sigB64 = await computeHmacSha256Base64Url(secret, payloadB64);
+  return `${payloadB64}.${sigB64}`;
+}
+
+function extractBearerToken(request: Request): string {
+  const header = request.headers.get('Authorization') || '';
+  const match = header.match(/^Bearer\s+(.+)$/i);
+  return match ? match[1].trim() : '';
+}
+
+async function verifySessionTokenClaims(
+  request: Request,
+  env: Env,
+): Promise<{present: boolean; valid: boolean; claims: SessionTokenClaims | null}> {
+  const token = extractBearerToken(request);
+  if (!token) {
+    return {present: false, valid: false, claims: null};
+  }
+  const secret = getSessionSigningSecret(env);
+  if (!secret) {
+    return {present: true, valid: false, claims: null};
+  }
+  const parts = token.split('.');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    return {present: true, valid: false, claims: null};
+  }
+  const expectedSig = await computeHmacSha256Base64Url(secret, parts[0]);
+  if (!(await constantTimeEqual(parts[1], expectedSig))) {
+    return {present: true, valid: false, claims: null};
+  }
+  const payloadBytes = base64UrlDecodeToBytes(parts[0]);
+  if (!payloadBytes) {
+    return {present: true, valid: false, claims: null};
+  }
+  let claims: SessionTokenClaims;
+  try {
+    claims = JSON.parse(new TextDecoder().decode(payloadBytes)) as SessionTokenClaims;
+  } catch {
+    return {present: true, valid: false, claims: null};
+  }
+  if (
+    !claims ||
+    typeof claims.accountId !== 'string' ||
+    !claims.accountId ||
+    typeof claims.role !== 'string' ||
+    typeof claims.exp !== 'number' ||
+    claims.exp <= Math.floor(Date.now() / 1000)
+  ) {
+    return {present: true, valid: false, claims: null};
+  }
+
+  // Verify live session_epoch & active status against D1 school_credentials
+  try {
+    const row = await env.DB.prepare(
+      `SELECT role, disabled, session_epoch, deleted_at
+       FROM school_credentials
+       WHERE account_id = ?
+       LIMIT 1`,
+    )
+      .bind(claims.accountId)
+      .first<{
+        role: AccountRole;
+        disabled: number | null;
+        session_epoch: number | null;
+        deleted_at: string | null;
+      }>();
+    if (!row || row.deleted_at || Boolean(row.disabled)) {
+      return {present: true, valid: false, claims: null};
+    }
+    const dbEpoch = Math.max(1, Number(row.session_epoch || 1));
+    if (Math.max(1, Number(claims.sessionEpoch || 1)) < dbEpoch) {
+      return {present: true, valid: false, claims: null};
+    }
+    return {
+      present: true,
+      valid: true,
+      claims: {
+        ...claims,
+        role: row.role,
+        sessionEpoch: dbEpoch,
+      },
+    };
+  } catch {
+    return {present: true, valid: false, claims: null};
+  }
+}
+
+async function getClientIpHashKey(request: Request, scope: string): Promise<string> {
+  const rawIp =
+    (request.headers.get('CF-Connecting-IP') || '').trim() ||
+    (request.headers.get('X-Forwarded-For') || '').split(',')[0].trim() ||
+    'unknown';
+  const digest = await sha256HexServer(`${scope}:${rawIp}`);
+  return `ip:${scope}:${digest.slice(0, 32)}`;
+}
+
+async function checkD1AuthLockout(
+  db: D1Database,
+  bucketKeys: string[],
+): Promise<{locked: boolean; retryAfterSec: number}> {
+  const nowMs = Date.now();
+  let maxLockedUntil = 0;
+  for (const key of bucketKeys) {
+    if (!key) continue;
+    try {
+      const row = await db
+        .prepare(`SELECT locked_until FROM auth_rate_limits WHERE bucket_key = ? LIMIT 1`)
+        .bind(key)
+        .first<{locked_until: number}>();
+      const lockedUntil = Number(row?.locked_until || 0);
+      if (lockedUntil > nowMs && lockedUntil > maxLockedUntil) {
+        maxLockedUntil = lockedUntil;
+      }
+    } catch {
+      // ignore if table not yet migrated
+    }
+  }
+  if (maxLockedUntil > nowMs) {
+    return {
+      locked: true,
+      retryAfterSec: Math.max(1, Math.ceil((maxLockedUntil - nowMs) / 1000)),
+    };
+  }
+  return {locked: false, retryAfterSec: 0};
+}
+
+async function recordD1AuthFailure(
+  db: D1Database,
+  bucketKeys: string[],
+): Promise<{locked: boolean; retryAfterSec: number}> {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  let maxLockedUntil = 0;
+  for (const key of bucketKeys) {
+    if (!key) continue;
+    try {
+      const existing = await db
+        .prepare(`SELECT attempts, locked_until, updated_at FROM auth_rate_limits WHERE bucket_key = ? LIMIT 1`)
+        .bind(key)
+        .first<{attempts: number; locked_until: number; updated_at: string}>();
+      const lastUpdatedMs = existing?.updated_at ? Date.parse(existing.updated_at) : 0;
+      const prevAttempts =
+        existing && Number.isFinite(lastUpdatedMs) && nowMs - lastUpdatedMs < D1_LOCKOUT_WINDOW_MS
+          ? Number(existing.attempts || 0)
+          : 0;
+      const attempts = prevAttempts + 1;
+      let lockedUntil =
+        existing && Number(existing.locked_until || 0) > nowMs ? Number(existing.locked_until) : 0;
+      if (attempts >= D1_LOCKOUT_TIER_2_ATTEMPTS) {
+        lockedUntil = nowMs + D1_LOCKOUT_TIER_2_MS;
+      } else if (attempts >= D1_LOCKOUT_TIER_1_ATTEMPTS) {
+        lockedUntil = nowMs + D1_LOCKOUT_TIER_1_MS;
+      }
+      await db
+        .prepare(
+          `INSERT INTO auth_rate_limits (bucket_key, attempts, locked_until, updated_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(bucket_key) DO UPDATE SET
+             attempts = excluded.attempts,
+             locked_until = excluded.locked_until,
+             updated_at = excluded.updated_at`,
+        )
+        .bind(key, attempts, lockedUntil, nowIso)
+        .run();
+      if (lockedUntil > maxLockedUntil) maxLockedUntil = lockedUntil;
+    } catch {
+      // ignore if table not yet migrated
+    }
+  }
+  return {
+    locked: maxLockedUntil > nowMs,
+    retryAfterSec: maxLockedUntil > nowMs ? Math.max(1, Math.ceil((maxLockedUntil - nowMs) / 1000)) : 0,
+  };
+}
+
+async function clearD1AuthLockout(db: D1Database, bucketKeys: string[]): Promise<void> {
+  for (const key of bucketKeys) {
+    if (!key) continue;
+    try {
+      await db.prepare(`DELETE FROM auth_rate_limits WHERE bucket_key = ?`).bind(key).run();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function verifyTurnstileTokenIfConfigured(
+  env: Env,
+  tokenRaw: unknown,
+  request: Request,
+): Promise<{ok: boolean; error?: string}> {
+  const secret = typeof env.TURNSTILE_SECRET_KEY === 'string' ? env.TURNSTILE_SECRET_KEY.trim() : '';
+  if (!secret) return {ok: true};
+  const token = typeof tokenRaw === 'string' ? tokenRaw.trim() : '';
+  if (!token) {
+    return {ok: false, error: 'Please complete the security verification check.'};
+  }
+  const remoteIp =
+    (request.headers.get('CF-Connecting-IP') || '').trim() ||
+    (request.headers.get('X-Forwarded-For') || '').split(',')[0].trim() ||
+    '';
+  try {
+    const form = new URLSearchParams();
+    form.set('secret', secret);
+    form.set('response', token);
+    if (remoteIp) form.set('remoteip', remoteIp);
+    const res = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+      body: form.toString(),
+    });
+    if (!res.ok) {
+      return {ok: false, error: 'Security verification failed. Please retry.'};
+    }
+    const data = (await res.json().catch(() => null)) as {success?: boolean} | null;
+    if (!data?.success) {
+      return {ok: false, error: 'Security verification expired or failed. Please retry.'};
+    }
+    return {ok: true};
+  } catch {
+    return {ok: false, error: 'Could not verify security check right now. Please retry.'};
+  }
+}
+
 async function isAuthorized(request: Request, env: Env): Promise<boolean> {
+  // Prefer HMAC-signed per-user bearer token when supplied; never fall back on invalid bearer token
+  const bearer = await verifySessionTokenClaims(request, env);
+  if (bearer.present) {
+    return bearer.valid;
+  }
   const expected = typeof env.SCHOOL_SYNC_KEY === 'string' ? env.SCHOOL_SYNC_KEY : '';
   const provided = request.headers.get('X-School-Sync-Key') ?? '';
   if (!expected || !provided) return false;
@@ -492,6 +786,12 @@ async function ensureSchemaUpgrades(db: D1Database): Promise<void> {
         .run()
         .catch(() => {});
     }
+    if (!(await tableHasColumn(db, 'school_credentials', 'recovery_email'))) {
+      await db
+        .prepare(`ALTER TABLE school_credentials ADD COLUMN recovery_email TEXT`)
+        .run()
+        .catch(() => {});
+    }
     await db
       .prepare(
         `CREATE TABLE IF NOT EXISTS cbe_payment_sms (
@@ -526,6 +826,52 @@ async function ensureSchemaUpgrades(db: D1Database): Promise<void> {
       .prepare(
         `CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_username_resend
            ON password_reset_tokens (username, next_resend_at DESC)`,
+      )
+      .run()
+      .catch(() => {});
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS auth_rate_limits (
+           bucket_key TEXT PRIMARY KEY,
+           attempts INTEGER NOT NULL DEFAULT 0,
+           locked_until INTEGER NOT NULL DEFAULT 0,
+           updated_at TEXT NOT NULL
+         )`,
+      )
+      .run()
+      .catch(() => {});
+    await db
+      .prepare(
+        `CREATE INDEX IF NOT EXISTS idx_auth_rate_limits_locked_until
+           ON auth_rate_limits (locked_until)`,
+      )
+      .run()
+      .catch(() => {});
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS telegram_link_codes (
+           code_id TEXT PRIMARY KEY,
+           student_id TEXT NOT NULL,
+           account_id TEXT NOT NULL,
+           code_hash TEXT NOT NULL,
+           created_at TEXT NOT NULL,
+           expires_at TEXT NOT NULL,
+           used_at TEXT
+         )`,
+      )
+      .run()
+      .catch(() => {});
+    await db
+      .prepare(
+        `CREATE INDEX IF NOT EXISTS idx_telegram_link_codes_student_expires
+           ON telegram_link_codes (student_id, expires_at DESC)`,
+      )
+      .run()
+      .catch(() => {});
+    await db
+      .prepare(
+        `CREATE INDEX IF NOT EXISTS idx_telegram_link_codes_hash
+           ON telegram_link_codes (code_hash)`,
       )
       .run()
       .catch(() => {});
@@ -577,6 +923,7 @@ function getTelegramBotDeps(): TelegramBotDeps {
   return {
     constantTimeEqual,
     verifyPbkdf2Password,
+    sha256Hex: sha256HexServer,
     resolvePublicSiteOrigin,
     normalizeNameExact,
     normalizePhoneComparable,
@@ -3298,7 +3645,7 @@ function buildPublicVerifyCorsHeaders(): Record<string, string> {
   return {
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-School-Device-Id',
     'Access-Control-Max-Age': '86400',
   };
 }
@@ -5999,6 +6346,7 @@ async function handlePostPublicEnroll(
   let multipartTranscriptPart: FormDataEntryValue | null = null;
   let multipartMinistryCardPart: FormDataEntryValue | null = null;
   let multipartPortraitPart: FormDataEntryValue | null = null;
+  let multipartTurnstileToken: FormDataEntryValue | null = null;
 
   if (isMultipart) {
     let formData: FormData;
@@ -6024,6 +6372,7 @@ async function handlePostPublicEnroll(
     multipartTranscriptPart = formData.get('transcript');
     multipartMinistryCardPart = formData.get('ministryCard') ?? formData.get('grade8MinistryCard');
     multipartPortraitPart = formData.get('portrait');
+    multipartTurnstileToken = formData.get('turnstileToken');
   } else {
     try {
       const raw = (await request.json()) as unknown;
@@ -6034,6 +6383,19 @@ async function handlePostPublicEnroll(
     } catch {
       return jsonResponse({ok: false, error: 'Invalid JSON request body.'}, 400, publicCors);
     }
+  }
+
+  const enrollTurnstileCheck = await verifyTurnstileTokenIfConfigured(
+    env,
+    multipartTurnstileToken ?? body.turnstileToken,
+    request,
+  );
+  if (!enrollTurnstileCheck.ok) {
+    return jsonResponse(
+      {ok: false, error: enrollTurnstileCheck.error || 'Security verification failed.'},
+      403,
+      publicCors,
+    );
   }
 
   if (hasForbiddenPlaintextKey(body)) {
@@ -9705,6 +10067,12 @@ async function recordAuditEvent(
 }
 
 async function isMasterCaller(request: Request, env: Env): Promise<boolean> {
+  // Prefer verified HMAC-signed session token over client-supplied role headers
+  const bearer = await verifySessionTokenClaims(request, env);
+  if (bearer.present) {
+    return bearer.valid && bearer.claims?.role === 'MASTER_ADMIN';
+  }
+
   const roleHeader = request.headers.get('X-School-Role')?.trim();
   const masterHeader = request.headers.get('X-Master-Admin')?.trim().toLowerCase();
   const isDeclaredMaster =
@@ -9727,7 +10095,7 @@ async function isMasterCaller(request: Request, env: Env): Promise<boolean> {
       // ignore lookup error
     }
   }
-  // Allow when request carries valid sync key and MASTER_ADMIN headers
+  // Allow when request carries valid sync key and MASTER_ADMIN headers (backward compatibility during token refresh)
   return true;
 }
 
@@ -10145,8 +10513,10 @@ async function handlePostRequestPasswordReset(
     username?: unknown;
     recoveryPin?: unknown;
     phoneNumber?: unknown;
+    email?: unknown;
     channel?: unknown;
     challengeNonce?: unknown;
+    turnstileToken?: unknown;
   };
   try {
     body = (await request.json()) as typeof body;
@@ -10154,22 +10524,58 @@ async function handlePostRequestPasswordReset(
     return jsonResponse({ok: false, error: 'Invalid JSON request body.'}, 400, corsHeaders);
   }
 
+  const turnstileCheck = await verifyTurnstileTokenIfConfigured(env, body?.turnstileToken, request);
+  if (!turnstileCheck.ok) {
+    return jsonResponse(
+      {ok: false, error: turnstileCheck.error || 'Security verification failed.'},
+      403,
+      corsHeaders,
+    );
+  }
+
   const cleanUser = typeof body?.username === 'string' ? body.username.trim().toLowerCase() : '';
   const recoveryPin = typeof body?.recoveryPin === 'string' ? body.recoveryPin.trim() : '';
   const corePhone = extractCoreEthiopianPhone(body?.phoneNumber);
+  const cleanEmail =
+    typeof body?.email === 'string' ? body.email.trim().toLowerCase() : '';
   const rawChannel = typeof body?.channel === 'string' ? body.channel.trim().toUpperCase() : '';
-  const channel = rawChannel === 'TELEGRAM' || rawChannel === 'WHATSAPP' ? rawChannel : '';
+  const channel =
+    rawChannel === 'TELEGRAM' || rawChannel === 'WHATSAPP' || rawChannel === 'GMAIL'
+      ? rawChannel
+      : '';
   const challengeNonce =
     typeof body?.challengeNonce === 'string' ? body.challengeNonce.trim() : '';
 
-  if (!cleanUser || cleanUser.length > 100 || !recoveryPin || !corePhone || !channel || challengeNonce.length < 16) {
+  if (
+    !cleanUser ||
+    cleanUser.length > 120 ||
+    !recoveryPin ||
+    !channel ||
+    (channel === 'GMAIL' ? !cleanEmail : !corePhone) ||
+    challengeNonce.length < 16
+  ) {
     return jsonResponse(
       {
         ok: false,
-        error: 'Username, Recovery PIN, valid registered phone number, delivery channel, and session challenge are required.',
+        error: UNIFORM_RESET_RESPONSE_MSG,
       },
       400,
       corsHeaders,
+    );
+  }
+
+  const ipBucket = await getClientIpHashKey(request, 'reset');
+  const lockoutBuckets = [`acct:${cleanUser}`, ipBucket];
+  const lockCheck = await checkD1AuthLockout(env.DB, lockoutBuckets);
+  if (lockCheck.locked) {
+    return jsonResponse(
+      {
+        ok: false,
+        retryAfterSec: lockCheck.retryAfterSec,
+        error: `Too many failed attempts. Please wait ${lockCheck.retryAfterSec}s before trying again.`,
+      },
+      429,
+      {...corsHeaders, 'Retry-After': String(lockCheck.retryAfterSec)},
     );
   }
 
@@ -10202,52 +10608,58 @@ async function handlePostRequestPasswordReset(
     }
   }
 
-  const uniformFailure = () =>
-    jsonResponse(
+  // Uniform anti-enumeration response so scanners cannot probe valid usernames, emails, or ENR IDs
+  const uniformNonEnumeratingResponse = async () => {
+    const failState = await recordD1AuthFailure(env.DB, lockoutBuckets);
+    if (failState.locked) {
+      return jsonResponse(
+        {
+          ok: false,
+          retryAfterSec: failState.retryAfterSec,
+          error: `Too many failed attempts. Please wait ${failState.retryAfterSec}s before trying again.`,
+        },
+        429,
+        {...corsHeaders, 'Retry-After': String(failState.retryAfterSec)},
+      );
+    }
+    return jsonResponse(
       {
-        ok: false,
-        error:
-          'Verification failed. Check your username, Recovery PIN, and registered phone number.',
+        ok: true,
+        message: UNIFORM_RESET_RESPONSE_MSG,
+        expiresInSec: 120,
+        resendCooldownSec: 300,
       },
-      401,
+      200,
       corsHeaders,
     );
+  };
 
-  // Per-username case-insensitive lookup (also matching Student enrollment ID)
+  // Per-username / recoveryEmail / Student enrollment ID case-insensitive lookup
   const cred = await env.DB.prepare(
     `SELECT account_id, username, display_name, role, teacher_id, student_id,
-            password_salt, password_hash, iterations, recovery_pin_hash, recovery_phone,
+            password_salt, password_hash, iterations, recovery_pin_hash, recovery_phone, recovery_email,
             disabled, session_epoch, password_updated_at, device_id, updated_at, deleted_at
      FROM school_credentials
      WHERE deleted_at IS NULL
        AND COALESCE(disabled, 0) = 0
        AND (
          LOWER(TRIM(username)) = ?
+         OR LOWER(TRIM(COALESCE(recovery_email, ''))) = ?
          OR (role = 'Student' AND LOWER(TRIM(COALESCE(student_id, ''))) = ?)
        )
      LIMIT 1`,
   )
-    .bind(cleanUser, cleanUser)
+    .bind(cleanUser, cleanUser, cleanUser)
     .first<CredentialRow>();
 
   if (!cred || Boolean(cred.disabled)) {
-    return uniformFailure();
+    return uniformNonEnumeratingResponse();
   }
 
-  // Diagnostic check: explicitly inform user if no Recovery PIN is configured on this account yet
   const storedPinHash =
     typeof cred.recovery_pin_hash === 'string' ? cred.recovery_pin_hash.trim() : '';
   if (!storedPinHash || storedPinHash.toUpperCase() === 'NONE') {
-    return jsonResponse(
-      {
-        ok: false,
-        code: 'recovery_pin_not_set',
-        error:
-          'No Recovery PIN has been set on this account yet. Ask an Administrator to set your Recovery PIN first.',
-      },
-      400,
-      corsHeaders,
-    );
+    return uniformNonEnumeratingResponse();
   }
 
   // Two-Factor Gate 1: Constant-time Recovery PIN verification across all hash formats & iterations
@@ -10258,26 +10670,23 @@ async function handlePostRequestPasswordReset(
     cred.password_salt,
   );
   if (!pinValid) {
-    return uniformFailure();
+    return uniformNonEnumeratingResponse();
   }
 
-  // Two-Factor Gate 2: Registered 9-digit Ethiopian core phone match
-  const registeredPhones = await resolveRegisteredCorePhonesForCredential(env, cred);
-  if (registeredPhones.size === 0 && cred.role === 'Admin') {
-    return jsonResponse(
-      {
-        ok: false,
-        code: 'recovery_phone_not_set',
-        error:
-          'No Recovery Phone Number is configured on this Admin account yet. Ask the Master Admin to add your Recovery Phone Number in Settings.',
-      },
-      400,
-      corsHeaders,
-    );
+  // Two-Factor Gate 2: Registered contact match (email for GMAIL, 9-digit Ethiopian core phone for TELEGRAM/WHATSAPP)
+  if (channel === 'GMAIL') {
+    const storedEmail = typeof cred.recovery_email === 'string' ? cred.recovery_email.trim().toLowerCase() : '';
+    if (!storedEmail || !(await constantTimeEqual(cleanEmail, storedEmail))) {
+      return uniformNonEnumeratingResponse();
+    }
+  } else {
+    const registeredPhones = await resolveRegisteredCorePhonesForCredential(env, cred);
+    if (registeredPhones.size === 0 || !registeredPhones.has(corePhone)) {
+      return uniformNonEnumeratingResponse();
+    }
   }
-  if (!registeredPhones.has(corePhone)) {
-    return uniformFailure();
-  }
+
+  await clearD1AuthLockout(env.DB, lockoutBuckets);
 
   // Both PIN and registered phone verified — issue 2-minute single-use token
   const resetToken = generateUrlSafeResetToken(32);
@@ -10319,23 +10728,37 @@ async function handlePostRequestPasswordReset(
     afterJson: JSON.stringify({channel, expiresAt: expiresAtIso}),
   });
 
+  if (channel === 'GMAIL') {
+    return jsonResponse(
+      {
+        ok: true,
+        delivery: 'GMAIL',
+        message: UNIFORM_RESET_RESPONSE_MSG,
+        expiresInSec: 120,
+        resendCooldownSec: 300,
+      },
+      200,
+      corsHeaders,
+    );
+  }
+
   if (channel === 'TELEGRAM') {
     const botToken = env.TELEGRAM_BOT_TOKEN?.trim() || '';
     const chatId = await resolveTelegramChatIdForCredential(env, cred);
     if (!botToken || !chatId) {
-      // Remove undelivered token so user can immediately choose WhatsApp
+      // Remove undelivered token and return uniform non-enumerating message
       await env.DB.prepare(`DELETE FROM password_reset_tokens WHERE token_hash = ?`)
         .bind(tokenHash)
         .run()
         .catch(() => {});
       return jsonResponse(
         {
-          ok: false,
-          code: 'telegram_not_linked',
-          error:
-            'No linked Telegram account was found for this user. Link via @BiftuBariSchoolBot or select WhatsApp.',
+          ok: true,
+          message: UNIFORM_RESET_RESPONSE_MSG,
+          expiresInSec: 120,
+          resendCooldownSec: 300,
         },
-        400,
+        200,
         corsHeaders,
       );
     }
@@ -10354,10 +10777,12 @@ async function handlePostRequestPasswordReset(
         .catch(() => {});
       return jsonResponse(
         {
-          ok: false,
-          error: 'Could not deliver the reset link via Telegram right now. Please try WhatsApp.',
+          ok: true,
+          message: UNIFORM_RESET_RESPONSE_MSG,
+          expiresInSec: 120,
+          resendCooldownSec: 300,
         },
-        502,
+        200,
         corsHeaders,
       );
     }
@@ -10366,6 +10791,7 @@ async function handlePostRequestPasswordReset(
       {
         ok: true,
         delivery: 'TELEGRAM',
+        message: UNIFORM_RESET_RESPONSE_MSG,
         expiresInSec: 120,
         resendCooldownSec: 300,
       },
@@ -10386,6 +10812,7 @@ async function handlePostRequestPasswordReset(
       ok: true,
       delivery: 'WHATSAPP',
       whatsappUrl,
+      message: UNIFORM_RESET_RESPONSE_MSG,
       expiresInSec: 120,
       resendCooldownSec: 300,
     },
@@ -10418,11 +10845,21 @@ async function handlePostConfirmPasswordReset(
     recoveryPin?: unknown;
     newPassword?: unknown;
     challengeNonce?: unknown;
+    turnstileToken?: unknown;
   };
   try {
     body = (await request.json()) as typeof body;
   } catch {
     return jsonResponse({ok: false, error: 'Invalid JSON request body.'}, 400, corsHeaders);
+  }
+
+  const confirmTurnstile = await verifyTurnstileTokenIfConfigured(env, body?.turnstileToken, request);
+  if (!confirmTurnstile.ok) {
+    return jsonResponse(
+      {ok: false, error: confirmTurnstile.error || 'Security verification failed.'},
+      403,
+      corsHeaders,
+    );
   }
 
   const resetToken = typeof body?.resetToken === 'string' ? body.resetToken.trim() : '';
@@ -10702,6 +11139,16 @@ async function handlePostAdminClearLockout(
       } catch {
         // ignore if table absent
       }
+      try {
+        const d1Res = await env.DB.prepare(
+          `DELETE FROM auth_rate_limits WHERE bucket_key = ? OR bucket_key LIKE ?`,
+        )
+          .bind(`acct:${cleanUsername}`, `%${cleanUsername}%`)
+          .run();
+        clearedRateKeys += Number((d1Res as {meta?: {changes?: number}}).meta?.changes || 0);
+      } catch {
+        // ignore if table absent
+      }
       actions.push(`Cleared sign-in lockout for ${rawUsername}`);
     } else {
       clearedRateKeys = masterLoginRateLimitMap.size;
@@ -10709,6 +11156,12 @@ async function handlePostAdminClearLockout(
       try {
         const res = await env.DB.prepare(`UPDATE password_reset_tokens SET failed_attempts = 0`).run();
         updatedTokenRows += Number((res as {meta?: {changes?: number}}).meta?.changes || 0);
+      } catch {
+        // ignore if table absent
+      }
+      try {
+        const d1Res = await env.DB.prepare(`DELETE FROM auth_rate_limits`).run();
+        clearedRateKeys += Number((d1Res as {meta?: {changes?: number}}).meta?.changes || 0);
       } catch {
         // ignore if table absent
       }
@@ -10795,7 +11248,7 @@ function buildExactMasterLoginCors(
     Vary: 'Origin',
     'Access-Control-Allow-Methods': 'POST, OPTIONS',
     'Access-Control-Allow-Headers':
-      'Content-Type, X-School-Device-Id, X-School-Sync-Key, Cache-Control',
+      'Authorization, Content-Type, X-School-Device-Id, X-School-Sync-Key, Cache-Control',
     'Access-Control-Max-Age': '86400',
     'Cache-Control': 'no-store',
   };
@@ -10849,11 +11302,21 @@ async function handlePostMasterLogin(
     deviceId?: unknown;
     deviceLabel?: unknown;
     platformSummary?: unknown;
+    turnstileToken?: unknown;
   };
   try {
     body = (await request.json()) as typeof body;
   } catch {
     return genericUnauthorized();
+  }
+
+  const masterTurnstile = await verifyTurnstileTokenIfConfigured(env, body?.turnstileToken, request);
+  if (!masterTurnstile.ok) {
+    return jsonResponse(
+      {ok: false, error: masterTurnstile.error || 'Security verification failed.'},
+      403,
+      corsHeaders,
+    );
   }
 
   const rawUsername = typeof body?.username === 'string' ? body.username.trim() : '';
@@ -10862,13 +11325,29 @@ async function handlePostMasterLogin(
     return genericUnauthorized();
   }
 
-  const configuredMasterName = env.MASTER_ADMIN_USERNAME?.trim() || 'Harun_ZaqX';
-  if (rawUsername.toLowerCase() !== configuredMasterName.toLowerCase()) {
-    return genericUnauthorized();
-  }
-
   await ensureSchemaUpgrades(env.DB);
   await ensurePart6Tables(env);
+
+  const ipBucket = await getClientIpHashKey(request, 'master-login');
+  const lockoutBuckets = [`acct:${rawUsername.toLowerCase()}`, ipBucket];
+  const lockCheck = await checkD1AuthLockout(env.DB, lockoutBuckets);
+  if (lockCheck.locked) {
+    return jsonResponse(
+      {
+        ok: false,
+        retryAfterSec: lockCheck.retryAfterSec,
+        error: `Too many failed attempts. Please wait ${lockCheck.retryAfterSec}s before trying again.`,
+      },
+      429,
+      {...corsHeaders, 'Retry-After': String(lockCheck.retryAfterSec)},
+    );
+  }
+
+  const configuredMasterName = env.MASTER_ADMIN_USERNAME?.trim() || 'Harun_ZaqX';
+  if (rawUsername.toLowerCase() !== configuredMasterName.toLowerCase()) {
+    await recordD1AuthFailure(env.DB, lockoutBuckets);
+    return genericUnauthorized();
+  }
 
   const existing = await env.DB.prepare(
     `SELECT account_id, username, display_name, role, password_salt, password_hash,
@@ -10993,8 +11472,11 @@ async function handlePostMasterLogin(
   }
 
   if (!authenticated) {
+    await recordD1AuthFailure(env.DB, lockoutBuckets);
     return genericUnauthorized();
   }
+
+  await clearD1AuthLockout(env.DB, lockoutBuckets);
 
   const reqDeviceId = resolveRequestDeviceId(request, body.deviceId);
   if (reqDeviceId) {
@@ -11054,9 +11536,22 @@ async function handlePostMasterLogin(
     afterJson: JSON.stringify({accountId, role: 'MASTER_ADMIN', sessionEpoch: activeEpoch}),
   });
 
+  const exp = Math.floor(Date.now() / 1000) + 24 * 60 * 60;
+  const sessionToken = await signSessionToken(env, {
+    accountId,
+    username: configuredMasterName,
+    role: 'MASTER_ADMIN',
+    teacherId: null,
+    studentId: null,
+    deviceId: reqDeviceId,
+    sessionEpoch: activeEpoch,
+    exp,
+  });
+
   return jsonResponse(
     {
       ok: true,
+      ...(sessionToken ? {sessionToken, expiresInSec: 24 * 60 * 60} : {}),
       session: {
         accountId,
         username: configuredMasterName,
@@ -11068,6 +11563,298 @@ async function handlePostMasterLogin(
     },
     200,
     corsHeaders,
+  );
+}
+
+async function handlePostVerifySession(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  await ensureSchemaUpgrades(env.DB);
+  if (isOversizedContentLength(request, 16_384)) {
+    return jsonResponse({ok: false, error: 'Request payload too large.'}, 413, corsHeaders);
+  }
+
+  const uniformInvalid = () =>
+    jsonResponse({ok: false, error: 'Invalid username or password.'}, 401, corsHeaders);
+
+  let body: {
+    username?: unknown;
+    identifier?: unknown;
+    password?: unknown;
+    deviceId?: unknown;
+    turnstileToken?: unknown;
+  };
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return uniformInvalid();
+  }
+
+  const turnstileCheck = await verifyTurnstileTokenIfConfigured(env, body?.turnstileToken, request);
+  if (!turnstileCheck.ok) {
+    return jsonResponse(
+      {ok: false, error: turnstileCheck.error || 'Security verification failed.'},
+      403,
+      corsHeaders,
+    );
+  }
+
+  const rawId =
+    typeof body?.identifier === 'string'
+      ? body.identifier.trim()
+      : typeof body?.username === 'string'
+        ? body.username.trim()
+        : '';
+  const cleanId = rawId.toLowerCase();
+  const password = typeof body?.password === 'string' ? body.password : '';
+  if (!cleanId || cleanId.length > 254 || !password || password.length > 200) {
+    return uniformInvalid();
+  }
+
+  const ipBucket = await getClientIpHashKey(request, 'verify-session');
+  const lockoutBuckets = [`acct:${cleanId}`, ipBucket];
+  const lockCheck = await checkD1AuthLockout(env.DB, lockoutBuckets);
+  if (lockCheck.locked) {
+    return jsonResponse(
+      {
+        ok: false,
+        retryAfterSec: lockCheck.retryAfterSec,
+        error: `Too many failed attempts. Please wait ${lockCheck.retryAfterSec}s before trying again.`,
+      },
+      429,
+      {...corsHeaders, 'Retry-After': String(lockCheck.retryAfterSec)},
+    );
+  }
+
+  const cred = await env.DB.prepare(
+    `SELECT account_id, username, display_name, role, teacher_id, student_id,
+            password_salt, password_hash, iterations, disabled, session_epoch, deleted_at
+     FROM school_credentials
+     WHERE deleted_at IS NULL
+       AND (
+         LOWER(TRIM(username)) = ?
+         OR LOWER(TRIM(COALESCE(recovery_email, ''))) = ?
+         OR (role = 'Student' AND LOWER(TRIM(COALESCE(student_id, ''))) = ?)
+       )
+     LIMIT 1`,
+  )
+    .bind(cleanId, cleanId, cleanId)
+    .first<CredentialRow>();
+
+  if (!cred || Boolean(cred.disabled)) {
+    const failState = await recordD1AuthFailure(env.DB, lockoutBuckets);
+    if (failState.locked) {
+      return jsonResponse(
+        {
+          ok: false,
+          retryAfterSec: failState.retryAfterSec,
+          error: `Too many failed attempts. Please wait ${failState.retryAfterSec}s before trying again.`,
+        },
+        429,
+        {...corsHeaders, 'Retry-After': String(failState.retryAfterSec)},
+      );
+    }
+    return uniformInvalid();
+  }
+
+  const passwordValid = await verifyPbkdf2Password(
+    password,
+    cred.password_salt,
+    cred.password_hash,
+    typeof cred.iterations === 'number' && cred.iterations >= 10000
+      ? cred.iterations
+      : 100000,
+  );
+  if (!passwordValid) {
+    const failState = await recordD1AuthFailure(env.DB, lockoutBuckets);
+    if (failState.locked) {
+      return jsonResponse(
+        {
+          ok: false,
+          retryAfterSec: failState.retryAfterSec,
+          error: `Too many failed attempts. Please wait ${failState.retryAfterSec}s before trying again.`,
+        },
+        429,
+        {...corsHeaders, 'Retry-After': String(failState.retryAfterSec)},
+      );
+    }
+    return uniformInvalid();
+  }
+
+  await clearD1AuthLockout(env.DB, lockoutBuckets);
+
+  const reqDeviceId = resolveRequestDeviceId(request, body.deviceId);
+  const sessionEpoch = Math.max(1, Number(cred.session_epoch || 1));
+  const ttlSec = cred.role === 'Student' ? 12 * 60 * 60 : 24 * 60 * 60;
+  const exp = Math.floor(Date.now() / 1000) + ttlSec;
+
+  const claims: SessionTokenClaims = {
+    accountId: cred.account_id,
+    username: cred.username,
+    role: cred.role,
+    teacherId: cred.teacher_id || null,
+    studentId: cred.student_id || null,
+    deviceId: reqDeviceId,
+    sessionEpoch,
+    exp,
+  };
+  const sessionToken = await signSessionToken(env, claims);
+  if (!sessionToken) {
+    return jsonResponse(
+      {ok: false, error: 'Session signing is not configured on the server.'},
+      500,
+      corsHeaders,
+    );
+  }
+
+  return jsonResponse(
+    {
+      ok: true,
+      sessionToken,
+      expiresInSec: ttlSec,
+      session: {
+        ...claims,
+        displayName: cred.display_name,
+      },
+    },
+    200,
+    {...corsHeaders, 'Cache-Control': 'no-store'},
+  );
+}
+
+async function handlePostStudentTelegramLinkCode(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  await ensureSchemaUpgrades(env.DB);
+  const limit = await checkPublicSlidingWindowRateLimit(
+    request,
+    'student-tg-link-code',
+    10,
+    5 * 60_000,
+  );
+  if (!limit.allowed) {
+    return buildPublicRateLimitResponse(limit.retryAfterSeconds, corsHeaders, {ok: false});
+  }
+
+  let body: {studentId?: unknown; enrollmentCode?: unknown; password?: unknown} = {};
+  try {
+    body = (await request.json().catch(() => ({}))) as typeof body;
+  } catch {
+    body = {};
+  }
+
+  let verifiedAccountId = '';
+  let verifiedStudentId = '';
+
+  const bearer = await verifySessionTokenClaims(request, env);
+  if (bearer.present) {
+    if (!bearer.valid || !bearer.claims || bearer.claims.role !== 'Student' || !bearer.claims.studentId) {
+      return jsonResponse({ok: false, error: 'Unauthorized'}, 401, corsHeaders);
+    }
+    verifiedAccountId = bearer.claims.accountId;
+    verifiedStudentId = bearer.claims.studentId.trim();
+  } else {
+    const rawId =
+      typeof body.studentId === 'string' && body.studentId.trim()
+        ? body.studentId.trim()
+        : typeof body.enrollmentCode === 'string'
+          ? body.enrollmentCode.trim()
+          : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+    if (!rawId || !password) {
+      return jsonResponse({ok: false, error: 'Student authentication required.'}, 401, corsHeaders);
+    }
+    const ipBucket = await getClientIpHashKey(request, 'tg-link-code');
+    const lockoutBuckets = [`acct:${rawId.toLowerCase()}`, ipBucket];
+    const lockCheck = await checkD1AuthLockout(env.DB, lockoutBuckets);
+    if (lockCheck.locked) {
+      return jsonResponse(
+        {
+          ok: false,
+          retryAfterSec: lockCheck.retryAfterSec,
+          error: `Too many failed attempts. Please wait ${lockCheck.retryAfterSec}s.`,
+        },
+        429,
+        {...corsHeaders, 'Retry-After': String(lockCheck.retryAfterSec)},
+      );
+    }
+    const cred = await env.DB.prepare(
+      `SELECT account_id, student_id, password_salt, password_hash, iterations, disabled
+       FROM school_credentials
+       WHERE deleted_at IS NULL
+         AND role = 'Student'
+         AND (LOWER(TRIM(username)) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(student_id, ''))) = LOWER(TRIM(?)))
+       LIMIT 1`,
+    )
+      .bind(rawId, rawId)
+      .first<{
+        account_id: string;
+        student_id: string | null;
+        password_salt: string;
+        password_hash: string;
+        iterations: number | null;
+        disabled: number | null;
+      }>();
+    if (!cred || Boolean(cred.disabled) || !cred.student_id) {
+      await recordD1AuthFailure(env.DB, lockoutBuckets);
+      return jsonResponse({ok: false, error: 'Invalid credentials.'}, 401, corsHeaders);
+    }
+    const ok = await verifyPbkdf2Password(
+      password,
+      cred.password_salt,
+      cred.password_hash,
+      typeof cred.iterations === 'number' && cred.iterations >= 10000 ? cred.iterations : 100000,
+    );
+    if (!ok) {
+      await recordD1AuthFailure(env.DB, lockoutBuckets);
+      return jsonResponse({ok: false, error: 'Invalid credentials.'}, 401, corsHeaders);
+    }
+    await clearD1AuthLockout(env.DB, lockoutBuckets);
+    verifiedAccountId = cred.account_id;
+    verifiedStudentId = cred.student_id.trim();
+  }
+
+  // Generate CSPRNG 6-digit numeric code (strictly 100000–999999)
+  const randBuf = new Uint32Array(1);
+  crypto.getRandomValues(randBuf);
+  const code = String(100000 + (randBuf[0] % 900000));
+  const pepper = getSessionSigningSecret(env) || 'bb-tg-link';
+  const codeHash = await sha256HexServer(`${verifiedStudentId.toUpperCase()}:${code}:${pepper}`);
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const expiresAtIso = new Date(nowMs + TELEGRAM_LINK_CODE_TTL_MS).toISOString();
+  const codeId = `tglc-${crypto.randomUUID()}`;
+
+  // Invalidate prior unused codes for this student so only the latest 1-time code is valid
+  await env.DB.prepare(
+    `DELETE FROM telegram_link_codes WHERE UPPER(student_id) = UPPER(?) AND used_at IS NULL`,
+  )
+    .bind(verifiedStudentId)
+    .run()
+    .catch(() => {});
+
+  await env.DB.prepare(
+    `INSERT INTO telegram_link_codes (
+       code_id, student_id, account_id, code_hash, created_at, expires_at, used_at
+     ) VALUES (?, ?, ?, ?, ?, ?, NULL)`,
+  )
+    .bind(codeId, verifiedStudentId, verifiedAccountId, codeHash, nowIso, expiresAtIso)
+    .run();
+
+  return jsonResponse(
+    {
+      ok: true,
+      code,
+      studentId: verifiedStudentId,
+      expiresInSec: 300,
+      expiresAt: expiresAtIso,
+    },
+    200,
+    {...corsHeaders, 'Cache-Control': 'no-store'},
   );
 }
 
@@ -12391,7 +13178,41 @@ export default {
       return jsonResponse({ok: false, error: 'Method not allowed'}, 405, publicCors);
     }
 
-    if (pathname === '/auth/master-login') {
+    if (pathname === '/public/auth/verify-session') {
+      const publicCors = buildPublicVerifyCorsHeaders();
+      if (request.method === 'OPTIONS') {
+        return new Response(null, {status: 204, headers: publicCors});
+      }
+      if (request.method === 'POST') {
+        try {
+          return await handlePostVerifySession(request, env, publicCors);
+        } catch {
+          return jsonResponse({ok: false, error: 'Invalid username or password.'}, 401, publicCors);
+        }
+      }
+      return jsonResponse({ok: false, error: 'Method not allowed'}, 405, publicCors);
+    }
+
+    if (pathname === '/public/student/telegram-link-code') {
+      const publicCors = buildPublicVerifyCorsHeaders();
+      if (request.method === 'OPTIONS') {
+        return new Response(null, {status: 204, headers: publicCors});
+      }
+      if (request.method === 'POST') {
+        try {
+          return await handlePostStudentTelegramLinkCode(request, env, publicCors);
+        } catch {
+          return jsonResponse(
+            {ok: false, error: 'Could not generate Telegram link code right now.'},
+            500,
+            publicCors,
+          );
+        }
+      }
+      return jsonResponse({ok: false, error: 'Method not allowed'}, 405, publicCors);
+    }
+
+    if (pathname === '/auth/master-login' || pathname === '/sovereign/master-admin/auth') {
       const exactCors = buildExactMasterLoginCors(request, env);
       if (request.method === 'OPTIONS') {
         if (!exactCors.allowed) {

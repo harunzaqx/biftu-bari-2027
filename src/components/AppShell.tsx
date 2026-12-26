@@ -131,6 +131,7 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
     enrollmentAlert,
     dismissEnrollmentAlert,
     signOut,
+    signOutAndWipeDevice,
     isSyncing,
     isUploading,
     isAutoSyncRunning,
@@ -167,6 +168,7 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [overflowOpen, setOverflowOpen] = useState(false);
+  const [wipeConfirmOpen, setWipeConfirmOpen] = useState(false);
   const [scannerOpen, setScannerOpen] = useState(false);
   const [changePasswordOpen, setChangePasswordOpen] = useState(false);
   const [uploadSheetOpen, setUploadSheetOpen] = useState(false);
@@ -282,7 +284,10 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
 
   // Close overflow menu on outside click
   useEffect(() => {
-    if (!overflowOpen) return;
+    if (!overflowOpen) {
+      setWipeConfirmOpen(false);
+      return;
+    }
     const onClick = (e: MouseEvent) => {
       if (overflowRef.current && !overflowRef.current.contains(e.target as Node)) {
         setOverflowOpen(false);
@@ -2085,6 +2090,58 @@ export const AppShell: React.FC<AppShellProps> = ({children, onOpenSearch}) => {
                       <LogOut className="w-4 h-4 shrink-0" />
                       <span>Sign Out</span>
                     </button>
+
+                    {!wipeConfirmOpen ? (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => setWipeConfirmOpen(true)}
+                        className="w-full min-h-[44px] flex items-start gap-2.5 px-3 py-2 rounded-xl text-xs font-semibold hover:bg-[var(--status-danger-bg)] text-left leading-snug"
+                        style={{color: 'var(--status-danger-text)'}}
+                      >
+                        <Trash2 className="w-4 h-4 shrink-0 mt-0.5" />
+                        <span>Sign Out &amp; Wipe Local Device Cache (Shared PC)</span>
+                      </button>
+                    ) : (
+                      <div
+                        className="mx-1 mt-1 p-2.5 rounded-xl border space-y-2"
+                        style={{
+                          backgroundColor: 'var(--status-danger-bg)',
+                          borderColor: 'var(--status-danger-border)',
+                        }}
+                      >
+                        <p
+                          className="text-[11px] font-semibold leading-snug"
+                          style={{color: 'var(--status-danger-text)'}}
+                        >
+                          Clear all cached student records, keys, and tokens from this PC?
+                        </p>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setWipeConfirmOpen(false);
+                              setOverflowOpen(false);
+                              void signOutAndWipeDevice();
+                            }}
+                            className="flex-1 min-h-[36px] px-2.5 rounded-lg text-[11px] font-bold text-white bg-red-600 hover:bg-red-700"
+                          >
+                            Wipe &amp; Sign Out
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setWipeConfirmOpen(false)}
+                            className="min-h-[36px] px-2.5 rounded-lg text-[11px] font-semibold border"
+                            style={{
+                              borderColor: 'var(--border-subtle)',
+                              color: 'var(--text-primary)',
+                            }}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

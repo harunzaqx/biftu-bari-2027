@@ -1,9 +1,10 @@
-import React, {useMemo, useState} from 'react';
+import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {
   Archive,
   Download,
   History,
   Plus,
+  RefreshCw,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -32,6 +33,7 @@ export const DatabaseView: React.FC = () => {
     deleteClassFolder,
     saveMarksBatch,
     replaceImportedData,
+    syncArchivesNow,
     showToast,
   } = useSchool();
 
@@ -46,6 +48,27 @@ export const DatabaseView: React.FC = () => {
   const [newSection, setNewSection] = useState('B');
   const [newStream, setNewStream] = useState<StreamType>('General');
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [archivesSyncing, setArchivesSyncing] = useState(false);
+  const didAutoSyncArchivesRef = useRef(false);
+
+  const handleSyncArchives = async () => {
+    setArchivesSyncing(true);
+    try {
+      await syncArchivesNow();
+    } finally {
+      setArchivesSyncing(false);
+    }
+  };
+
+  useEffect(() => {
+    if (isAdmin && tab === 'sections' && !didAutoSyncArchivesRef.current) {
+      didAutoSyncArchivesRef.current = true;
+      if (navigator.onLine) {
+        void handleSyncArchives();
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAdmin, tab]);
 
   const years = useMemo(() => {
     const set = new Set<string>([settings.academicYear]);
@@ -432,10 +455,21 @@ export const DatabaseView: React.FC = () => {
           </div>
 
           <section className="bb-card rounded-2xl p-6 space-y-3">
-            <h3 className="text-base font-bold flex items-center gap-2">
-              <Archive className="w-4 h-4" style={{color: 'var(--brand-primary)'}} />
-              Read-Only Academic Archives ({snapshot.academicArchives.length})
-            </h3>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-base font-bold flex items-center gap-2">
+                <Archive className="w-4 h-4" style={{color: 'var(--brand-primary)'}} />
+                Read-Only Academic Archives ({snapshot.academicArchives.length})
+              </h3>
+              <button
+                type="button"
+                disabled={archivesSyncing}
+                onClick={() => void handleSyncArchives()}
+                className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs min-h-[36px] px-3"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${archivesSyncing ? 'animate-spin' : ''}`} />
+                <span>{archivesSyncing ? 'Syncing Archives...' : 'Sync Archives'}</span>
+              </button>
+            </div>
             {snapshot.academicArchives.length === 0 ? (
               <p className="text-sm" style={{color: 'var(--text-muted)'}}>
                 No archived academic years yet. Closing an academic year via the Rollover Wizard stores full section snapshots here.

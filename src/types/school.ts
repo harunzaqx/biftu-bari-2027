@@ -53,6 +53,7 @@ export interface SchoolCredential {
   iterations?: number; // PBKDF2-SHA256 iteration count (defaults to 100000 for legacy records)
   recoveryPinHash: string; // base64 salted hash (salt:hash or salt:hash:iterations) or 'NONE'
   recoveryPhone?: string; // Normalized Ethiopian phone (+251... or 09...) for cloud password reset
+  recoveryEmail?: string; // Normalized lowercase Gmail address for sign-in & password reset
   disabled?: boolean;
   canEnrollStudents?: boolean;
   sessionEpoch?: number;

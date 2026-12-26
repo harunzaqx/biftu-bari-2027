@@ -1127,6 +1127,7 @@ export async function pushRemoteCredentials(
         : {}),
       recoveryPinHash: c.recoveryPinHash || 'NONE',
       ...(c.recoveryPhone?.trim() ? {recoveryPhone: c.recoveryPhone.trim()} : {}),
+      ...(c.recoveryEmail?.trim() ? {recoveryEmail: c.recoveryEmail.trim().toLowerCase()} : {}),
       disabled: Boolean(c.disabled),
       ...(c.role === 'Teacher'
         ? {canEnrollStudents: Boolean(c.canEnrollStudents)}
@@ -1211,6 +1212,7 @@ export async function pushRemoteCredentials(
             password_hash: c.passwordHash,
             recovery_pin_hash: c.recoveryPinHash || 'NONE',
             recovery_phone: c.recoveryPhone?.trim() || null,
+            recovery_email: c.recoveryEmail?.trim().toLowerCase() || null,
             disabled: Boolean(c.disabled),
             session_epoch: Math.max(1, Number(c.sessionEpoch || 1)),
             password_updated_at: c.passwordUpdatedAt,
@@ -1607,7 +1609,7 @@ function mergeRemoteCollections(
     directorOffice?: SchoolDatabaseSnapshot['directorLogs'];
     settings?: SchoolSettings | Array<Partial<SchoolSettings>>;
   },
-  options?: {adoptRemoteIfPureDemo?: boolean},
+  options?: {adoptRemoteIfPureDemo?: boolean; skipArchives?: boolean},
 ): {
   patch: Partial<SchoolDatabaseSnapshot>;
   pulledCount: number;
@@ -1685,9 +1687,12 @@ function mergeRemoteCollections(
   const remoteExamSchedules = filterSincePurge(remote.examSchedules).filter(
     (r) => !isPending('examSchedules', r?.id),
   );
-  const remoteArchives = filterSincePurge(remote.academicArchives).filter(
-    (r) => !isPending('academicArchives', r?.id),
-  );
+  const skipArchives = Boolean(options?.skipArchives);
+  const remoteArchives = skipArchives
+    ? []
+    : filterSincePurge(remote.academicArchives).filter(
+        (r) => !isPending('academicArchives', r?.id),
+      );
   const remoteHistory = filterSincePurge(remote.schoolYearHistory).filter(
     (r) => !isPending('schoolYearHistory', r?.id),
   );
@@ -1781,7 +1786,7 @@ function mergeRemoteCollections(
     if (merged.pulled > 0 || adoptRemoteCleanly) patch.examSchedules = merged.nextList;
     pulledCount += merged.pulled;
   }
-  if (remoteArchives.length > 0 || adoptRemoteCleanly) {
+  if (!skipArchives && (remoteArchives.length > 0 || adoptRemoteCleanly)) {
     const merged = mergeGenericRecordsWithFallbackTime(
       adoptRemoteCleanly ? [] : snapshot.academicArchives,
       remoteArchives,
@@ -1789,6 +1794,18 @@ function mergeRemoteCollections(
     );
     if (merged.pulled > 0 || adoptRemoteCleanly) patch.academicArchives = merged.nextList;
     pulledCount += merged.pulled;
+  }
+  if (
+    !skipArchives &&
+    remote.idCardSnaps &&
+    typeof remote.idCardSnaps === 'object' &&
+    Object.keys(remote.idCardSnaps).length > 0
+  ) {
+    patch.idCardSnaps = {
+      ...(adoptRemoteCleanly ? {} : snapshot.idCardSnaps || {}),
+      ...remote.idCardSnaps,
+    };
+    pulledCount += Object.keys(remote.idCardSnaps).length;
   }
   if (remoteHistory.length > 0 || adoptRemoteCleanly) {
     const merged = mergeGenericRecordsWithFallbackTime(
@@ -2442,7 +2459,9 @@ export async function pushAndPullCloudSync(
   snapshot: SchoolDatabaseSnapshot,
   outbox: SyncOutboxItem[],
   includeCredentials = false,
+  options?: {includeArchives?: boolean},
 ): Promise<SyncResult> {
+  const includeArchives = Boolean(options?.includeArchives);
   const config = snapshot.settings.cloudSync;
   if (!navigator.onLine) {
     return {
@@ -2689,10 +2708,15 @@ export async function pushAndPullCloudSync(
       }
 
       // Phase 2: Pull updated records via GET /sync without overwriting any remaining pending/paused syncOutbox rows
-      const pullSince =
-        !snapshot.settings.isPureDemoSeed && config.lastSyncedAt
-          ? `?since=${encodeURIComponent(config.lastSyncedAt)}`
-          : '';
+      // Exclude heavy historical archives (academicArchives, idCardSnaps) from routine 60s sync ticks
+      const pullParams = new URLSearchParams();
+      if (!snapshot.settings.isPureDemoSeed && config.lastSyncedAt && !includeArchives) {
+        pullParams.set('since', config.lastSyncedAt);
+      }
+      if (!includeArchives) {
+        pullParams.set('exclude', 'academicArchives,idCardSnaps');
+      }
+      const pullSince = pullParams.toString() ? `?${pullParams.toString()}` : '';
       const pullRes = await fetchWithTimeout(
         `${base}/sync${pullSince}`,
         {
@@ -2744,6 +2768,7 @@ export async function pushAndPullCloudSync(
 
       const merged = mergeRemoteCollections(snapshotForMerge, remote, {
         adoptRemoteIfPureDemo: Boolean(snapshotForMerge.settings.isPureDemoSeed),
+        skipArchives: !includeArchives,
       });
       patch = merged.patch;
       pulledCount = merged.pulledCount;
@@ -3633,18 +3658,23 @@ export function buildLocalStudentTrackData(
   };
 }
 
+export type PasswordResetChannel = 'GMAIL' | 'TELEGRAM' | 'WHATSAPP';
+
 export interface RequestCloudPasswordResetPayload {
   username: string;
   recoveryPin: string;
-  phoneNumber: string;
-  channel: 'TELEGRAM' | 'WHATSAPP';
+  phoneNumber?: string;
+  email?: string;
+  channel: PasswordResetChannel;
   challengeNonce: string;
+  turnstileToken?: string;
 }
 
 export interface RequestCloudPasswordResetResult {
   ok: boolean;
-  delivery?: 'TELEGRAM' | 'WHATSAPP';
+  delivery?: PasswordResetChannel;
   whatsappUrl?: string;
+  maskedEmail?: string;
   expiresInSec?: number;
   resendCooldownSec?: number;
   retryAfterSec?: number;
@@ -3684,6 +3714,7 @@ export async function requestCloudPasswordReset(
       ok: true,
       delivery: data.delivery,
       whatsappUrl: data.whatsappUrl,
+      maskedEmail: data.maskedEmail,
       expiresInSec: data.expiresInSec ?? 120,
       resendCooldownSec: data.resendCooldownSec ?? 300,
     };

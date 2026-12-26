@@ -37,6 +37,10 @@ type StoredSyncOutboxItem = SyncOutboxItem & {
 type StoredSnapshotRecord = Omit<SchoolDatabaseSnapshot, 'syncOutbox'> & {
   syncOutbox: StoredSyncOutboxItem[];
   encryptedCredentials?: EncryptedVaultEnvelope;
+  encryptedStudents?: EncryptedVaultEnvelope;
+  encryptedMarks?: EncryptedVaultEnvelope;
+  encryptedAttendance?: EncryptedVaultEnvelope;
+  encryptedDirectorLogs?: EncryptedVaultEnvelope;
 };
 
 export interface OfflineAuthLockoutEntry {
@@ -433,16 +437,80 @@ export async function loadSnapshotFromStorageWithStatus(
             needsMigrationEncrypt = true;
           }
 
+          const decryptArrayField = async <T,>(
+            envelope: unknown,
+            legacyPlaintext: unknown,
+          ): Promise<{items: T[]; migrated: boolean}> => {
+            if (isEncryptedVaultEnvelope(envelope)) {
+              try {
+                const parsed = await decryptWithDeviceKey<T[]>(envelope);
+                return {items: Array.isArray(parsed) ? parsed : [], migrated: false};
+              } catch {
+                return {items: [], migrated: false};
+              }
+            }
+            if (Array.isArray(legacyPlaintext)) {
+              return {items: legacyPlaintext as T[], migrated: legacyPlaintext.length > 0};
+            }
+            return {items: [], migrated: false};
+          };
+
+          const [studentsRes, marksRes, attendanceRes, directorLogsRes] = await Promise.all([
+            decryptArrayField<SchoolDatabaseSnapshot['students'][number]>(
+              record.encryptedStudents,
+              record.students,
+            ),
+            decryptArrayField<SchoolDatabaseSnapshot['marks'][number]>(
+              record.encryptedMarks,
+              record.marks,
+            ),
+            decryptArrayField<SchoolDatabaseSnapshot['attendance'][number]>(
+              record.encryptedAttendance,
+              record.attendance,
+            ),
+            decryptArrayField<SchoolDatabaseSnapshot['directorLogs'][number]>(
+              record.encryptedDirectorLogs,
+              record.directorLogs,
+            ),
+          ]);
+
+          if (
+            studentsRes.migrated ||
+            marksRes.migrated ||
+            attendanceRes.migrated ||
+            directorLogsRes.migrated
+          ) {
+            needsMigrationEncrypt = true;
+          }
+
           const decryptedOutbox = await decryptSyncOutboxItems(record.syncOutbox);
-          const {encryptedCredentials: _omitEnc, ...cleanBase} = record;
+          const {
+            encryptedCredentials: _omitEnc,
+            encryptedStudents: _omitStu,
+            encryptedMarks: _omitMarks,
+            encryptedAttendance: _omitAtt,
+            encryptedDirectorLogs: _omitDir,
+            ...cleanBase
+          } = record;
           void _omitEnc;
+          void _omitStu;
+          void _omitMarks;
+          void _omitAtt;
+          void _omitDir;
           const hydrated: SchoolDatabaseSnapshot = {
             ...cleanBase,
             credentials: decryptedCreds,
+            students: studentsRes.items,
+            marks: marksRes.items,
+            attendance: attendanceRes.items,
+            directorLogs: directorLogsRes.items,
             syncOutbox: decryptedOutbox,
           };
           if (needsMigrationEncrypt) {
-            void saveSnapshotToStorage(hydrated);
+            void saveSnapshotToStorage(hydrated, {
+              preserveCredentialsVault:
+                decryptedCreds.length === 0 && isEncryptedVaultEnvelope(vaultEntry),
+            });
           }
           return {status: 'loaded', snapshot: hydrated};
         }
@@ -517,12 +585,23 @@ export async function saveSnapshotToStorage(
 
   let db: IDBDatabase | null = null;
   try {
-    const encryptedCredentials = options?.preserveCredentialsVault
-      ? null
-      : await encryptWithDeviceKey(Array.isArray(payload.credentials) ? payload.credentials : []);
-    const encryptedOutbox = await encryptSyncOutboxItems(
-      Array.isArray(payload.syncOutbox) ? payload.syncOutbox : [],
-    );
+    const [
+      encryptedCredentials,
+      encryptedStudents,
+      encryptedMarks,
+      encryptedAttendance,
+      encryptedDirectorLogs,
+      encryptedOutbox,
+    ] = await Promise.all([
+      options?.preserveCredentialsVault
+        ? Promise.resolve(null)
+        : encryptWithDeviceKey(Array.isArray(payload.credentials) ? payload.credentials : []),
+      encryptWithDeviceKey(Array.isArray(payload.students) ? payload.students : []),
+      encryptWithDeviceKey(Array.isArray(payload.marks) ? payload.marks : []),
+      encryptWithDeviceKey(Array.isArray(payload.attendance) ? payload.attendance : []),
+      encryptWithDeviceKey(Array.isArray(payload.directorLogs) ? payload.directorLogs : []),
+      encryptSyncOutboxItems(Array.isArray(payload.syncOutbox) ? payload.syncOutbox : []),
+    ]);
 
     db = await openDB(3000);
     await new Promise<void>((resolve, reject) => {
@@ -533,6 +612,14 @@ export async function saveSnapshotToStorage(
         const storedPayload: StoredSnapshotRecord = {
           ...payload,
           credentials: [], // NEVER persist plaintext credentials in snapshot_v1
+          students: [], // Encrypted at rest via encryptedStudents
+          marks: [], // Encrypted at rest via encryptedMarks
+          attendance: [], // Encrypted at rest via encryptedAttendance
+          directorLogs: [], // Encrypted at rest via encryptedDirectorLogs
+          encryptedStudents,
+          encryptedMarks,
+          encryptedAttendance,
+          encryptedDirectorLogs,
           syncOutbox: finalOutbox,
         };
         store.put(storedPayload, SNAPSHOT_KEY);
@@ -808,7 +895,25 @@ async function readSnapshotStrictlyReadOnly(): Promise<{
           req.onerror = () => finish(null);
         });
         if (idbSnap && idbSnap.settings) {
-          return {hasLocalDb: true, snapshot: idbSnap};
+          const stored = idbSnap as StoredSnapshotRecord;
+          let students = Array.isArray(stored.students) ? stored.students : [];
+          if (isEncryptedVaultEnvelope(stored.encryptedStudents)) {
+            try {
+              const dec = await decryptWithDeviceKey<SchoolDatabaseSnapshot['students']>(
+                stored.encryptedStudents,
+              );
+              students = Array.isArray(dec) ? dec : [];
+            } catch {
+              students = [];
+            }
+          }
+          return {
+            hasLocalDb: true,
+            snapshot: {
+              ...idbSnap,
+              students,
+            },
+          };
         }
       }
     } catch {
@@ -991,3 +1096,67 @@ export async function saveAssistantMemoryToCache(
     // ignore quota errors
   }
 }
+
+function deleteIndexedDbByName(name: string, timeoutMs = 1500): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof indexedDB === 'undefined') {
+      resolve();
+      return;
+    }
+    let settled = false;
+    const finish = () => {
+      if (!settled) {
+        settled = true;
+        if (timer !== null && typeof window !== 'undefined') {
+          window.clearTimeout(timer);
+        }
+        resolve();
+      }
+    };
+    const timer =
+      typeof window !== 'undefined' ? window.setTimeout(finish, timeoutMs) : null;
+    try {
+      const req = indexedDB.deleteDatabase(name);
+      req.onsuccess = finish;
+      req.onerror = finish;
+      req.onblocked = finish;
+    } catch {
+      finish();
+    }
+  });
+}
+
+/**
+ * Shared-device / computer-lab wipe: clears localStorage, sessionStorage,
+ * both school IndexedDB databases (`biftu_bari_school_db` & `biftu_bari_keystore`),
+ * and all Cache Storage buckets.
+ */
+export async function wipeAllLocalDeviceData(): Promise<void> {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.clear();
+    }
+  } catch {
+    // ignore storage errors
+  }
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.clear();
+    }
+  } catch {
+    // ignore storage errors
+  }
+  await Promise.allSettled([
+    deleteIndexedDbByName(DB_NAME),
+    deleteIndexedDbByName('biftu_bari_keystore'),
+  ]);
+  try {
+    if (typeof caches !== 'undefined' && typeof caches.keys === 'function') {
+      const keys = await caches.keys();
+      await Promise.allSettled(keys.map((key) => caches.delete(key)));
+    }
+  } catch {
+    // ignore cache storage errors
+  }
+}
+

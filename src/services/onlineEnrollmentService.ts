@@ -325,6 +325,7 @@ export type SubmitPublicEnrollmentPayload =
         passwordSalt: string;
         passwordHash: string;
       };
+      turnstileToken?: string;
     })
   | {
       studentType: 'Promoted' | 'Repeated';
@@ -335,6 +336,7 @@ export type SubmitPublicEnrollmentPayload =
       receiptBlob?: Blob;
       receiptFileName?: string;
       receiptDataUrl?: string;
+      turnstileToken?: string;
     };
 
 export async function submitPublicEnrollment(
@@ -420,6 +422,9 @@ export async function submitPublicEnrollment(
       if (finalReceipt) {
         formData.append('receipt', finalReceipt, receiptFileName || 'receipt.webp');
       }
+    }
+    if (payload.turnstileToken) {
+      formData.append('turnstileToken', payload.turnstileToken);
     }
 
     const res = await fetchWithTimeout(

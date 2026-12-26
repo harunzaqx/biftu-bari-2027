@@ -15,6 +15,7 @@ import {
   KeyRound,
   Loader2,
   Lock,
+  Mail,
   MessageCircle,
   Phone,
   QrCode,
@@ -33,6 +34,7 @@ import {
   confirmCloudPasswordReset,
   normalizeEndpoint,
   requestCloudPasswordReset,
+  type PasswordResetChannel,
 } from '../services/syncEngine';
 import type {CloudSyncConfig} from '../types/school';
 import {
@@ -68,6 +70,7 @@ import {
   type TelegramWebAppAuthResult,
 } from '../utils/telegramWebApp';
 import {OfflineStatusBanner} from './OfflineStatusBanner';
+import {TurnstileWidget} from './TurnstileWidget';
 
 type SignInLang = 'en' | 'om' | 'am';
 
@@ -118,12 +121,12 @@ const SIGNIN_COPY: Record<
   en: {
     tagline: 'Learning • Leadership • Excellence',
     subtitle: 'M.B. Sad. 2ffaa Biiftuu Barii • Kore Woreda',
-    usernameLabel: 'Username or Student ID',
+    usernameLabel: 'Username, Gmail, or Student ID',
     passwordLabel: 'Password',
     signInBtn: 'Sign In to Portal',
     forgotBtn: 'Forgot password?',
     offlineRecoveryMsg:
-      'Password recovery requires an active internet connection so your Recovery PIN, registered phone number, and single-use reset link can be verified securely with the school cloud.',
+      'Password recovery requires an active internet connection so your Recovery PIN, registered Gmail or phone number, and single-use reset link can be verified securely with the school cloud.',
     recoveryPinNotSetMsg:
       'No Recovery PIN has been set on this account yet. Ask an Administrator to set your Recovery PIN first.',
     recoveryPhoneNotSetMsg:
@@ -139,27 +142,23 @@ const SIGNIN_COPY: Record<
     aboutTitle: 'About Biftu Bari Secondary School',
     aboutBody: 'Kore Woreda, West Arsi Zone, Oromia • Grades 9–12 & Digital Campus',
     resetGuideTitle: 'How to Reset a Forgotten Password',
-    resetGuideBody: 'Cloud-only recovery via Recovery PIN, registered phone & 2-min reset link...',
+    resetGuideBody: 'Cloud-only recovery via Gmail, Telegram, or WhatsApp & 2-min link...',
     resetGuideSteps: [
       {
+        title: 'Sign In With Username or Gmail + Password',
+        body: 'You can log in anytime using either your Username/Student ID or your registered Gmail address together with your password.',
+      },
+      {
         title: 'Connect to the Internet (Online Required)',
-        body: 'Password recovery only works when connected to the internet so your credentials sync safely with the school cloud.',
+        body: 'Password recovery only works online so your Recovery PIN, registered Gmail or phone number, and single-use link verify securely with the school cloud.',
       },
       {
-        title: 'Verify Recovery PIN + Registered Phone Number',
-        body: `Tap Forgot Password, enter your Username, Recovery PIN, and the Phone Number registered on your account, and choose Telegram (${OFFICIAL_TELEGRAM_BOT_HANDLE}) or WhatsApp.`,
+        title: 'Verify PIN + Choose Gmail, Telegram, or WhatsApp',
+        body: `Tap Forgot password?, enter your Username or Gmail, your Recovery PIN, and your Registered Gmail or Phone Number, then choose Send via Gmail, Send via Telegram Bot (${OFFICIAL_TELEGRAM_BOT_HANDLE}), or Send via WhatsApp.`,
       },
       {
-        title: 'Open the 2-Minute Reset Link',
-        body: 'Open the single-use link sent to your Telegram or WhatsApp within 2 minutes (if it expires, you can request a new link after the 5-minute security cooldown).',
-      },
-      {
-        title: 'Confirm PIN & Set New Password',
-        body: 'Re-enter your Recovery PIN and create a strong new password—all other devices are signed out automatically for your safety.',
-      },
-      {
-        title: 'No Recovery PIN Set Yet?',
-        body: 'Contact the School Administrator / IT Office in person to reset your account and configure your Recovery PIN.',
+        title: 'Open the 2-Minute Reset Link & Confirm PIN',
+        body: 'Open the single-use link within 2 minutes (with a 5-minute resend cooldown), re-enter your Recovery PIN, and set your new password.',
       },
     ],
     footerLine: 'Quality Education • Academic Excellence • Bright Future',
@@ -167,12 +166,12 @@ const SIGNIN_COPY: Record<
   om: {
     tagline: 'Barnoota • Hoggansa • Caalmaa',
     subtitle: 'M.B. Sad. 2ffaa Biiftuu Barii • Aanaa Koree',
-    usernameLabel: 'Maqaa Fayyadamaa ykn ID Barataa',
+    usernameLabel: 'Maqaa Fayyadamaa, Gmail ykn ID Barataa',
     passwordLabel: 'Jecha Icciitii',
     signInBtn: 'Gara Poortaaliitti Seeni',
     forgotBtn: 'Jecha icciitii irraanfattee?',
     offlineRecoveryMsg:
-      "Deebisaan jecha icciitii interneetii hojjetu barbaada; Koodiin Recovery PIN, lakkoofsi bilbilaa galmaa'eefi liinkiin yeroo tokkoof qofa tajaajilu duumessa mana barumsaa waliin nageenyaan mirkanaa'uu qaba.",
+      "Deebisaan jecha icciitii interneetii hojjetu barbaada; Koodiin Recovery PIN, Gmail ykn lakkoofsi bilbilaa galmaa'eefi liinkiin yeroo tokkoof qofa tajaajilu duumessa mana barumsaa waliin nageenyaan mirkanaa'uu qaba.",
     recoveryPinNotSetMsg:
       "Herrega kanaaf Recovery PIN hanga ammaatti hin qindeeffamne. Bulchaan Mana Barumsaa jalqaba Recovery PIN akka siif kaa'u gaafadhu.",
     recoveryPhoneNotSetMsg:
@@ -188,27 +187,23 @@ const SIGNIN_COPY: Record<
     aboutTitle: 'Waa\'ee M.B. Sad. 2ffaa Biiftuu Barii',
     aboutBody: 'Aanaa Koree, Godina Arsii Lixaa, Oromiyaa • Kutaa 9–12 & Kaampaasii Dijitaalaa',
     resetGuideTitle: 'Akkaataa Jecha Icchitii Dagatame Deebisan',
-    resetGuideBody: "Recovery PIN, lakkoofsa bilbilaa galmaa'ee fi geessituu daqiiqaa 2 tiin...",
+    resetGuideBody: "Gmail, Telegram ykn WhatsApp fi geessituu daqiiqaa 2 tiin...",
     resetGuideSteps: [
       {
+        title: 'Maqaa Fayyadamaa ykn Gmail + Jecha Icciitiitiin Seeni',
+        body: "Yeroo kamiyyuu Maqaa Fayyadamaa/ID Barataa ykn teessoo Gmail galmaa'e jecha icciitii kee waliin fayyadamtee seenuu dandeessa.",
+      },
+      {
         title: 'Interneetii Waliin Walqabsiisi (Online Barbaachisaadha)',
-        body: 'Deebisaan jecha icchitii kan hojjetu yeroo interneetii qabaattu qofa; kunis ragaan kee duumessa mana barumsaa waliin nageenyaan akka wal-simu godha.',
+        body: "Deebisaan jecha icciitii online qofa hojjeta; Recovery PIN, Gmail ykn lakkoofsi bilbilaa galmaa'eefi geessituun yeroo tokkoo duumessa mana barumsaa waliin nageenyaan mirkanaa'u.",
       },
       {
-        title: 'Recovery PIN + Lakkoofsa Bilbilaa Galmaa\'e Mirkaneessi',
-        body: `\"Jecha icciitii irraanfattee?\" tuqi, Maqaa Fayyadamaa, Recovery PIN fi Lakkoofsa Bilbilaa herrega keerratti galmaa'e galchi; itti aansuun Telegram (${OFFICIAL_TELEGRAM_BOT_HANDLE}) ykn WhatsApp filadhu.`,
+        title: 'PIN Mirkaneessii Gmail, Telegram ykn WhatsApp Filadhu',
+        body: `\"Jecha icciitii irraanfattee?\" tuqi, Maqaa Fayyadamaa ykn Gmail, Recovery PIN fi Gmail ykn Lakkoofsa Bilbilaa galmaa'e galchi; itti aansuun Gmail, Telegram (${OFFICIAL_TELEGRAM_BOT_HANDLE}) ykn WhatsApp filadhu.`,
       },
       {
-        title: 'Geessituu (Link) Daqiiqaa 2 Bani',
-        body: 'Geessituu yeroo tokkoof qofa tajaajilu kan gara Telegram ykn WhatsApp keetiitti ergame daqiiqaa 2 keessatti bani (yoo yeroon irra darbe daqiiqaa 5 booda haarawa gaafachuu dandeessa).',
-      },
-      {
-        title: 'PIN Mirkaneessii Jecha Icchitii Haaraa Kaa\'i',
-        body: 'Recovery PIN kee irra deebi\'ii galchiitii jecha icchitii cimaa haaraa uumi—nageenya keetiif meeshaaleen biroon hundi ofumaan keessaa bahu.',
-      },
-      {
-        title: 'Recovery PIN Hanga Ammaatti Hin Kaa\'amnee?',
-        body: 'Herrega kee deebisuufi Recovery PIN qindeessuuf qaamaan Bulchaa Mana Barumsaa / Waajjira IT qunnami.',
+        title: 'Geessituu Daqiiqaa 2 Baniitii PIN Mirkaneessi',
+        body: "Geessituu yeroo tokkoof qofa tajaajilu daqiiqaa 2 keessatti bani (daqiiqaa 5 booda haarawa gaafachuu dandeessa), Recovery PIN irra deebi'ii galchiitii jecha icciitii haaraa kaa'i.",
       },
     ],
     footerLine: 'Barnoota Qulqullina Qabu • Caalmaa Barnootaa • Egeree Ifa',
@@ -216,12 +211,12 @@ const SIGNIN_COPY: Record<
   am: {
     tagline: 'ትምህርት • አመራር • ልህቀት',
     subtitle: 'ቢፍቱ ባሪ ሁለተኛ ደረጃ ት/ቤት • ኮሬ ወረዳ',
-    usernameLabel: 'የተጠቃሚ ስም ወይም የተማሪ መለያ',
+    usernameLabel: 'የተጠቃሚ ስም፣ Gmail ወይም የተማሪ መለያ',
     passwordLabel: 'የይለፍ ቃል',
     signInBtn: 'ወደ ፖርታል ይግቡ',
     forgotBtn: 'የይለፍ ቃል ረስተዋል?',
     offlineRecoveryMsg:
-      'የይለፍ ቃል መመለስ የማገገሚያ ፒንዎ፣ የተመዘገበው ስልክ ቁጥርዎ እና አንድ ጊዜ ብቻ የሚያገለግለው ሊንክ ከት/ቤቱ ክላውድ ጋር በደህንነት እንዲረጋገጡ ንቁ የኢንተርኔት ግንኙነት ያስፈልገዋል።',
+      'የይለፍ ቃል መመለስ የማገገሚያ ፒንዎ፣ የተመዘገበው Gmail ወይም ስልክ ቁጥርዎ እና አንድ ጊዜ ብቻ የሚያገለግለው ሊንክ ከት/ቤቱ ክላውድ ጋር በደህንነት እንዲረጋገጡ ንቁ የኢንተርኔት ግንኙነት ያስፈልገዋል።',
     recoveryPinNotSetMsg:
       'ለዚህ አካውንት ገና Recovery PIN አልተዘጋጀም። መጀመሪያ አስተዳዳሪው Recovery PIN እንዲያዘጋጅልዎ ይጠይቁ።',
     recoveryPhoneNotSetMsg:
@@ -237,27 +232,23 @@ const SIGNIN_COPY: Record<
     aboutTitle: 'ስለ ቢፍቱ ባሪ ሁለተኛ ደረጃ ትምህርት ቤት',
     aboutBody: 'ኮሬ ወረዳ፣ ምዕራብ አርሲ ዞን፣ ኦሮሚያ • ከ9ኛ–12ኛ ክፍል እና ዲጂታል ካምፓስ',
     resetGuideTitle: 'የተረሳ የይለፍ ቃል እንዴት መቀየር ይቻላል',
-    resetGuideBody: 'በRecovery PIN፣ በተመዘገበ ስልክ ቁጥር እና ባለ 2 ደቂቃ ሊንክ...',
+    resetGuideBody: 'በGmail፣ Telegram ወይም WhatsApp እና ባለ 2 ደቂቃ ሊንክ...',
     resetGuideSteps: [
       {
+        title: 'በተጠቃሚ ስም ወይም Gmail + የይለፍ ቃል ይግቡ',
+        body: 'በማንኛውም ጊዜ የተጠቃሚ ስምዎን/የተማሪ መለያዎን ወይም የተመዘገበውን Gmail አድራሻዎን ከይለፍ ቃልዎ ጋር ተጠቅመው መግባት ይችላሉ።',
+      },
+      {
         title: 'ከኢንተርኔት ጋር ይገናኙ (ኦንላይን ግዴታ ነው)',
-        body: 'የይለፍ ቃል መመለስ የሚሰራው መረጃዎ ከት/ቤቱ ክላውድ ጋር በደህንነት እንዲመሳሰል ኢንተርኔት ሲኖር ብቻ ነው።',
+        body: 'የይለፍ ቃል መመለስ Recovery PIN፣ የተመዘገበው Gmail ወይም ስልክ ቁጥር እና አንድ ጊዜ ብቻ የሚያገለግለው ሊንክ ከት/ቤቱ ክላውድ ጋር በደህንነት እንዲረጋገጡ ኢንተርኔት ሲኖር ብቻ ይሰራል።',
       },
       {
-        title: 'Recovery PIN እና የተመዘገበ ስልክ ቁጥር ያረጋግጡ',
-        body: `\"የይለፍ ቃል ረስተዋል?\" የሚለውን ይንኩ፣ የተጠቃሚ ስምዎን፣ Recovery PIN እና በአካውንትዎ የተመዘገበውን ስልክ ቁጥር ያስገቡ፣ ከዚያ Telegram (${OFFICIAL_TELEGRAM_BOT_HANDLE}) ወይም WhatsApp ይምረጡ።`,
+        title: 'PIN ያረጋግጡ እና Gmail፣ Telegram ወይም WhatsApp ይምረጡ',
+        body: `\"የይለፍ ቃል ረስተዋል?\" የሚለውን ይንኩ፣ የተጠቃሚ ስምዎን ወይም Gmail፣ Recovery PIN እና የተመዘገበውን Gmail ወይም ስልክ ቁጥር ያስገቡ፣ ከዚያ Gmail፣ Telegram (${OFFICIAL_TELEGRAM_BOT_HANDLE}) ወይም WhatsApp ይምረጡ።`,
       },
       {
-        title: 'ባለ 2 ደቂቃ የመቀየሪያ ሊንክ ይክፈቱ',
-        body: 'ወደ Telegram ወይም WhatsApp የተላከውን አንድ ጊዜ ብቻ የሚያገለግል ሊንክ በ2 ደቂቃ ውስጥ ይክፈቱ (ጊዜው ካለፈበት ከ5 ደቂቃ የደህንነት ጥበቃ በኋላ አዲስ ሊንክ መጠየቅ ይችላሉ)።',
-      },
-      {
-        title: 'PIN ያረጋግጡ እና አዲስ የይለፍ ቃል ያዘጋጁ',
-        body: 'Recovery PINዎን በድጋሚ ያስገቡ እና ጠንካራ አዲስ የይለፍ ቃል ይፍጠሩ—ለደህንነትዎ ሲባል ሁሉም ሌሎች መሣሪያዎች በራስ-ሰር ይወጣሉ።',
-      },
-      {
-        title: 'Recovery PIN ገና አልተዘጋጀልዎትም?',
-        body: 'አካውንትዎን ለመቀየር እና Recovery PIN ለማዘጋጀት በአካል የት/ቤቱን አስተዳዳሪ / የIT ቢሮ ያነጋግሩ።',
+        title: 'ባለ 2 ደቂቃ ሊንክ ይክፈቱ እና PIN ያረጋግጡ',
+        body: 'አንድ ጊዜ ብቻ የሚያገለግለውን ሊንክ በ2 ደቂቃ ውስጥ ይክፈቱ (ከ5 ደቂቃ በኋላ አዲስ ሊንክ መጠየቅ ይቻላል)፣ Recovery PINዎን በድጋሚ ያስገቡ እና አዲስ የይለፍ ቃል ያዘጋጁ።',
       },
     ],
     footerLine: 'ጥራት ያለው ትምህርት • የትምህርት ልህቀት • ብሩህ ተስፋ',
@@ -370,10 +361,16 @@ export const SignInPage: React.FC = () => {
   // Forgot / Restore password state (Cloud-only two-step reset wizard)
   const [resetStep, setResetStep] = useState<'request' | 'confirm'>('request');
   const [resetPhone, setResetPhone] = useState('');
-  const [resetChannel, setResetChannel] = useState<'TELEGRAM' | 'WHATSAPP'>('TELEGRAM');
+  const [resetEmail, setResetEmail] = useState('');
+  const [resetChannel, setResetChannel] = useState<PasswordResetChannel>('GMAIL');
+  const [signInTurnstileToken, setSignInTurnstileToken] = useState('');
+  const [signInTurnstileResetKey, setSignInTurnstileResetKey] = useState(0);
+  const [resetTurnstileToken, setResetTurnstileToken] = useState('');
+  const [resetTurnstileResetKey, setResetTurnstileResetKey] = useState(0);
   const [resetDeliveryResult, setResetDeliveryResult] = useState<{
-    delivery: 'TELEGRAM' | 'WHATSAPP';
+    delivery: PasswordResetChannel;
     whatsappUrl?: string;
+    maskedEmail?: string;
   } | null>(null);
   const [resetResendUntilMs, setResetResendUntilMs] = useState<number>(() => {
     try {
@@ -559,13 +556,19 @@ export const SignInPage: React.FC = () => {
         normalizeEndpoint(settings.cloudSync.endpointUrl) ||
         normalizeEndpoint(resolveCloudflareSyncUrl()) ||
         normalizeEndpoint(cloudUrlInput);
-      const result = await signIn(username, password, effectiveEndpoint || undefined);
+      const result = await signIn(
+        username,
+        password,
+        effectiveEndpoint || undefined,
+        signInTurnstileToken || undefined,
+      );
       if (!result.ok) {
         setError(result.message);
       } else {
         setPassword('');
       }
     } finally {
+      setSignInTurnstileResetKey((k) => k + 1);
       setBusy(false);
     }
   };
@@ -677,7 +680,7 @@ export const SignInPage: React.FC = () => {
     return () => window.clearInterval(id);
   }, [resetStep, resetLinkExpiresAtMs]);
 
-  const handleRequestResetLink = async (channel: 'TELEGRAM' | 'WHATSAPP') => {
+  const handleRequestResetLink = async (channel: PasswordResetChannel) => {
     hideAllSensitive();
     setError('');
     setSuccess('');
@@ -695,8 +698,21 @@ export const SignInPage: React.FC = () => {
     const cleanUser = username.trim();
     const cleanPin = recoveryCode.trim();
     const cleanPhone = resetPhone.trim();
-    if (!cleanUser || !cleanPin || !cleanPhone) {
-      setError('Enter your username, Recovery PIN, and registered phone number first.');
+    const cleanEmail = (
+      resetEmail.trim() || (cleanUser.includes('@') ? cleanUser : '')
+    ).toLowerCase();
+
+    if (!cleanUser || !cleanPin) {
+      setError('Enter your username or Gmail address and your Recovery PIN first.');
+      return;
+    }
+    if (channel === 'GMAIL') {
+      if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
+        setError('Enter your registered Gmail address to receive the reset link.');
+        return;
+      }
+    } else if (!cleanPhone) {
+      setError('Enter your registered phone number to receive the reset link.');
       return;
     }
 
@@ -721,9 +737,10 @@ export const SignInPage: React.FC = () => {
       const res = await requestCloudPasswordReset(endpoint, {
         username: cleanUser,
         recoveryPin: cleanPin,
-        phoneNumber: cleanPhone,
+        ...(channel === 'GMAIL' ? {email: cleanEmail} : {phoneNumber: cleanPhone}),
         channel,
         challengeNonce,
+        ...(resetTurnstileToken ? {turnstileToken: resetTurnstileToken} : {}),
       });
       if (!res.ok) {
         if (res.retryAfterSec && res.retryAfterSec > 0) {
@@ -746,6 +763,12 @@ export const SignInPage: React.FC = () => {
           );
           return;
         }
+        if (res.code === 'recovery_email_not_set') {
+          setError(
+            res.error || 'No recovery Gmail address is registered on this account yet.',
+          );
+          return;
+        }
         setError(res.error || 'Could not send password reset link.');
         return;
       }
@@ -763,8 +786,13 @@ export const SignInPage: React.FC = () => {
       setResetDeliveryResult({
         delivery,
         whatsappUrl: res.whatsappUrl,
+        maskedEmail: res.maskedEmail,
       });
-      if (delivery === 'TELEGRAM') {
+      if (delivery === 'GMAIL') {
+        setSuccess(
+          `Single-use reset link sent to ${res.maskedEmail || cleanEmail}. Open it in this same browser tab within 2 minutes.`,
+        );
+      } else if (delivery === 'TELEGRAM') {
         setSuccess(
           `Single-use reset link sent via ${OFFICIAL_TELEGRAM_BOT_HANDLE}. Open it in this same browser tab within 2 minutes.`,
         );
@@ -774,6 +802,7 @@ export const SignInPage: React.FC = () => {
         );
       }
     } finally {
+      setResetTurnstileResetKey((k) => k + 1);
       setBusy(false);
     }
   };
@@ -1592,7 +1621,7 @@ export const SignInPage: React.FC = () => {
                           onChange={(e) => setUsername(e.target.value)}
                           onBlur={hideAllSensitive}
                           className="w-full min-h-[46px] bg-transparent border-0 outline-none pl-9 pr-3 text-[16px] font-medium not-italic leading-normal text-slate-900 placeholder:italic placeholder:font-normal placeholder:text-slate-400"
-                          placeholder="e.g., username or ENR-2019-0001"
+                          placeholder="e.g., username, name@gmail.com, or ENR-2019-0001"
                           autoComplete="username"
                           autoCapitalize="none"
                           autoCorrect="off"
@@ -1641,6 +1670,13 @@ export const SignInPage: React.FC = () => {
                         </button>
                       </div>
                     </div>
+
+                    <TurnstileWidget
+                      isOnline={isOnline}
+                      resetKey={signInTurnstileResetKey}
+                      onToken={setSignInTurnstileToken}
+                      theme="light"
+                    />
 
                     <button
                       type="submit"
@@ -1793,7 +1829,7 @@ export const SignInPage: React.FC = () => {
                           <div className="space-y-3">
                             <div>
                               <label htmlFor="recover-username" className="block text-xs font-semibold mb-1 text-slate-800">
-                                Username
+                                Username or Gmail Address
                               </label>
                               <input
                                 id="recover-username"
@@ -1802,7 +1838,7 @@ export const SignInPage: React.FC = () => {
                                 onChange={(e) => setUsername(e.target.value)}
                                 disabled={!isOnline || busy}
                                 className="w-full min-h-[46px] px-3 rounded-lg border border-slate-300 bg-[#F8FAFC] text-[16px] text-slate-900 placeholder:italic placeholder:text-slate-400 outline-none focus:ring-2 focus:ring-[#0B3B8C]/30 focus:border-[#0B3B8C] disabled:opacity-60"
-                                placeholder="e.g., username"
+                                placeholder="e.g., username or name@gmail.com"
                                 autoCapitalize="none"
                                 spellCheck={false}
                                 required
@@ -1837,8 +1873,28 @@ export const SignInPage: React.FC = () => {
                             </div>
 
                             <div>
+                              <label htmlFor="recover-email" className="block text-xs font-semibold mb-1 text-slate-800">
+                                Registered Gmail Address (for Gmail Reset)
+                              </label>
+                              <div className="relative">
+                                <Mail className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
+                                <input
+                                  id="recover-email"
+                                  type="email"
+                                  value={resetEmail}
+                                  onChange={(e) => setResetEmail(e.target.value.toLowerCase())}
+                                  disabled={!isOnline || busy}
+                                  className="w-full min-h-[46px] pl-9 pr-3 rounded-lg border border-slate-300 bg-[#F8FAFC] text-[16px] text-slate-900 placeholder:italic placeholder:text-slate-400 outline-none focus:ring-2 focus:ring-[#0B3B8C]/30 focus:border-[#0B3B8C] disabled:opacity-60"
+                                  placeholder="e.g., name@gmail.com"
+                                  autoCapitalize="none"
+                                  spellCheck={false}
+                                />
+                              </div>
+                            </div>
+
+                            <div>
                               <label htmlFor="recover-phone" className="block text-xs font-semibold mb-1 text-slate-800">
-                                Registered Phone Number
+                                Registered Phone Number (for Telegram / WhatsApp)
                               </label>
                               <div className="relative">
                                 <Phone className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
@@ -1851,16 +1907,36 @@ export const SignInPage: React.FC = () => {
                                   className="w-full min-h-[46px] pl-9 pr-3 rounded-lg border border-slate-300 bg-[#F8FAFC] text-[16px] text-slate-900 placeholder:italic placeholder:text-slate-400 outline-none focus:ring-2 focus:ring-[#0B3B8C]/30 focus:border-[#0B3B8C] disabled:opacity-60"
                                   placeholder="e.g., 0912345678"
                                   inputMode="tel"
-                                  required
                                 />
                               </div>
                             </div>
 
                             <p className="text-[11px] leading-snug text-slate-600">
-                              Both your Recovery PIN and registered phone number are verified in the cloud before sending a 2-minute single-use reset link.
+                              Both your Recovery PIN and registered Gmail or phone number are verified in the cloud before sending a 2-minute single-use reset link.
                             </p>
 
+                            <TurnstileWidget
+                              isOnline={isOnline}
+                              resetKey={resetTurnstileResetKey}
+                              onToken={setResetTurnstileToken}
+                              theme="light"
+                            />
+
                             <div className="grid grid-cols-1 gap-2">
+                              <button
+                                type="button"
+                                disabled={!isOnline || busy || resetResendRemainingSec > 0}
+                                onClick={() => void handleRequestResetLink('GMAIL')}
+                                className="w-full min-h-[46px] px-4 rounded-lg text-sm font-semibold text-white bg-[#0B2545] hover:bg-[#0B3B8C] disabled:opacity-60 disabled:cursor-not-allowed inline-flex items-center justify-center gap-2"
+                              >
+                                {busy && resetChannel === 'GMAIL' ? (
+                                  <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                                ) : (
+                                  <Mail className="w-4 h-4" aria-hidden="true" />
+                                )}
+                                <span>Send via Gmail</span>
+                              </button>
+
                               <button
                                 type="button"
                                 disabled={!isOnline || busy || resetResendRemainingSec > 0}
@@ -1899,6 +1975,12 @@ export const SignInPage: React.FC = () => {
                                 <span>
                                   Resend available in {formatCountdownMmSs(resetResendRemainingSec)}
                                 </span>
+                              </div>
+                            )}
+
+                            {resetDeliveryResult?.delivery === 'GMAIL' && (
+                              <div className="rounded-lg border border-blue-200 bg-blue-50/80 px-3 py-2 text-[11px] leading-snug text-blue-900">
+                                Check <span className="font-semibold">{resetDeliveryResult.maskedEmail || 'your registered Gmail inbox'}</span> and open the single-use reset link within 2 minutes using this same browser tab.
                               </div>
                             )}
 

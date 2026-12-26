@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS school_credentials (
   iterations INTEGER NOT NULL DEFAULT 100000,
   recovery_pin_hash TEXT NOT NULL,
   recovery_phone TEXT,
+  recovery_email TEXT,
   disabled INTEGER NOT NULL DEFAULT 0,
   can_enroll_students INTEGER NOT NULL DEFAULT 0,
   session_epoch INTEGER NOT NULL DEFAULT 1,
@@ -284,3 +285,33 @@ CREATE TABLE IF NOT EXISTS password_reset_tokens (
 
 CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_username_resend
   ON password_reset_tokens (username, next_resend_at DESC);
+
+-- Persistent D1 brute-force lockout counters per account identifier and hashed client bucket.
+-- Never stores raw IP addresses.
+CREATE TABLE IF NOT EXISTS auth_rate_limits (
+  bucket_key TEXT PRIMARY KEY,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  locked_until INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_auth_rate_limits_locked_until
+  ON auth_rate_limits (locked_until);
+
+-- Single-use 6-digit Telegram portal link codes (salted SHA-256 hash only; 5-minute TTL).
+CREATE TABLE IF NOT EXISTS telegram_link_codes (
+  code_id TEXT PRIMARY KEY,
+  student_id TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  code_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  used_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_telegram_link_codes_student_expires
+  ON telegram_link_codes (student_id, expires_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_telegram_link_codes_hash
+  ON telegram_link_codes (code_hash);
+

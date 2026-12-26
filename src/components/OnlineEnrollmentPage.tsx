@@ -33,6 +33,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import {SCHOOL_CREST_URL} from '../data/defaults';
+import {TurnstileWidget} from './TurnstileWidget';
 import {
   OFFICIAL_TELEGRAM_BOT_HANDLE,
   OFFICIAL_TELEGRAM_BOT_URL,
@@ -937,7 +938,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
     ],
   );
 
-  // Required Previous Transcript upload (Transferred students: image <= 450 KB or PDF <= 2.5 MB)
+  // Required Previous Transcript upload (Transferred students: image <= 350 KB or PDF <= 2 MB)
   const [transcriptDataUrl, setTranscriptDataUrl] = useState('');
   const [transcriptBlob, setTranscriptBlob] = useState<Blob | null>(null);
   const [transcriptMimeType, setTranscriptMimeType] = useState('');
@@ -945,7 +946,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
   const [transcriptSizeNote, setTranscriptSizeNote] = useState('');
   const [transcriptBusy, setTranscriptBusy] = useState(false);
 
-  // Required Grade 8 Ministry Card upload (Grade 9 New students: image <= 450 KB or PDF <= 2.5 MB)
+  // Required Grade 8 Ministry Card upload (Grade 9 New students: image <= 350 KB or PDF <= 2 MB)
   const [ministryCardDataUrl, setMinistryCardDataUrl] = useState('');
   const [ministryCardBlob, setMinistryCardBlob] = useState<Blob | null>(null);
   const [ministryCardMimeType, setMinistryCardMimeType] = useState('');
@@ -974,6 +975,22 @@ export const OnlineEnrollmentPage: React.FC = () => {
 
   const [submitError, setSubmitError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [turnstileToken, setTurnstileToken] = useState('');
+  const [turnstileResetKey, setTurnstileResetKey] = useState(0);
+  const [isOnline, setIsOnline] = useState(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true,
+  );
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleOnline = () => setIsOnline(true);
+    const handleOffline = () => setIsOnline(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
   const [copiedKey, setCopiedKey] = useState<'account' | 'code' | 'enr' | null>(null);
   const [receiptResult, setReceiptResult] = useState<{
     applicationCode: string;
@@ -1734,7 +1751,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
           return false;
         }
         if (!ministryCardBlob && !ministryCardDataUrl) {
-          setSubmitError('Please upload your Grade 8 Ministry Card (PNG, JPEG, WebP, or PDF up to 2.5 MB).');
+          setSubmitError('Please upload your Grade 8 Ministry Card (PNG, JPEG, WebP ≤ 350 KB, or PDF up to 2 MB).');
           return false;
         }
       } else {
@@ -1766,7 +1783,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
           return false;
         }
         if (!transcriptBlob && !transcriptDataUrl) {
-          setSubmitError('Please upload your Previous School Transcript (PNG, JPEG, WebP, or PDF up to 2.5 MB).');
+          setSubmitError('Please upload your Previous School Transcript (PNG, JPEG, WebP ≤ 350 KB, or PDF up to 2 MB).');
           return false;
         }
       }
@@ -1876,6 +1893,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
           receiptBlob: receiptBlob || undefined,
           receiptFileName: receiptFileName || undefined,
           ...(receiptBlob ? {} : {receiptDataUrl}),
+          ...(turnstileToken ? {turnstileToken} : {}),
         });
         if (!isMountedRef.current) return;
         if (!res.ok || !res.applicationCode) {
@@ -1899,7 +1917,10 @@ export const OnlineEnrollmentPage: React.FC = () => {
         setTrackCode(verifiedMatch.id);
         window.scrollTo({top: 0, behavior: 'smooth'});
       } finally {
-        if (isMountedRef.current) setSubmitting(false);
+        if (isMountedRef.current) {
+          setTurnstileResetKey((k) => k + 1);
+          setSubmitting(false);
+        }
       }
       return;
     }
@@ -2007,6 +2028,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
             ? {portraitDataUrl}
             : {}),
         ...(portalCredential ? {portalCredential} : {}),
+        ...(turnstileToken ? {turnstileToken} : {}),
       });
 
       if (!isMountedRef.current) return;
@@ -2035,7 +2057,10 @@ export const OnlineEnrollmentPage: React.FC = () => {
         setSubmitError('Could not reach school server. Please check connection and tap Submit again.');
       }
     } finally {
-      if (isMountedRef.current) setSubmitting(false);
+      if (isMountedRef.current) {
+        setTurnstileResetKey((k) => k + 1);
+        setSubmitting(false);
+      }
     }
   };
 
@@ -3114,6 +3139,13 @@ export const OnlineEnrollmentPage: React.FC = () => {
                     </div>
                   )}
 
+                  <TurnstileWidget
+                    isOnline={isOnline}
+                    resetKey={turnstileResetKey}
+                    onToken={setTurnstileToken}
+                    theme="light"
+                  />
+
                   <button
                     type="submit"
                     disabled={submitting || !verifiedMatch || hasReturningBlockConflict || hasReturningFirewallError}
@@ -3664,7 +3696,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
                                       : 'Upload Grade 8 Ministry Card (Required)'}
                                   </span>
                                   <span className="text-[11px]" style={{color: 'var(--text-muted)'}}>
-                                    PNG, JPEG, WebP (auto-compressed ≤ 220 KB target) or PDF (up to 2.5 MB)
+                                    PNG, JPEG, WebP (auto-compressed ≤ 350 KB) or PDF (up to 2 MB)
                                   </span>
                                   <input
                                     type="file"
@@ -3910,7 +3942,7 @@ export const OnlineEnrollmentPage: React.FC = () => {
                                     : 'Upload Previous Transcript (Required for Transferred Students)'}
                                 </span>
                                 <span className="text-[11px]" style={{color: 'var(--text-muted)'}}>
-                                  PNG, JPEG, WebP (auto-compressed under 450 KB) or PDF (up to 2.5 MB)
+                                  PNG, JPEG, WebP (auto-compressed under 350 KB) or PDF (up to 2 MB)
                                 </span>
                                 <input
                                   type="file"
@@ -4250,24 +4282,32 @@ export const OnlineEnrollmentPage: React.FC = () => {
                         <ArrowRight className="w-4 h-4" />
                       </button>
                     ) : (
-                      <button
-                        type="submit"
-                        disabled={submitting || anyNewFormBlock || anyNewFirewallError}
-                        className="min-h-[48px] px-5 rounded-xl text-xs sm:text-sm font-bold text-white inline-flex items-center gap-2 disabled:opacity-60"
-                        style={{backgroundColor: '#0B2545'}}
-                      >
-                        {submitting ? (
-                          <>
-                            <Loader2 className="w-4 h-4 animate-spin" />
-                            <span>Submitting...</span>
-                          </>
-                        ) : (
-                          <>
-                            <ShieldCheck className="w-4 h-4" />
-                            <span>Submit Application</span>
-                          </>
-                        )}
-                      </button>
+                      <div className="flex flex-col items-end gap-2">
+                        <TurnstileWidget
+                          isOnline={isOnline}
+                          resetKey={turnstileResetKey}
+                          onToken={setTurnstileToken}
+                          theme="light"
+                        />
+                        <button
+                          type="submit"
+                          disabled={submitting || anyNewFormBlock || anyNewFirewallError}
+                          className="min-h-[48px] px-5 rounded-xl text-xs sm:text-sm font-bold text-white inline-flex items-center gap-2 disabled:opacity-60"
+                          style={{backgroundColor: '#0B2545'}}
+                        >
+                          {submitting ? (
+                            <>
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                              <span>Submitting...</span>
+                            </>
+                          ) : (
+                            <>
+                              <ShieldCheck className="w-4 h-4" />
+                              <span>Submit Application</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
                     )}
                   </div>
                 </section>

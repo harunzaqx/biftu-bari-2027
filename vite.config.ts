@@ -8,11 +8,22 @@ import {VitePWA} from 'vite-plugin-pwa';
 
 const BUILD_VERSION = `${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
 
-export default defineConfig(() => {
+export default defineConfig(({mode}) => {
+  const isProd = mode === 'production';
   return {
     define: {
       __BB_BUILD_VERSION__: JSON.stringify(BUILD_VERSION),
     },
+    build: {
+      sourcemap: false,
+      minify: 'esbuild',
+    },
+    esbuild: isProd
+      ? {
+          drop: ['debugger'],
+          pure: ['console.debug'],
+        }
+      : undefined,
     plugins: [
       react(),
       tailwindcss(),

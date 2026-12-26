@@ -49,6 +49,7 @@ export interface TelegramBotDeps {
     saltBase64: string,
     expectedHashBase64: string,
   ) => Promise<boolean>;
+  sha256Hex?: (raw: string) => Promise<string>;
   resolvePublicSiteOrigin: (env: TelegramBotEnv, request?: Request) => string;
   normalizeNameExact: (raw: unknown) => string;
   normalizePhoneComparable: (raw: unknown) => string;
@@ -2094,9 +2095,9 @@ const LABELS = {
     linkPromptId:
       '🔐 <b>Poortaalii Walqabsiisuu • Tarkaanfii 1/2</b>\nQabxii, hojii manaa fi beeksisa argachuuf lakkoofsa ENR barataa ykn maqaa fayyadamaa barsiisaa/admin barreessaa.\n<i>Fakkeenya:</i> <code>ENR-2019-0001</code>',
     linkPromptPassword:
-      '🔑 <b>Poortaalii Walqabsiisuu • Tarkaanfii 2/2</b>\nEenyummaa keessan mirkaneessuuf jecha iccitii (password) poortaalii keessanii ergaa.\n\n<blockquote>🔒 <i>Nageenya keessaniif ergaan password keessanii battalumatti haqama.</i></blockquote>',
+      '🔑 <b>Poortaalii Walqabsiisuu • Tarkaanfii 2/2</b>\n<b>Koodii Telegram Yeroo Tokkoo (dijitii 6)</b> poortaalii barataa irraa fudhattan (<i>gorfamaa — password hin barbaachisu!</i>) ykn jecha iccitii poortaalii keessanii ergaa.\n\n<blockquote>🔒 <i>Nageenya keessaniif ergaan keessan battalumatti haqama.</i></blockquote>',
     linkFailed:
-      '❌ <b>Walqabsiisuun Hin Milkoofne</b>\nID/Username ykn jechi iccitii sirrii miti, ykn herregni cufameera. Irra deebi’uuf <code>/link</code> tuqaa.',
+      '❌ <b>Walqabsiisuun Hin Milkoofne</b>\nID/Username, koodiin dijitii 6 (yeroo daqiiqaa 5) ykn jechi iccitii sirrii miti, ykn herregni cufameera. Irra deebi’uuf <code>/link</code> tuqaa.',
     linkSuccessStudent:
       '✅ Poortaaliin Barataa Walqabateera\n\n🪪 Waraqaa Eenyummaa (PDF): /idcard\n📊 Qabxii: /marks\n📚 Hojiilee Manaa: /tasks\n📢 Beeksisa: /notices\n🎬 Tutorial: /tutorial\n\n<blockquote>Herregni keessan sirriitti mirkanaa’eera. Qabduu armaan gadii ykn <code>/tutorial</code> tuquun ID Card PDF buufachuu fi tajaajila ilaalaa.</blockquote>',
     linkSuccessTeacher:
@@ -2191,9 +2192,9 @@ const LABELS = {
     linkPromptId:
       '🔐 <b>ፖርታል ማገናኘት • ደረጃ 1/2</b>\nውጤት፣ የቤት ስራ እና ማስታወቂያዎችን ለማየት የተማሪ ENR መለያዎን ወይም የመምህር/አድሚን የተጠቃሚ ስምዎን ይላኩ።\n<i>ምሳሌ:</i> <code>ENR-2019-0001</code>',
     linkPromptPassword:
-      '🔑 <b>ፖርታል ማገናኘት • ደረጃ 2/2</b>\nመለያዎን ለማረጋገጥ የፖርታል የይለፍ ቃልዎን ይላኩ።\n\n<blockquote>🔒 <i>ለደህንነትዎ ሲባል የይለፍ ቃል መልዕክትዎ ወዲያውኑ ይሰረዛል።</i></blockquote>',
+      '🔑 <b>ፖርታል ማገናኘት • ደረጃ 2/2</b>\nከተማሪ ፖርታል ያገኙትን <b>ባለ 6-አሃዝ የአንድ ጊዜ ኮድ</b> (<i>የሚመከር — የይለፍ ቃል አያስፈልግም!</i>) ወይም የፖርታል የይለፍ ቃልዎን ይላኩ።\n\n<blockquote>🔒 <i>ለደህንነትዎ ሲባል መልዕክትዎ ወዲያውኑ ይሰረዛል።</i></blockquote>',
     linkFailed:
-      '❌ <b>ማገናኘት አልተቻለም</b>\nመለያ ወይም የይለፍ ቃል ትክክል አይደለም ወይም መለያው ታግዷል። <code>/link</code> በመንካት እንደገና ይሞክሩ።',
+      '❌ <b>ማገናኘት አልተቻለም</b>\nመለያ፣ ባለ 6-አሃዝ ኮድ (የ5 ደቂቃ ጊዜ) ወይም የይለፍ ቃል ትክክል አይደለም ወይም መለያው ታግዷል። <code>/link</code> በመንካት እንደገና ይሞክሩ።',
     linkSuccessStudent:
       '✅ የተማሪ ፖርታል ተገናኝቷል\n\n🪪 መታወቂያ (PDF): /idcard\n📊 ውጤቴ: /marks\n📚 የቤት ስራዎች: /tasks\n📢 ማስታወቂያዎች: /notices\n🎬 ቲቶሪያል: /tutorial\n\n<blockquote>መለያዎ በተሳካ ሁኔታ ተረጋግጧል። መታወቂያ (PDF) ለማውረድና አገልግሎቶችን ለማየት ከታች ያሉትን ቁልፎች ወይም <code>/tutorial</code> ይንኩ።</blockquote>',
     linkSuccessTeacher:
@@ -2288,9 +2289,9 @@ const LABELS = {
     linkPromptId:
       '🔐 <b>Connect School Portal • Step 1 of 2</b>\nTo receive marks, tasks, and notices directly in Telegram, enter your Student ENR ID or Staff/Admin username.\n<i>Example:</i> <code>ENR-2019-0001</code>',
     linkPromptPassword:
-      '🔑 <b>Connect School Portal • Step 2 of 2</b>\nNow send your portal password to verify ownership of your account.\n\n<blockquote>🔒 <i>For your privacy, your password message is deleted immediately.</i></blockquote>',
+      '🔑 <b>Connect School Portal • Step 2 of 2</b>\nSend your <b>6-digit 1-Time Portal Code</b> (<i>recommended — no password typed in Telegram!</i>) or your portal password.\n\n<blockquote>🔒 <i>For your privacy, your message is deleted immediately.</i></blockquote>',
     linkFailed:
-      '❌ <b>Sign-In Failed</b>\nInvalid ID/username or password, or account is disabled. Tap <code>/link</code> to try again.',
+      '❌ <b>Sign-In Failed</b>\nInvalid ID/username, expired 6-digit code, or wrong password, or account is disabled. Tap <code>/link</code> to try again.',
     linkSuccessStudent:
       '✅ <b>Student Portal Connected</b>\n\n🪪 <b>ID Card (PDF):</b> /idcard\n📊 <b>Marks &amp; Grades:</b> /marks\n📚 <b>Class Tasks:</b> /tasks\n📢 <b>School Notices:</b> /notices\n🎬 <b>Tutorial:</b> /tutorial\n\n<blockquote>Your account is verified. Tap the buttons below to download your official two-sided ID PDF or open <code>/tutorial</code> anytime for help.</blockquote>',
     linkSuccessTeacher:
@@ -4294,79 +4295,160 @@ async function handleLinkPasswordAttempt(
     return;
   }
 
-  const cred = await env.DB.prepare(
-    `SELECT account_id, username, role, teacher_id, student_id, password_salt, password_hash, disabled
-     FROM school_credentials
-     WHERE deleted_at IS NULL
-       AND (UPPER(username) = UPPER(?) OR UPPER(COALESCE(student_id, '')) = UPPER(?))
-     LIMIT 1`,
-  )
-    .bind(cleanId, cleanId)
-    .first<{
-      account_id: string;
-      username: string;
-      role: 'MASTER_ADMIN' | 'Admin' | 'Teacher' | 'Student';
-      teacher_id: string | null;
-      student_id: string | null;
-      password_salt: string;
-      password_hash: string;
-      disabled: number | null;
-    }>();
-
-  if (!cred || Boolean(cred.disabled)) {
-    await showFailedInPlace();
-    return;
-  }
-
-  const valid = await deps.verifyPbkdf2Password(
-    password,
-    cred.password_salt,
-    cred.password_hash,
-  );
-  if (!valid) {
-    await showFailedInPlace();
-    return;
-  }
-
+  const secretInput = password.trim();
   let tgRole: TelegramLinkRole = 'STUDENT';
-  let linkedRecordId = cred.account_id;
+  let linkedRecordId = '';
   let sectionId: string | null = null;
+  let linkedViaOneTimeCode = false;
 
-  if (cred.role === 'Student') {
-    tgRole = 'STUDENT';
-    linkedRecordId = (cred.student_id || cleanId).trim();
-    const stuRow = await env.DB.prepare(
-      `SELECT payload_json FROM sync_records WHERE collection = 'students' AND record_id = ? AND deleted_at IS NULL LIMIT 1`,
+  // Fast, passwordless path: 6-digit single-use Telegram link code generated inside Student Portal
+  if (/^\d{6}$/.test(secretInput) && typeof deps.sha256Hex === 'function') {
+    const nowIso = new Date().toISOString();
+    // Resolve studentId if user entered a username instead of ENR ID
+    let candidateStudentId = cleanId;
+    try {
+      const credLookup = await env.DB.prepare(
+        `SELECT student_id, disabled FROM school_credentials
+         WHERE deleted_at IS NULL AND role = 'Student'
+           AND (UPPER(username) = UPPER(?) OR UPPER(COALESCE(student_id, '')) = UPPER(?))
+         LIMIT 1`,
+      )
+        .bind(cleanId, cleanId)
+        .first<{student_id: string | null; disabled: number | null}>();
+      if (credLookup?.disabled) {
+        await showFailedInPlace();
+        return;
+      }
+      if (credLookup?.student_id) {
+        candidateStudentId = credLookup.student_id.trim();
+      }
+    } catch {
+      // keep cleanId fallback
+    }
+
+    const pepper = (env.SCHOOL_SYNC_KEY || '').trim() || 'bb-tg-link';
+    const expectedHash = await deps.sha256Hex(
+      `${candidateStudentId.toUpperCase()}:${secretInput}:${pepper}`,
+    );
+    try {
+      const codeRow = await env.DB.prepare(
+        `SELECT code_id, student_id
+         FROM telegram_link_codes
+         WHERE UPPER(student_id) = UPPER(?)
+           AND code_hash = ?
+           AND used_at IS NULL
+           AND expires_at > ?
+         LIMIT 1`,
+      )
+        .bind(candidateStudentId, expectedHash, nowIso)
+        .first<{code_id: string; student_id: string}>();
+
+      if (codeRow) {
+        const consumeRes = await env.DB.prepare(
+          `UPDATE telegram_link_codes
+           SET used_at = ?
+           WHERE code_id = ? AND used_at IS NULL`,
+        )
+          .bind(nowIso, codeRow.code_id)
+          .run();
+        const consumed = Number(
+          (consumeRes as {meta?: {changes?: number}}).meta?.changes || 0,
+        );
+        if (consumed === 1) {
+          const stuRow = await env.DB.prepare(
+            `SELECT payload_json FROM sync_records WHERE collection = 'students' AND UPPER(record_id) = UPPER(?) AND deleted_at IS NULL LIMIT 1`,
+          )
+            .bind(codeRow.student_id)
+            .first<{payload_json: string}>();
+          if (stuRow) {
+            const stu = safeParseJson<Record<string, unknown>>(stuRow.payload_json, {});
+            tgRole = 'STUDENT';
+            linkedRecordId = codeRow.student_id.trim();
+            sectionId =
+              typeof stu.folderId === 'string' && stu.folderId.trim()
+                ? stu.folderId.trim()
+                : null;
+            linkedViaOneTimeCode = true;
+          }
+        }
+      }
+    } catch {
+      // fall through to standard password check if table not yet migrated
+    }
+  }
+
+  if (!linkedViaOneTimeCode) {
+    const cred = await env.DB.prepare(
+      `SELECT account_id, username, role, teacher_id, student_id, password_salt, password_hash, disabled
+       FROM school_credentials
+       WHERE deleted_at IS NULL
+         AND (UPPER(username) = UPPER(?) OR UPPER(COALESCE(student_id, '')) = UPPER(?))
+       LIMIT 1`,
     )
-      .bind(linkedRecordId)
-      .first<{payload_json: string}>();
-    if (!stuRow) {
+      .bind(cleanId, cleanId)
+      .first<{
+        account_id: string;
+        username: string;
+        role: 'MASTER_ADMIN' | 'Admin' | 'Teacher' | 'Student';
+        teacher_id: string | null;
+        student_id: string | null;
+        password_salt: string;
+        password_hash: string;
+        disabled: number | null;
+      }>();
+
+    if (!cred || Boolean(cred.disabled)) {
       await showFailedInPlace();
       return;
     }
-    const stu = safeParseJson<Record<string, unknown>>(stuRow.payload_json, {});
-    sectionId = typeof stu.folderId === 'string' && stu.folderId.trim() ? stu.folderId.trim() : null;
-  } else if (cred.role === 'Teacher') {
-    tgRole = 'TEACHER';
-    linkedRecordId = (cred.teacher_id || cred.account_id).trim();
-    const tRow = await env.DB.prepare(
-      `SELECT payload_json FROM sync_records WHERE collection = 'teachers' AND record_id = ? AND deleted_at IS NULL LIMIT 1`,
-    )
-      .bind(linkedRecordId)
-      .first<{payload_json: string}>();
-    if (tRow) {
-      const teacher = safeParseJson<Record<string, unknown>>(tRow.payload_json, {});
-      const homeroom =
-        typeof teacher.homeroomFolderId === 'string' ? teacher.homeroomFolderId.trim() : '';
-      const assigned = Array.isArray(teacher.assignedFolderIds)
-        ? teacher.assignedFolderIds.find((x): x is string => typeof x === 'string' && x.trim().length > 0)
-        : undefined;
-      sectionId = homeroom || assigned?.trim() || null;
+
+    const valid = await deps.verifyPbkdf2Password(
+      password,
+      cred.password_salt,
+      cred.password_hash,
+    );
+    if (!valid) {
+      await showFailedInPlace();
+      return;
     }
-  } else {
-    tgRole = 'ADMIN';
+
     linkedRecordId = cred.account_id;
-    sectionId = null;
+    if (cred.role === 'Student') {
+      tgRole = 'STUDENT';
+      linkedRecordId = (cred.student_id || cleanId).trim();
+      const stuRow = await env.DB.prepare(
+        `SELECT payload_json FROM sync_records WHERE collection = 'students' AND record_id = ? AND deleted_at IS NULL LIMIT 1`,
+      )
+        .bind(linkedRecordId)
+        .first<{payload_json: string}>();
+      if (!stuRow) {
+        await showFailedInPlace();
+        return;
+      }
+      const stu = safeParseJson<Record<string, unknown>>(stuRow.payload_json, {});
+      sectionId = typeof stu.folderId === 'string' && stu.folderId.trim() ? stu.folderId.trim() : null;
+    } else if (cred.role === 'Teacher') {
+      tgRole = 'TEACHER';
+      linkedRecordId = (cred.teacher_id || cred.account_id).trim();
+      const tRow = await env.DB.prepare(
+        `SELECT payload_json FROM sync_records WHERE collection = 'teachers' AND record_id = ? AND deleted_at IS NULL LIMIT 1`,
+      )
+        .bind(linkedRecordId)
+        .first<{payload_json: string}>();
+      if (tRow) {
+        const teacher = safeParseJson<Record<string, unknown>>(tRow.payload_json, {});
+        const homeroom =
+          typeof teacher.homeroomFolderId === 'string' ? teacher.homeroomFolderId.trim() : '';
+        const assigned = Array.isArray(teacher.assignedFolderIds)
+          ? teacher.assignedFolderIds.find((x): x is string => typeof x === 'string' && x.trim().length > 0)
+          : undefined;
+        sectionId = homeroom || assigned?.trim() || null;
+      }
+    } else {
+      tgRole = 'ADMIN';
+      linkedRecordId = cred.account_id;
+      sectionId = null;
+    }
   }
 
   const now = new Date().toISOString();

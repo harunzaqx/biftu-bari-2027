@@ -592,6 +592,7 @@ export async function authenticateMasterAdmin(
     deviceId: string;
     deviceLabel?: string;
     platformSummary?: string;
+    turnstileToken?: string;
   },
   publicKey?: string,
 ): Promise<{
@@ -658,9 +659,16 @@ export async function changeMasterAdminPassword(
     newPassword: string;
     newRecoveryPin?: string;
     recoveryPhone?: string;
+    recoveryEmail?: string;
     signOutOtherDevices?: boolean;
   },
-): Promise<{ok: boolean; sessionEpoch?: number; recoveryPhone?: string; error?: string}> {
+): Promise<{
+  ok: boolean;
+  sessionEpoch?: number;
+  recoveryPhone?: string;
+  recoveryEmail?: string;
+  error?: string;
+}> {
   const base = getBase(cloudSync);
   if (!base) return {ok: false, error: 'Cloud sync is not configured.'};
   try {
@@ -673,6 +681,7 @@ export async function changeMasterAdminPassword(
       ok?: boolean;
       sessionEpoch?: number;
       recoveryPhone?: string;
+      recoveryEmail?: string;
       error?: string;
     } | null;
     if (!res.ok || !data?.ok) {
@@ -682,6 +691,7 @@ export async function changeMasterAdminPassword(
       ok: true,
       sessionEpoch: typeof data.sessionEpoch === 'number' ? data.sessionEpoch : undefined,
       recoveryPhone: typeof data.recoveryPhone === 'string' ? data.recoveryPhone : undefined,
+      recoveryEmail: typeof data.recoveryEmail === 'string' ? data.recoveryEmail : undefined,
     };
   } catch {
     return {ok: false, error: 'Could not reach server to update password.'};

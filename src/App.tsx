@@ -420,6 +420,7 @@ const WorkspaceRouter: React.FC = () => {
       return (
         <StudentTrackView
           data={studentTrackData}
+          endpointUrl={settings.cloudSync.endpointUrl || ''}
           onExit={() => void signOut()}
           exitLabel="Sign Out"
         />

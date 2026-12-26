@@ -36,7 +36,11 @@ import {
   buildMonthlyAttendanceRegisterPdfBlob,
   exportMonthlyAttendanceRegisterXlsx,
 } from '../utils/attendanceRegisterPdf';
-import {compareStudentsByRollThenName, formatDateByMode} from '../utils/ethiopianDate';
+import QRCode from 'qrcode';
+import {
+  compareStudentsByRollThenName,
+  formatDualDate,
+} from '../utils/ethiopianDate';
 import {
   buildIsoIdCardPdfBlob,
   buildSectionBatchIdCardsPdfBlob,
@@ -55,6 +59,7 @@ import {
   buildReportCardsPdfBlob,
   computeSectionReportCards,
   type ComputedReportCard,
+  type ReportCardSemester,
 } from '../utils/reportCardPdf';
 import {getEffectiveSchoolLogo} from '../utils/schoolLogo';
 import {formatOrdinalRank} from '../utils/transcriptPdf';
@@ -94,6 +99,33 @@ const ReportCardSheet: React.FC<{
     .map((p) => p[0]?.toUpperCase() || '')
     .join('');
 
+  const [qrDataUrl, setQrDataUrl] = useState<string>('');
+  useEffect(() => {
+    let active = true;
+    QRCode.toDataURL(card.verifyUrl, {
+      width: 180,
+      margin: 2,
+      errorCorrectionLevel: 'L',
+      color: {dark: '#0B2545', light: '#FFFFFF'},
+    })
+      .then((url) => {
+        if (active) setQrDataUrl(url);
+      })
+      .catch(() => {
+        if (active) setQrDataUrl('');
+      });
+    return () => {
+      active = false;
+    };
+  }, [card.verifyUrl]);
+
+  const termLabel =
+    card.semester === 'S1'
+      ? 'Semester 1'
+      : card.semester === 'S2'
+        ? 'Semester 2'
+        : 'Annual';
+
   return (
     <article
       className="print-sheet rounded-2xl border bg-white text-slate-900 overflow-hidden shadow-sm"
@@ -126,13 +158,13 @@ const ReportCardSheet: React.FC<{
         </div>
         <div className="min-w-0 flex-1">
           <div className="text-[11px] font-semibold tracking-wider uppercase text-amber-300">
-            Official Academic Transcript &amp; Report Card
+            Official {termLabel} Report Card
           </div>
           <h3 className="text-base sm:text-lg font-extrabold tracking-tight text-white truncate">
             {schoolName}
           </h3>
           <div className="text-xs text-slate-200 tabular-data">
-            Academic Year {card.academicYear} E.C. • {gradeSection}
+            {card.academicYear} E.C. • {gradeSection} • Issued: {issuedLabel}
           </div>
         </div>
         <div
@@ -144,14 +176,14 @@ const ReportCardSheet: React.FC<{
             printColorAdjust: 'exact',
           }}
         >
-          <span>RANK</span>
+          <span>{termLabel.toUpperCase()} RANK</span>
           <span className="text-sm">
-            {card.yearlyRank ? `${formatOrdinalRank(card.yearlyRank)} / ${card.sectionCount}` : `— / ${card.sectionCount}`}
+            {card.activeRank ? `${formatOrdinalRank(card.activeRank)} / ${card.sectionCount}` : `— / ${card.sectionCount}`}
           </span>
         </div>
       </div>
 
-      {/* Student Identity Block — Strictly zero FIN, FAN, Phone, Address, or oebStuCode */}
+      {/* Student Metadata Block */}
       <div className="p-4 sm:p-5 space-y-4">
         <div className="flex flex-wrap sm:flex-nowrap items-center gap-4 p-3.5 rounded-xl border bg-slate-50" style={{borderColor: '#CBD5E1'}}>
           <div className="w-16 h-20 rounded-lg border bg-white overflow-hidden shrink-0 flex items-center justify-center" style={{borderColor: '#CBD5E1'}}>
@@ -176,15 +208,17 @@ const ReportCardSheet: React.FC<{
             </div>
             <div>
               <div className="text-[10px] font-bold uppercase tracking-wide text-slate-500">
-                Permanent ID
+                ENR ID
               </div>
               <div className="font-bold tabular-data text-slate-900">{card.student.id}</div>
             </div>
             <div>
               <div className="text-[10px] font-bold uppercase tracking-wide text-slate-500">
-                Roll No.
+                OEB STU ID
               </div>
-              <div className="font-bold tabular-data text-slate-900">#{card.rollNumber}</div>
+              <div className="font-bold tabular-data text-slate-900">
+                {card.student.oebStuCode || '—'}
+              </div>
             </div>
             <div className="col-span-2">
               <div className="text-[10px] font-bold uppercase tracking-wide text-slate-500">
@@ -194,9 +228,11 @@ const ReportCardSheet: React.FC<{
             </div>
             <div>
               <div className="text-[10px] font-bold uppercase tracking-wide text-slate-500">
-                Gender
+                Roll # / Gender
               </div>
-              <div className="font-semibold text-slate-800">{card.student.gender}</div>
+              <div className="font-bold tabular-data text-slate-900">
+                #{card.rollNumber} · {card.student.gender}
+              </div>
             </div>
             <div>
               <div className="text-[10px] font-bold uppercase tracking-wide text-slate-500">
@@ -213,10 +249,23 @@ const ReportCardSheet: React.FC<{
             <thead>
               <tr style={{backgroundColor: '#0B2545', color: '#FFFFFF'}}>
                 <th className="py-2.5 px-3 font-bold">Subject</th>
-                <th className="py-2.5 px-2.5 font-bold text-center tabular-data">Sem 1 (100)</th>
-                <th className="py-2.5 px-2.5 font-bold text-center tabular-data">Sem 2 (100)</th>
-                <th className="py-2.5 px-2.5 font-bold text-center tabular-data">Yearly Avg</th>
-                <th className="py-2.5 px-3 font-bold text-right">Result</th>
+                {card.semester === 'Annual' ? (
+                  <>
+                    <th className="py-2.5 px-2.5 font-bold text-center tabular-data">Sem 1 (100)</th>
+                    <th className="py-2.5 px-2.5 font-bold text-center tabular-data">Sem 2 (100)</th>
+                    <th className="py-2.5 px-2.5 font-bold text-center tabular-data">Total / 100</th>
+                    <th className="py-2.5 px-2.5 font-bold text-center">Grade</th>
+                    <th className="py-2.5 px-3 font-bold text-right">Status</th>
+                  </>
+                ) : (
+                  <>
+                    <th className="py-2.5 px-2.5 font-bold text-center tabular-data">Assessment</th>
+                    <th className="py-2.5 px-2.5 font-bold text-center tabular-data">Mid</th>
+                    <th className="py-2.5 px-2.5 font-bold text-center tabular-data">Final</th>
+                    <th className="py-2.5 px-2.5 font-bold text-center tabular-data">Total / 100</th>
+                    <th className="py-2.5 px-3 font-bold text-center">Grade</th>
+                  </>
+                )}
               </tr>
             </thead>
             <tbody>
@@ -234,33 +283,64 @@ const ReportCardSheet: React.FC<{
                       </span>
                     ) : null}
                   </td>
-                  <td className="py-2 px-2.5 text-center tabular-data font-medium text-slate-800">
-                    {row.s1Total !== null ? row.s1Total.toFixed(1) : '—'}
-                  </td>
-                  <td className="py-2 px-2.5 text-center tabular-data font-medium text-slate-800">
-                    {row.s2Total !== null ? row.s2Total.toFixed(1) : '—'}
-                  </td>
-                  <td className="py-2 px-2.5 text-center tabular-data font-bold text-[#0B2545]">
-                    {row.yearlyAverage !== null ? row.yearlyAverage.toFixed(1) : '—'}
-                  </td>
-                  <td className="py-2 px-3 text-right">
-                    {row.yearlyAverage === null ? (
-                      <span className="text-slate-400">—</span>
-                    ) : row.passed ? (
-                      <span className="inline-flex items-center gap-1 font-bold text-emerald-700">
-                        Pass
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center gap-1 font-bold text-rose-700">
-                        Below {row.passThreshold}
-                      </span>
-                    )}
-                  </td>
+                  {card.semester === 'Annual' ? (
+                    <>
+                      <td className="py-2 px-2.5 text-center tabular-data font-medium text-slate-800">
+                        {row.s1Total !== null ? row.s1Total.toFixed(1) : '—'}
+                      </td>
+                      <td className="py-2 px-2.5 text-center tabular-data font-medium text-slate-800">
+                        {row.s2Total !== null ? row.s2Total.toFixed(1) : '—'}
+                      </td>
+                      <td className="py-2 px-2.5 text-center tabular-data font-bold text-[#0B2545]">
+                        {row.yearlyAverage !== null ? row.yearlyAverage.toFixed(1) : '—'}
+                      </td>
+                      <td className="py-2 px-2.5 text-center font-bold text-[#0B2545]">
+                        {row.gradeLetter}
+                      </td>
+                      <td className="py-2 px-3 text-right">
+                        {row.yearlyAverage === null ? (
+                          <span className="text-slate-400">—</span>
+                        ) : row.passed ? (
+                          <span className="font-bold text-emerald-700">Pass</span>
+                        ) : (
+                          <span className="font-bold text-rose-700">Fail</span>
+                        )}
+                      </td>
+                    </>
+                  ) : (
+                    <>
+                      <td className="py-2 px-2.5 text-center tabular-data font-medium text-slate-800">
+                        {row.activeContinuous !== null ? row.activeContinuous.toFixed(1) : '—'}
+                      </td>
+                      <td className="py-2 px-2.5 text-center tabular-data font-medium text-slate-800">
+                        {row.activeMidterm !== null ? row.activeMidterm.toFixed(1) : '—'}
+                      </td>
+                      <td className="py-2 px-2.5 text-center tabular-data font-medium text-slate-800">
+                        {row.activeFinalExam !== null ? row.activeFinalExam.toFixed(1) : '—'}
+                      </td>
+                      <td
+                        className="py-2 px-2.5 text-center tabular-data font-bold"
+                        style={{
+                          color:
+                            row.activeTotal === null
+                              ? '#64748B'
+                              : row.passed
+                                ? '#0B2545'
+                                : '#B91C1C',
+                        }}
+                      >
+                        {row.activeTotal !== null ? row.activeTotal.toFixed(1) : '—'}
+                      </td>
+                      <td className="py-2 px-3 text-center font-bold text-[#0B2545]">
+                        {row.gradeLetter}
+                      </td>
+                    </>
+                  )}
                 </tr>
               ))}
               {card.subjects.length === 0 && (
                 <tr>
-                  <td colSpan={5} className="py-5 text-center text-slate-500">
+                  <td colSpan={6} className="py-5 text-center text-slate-500">
                     No active subjects recorded for this section.
                   </td>
                 </tr>
@@ -269,67 +349,49 @@ const ReportCardSheet: React.FC<{
           </table>
         </div>
 
-        {/* Summary & Attendance Row */}
+        {/* Summary, Attendance & Latest Conduct Note */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
           <div className="p-3 rounded-xl border bg-slate-50 space-y-1" style={{borderColor: '#CBD5E1'}}>
             <div className="text-[10px] font-bold uppercase tracking-wide text-[#0B2545]">
-              Term Averages &amp; Rank
+              {termLabel} Totals &amp; Rank
             </div>
             <div className="flex justify-between tabular-data">
-              <span>Semester 1 Avg:</span>
-              <strong>
-                {card.s1Average !== null ? `${card.s1Average.toFixed(1)}%` : '—'}
-                {card.s1Rank ? ` (${formatOrdinalRank(card.s1Rank)})` : ''}
-              </strong>
+              <span>{termLabel} Total:</span>
+              <strong>{card.semesterTotal !== null ? card.semesterTotal.toFixed(1) : '—'}</strong>
             </div>
             <div className="flex justify-between tabular-data">
-              <span>Semester 2 Avg:</span>
-              <strong>
-                {card.s2Average !== null ? `${card.s2Average.toFixed(1)}%` : '—'}
-                {card.s2Rank ? ` (${formatOrdinalRank(card.s2Rank)})` : ''}
-              </strong>
+              <span>Average %:</span>
+              <strong>{card.activeAverage !== null ? `${card.activeAverage.toFixed(2)}%` : '—'}</strong>
             </div>
             <div className="flex justify-between tabular-data pt-1 border-t" style={{borderColor: '#E2E8F0'}}>
-              <span className="font-bold text-[#0B2545]">Yearly Average:</span>
+              <span className="font-bold text-[#0B2545]">Section Rank:</span>
               <strong className="text-[#0B2545]">
-                {card.yearlyAverage !== null ? `${card.yearlyAverage.toFixed(1)}%` : '—'}
+                {card.activeRank ? `${formatOrdinalRank(card.activeRank)} of ${card.sectionCount}` : `— of ${card.sectionCount}`}
               </strong>
             </div>
           </div>
 
           <div className="p-3 rounded-xl border bg-slate-50 space-y-1" style={{borderColor: '#CBD5E1'}}>
             <div className="text-[10px] font-bold uppercase tracking-wide text-[#0B2545]">
-              Attendance Totals (S1 / S2)
+              Attendance &amp; Latest Conduct Note
             </div>
-            <div className="flex justify-between tabular-data">
-              <span>Semester 1:</span>
-              <span>
-                P {card.s1Attendance.present} · A {card.s1Attendance.absent} · L {card.s1Attendance.late}
-              </span>
+            <div className="tabular-data text-slate-800">
+              P {card.activeAttendance.present} · A {card.activeAttendance.absent} · L {card.activeAttendance.late} · E {card.activeAttendance.excused}
             </div>
-            <div className="flex justify-between tabular-data">
-              <span>Semester 2:</span>
-              <span>
-                P {card.s2Attendance.present} · A {card.s2Attendance.absent} · L {card.s2Attendance.late}
-              </span>
-            </div>
-            <div className="flex justify-between tabular-data pt-1 border-t font-bold" style={{borderColor: '#E2E8F0'}}>
-              <span>Year Total:</span>
-              <span>
-                P {card.totalAttendance.present} · A {card.totalAttendance.absent} · L {card.totalAttendance.late}
-              </span>
+            <div className="pt-1 border-t text-[11px] text-slate-600 line-clamp-2" style={{borderColor: '#E2E8F0'}}>
+              {card.latestConductNote}
             </div>
           </div>
 
           <div className="p-3 rounded-xl border bg-slate-50 flex flex-col justify-between space-y-2" style={{borderColor: '#CBD5E1'}}>
             <div>
               <div className="text-[10px] font-bold uppercase tracking-wide text-[#0B2545]">
-                Promotion &amp; Class Standing
+                Promotion Decision
               </div>
               <div className="mt-1 flex items-center justify-between">
-                <span className="text-slate-600">Class Rank:</span>
+                <span className="text-slate-600">Yearly Avg:</span>
                 <span className="font-extrabold tabular-data text-[#0B2545]">
-                  {card.yearlyRank ? `${formatOrdinalRank(card.yearlyRank)} of ${card.sectionCount}` : `— of ${card.sectionCount}`}
+                  {card.yearlyAverage !== null ? `${card.yearlyAverage.toFixed(1)}%` : '—'}
                 </span>
               </div>
             </div>
@@ -352,17 +414,17 @@ const ReportCardSheet: React.FC<{
           </div>
         </div>
 
-        {/* Official Seal & Solid-Ink Director Signature */}
+        {/* Official Seal, Director Signature, Homeroom Teacher Line & QR Verification */}
         <div
-          className="pt-4 mt-2 border-t-2 grid grid-cols-1 sm:grid-cols-3 gap-4 items-end text-center text-xs"
+          className="pt-4 mt-2 border-t-2 grid grid-cols-2 sm:grid-cols-4 gap-4 items-end text-center text-xs"
           style={{borderColor: '#D99B26'}}
         >
           <div className="space-y-1">
             <div className="h-12 flex items-end justify-center">
-              <div className="w-40 border-b border-slate-400" />
+              <div className="w-36 border-b border-slate-400" />
             </div>
             <div className="font-bold text-[#0B2545]">Homeroom Teacher</div>
-            <div className="text-[11px] text-slate-500">Issued: {issuedLabel}</div>
+            <div className="text-[10px] text-slate-500">{issuedLabel}</div>
           </div>
 
           <div className="flex flex-col items-center justify-end space-y-1">
@@ -388,15 +450,31 @@ const ReportCardSheet: React.FC<{
                 <img
                   src={directorSignature}
                   alt="Director Signature"
-                  className="max-h-12 max-w-[160px] object-contain"
+                  className="max-h-12 max-w-[150px] object-contain"
                   style={{filter: 'contrast(1.15)'}}
                 />
               ) : (
-                <div className="w-40 border-b border-slate-400" />
+                <div className="w-36 border-b border-slate-400" />
               )}
             </div>
             <div className="font-bold text-[#0B2545]">{directorName}</div>
-            <div className="text-[11px] text-slate-500">{directorTitle}</div>
+            <div className="text-[10px] text-slate-500">{directorTitle}</div>
+          </div>
+
+          <div className="flex flex-col items-center justify-end space-y-1">
+            {qrDataUrl ? (
+              <img
+                src={qrDataUrl}
+                alt={`Verify ${card.student.id}`}
+                className="w-16 h-16 rounded border border-slate-200 bg-white p-0.5"
+              />
+            ) : (
+              <div className="w-16 h-16 rounded border border-dashed border-slate-300 flex items-center justify-center text-[10px] text-slate-400">
+                QR
+              </div>
+            )}
+            <div className="text-[10px] font-bold text-[#0B2545]">Scan to Verify</div>
+            <div className="text-[9px] font-mono text-slate-500">?verify=1&amp;id={card.student.id}</div>
           </div>
         </div>
       </div>
@@ -468,6 +546,7 @@ export const PrintCenterView: React.FC = () => {
     scopedAcademicFolders[0]?.id || visibleFolders[0]?.id || 'G9-A',
   );
   const [rcYear, setRcYear] = useState(settings.academicYear);
+  const [rcSemester, setRcSemester] = useState<ReportCardSemester>('Annual');
   const [rcStudentId, setRcStudentId] = useState<string>('ALL');
   const [rcBusy, setRcBusy] = useState<{done: number; total: number} | null>(null);
 
@@ -905,8 +984,8 @@ export const PrintCenterView: React.FC = () => {
   const sectionReportCards = useMemo(() => {
     if (!rcFolderId) return [];
     if (!isAdmin && !isHomeroomForFolder(rcFolderId)) return [];
-    return computeSectionReportCards(snapshot, rcFolderId, rcYear);
-  }, [snapshot, rcFolderId, rcYear, isAdmin, isHomeroomForFolder]);
+    return computeSectionReportCards(snapshot, rcFolderId, rcYear, rcSemester);
+  }, [snapshot, rcFolderId, rcYear, rcSemester, isAdmin, isHomeroomForFolder]);
 
   const selectedReportCards = useMemo(() => {
     if (rcStudentId === 'ALL') return sectionReportCards;
@@ -917,7 +996,7 @@ export const PrintCenterView: React.FC = () => {
   const previewReportCard = selectedReportCards[0] || null;
   const directorSignatory = useMemo(() => resolveDirectorSignatory(snapshot), [snapshot]);
   const effectiveLogo = getEffectiveSchoolLogo(settings);
-  const issuedDateLabel = formatDateByMode(new Date(), settings.calendarDisplayMode);
+  const issuedDateLabel = formatDualDate(new Date());
 
   const handleDownloadReportCardsPdf = async (preferShare = false) => {
     if (selectedReportCards.length === 0) return;
@@ -1610,8 +1689,8 @@ export const PrintCenterView: React.FC = () => {
                   <span>
                     {rcBusy
                       ? `Building ${rcBusy.done}/${rcBusy.total}...`
-                      : selectedReportCards.length > 1
-                        ? `Download Batch PDF (${selectedReportCards.length})`
+                      : rcStudentId === 'ALL'
+                        ? `Generate Section Term Report Cards (PDF)`
                         : 'Download Report Card PDF'}
                   </span>
                 </button>
@@ -1629,7 +1708,7 @@ export const PrintCenterView: React.FC = () => {
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
               <div>
                 <label className="block text-[11px] font-semibold mb-1" style={{color: 'var(--text-muted)'}}>
                   Grade &amp; Section
@@ -1647,6 +1726,20 @@ export const PrintCenterView: React.FC = () => {
                       {f.label}
                     </option>
                   ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold mb-1" style={{color: 'var(--text-muted)'}}>
+                  Semester / Term
+                </label>
+                <select
+                  value={rcSemester}
+                  onChange={(e) => setRcSemester(e.target.value as ReportCardSemester)}
+                  className="bb-input w-full"
+                >
+                  <option value="S1">Semester 1 (S1)</option>
+                  <option value="S2">Semester 2 (S2)</option>
+                  <option value="Annual">Annual (S1 + S2)</option>
                 </select>
               </div>
               <div>

@@ -41,7 +41,7 @@ export const ACCEPTED_IMAGE_MIME_TYPES = new Set([
   'image/webp',
 ]);
 
-export const MAX_TRANSCRIPT_PDF_BYTES = Math.round(2.5 * 1024 * 1024);
+export const MAX_TRANSCRIPT_PDF_BYTES = 2 * 1024 * 1024;
 
 interface CompressionProfile {
   maxEdge: number;
@@ -61,9 +61,9 @@ const COMPRESSION_PROFILES: Record<UploadImageKind, CompressionProfile> = {
   },
   transcript: {
     maxEdge: 1400,
-    qualities: [0.78, 0.68, 0.58],
+    qualities: [0.78, 0.68, 0.58, 0.48],
     targetBytes: 220 * 1024,
-    hardCapBytes: 450 * 1024,
+    hardCapBytes: 350 * 1024,
     preserveAlphaDefault: false,
   },
   portrait: {
@@ -76,15 +76,15 @@ const COMPRESSION_PROFILES: Record<UploadImageKind, CompressionProfile> = {
   campusPhoto: {
     maxEdge: 1400,
     qualities: [0.78, 0.68, 0.58, 0.48],
-    targetBytes: 250 * 1024,
-    hardCapBytes: 500 * 1024,
+    targetBytes: 220 * 1024,
+    hardCapBytes: 350 * 1024,
     preserveAlphaDefault: false,
   },
   media: {
     maxEdge: 800,
-    qualities: [1, 0.9, 0.8, 0.7],
+    qualities: [0.95, 0.85, 0.75, 0.65, 0.55],
     targetBytes: 180 * 1024,
-    hardCapBytes: 450 * 1024,
+    hardCapBytes: 350 * 1024,
     preserveAlphaDefault: true,
   },
 };
@@ -219,7 +219,7 @@ export function prepareTranscriptPdfForUpload(file: File): PreparedPdfResult {
   }
   if (file.size > MAX_TRANSCRIPT_PDF_BYTES) {
     throw new Error(
-      `Transcript PDF is ${formatBytesCompact(file.size)} (max 2.5 MB). Compress the PDF or upload a clear photo/screenshot instead.`,
+      `Transcript PDF is ${formatBytesCompact(file.size)} (max 2 MB). Compress the PDF or upload a clear photo/screenshot instead.`,
     );
   }
   const fileName = file.name || 'transcript.pdf';

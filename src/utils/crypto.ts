@@ -443,6 +443,7 @@ export async function createCredentialRecord(params: {
   password: string;
   recoveryPin?: string;
   recoveryPhone?: string;
+  recoveryEmail?: string;
   disabled?: boolean;
   canEnrollStudents?: boolean;
   sessionEpoch?: number;
@@ -455,6 +456,7 @@ export async function createCredentialRecord(params: {
     ? await hashRecoveryPin(params.recoveryPin)
     : 'NONE';
   const recoveryPhone = params.recoveryPhone?.trim() || undefined;
+  const recoveryEmail = params.recoveryEmail?.trim().toLowerCase() || undefined;
   return {
     accountId: params.accountId,
     username: params.username.trim().toLowerCase(),
@@ -467,6 +469,7 @@ export async function createCredentialRecord(params: {
     iterations: PBKDF2_ITERATIONS,
     recoveryPinHash,
     ...(recoveryPhone ? {recoveryPhone} : {}),
+    ...(recoveryEmail ? {recoveryEmail} : {}),
     disabled: Boolean(params.disabled),
     ...(params.role === 'Teacher'
       ? {canEnrollStudents: Boolean(params.canEnrollStudents)}
@@ -483,7 +486,7 @@ export async function updateCredentialPassword(
   newPassword: string,
   deviceId: string,
   newRecoveryPin?: string,
-  options?: {keepEpoch?: boolean; recoveryPhone?: string},
+  options?: {keepEpoch?: boolean; recoveryPhone?: string; recoveryEmail?: string},
 ): Promise<SchoolCredential> {
   const now = new Date().toISOString();
   const passwordSalt = generateSaltBase64(16);
@@ -496,6 +499,10 @@ export async function updateCredentialPassword(
     typeof options?.recoveryPhone === 'string'
       ? options.recoveryPhone.trim() || undefined
       : credential.recoveryPhone;
+  const recoveryEmail =
+    typeof options?.recoveryEmail === 'string'
+      ? options.recoveryEmail.trim().toLowerCase() || undefined
+      : credential.recoveryEmail;
   const currentEpoch = Math.max(1, Number(credential.sessionEpoch || 1));
   const nextEpoch = options?.keepEpoch ? currentEpoch : currentEpoch + 1;
   return {
@@ -505,6 +512,7 @@ export async function updateCredentialPassword(
     iterations: PBKDF2_ITERATIONS,
     recoveryPinHash,
     ...(recoveryPhone ? {recoveryPhone} : {recoveryPhone: undefined}),
+    ...(recoveryEmail ? {recoveryEmail} : {recoveryEmail: undefined}),
     sessionEpoch: nextEpoch,
     passwordUpdatedAt: now,
     updatedAt: now,

@@ -1,5 +1,5 @@
 import React, {useMemo, useRef, useState} from 'react';
-import {CheckCircle2, Lock, Save, Unlock, UserX} from 'lucide-react';
+import {CheckCircle2, Download, Lock, Save, Unlock, Upload, UserX} from 'lucide-react';
 import {useSchool} from '../context/SchoolContext';
 import {EthiopianDateInput} from '../components/EthiopianDateInput';
 import {HierarchicalSubjectPicker} from '../components/HierarchicalSubjectPicker';
@@ -14,6 +14,102 @@ interface DraftEntry {
   midterm: string;
   finalExam: string;
   absentSkip: boolean;
+}
+
+interface CsvPreviewRow {
+  lineNumber: number;
+  studentId: string;
+  fullName: string;
+  continuous: number | null;
+  midterm: number | null;
+  finalExam: number | null;
+  total: number;
+  status: 'valid' | 'skipped' | 'blocked';
+  reason?: string;
+}
+
+const FORMULA_PREFIX_RE = /^[=+\-@\t\r]/;
+const MAX_MARKSHEET_CSV_BYTES = 2 * 1024 * 1024;
+
+function escapeCsvCell(value: string | number): string {
+  let str = String(value ?? '');
+  if (typeof value === 'string' && FORMULA_PREFIX_RE.test(str)) {
+    str = `'${str}`;
+  }
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+function parseCsvLines(rawText: string): string[][] {
+  const text = rawText.replace(/^\uFEFF/, '');
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    const next = text[i + 1];
+    if (inQuotes) {
+      if (ch === '"' && next === '"') {
+        cell += '"';
+        i += 1;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        cell += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(cell);
+      cell = '';
+    } else if (ch === '\r' && next === '\n') {
+      row.push(cell);
+      rows.push(row);
+      row = [];
+      cell = '';
+      i += 1;
+    } else if (ch === '\n' || ch === '\r') {
+      row.push(cell);
+      rows.push(row);
+      row = [];
+      cell = '';
+    } else {
+      cell += ch;
+    }
+  }
+  if (cell.length > 0 || row.length > 0) {
+    row.push(cell);
+    rows.push(row);
+  }
+  return rows.filter((r) => r.some((c) => c.trim().length > 0));
+}
+
+function parseScoreCell(
+  raw: string,
+  max: number,
+  label: string,
+): {ok: true; value: number | null} | {ok: false; blocked: boolean; error: string} {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return {ok: true, value: null};
+  if (FORMULA_PREFIX_RE.test(trimmed)) {
+    return {
+      ok: false,
+      blocked: true,
+      error: `${label} contains blocked formula characters`,
+    };
+  }
+  const num = Number(trimmed);
+  if (!Number.isFinite(num)) {
+    return {ok: false, blocked: false, error: `${label} "${trimmed}" is not a valid number`};
+  }
+  if (num < 0 || num > max) {
+    return {ok: false, blocked: false, error: `${label} (${num}) must be between 0 and ${max}`};
+  }
+  return {ok: true, value: Number(num.toFixed(2))};
 }
 
 export const MarksView: React.FC = () => {
@@ -41,6 +137,9 @@ export const MarksView: React.FC = () => {
   const [lockModalOpen, setLockModalOpen] = useState(false);
   const [lockPassword, setLockPassword] = useState('');
   const [lockError, setLockError] = useState('');
+  const [csvPreviewRows, setCsvPreviewRows] = useState<CsvPreviewRow[] | null>(null);
+  const [csvFileName, setCsvFileName] = useState('');
+  const csvInputRef = useRef<HTMLInputElement | null>(null);
 
   const inputRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
@@ -342,6 +441,239 @@ export const MarksView: React.FC = () => {
     showToast(`Saved ${batch.length} gradebook record(s) for ${selectedSubject?.name || effectiveSubjectId}`);
   };
 
+  const handleExportMarkSheetCsv = () => {
+    if (rowsWithRank.length === 0) {
+      showToast('No active students in this section to export.');
+      return;
+    }
+    const headers = [
+      'Student ID',
+      'Roll #',
+      'Full Name',
+      `Continuous / ${weights.continuous}`,
+      `Mid / ${weights.midterm}`,
+      `Final / ${weights.finalExam}`,
+    ];
+    const lines = [headers.map(escapeCsvCell).join(',')];
+    rowsWithRank.forEach((r, idx) => {
+      const roll = r.student.rollNumber && r.student.rollNumber > 0 ? r.student.rollNumber : idx + 1;
+      lines.push(
+        [
+          escapeCsvCell(r.student.id),
+          escapeCsvCell(roll),
+          escapeCsvCell(r.student.fullName),
+          escapeCsvCell(r.absentSkip ? '' : r.cStr),
+          escapeCsvCell(r.absentSkip ? '' : r.mStr),
+          escapeCsvCell(r.absentSkip ? '' : r.fStr),
+        ].join(','),
+      );
+    });
+    const csvBlob = new Blob([`\uFEFF${lines.join('\r\n')}`], {
+      type: 'text/csv;charset=utf-8;',
+    });
+    const sectionSlug = (activeFolder?.label || effectiveFolderId).replace(/[^A-Za-z0-9]+/g, '_');
+    const subjectSlug = (selectedSubject?.code || selectedSubject?.name || effectiveSubjectId).replace(
+      /[^A-Za-z0-9]+/g,
+      '_',
+    );
+    const filename = `MarkSheet_${sectionSlug}_${subjectSlug}_${semester}_${settings.academicYear}EC.csv`;
+    const url = URL.createObjectURL(csvBlob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    showToast(`Exported ${filename}`);
+  };
+
+  const handleImportMarkSheetFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (isLocked) {
+      showToast('Unlock this subject sheet before importing marks.');
+      return;
+    }
+    const isCsv =
+      /\.csv$/i.test(file.name) ||
+      file.type === 'text/csv' ||
+      file.type === 'application/vnd.ms-excel';
+    if (!isCsv) {
+      showToast('Please select a valid .csv mark-sheet file.');
+      return;
+    }
+    if (file.size <= 0 || file.size > MAX_MARKSHEET_CSV_BYTES) {
+      showToast('CSV file must be non-empty and under 2 MB.');
+      return;
+    }
+
+    try {
+      const text = await file.text();
+      const parsed = parseCsvLines(text);
+      if (parsed.length < 2) {
+        showToast('CSV file does not contain any student mark rows.');
+        return;
+      }
+
+      const headerRow = parsed[0].map((h) => h.trim().toLowerCase());
+      const findCol = (patterns: RegExp[], fallback: number): number => {
+        const idx = headerRow.findIndex((h) => patterns.some((re) => re.test(h)));
+        return idx >= 0 ? idx : fallback;
+      };
+      const idCol = findCol([/student\s*id/, /^enr/, /^id$/], 0);
+      const nameCol = findCol([/full\s*name/, /name/], 2);
+      const caCol = findCol([/continuous/, /^ca\b/, /assess/], 3);
+      const midCol = findCol([/\bmid\b/, /midterm/], 4);
+      const finalCol = findCol([/\bfinal\b/], 5);
+
+      const studentById = new Map<string, (typeof activeStudents)[number]>();
+      activeStudents.forEach((s) => studentById.set(s.id.trim().toLowerCase(), s));
+
+      const preview: CsvPreviewRow[] = [];
+      for (let i = 1; i < parsed.length; i += 1) {
+        const cells = parsed[i];
+        const rawId = (cells[idCol] || '').trim();
+        const rawName = (cells[nameCol] || '').trim();
+        if (!rawId) continue;
+
+        if (FORMULA_PREFIX_RE.test(rawId) || FORMULA_PREFIX_RE.test(rawName)) {
+          preview.push({
+            lineNumber: i + 1,
+            studentId: rawId.slice(0, 32),
+            fullName: rawName.slice(0, 48),
+            continuous: null,
+            midterm: null,
+            finalExam: null,
+            total: 0,
+            status: 'blocked',
+            reason: 'Formula injection pattern blocked in text cell',
+          });
+          continue;
+        }
+
+        const matched = studentById.get(rawId.toLowerCase());
+        if (!matched) {
+          preview.push({
+            lineNumber: i + 1,
+            studentId: rawId,
+            fullName: rawName || 'Unknown',
+            continuous: null,
+            midterm: null,
+            finalExam: null,
+            total: 0,
+            status: 'skipped',
+            reason: 'Student ID not found in active section',
+          });
+          continue;
+        }
+
+        const caRes = parseScoreCell(cells[caCol] || '', weights.continuous, 'CA');
+        const midRes = parseScoreCell(cells[midCol] || '', weights.midterm, 'Mid');
+        const finalRes = parseScoreCell(cells[finalCol] || '', weights.finalExam, 'Final');
+
+        const failed = [caRes, midRes, finalRes].find((res) => !res.ok) as
+          | {ok: false; blocked: boolean; error: string}
+          | undefined;
+        if (failed) {
+          preview.push({
+            lineNumber: i + 1,
+            studentId: matched.id,
+            fullName: matched.fullName,
+            continuous: null,
+            midterm: null,
+            finalExam: null,
+            total: 0,
+            status: failed.blocked ? 'blocked' : 'skipped',
+            reason: failed.error,
+          });
+          continue;
+        }
+
+        const cVal = caRes.ok ? caRes.value : null;
+        const mVal = midRes.ok ? midRes.value : null;
+        const fVal = finalRes.ok ? finalRes.value : null;
+        if (cVal === null && mVal === null && fVal === null) {
+          preview.push({
+            lineNumber: i + 1,
+            studentId: matched.id,
+            fullName: matched.fullName,
+            continuous: null,
+            midterm: null,
+            finalExam: null,
+            total: 0,
+            status: 'skipped',
+            reason: 'No scores entered on row',
+          });
+          continue;
+        }
+
+        const total = Math.min(
+          100,
+          Number(((cVal ?? 0) + (mVal ?? 0) + (fVal ?? 0)).toFixed(2)),
+        );
+        preview.push({
+          lineNumber: i + 1,
+          studentId: matched.id,
+          fullName: matched.fullName,
+          continuous: cVal,
+          midterm: mVal,
+          finalExam: fVal,
+          total,
+          status: 'valid',
+        });
+      }
+
+      if (preview.length === 0) {
+        showToast('No matching rows found in CSV file.');
+        return;
+      }
+      setCsvFileName(file.name);
+      setCsvPreviewRows(preview);
+    } catch {
+      showToast('Could not read the selected CSV file.');
+    }
+  };
+
+  const handleConfirmCsvImport = () => {
+    if (!csvPreviewRows || isLocked) return;
+    const validRows = csvPreviewRows.filter((r) => r.status === 'valid');
+    if (validRows.length === 0) {
+      setCsvPreviewRows(null);
+      return;
+    }
+    const now = new Date().toISOString();
+    const batch: MarkRecord[] = validRows.map((r) => {
+      const continuous = clampNumericValue(r.continuous ?? 0, 0, weights.continuous);
+      const midterm = clampNumericValue(r.midterm ?? 0, 0, weights.midterm);
+      const finalExam = clampNumericValue(r.finalExam ?? 0, 0, weights.finalExam);
+      const total = Math.min(100, Number((continuous + midterm + finalExam).toFixed(2)));
+      return {
+        id: `${settings.academicYear}_${semester}_${r.studentId}_${effectiveSubjectId}`,
+        studentId: r.studentId,
+        folderId: effectiveFolderId,
+        subjectId: effectiveSubjectId,
+        academicYear: settings.academicYear,
+        semester,
+        continuous,
+        midterm,
+        finalExam,
+        total,
+        absentSkip: false,
+        locked: false,
+        updatedBy: session.username || 'Admin',
+        updatedAt: now,
+        deviceId: settings.deviceId,
+      };
+    });
+    saveMarksBatch(batch);
+    setDraft({});
+    setCsvPreviewRows(null);
+    setCsvFileName('');
+    showToast(`Imported ${batch.length} mark record(s) offline — queued for sync.`);
+  };
+
   const markQuickSubjectAttendance = (
     studentId: string,
     status: AttendanceRecord['status'],
@@ -585,14 +917,41 @@ export const MarksView: React.FC = () => {
           <span>
             Weights: CA {weights.continuous} / Mid {weights.midterm} / Final {weights.finalExam} · Pass ≥ {passThreshold}% · Press <kbd className="px-1 border rounded">Enter</kbd> to advance row
           </span>
-          <button
-            type="button"
-            onClick={performUndo}
-            className="font-semibold hover:underline"
-            style={{color: 'var(--brand-primary)'}}
-          >
-            Undo Last Change
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleExportMarkSheetCsv}
+              disabled={rowsWithRank.length === 0}
+              className="bb-btn-secondary min-h-[34px] px-2.5 text-[11px] inline-flex items-center gap-1.5"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Export Offline Mark Sheet (.csv)</span>
+            </button>
+            <button
+              type="button"
+              disabled={isLocked || activeStudents.length === 0}
+              onClick={() => csvInputRef.current?.click()}
+              className="bb-btn-secondary min-h-[34px] px-2.5 text-[11px] inline-flex items-center gap-1.5"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span>Import Completed Mark Sheet (.csv)</span>
+            </button>
+            <input
+              ref={csvInputRef}
+              type="file"
+              accept=".csv,text/csv"
+              onChange={(e) => void handleImportMarkSheetFile(e)}
+              className="hidden"
+            />
+            <button
+              type="button"
+              onClick={performUndo}
+              className="font-semibold hover:underline ml-1"
+              style={{color: 'var(--brand-primary)'}}
+            >
+              Undo Last Change
+            </button>
+          </div>
         </div>
         <table className="w-full text-left text-sm min-w-[920px]">
           <thead>
@@ -811,6 +1170,111 @@ export const MarksView: React.FC = () => {
               </button>
             </div>
           </form>
+        </div>
+      )}
+      {/* Offline CSV Mark-Sheet Import Preview Modal */}
+      {csvPreviewRows && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="bb-card w-full max-w-3xl rounded-2xl p-5 sm:p-6 space-y-4 max-h-[85vh] flex flex-col">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h3 className="text-base font-bold">
+                  Preview Imported Mark Sheet ({csvFileName})
+                </h3>
+                <p className="text-xs mt-0.5" style={{color: 'var(--text-muted)'}}>
+                  {selectedSubject?.name} · {semester} · Bounds: CA 0–{weights.continuous}, Mid 0–{weights.midterm}, Final 0–{weights.finalExam}
+                </p>
+              </div>
+              <div className="text-xs font-semibold tabular-data flex flex-wrap gap-2">
+                <span style={{color: 'var(--status-success-text)'}}>
+                  {csvPreviewRows.filter((r) => r.status === 'valid').length} valid
+                </span>
+                <span style={{color: 'var(--status-warning-text)'}}>
+                  {csvPreviewRows.filter((r) => r.status === 'skipped').length} skipped
+                </span>
+                <span style={{color: 'var(--status-danger-text)'}}>
+                  {csvPreviewRows.filter((r) => r.status === 'blocked').length} blocked
+                </span>
+              </div>
+            </div>
+
+            <div className="overflow-auto rounded-xl border flex-1" style={{borderColor: 'var(--border-subtle)'}}>
+              <table className="w-full text-left text-xs min-w-[600px]">
+                <thead>
+                  <tr className="border-b" style={{borderColor: 'var(--border-subtle)', color: 'var(--text-muted)'}}>
+                    <th className="py-2 px-3">Row</th>
+                    <th className="py-2 px-3">Student ID</th>
+                    <th className="py-2 px-3">Full Name</th>
+                    <th className="py-2 px-2 text-right">CA</th>
+                    <th className="py-2 px-2 text-right">Mid</th>
+                    <th className="py-2 px-2 text-right">Final</th>
+                    <th className="py-2 px-2 text-right">Total</th>
+                    <th className="py-2 px-3">Validation</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y" style={{borderColor: 'var(--border-subtle)'}}>
+                  {csvPreviewRows.map((row) => (
+                    <tr key={`${row.lineNumber}_${row.studentId}`}>
+                      <td className="py-2 px-3 tabular-data">{row.lineNumber}</td>
+                      <td className="py-2 px-3 tabular-data font-semibold">{row.studentId}</td>
+                      <td className="py-2 px-3 truncate max-w-[170px]">{row.fullName}</td>
+                      <td className="py-2 px-2 text-right tabular-data">{row.continuous ?? '—'}</td>
+                      <td className="py-2 px-2 text-right tabular-data">{row.midterm ?? '—'}</td>
+                      <td className="py-2 px-2 text-right tabular-data">{row.finalExam ?? '—'}</td>
+                      <td className="py-2 px-2 text-right tabular-data font-bold">
+                        {row.status === 'valid' ? row.total.toFixed(1) : '—'}
+                      </td>
+                      <td className="py-2 px-3">
+                        {row.status === 'valid' ? (
+                          <span className="font-semibold" style={{color: 'var(--status-success-text)'}}>
+                            Ready to save
+                          </span>
+                        ) : (
+                          <span
+                            className="font-semibold"
+                            style={{
+                              color:
+                                row.status === 'blocked'
+                                  ? 'var(--status-danger-text)'
+                                  : 'var(--status-warning-text)',
+                            }}
+                          >
+                            {row.status === 'blocked' ? 'Blocked: ' : 'Skipped: '}
+                            {row.reason}
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setCsvPreviewRows(null);
+                  setCsvFileName('');
+                }}
+                className="bb-btn-secondary"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={csvPreviewRows.filter((r) => r.status === 'valid').length === 0}
+                onClick={handleConfirmCsvImport}
+                className="bb-btn-primary"
+              >
+                Save {csvPreviewRows.filter((r) => r.status === 'valid').length} Valid Mark(s)
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

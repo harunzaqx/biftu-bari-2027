@@ -1,3 +1,11 @@
+import {
+  compressImageForUpload,
+  prepareTranscriptPdfForUpload,
+  type CompressedImageResult,
+  type PreparedPdfResult,
+  type UploadImageKind,
+} from './imageCompression';
+
 export interface OfflineStorageEstimate {
   supported: boolean;
   usageBytes: number;
@@ -131,3 +139,34 @@ export async function clearCachedMediaThumbnails(): Promise<{
 
   return {clearedCacheEntries, clearedSnapshotBlobs};
 }
+
+/** Hard client-side cap for compressed portraits, receipts, transcripts-as-images, and branding images. */
+export const MAX_UPLOAD_IMAGE_BYTES = 350 * 1024;
+
+/** Hard client-side ceiling for PDF uploads before saving locally or uploading to Cloudflare R2. */
+export const MAX_UPLOAD_PDF_BYTES = 2 * 1024 * 1024;
+
+export async function compressImageUnderCap(
+  file: File,
+  kind: UploadImageKind,
+  preserveAlpha?: boolean,
+): Promise<CompressedImageResult> {
+  const result = await compressImageForUpload(file, {kind, preserveAlpha});
+  if (result.outputBytes > MAX_UPLOAD_IMAGE_BYTES) {
+    throw new Error(
+      `Compressed image is ${formatBytesReadable(result.outputBytes)} (max 350 KB). Please crop or choose a smaller image.`,
+    );
+  }
+  return result;
+}
+
+export function validatePdfUnderCap(file: File): PreparedPdfResult {
+  const prepared = prepareTranscriptPdfForUpload(file);
+  if (prepared.outputBytes > MAX_UPLOAD_PDF_BYTES) {
+    throw new Error(
+      `PDF is ${formatBytesReadable(prepared.outputBytes)} (max 2 MB). Please compress it before uploading.`,
+    );
+  }
+  return prepared;
+}
+

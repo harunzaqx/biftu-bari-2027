@@ -10,6 +10,7 @@ import {
   KeyRound,
   Laptop,
   LogOut,
+  Mail,
   Pencil,
   Phone,
   RefreshCw,
@@ -47,6 +48,24 @@ function maskPhone(raw?: string): string {
     return `+251 ${digits[1]}•• ••• ${last2}`;
   }
   return `•••• ••• ${last2}`;
+}
+
+function maskEmail(raw?: string): string {
+  const clean = (raw || '').trim().toLowerCase();
+  if (!clean) return 'Not set';
+  const at = clean.indexOf('@');
+  if (at <= 0 || at === clean.length - 1) return '••••';
+  const local = clean.slice(0, at);
+  const domain = clean.slice(at + 1);
+  if (local.length <= 2) return `${local[0]}•@${domain}`;
+  return `${local[0]}${'•'.repeat(Math.min(4, local.length - 2))}${local[local.length - 1]}@${domain}`;
+}
+
+function isValidRecoveryEmail(raw: string): boolean {
+  const clean = raw.trim().toLowerCase();
+  if (!clean) return true;
+  if (clean.length > 254) return false;
+  return /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/.test(clean);
 }
 
 interface PasswordInputRowProps {
@@ -155,6 +174,7 @@ export const AccountsSecurityPanel: React.FC = () => {
     upsertStudentPortalCredential,
     toggleAccountDisabled,
     updateAccountRecoveryPhone,
+    updateAccountRecoveryEmail,
     toggleTeacherCanEnrollStudents,
     importCredentialsList,
     pullCredentialsNow,
@@ -187,6 +207,7 @@ export const AccountsSecurityPanel: React.FC = () => {
   const [showNewPin, setShowNewPin] = useState(false);
   const [signOutOtherAfterChange, setSignOutOtherAfterChange] = useState(true);
   const [recoveryPhoneDraft, setRecoveryPhoneDraft] = useState('');
+  const [recoveryEmailDraft, setRecoveryEmailDraft] = useState('');
   const [pwdBusy, setPwdBusy] = useState(false);
   const [pwdResult, setPwdResult] = useState<{ok: boolean; message: string} | null>(null);
 
@@ -243,6 +264,7 @@ export const AccountsSecurityPanel: React.FC = () => {
     (c) => c.accountId === session.accountId && !c.deletedAt,
   );
   const [recoveryPhoneTouched, setRecoveryPhoneTouched] = useState(false);
+  const [recoveryEmailTouched, setRecoveryEmailTouched] = useState(false);
   const [restoreTab, setRestoreTab] = useState<'reset' | 'cloud' | 'bundle'>('reset');
   const [targetAccountId, setTargetAccountId] = useState<string>(
     () => activeAccounts[0]?.accountId || '',
@@ -273,9 +295,12 @@ export const AccountsSecurityPanel: React.FC = () => {
   const [showTPwd, setShowTPwd] = useState(false);
   const [tPin, setTPin] = useState('');
   const [showTPin, setShowTPin] = useState(false);
+  const [tEmail, setTEmail] = useState('');
   const [tCanEnroll, setTCanEnroll] = useState(false);
   const [tBusy, setTBusy] = useState(false);
   const [tFeedback, setTFeedback] = useState<{ok: boolean; message: string} | null>(null);
+  const [editingTeacherEmailId, setEditingTeacherEmailId] = useState<string | null>(null);
+  const [editingTeacherEmailDraft, setEditingTeacherEmailDraft] = useState('');
 
   // Inline Teacher/Student account lifecycle controls
   const [inlineResetId, setInlineResetId] = useState<string | null>(null);
@@ -299,12 +324,15 @@ export const AccountsSecurityPanel: React.FC = () => {
   const [aPin, setAPin] = useState('');
   const [showAPin, setShowAPin] = useState(false);
   const [aPhone, setAPhone] = useState('');
+  const [aEmail, setAEmail] = useState('');
   const [aBusy, setABusy] = useState(false);
   const [aFeedback, setAFeedback] = useState<{ok: boolean; message: string} | null>(null);
 
   // Admin Directory & Lifecycle Controls — MASTER_ADMIN only
   const [editingAdminPhoneId, setEditingAdminPhoneId] = useState<string | null>(null);
   const [editingAdminPhoneDraft, setEditingAdminPhoneDraft] = useState('');
+  const [editingAdminEmailId, setEditingAdminEmailId] = useState<string | null>(null);
+  const [editingAdminEmailDraft, setEditingAdminEmailDraft] = useState('');
   const [adminResetId, setAdminResetId] = useState<string | null>(null);
   const [adminResetPwd, setAdminResetPwd] = useState('');
   const [showAdminResetPwd, setShowAdminResetPwd] = useState(false);
@@ -384,6 +412,12 @@ export const AccountsSecurityPanel: React.FC = () => {
     }
   }, [currentCredential?.recoveryPhone, recoveryPhoneTouched]);
 
+  useEffect(() => {
+    if (!recoveryEmailTouched && currentCredential?.recoveryEmail !== undefined) {
+      setRecoveryEmailDraft(currentCredential.recoveryEmail || '');
+    }
+  }, [currentCredential?.recoveryEmail, recoveryEmailTouched]);
+
   const handlePasswordChange = async (e: React.FormEvent) => {
     e.preventDefault();
     hideAllSensitive();
@@ -407,10 +441,18 @@ export const AccountsSecurityPanel: React.FC = () => {
       });
       return;
     }
-    if (!trimmedNewPwd && !trimmedNewPin && !recoveryPhoneTouched) {
+    const cleanEmail = recoveryEmailDraft.trim().toLowerCase();
+    if (cleanEmail && !isValidRecoveryEmail(cleanEmail)) {
       setPwdResult({
         ok: false,
-        message: 'Enter a new password (min 8 chars) or update your Recovery PIN / Phone.',
+        message: 'Enter a valid Gmail / email address (e.g., name@gmail.com).',
+      });
+      return;
+    }
+    if (!trimmedNewPwd && !trimmedNewPin && !recoveryPhoneTouched && !recoveryEmailTouched) {
+      setPwdResult({
+        ok: false,
+        message: 'Enter a new password (min 8 chars) or update your Recovery PIN / Phone / Gmail.',
       });
       return;
     }
@@ -422,6 +464,7 @@ export const AccountsSecurityPanel: React.FC = () => {
         trimmedNewPin || undefined,
         signOutOtherAfterChange,
         recoveryPhoneTouched ? cleanPhone : undefined,
+        recoveryEmailTouched ? cleanEmail : undefined,
       );
       setPwdResult(res);
       if (res.ok) {
@@ -433,6 +476,7 @@ export const AccountsSecurityPanel: React.FC = () => {
         setConfirmPwd('');
         setNewPin('');
         setRecoveryPhoneTouched(false);
+        setRecoveryEmailTouched(false);
       }
     } finally {
       setPwdBusy(false);
@@ -588,6 +632,7 @@ export const AccountsSecurityPanel: React.FC = () => {
               const cleanUser = aUser.trim().toLowerCase();
               const cleanPin = aPin.trim();
               const cleanPhone = aPhone.trim() ? normalizePhone(aPhone) : '';
+              const cleanEmail = aEmail.trim().toLowerCase();
               if (!cleanName || !cleanUser) {
                 setAFeedback({ok: false, message: 'Enter both Display Name and Username.'});
                 return;
@@ -604,6 +649,13 @@ export const AccountsSecurityPanel: React.FC = () => {
                 setAFeedback({
                   ok: false,
                   message: 'Enter a valid Ethiopian recovery phone number (e.g., 0912345678 or +251912345678).',
+                });
+                return;
+              }
+              if (cleanEmail && !isValidRecoveryEmail(cleanEmail)) {
+                setAFeedback({
+                  ok: false,
+                  message: 'Enter a valid Gmail / email address (e.g., name@gmail.com).',
                 });
                 return;
               }
@@ -627,6 +679,7 @@ export const AccountsSecurityPanel: React.FC = () => {
                   password: aPwd,
                   recoveryPin: cleanPin || undefined,
                   recoveryPhone: cleanPhone,
+                  recoveryEmail: cleanEmail || undefined,
                 });
                 setAFeedback({ok: res.ok, message: res.message});
                 if (res.ok) {
@@ -638,6 +691,7 @@ export const AccountsSecurityPanel: React.FC = () => {
                   setAPwd('');
                   setAPin('');
                   setAPhone('');
+                  setAEmail('');
                 }
               } finally {
                 setABusy(false);
@@ -746,6 +800,26 @@ export const AccountsSecurityPanel: React.FC = () => {
                 minLength={4}
               />
 
+              <div className="min-w-0">
+                <label
+                  htmlFor="create-admin-email"
+                  className="block text-xs font-semibold mb-1"
+                  style={{color: 'var(--text-secondary)'}}
+                >
+                  Recovery Gmail Address (for Sign-In &amp; Password Reset)
+                </label>
+                <input
+                  id="create-admin-email"
+                  type="email"
+                  value={aEmail}
+                  onChange={(e) => setAEmail(e.target.value.toLowerCase().trim())}
+                  placeholder="name@gmail.com (optional)"
+                  className="bb-input text-[16px]"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                />
+              </div>
+
               <div className="flex items-end">
                 <button
                   type="submit"
@@ -824,6 +898,7 @@ export const AccountsSecurityPanel: React.FC = () => {
                   const isBusy = adminDirBusyId === acc.accountId;
                   const hasPin = Boolean(acc.recoveryPinHash && acc.recoveryPinHash !== 'NONE');
                   const isEditingPhone = editingAdminPhoneId === acc.accountId;
+                  const isEditingEmail = editingAdminEmailId === acc.accountId;
                   const isResetting = adminResetId === acc.accountId;
                   return (
                     <div
@@ -883,6 +958,10 @@ export const AccountsSecurityPanel: React.FC = () => {
                               <Phone className="w-3 h-3 shrink-0" />
                               {maskPhone(acc.recoveryPhone)}
                             </span>
+                            <span className="inline-flex items-center gap-1">
+                              <Mail className="w-3 h-3 shrink-0" />
+                              {maskEmail(acc.recoveryEmail)}
+                            </span>
                           </div>
                         </div>
 
@@ -893,6 +972,7 @@ export const AccountsSecurityPanel: React.FC = () => {
                             onClick={() => {
                               setAdminDirFeedback(null);
                               setAdminResetId(null);
+                              setEditingAdminEmailId(null);
                               if (isEditingPhone) {
                                 setEditingAdminPhoneId(null);
                                 setEditingAdminPhoneDraft('');
@@ -904,6 +984,25 @@ export const AccountsSecurityPanel: React.FC = () => {
                             className="bb-btn-secondary min-h-[44px] px-3 text-xs"
                           >
                             Edit Recovery Phone
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => {
+                              setAdminDirFeedback(null);
+                              setAdminResetId(null);
+                              setEditingAdminPhoneId(null);
+                              if (isEditingEmail) {
+                                setEditingAdminEmailId(null);
+                                setEditingAdminEmailDraft('');
+                              } else {
+                                setEditingAdminEmailId(acc.accountId);
+                                setEditingAdminEmailDraft(acc.recoveryEmail || '');
+                              }
+                            }}
+                            className="bb-btn-secondary min-h-[44px] px-3 text-xs"
+                          >
+                            Edit Recovery Gmail
                           </button>
                           <button
                             type="button"
@@ -982,6 +1081,57 @@ export const AccountsSecurityPanel: React.FC = () => {
                             onClick={() => {
                               setEditingAdminPhoneId(null);
                               setEditingAdminPhoneDraft('');
+                            }}
+                            className="bb-btn-secondary min-h-[44px] px-3 text-xs"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      )}
+
+                      {isEditingEmail && (
+                        <div className="flex flex-col sm:flex-row gap-2 pt-2 border-t" style={{borderColor: 'var(--border-subtle)'}}>
+                          <input
+                            type="email"
+                            value={editingAdminEmailDraft}
+                            onChange={(e) => setEditingAdminEmailDraft(e.target.value.toLowerCase())}
+                            placeholder="name@gmail.com"
+                            className="bb-input text-[16px] flex-1"
+                            aria-label="New Admin Recovery Gmail"
+                            autoCapitalize="none"
+                            spellCheck={false}
+                          />
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={async () => {
+                              setAdminDirBusyId(acc.accountId);
+                              try {
+                                const res = await updateAccountRecoveryEmail(
+                                  acc.accountId,
+                                  editingAdminEmailDraft,
+                                );
+                                setAdminDirFeedback(res);
+                                if (res.ok) {
+                                  if (isOnline && isWorkerCloudEnabled) {
+                                    void pushCredentialsNow();
+                                  }
+                                  setEditingAdminEmailId(null);
+                                  setEditingAdminEmailDraft('');
+                                }
+                              } finally {
+                                setAdminDirBusyId(null);
+                              }
+                            }}
+                            className="bb-btn-primary min-h-[44px] px-4 text-xs"
+                          >
+                            Save Gmail
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingAdminEmailId(null);
+                              setEditingAdminEmailDraft('');
                             }}
                             className="bb-btn-secondary min-h-[44px] px-3 text-xs"
                           >
@@ -1652,7 +1802,9 @@ export const AccountsSecurityPanel: React.FC = () => {
             placeholder="Leave blank to update only PIN or Phone"
             minLength={newPwd.trim() ? 8 : undefined}
             required={Boolean(
-              newPwd.trim() || confirmPwd.trim() || (!newPin.trim() && !recoveryPhoneTouched),
+              newPwd.trim() ||
+                confirmPwd.trim() ||
+                (!newPin.trim() && !recoveryPhoneTouched && !recoveryEmailTouched),
             )}
           />
           <PasswordInputRow
@@ -1667,7 +1819,7 @@ export const AccountsSecurityPanel: React.FC = () => {
             minLength={confirmPwd.trim() ? 8 : undefined}
             required={Boolean(newPwd.trim() || confirmPwd.trim())}
           />
-          <div className="min-w-0 md:col-span-2">
+          <div className="min-w-0">
             <label
               htmlFor="chg-recovery-phone"
               className="block text-xs font-semibold mb-1"
@@ -1686,8 +1838,32 @@ export const AccountsSecurityPanel: React.FC = () => {
               placeholder="e.g., 0912345678 or +251912345678"
               className="bb-input text-[16px] tabular-data"
             />
+          </div>
+          <div className="min-w-0">
+            <label
+              htmlFor="chg-recovery-email"
+              className="block text-xs font-semibold mb-1"
+              style={{color: 'var(--text-secondary)'}}
+            >
+              Recovery Gmail Address (for Sign-In &amp; Password Reset)
+            </label>
+            <input
+              id="chg-recovery-email"
+              type="email"
+              value={recoveryEmailDraft}
+              onChange={(e) => {
+                setRecoveryEmailTouched(true);
+                setRecoveryEmailDraft(e.target.value.toLowerCase());
+              }}
+              placeholder="e.g., name@gmail.com"
+              className="bb-input text-[16px]"
+              autoCapitalize="none"
+              spellCheck={false}
+            />
+          </div>
+          <div className="min-w-0 md:col-span-2">
             <div
-              className="mt-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-medium"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-medium"
               style={{
                 backgroundColor: 'var(--surface-elevated)',
                 borderColor: 'var(--border-subtle)',
@@ -2104,12 +2280,20 @@ export const AccountsSecurityPanel: React.FC = () => {
           setTFeedback(null);
           const cleanUser = tUser.trim().toLowerCase();
           const cleanName = tName.trim();
+          const cleanEmail = tEmail.trim().toLowerCase();
           if (!cleanUser || !cleanName) {
             setTFeedback({ok: false, message: 'Enter both a username and display name.'});
             return;
           }
           if (tPwd.length < 8) {
             setTFeedback({ok: false, message: 'Password must be at least 8 characters.'});
+            return;
+          }
+          if (cleanEmail && !isValidRecoveryEmail(cleanEmail)) {
+            setTFeedback({
+              ok: false,
+              message: 'Enter a valid Gmail / email address (e.g., name@gmail.com).',
+            });
             return;
           }
           if (
@@ -2132,6 +2316,7 @@ export const AccountsSecurityPanel: React.FC = () => {
               teacherId: tTeacherId || undefined,
               password: tPwd,
               recoveryPin: tPin.trim() || undefined,
+              recoveryEmail: cleanEmail || undefined,
               canEnrollStudents: tCanEnroll,
             });
             setTFeedback({ok: res.ok, message: res.message});
@@ -2144,6 +2329,7 @@ export const AccountsSecurityPanel: React.FC = () => {
               setTTeacherId('');
               setTPwd('');
               setTPin('');
+              setTEmail('');
               setTCanEnroll(false);
             }
           } finally {
@@ -2229,6 +2415,16 @@ export const AccountsSecurityPanel: React.FC = () => {
           onToggleShow={() => setShowTPin((p) => !p)}
           onBlurReset={hideAllSensitive}
           placeholder="e.g., 1234 (optional PIN)"
+        />
+        <input
+          type="email"
+          aria-label="Recovery Gmail Address (for Sign-In & Password Reset)"
+          placeholder="Recovery Gmail (optional, name@gmail.com)"
+          value={tEmail}
+          onChange={(e) => setTEmail(e.target.value.toLowerCase())}
+          autoCapitalize="none"
+          spellCheck={false}
+          className="bb-input text-[16px]"
         />
         <label
           className="sm:col-span-2 lg:col-span-3 flex items-center gap-2.5 px-3 py-2 rounded-xl border min-h-[44px] cursor-pointer select-none"
@@ -2372,12 +2568,36 @@ export const AccountsSecurityPanel: React.FC = () => {
                             {acc.canEnrollStudents ? 'Can Enroll Students' : 'Enroll Disabled'}
                           </span>
                         </div>
-                        <div className="text-xs truncate" style={{color: 'var(--text-secondary)'}}>
-                          {acc.username}
-                          {linkedTeacher ? ` • ${linkedTeacher.id}` : ' • No linked profile'}
+                        <div className="text-xs truncate flex flex-wrap items-center gap-x-2" style={{color: 'var(--text-secondary)'}}>
+                          <span>
+                            {acc.username}
+                            {linkedTeacher ? ` • ${linkedTeacher.id}` : ' • No linked profile'}
+                          </span>
+                          <span className="inline-flex items-center gap-1">
+                            <Mail className="w-3 h-3 shrink-0" />
+                            {maskEmail(acc.recoveryEmail)}
+                          </span>
                         </div>
                       </div>
                       <div className="flex flex-wrap gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => {
+                            hideAllSensitive();
+                            setLifecycleFeedback(null);
+                            if (editingTeacherEmailId === acc.accountId) {
+                              setEditingTeacherEmailId(null);
+                              setEditingTeacherEmailDraft('');
+                            } else {
+                              setEditingTeacherEmailId(acc.accountId);
+                              setEditingTeacherEmailDraft(acc.recoveryEmail || '');
+                            }
+                          }}
+                          className="bb-btn-secondary min-h-[44px] px-3 text-xs"
+                        >
+                          Edit Recovery Gmail
+                        </button>
                         <button
                           type="button"
                           disabled={isBusy}
@@ -2432,6 +2652,57 @@ export const AccountsSecurityPanel: React.FC = () => {
                         </button>
                       </div>
                     </div>
+
+                    {editingTeacherEmailId === acc.accountId && (
+                      <div className="flex flex-col sm:flex-row gap-2 pt-2 border-t" style={{borderColor: 'var(--border-subtle)'}}>
+                        <input
+                          type="email"
+                          value={editingTeacherEmailDraft}
+                          onChange={(e) => setEditingTeacherEmailDraft(e.target.value.toLowerCase())}
+                          placeholder="name@gmail.com"
+                          className="bb-input text-[16px] flex-1"
+                          aria-label="New Teacher Recovery Gmail"
+                          autoCapitalize="none"
+                          spellCheck={false}
+                        />
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={async () => {
+                            setAccountBusyId(acc.accountId);
+                            try {
+                              const res = await updateAccountRecoveryEmail(
+                                acc.accountId,
+                                editingTeacherEmailDraft,
+                              );
+                              setLifecycleFeedback(res);
+                              if (res.ok) {
+                                if (isOnline && isWorkerCloudEnabled) {
+                                  void pushCredentialsNow();
+                                }
+                                setEditingTeacherEmailId(null);
+                                setEditingTeacherEmailDraft('');
+                              }
+                            } finally {
+                              setAccountBusyId(null);
+                            }
+                          }}
+                          className="bb-btn-primary min-h-[44px] px-4 text-xs"
+                        >
+                          Save Gmail
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingTeacherEmailId(null);
+                            setEditingTeacherEmailDraft('');
+                          }}
+                          className="bb-btn-secondary min-h-[44px] px-3 text-xs"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    )}
 
                     {isResetting && (
                       <div className="flex flex-col sm:flex-row gap-2 pt-2 border-t" style={{borderColor: 'var(--border-subtle)'}}>

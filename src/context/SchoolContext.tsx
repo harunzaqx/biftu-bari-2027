@@ -26,6 +26,7 @@ import {
   recordOfflineAuthFailure,
   saveEncryptedCredentialsVault,
   saveSnapshotToStorage,
+  wipeAllLocalDeviceData,
   type LockedSignInAccountEntry,
 } from '../services/indexedDb';
 import {
@@ -695,9 +696,11 @@ interface SchoolContextValue {
     username: string,
     password: string,
     endpointOverride?: string,
+    turnstileToken?: string,
   ) => Promise<{ok: boolean; message: string}>;
   lockSession: () => Promise<void>;
   signOut: () => Promise<void>;
+  signOutAndWipeDevice: () => Promise<void>;
   recoverPassword: (
     username: string,
     codeOrPin: string,
@@ -843,6 +846,7 @@ interface SchoolContextValue {
     password: string;
     recoveryPin?: string;
     recoveryPhone?: string;
+    recoveryEmail?: string;
     canEnrollStudents?: boolean;
   }) => Promise<{ok: boolean; message: string; synced?: boolean}>;
   upsertStudentPortalCredential: (
@@ -858,6 +862,10 @@ interface SchoolContextValue {
     accountId: string,
     recoveryPhone: string,
   ) => Promise<{ok: boolean; message: string}>;
+  updateAccountRecoveryEmail: (
+    accountId: string,
+    recoveryEmail: string,
+  ) => Promise<{ok: boolean; message: string}>;
   toggleTeacherCanEnrollStudents: (
     accountId: string,
     allow: boolean,
@@ -869,12 +877,14 @@ interface SchoolContextValue {
     newRecoveryPin?: string,
     signOutOtherDevices?: boolean,
     recoveryPhone?: string,
+    recoveryEmail?: string,
   ) => Promise<{ok: boolean; message: string}>;
   adminResetAccountPassword: (params: {
     accountId: string;
     newPassword: string;
     newRecoveryPin?: string;
     recoveryPhone?: string;
+    recoveryEmail?: string;
     signOutOtherDevices?: boolean;
   }) => Promise<{ok: boolean; message: string}>;
   verifyActiveMasterPassword: (password: string) => Promise<{ok: boolean; message: string}>;
@@ -948,6 +958,7 @@ interface SchoolContextValue {
   cloudSyncStatusLine: string;
   pendingSyncCount: number;
   triggerSync: () => Promise<void>;
+  syncArchivesNow: () => Promise<void>;
   checkForUpdateAndSync: () => Promise<void>;
   applyPendingUpdate: () => Promise<void>;
   resolveConflict: (conflictId: string, winner: 'local' | 'remote') => void;
@@ -2364,7 +2375,12 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
 
   // Auth
   const signIn = useCallback(
-    async (username: string, password: string, endpointOverride?: string) => {
+    async (
+      username: string,
+      password: string,
+      endpointOverride?: string,
+      turnstileToken?: string,
+    ) => {
       const localBan = readLocalDeviceBan();
       if (localBan.banned && !navigator.onLine) {
         setIsDeviceBanned(true);
@@ -2403,6 +2419,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           (c) =>
             !c.deletedAt &&
             (c.username.trim().toLowerCase() === cleanUser ||
+              c.recoveryEmail?.trim().toLowerCase() === cleanUser ||
               (c.role === 'Student' && c.studentId?.trim().toLowerCase() === cleanUser)),
         );
 
@@ -2678,6 +2695,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
             deviceId: deviceIdRef.current,
             deviceLabel: getDefaultDeviceLabel(),
             platformSummary: getDevicePlatformSummary(),
+            ...(turnstileToken ? {turnstileToken} : {}),
           },
           cloudCfg.publicKey,
         );
@@ -2772,6 +2790,24 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     setActiveRoute('dashboard');
     setHistoryStack([]);
   }, [flushSaveNow, persistSessionMeta, wipeDecryptedCredentialsFromMemory]);
+
+  const signOutAndWipeDevice = useCallback(async () => {
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    setAutoLogoutWarningSeconds(null);
+    setOpenDisclosures({});
+    setStudentTrackData(null);
+    activeAccountEpochRef.current = 0;
+    wipeDecryptedCredentialsFromMemory();
+    const empty = createEmptySession();
+    sessionRef.current = empty;
+    setSession(empty);
+    await clearCachedMediaThumbnails().catch(() => {});
+    await wipeAllLocalDeviceData();
+    window.location.replace(`${window.location.origin}/`);
+  }, [wipeDecryptedCredentialsFromMemory]);
 
   const recoverPassword = useCallback(
     async (
@@ -5652,6 +5688,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       password: string;
       recoveryPin?: string;
       recoveryPhone?: string;
+      recoveryEmail?: string;
       canEnrollStudents?: boolean;
     }): Promise<{ok: boolean; message: string; synced?: boolean}> => {
       if (!isAdmin) {
@@ -5663,6 +5700,10 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       const cleanUsername = params.username.trim().toLowerCase();
       if (!cleanUsername) {
         return {ok: false, message: 'Enter a valid username.'};
+      }
+      const cleanEmail = params.recoveryEmail?.trim().toLowerCase() || '';
+      if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
+        return {ok: false, message: 'Enter a valid Gmail / email address.'};
       }
       if (!params.displayName.trim()) {
         return {ok: false, message: 'Enter a display name.'};
@@ -5679,6 +5720,17 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       if (duplicate) {
         return {ok: false, message: 'That username is already in use. Choose another username.'};
       }
+      if (
+        cleanEmail &&
+        snapshotRef.current.credentials.some(
+          (c) =>
+            !c.deletedAt &&
+            c.recoveryEmail?.trim().toLowerCase() === cleanEmail &&
+            (!params.accountId || c.accountId !== params.accountId),
+        )
+      ) {
+        return {ok: false, message: 'That recovery Gmail address is already linked to another account.'};
+      }
       const existingById = params.accountId
         ? snapshotRef.current.credentials.find((c) => c.accountId === params.accountId)
         : undefined;
@@ -5692,6 +5744,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         password: params.password,
         recoveryPin: params.recoveryPin?.trim() || undefined,
         recoveryPhone: params.recoveryPhone?.trim() || existingById?.recoveryPhone || undefined,
+        recoveryEmail: cleanEmail || existingById?.recoveryEmail || undefined,
         disabled: existingById?.disabled ?? false,
         canEnrollStudents:
           params.role === 'Teacher'
@@ -5909,6 +5962,90 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     [flushPendingCredentialOutbox, flushSaveNow, isAdmin, isMasterAdmin, showToast],
   );
 
+  const updateAccountRecoveryEmail = useCallback(
+    async (
+      accountId: string,
+      recoveryEmail: string,
+    ): Promise<{ok: boolean; message: string}> => {
+      if (!isAdmin) {
+        return {ok: false, message: 'Only Admin accounts can update recovery Gmail addresses.'};
+      }
+      const target = snapshotRef.current.credentials.find(
+        (c) => c.accountId === accountId && !c.deletedAt,
+      );
+      if (!target) {
+        return {ok: false, message: 'Account not found.'};
+      }
+      if (!isMasterAdmin && (target.role === 'Admin' || target.role === 'MASTER_ADMIN')) {
+        return {
+          ok: false,
+          message: 'Only Master Admin can update recovery Gmail addresses for Admin accounts.',
+        };
+      }
+      const cleanEmail = recoveryEmail.trim().toLowerCase();
+      if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
+        return {
+          ok: false,
+          message: 'Enter a valid Gmail / email address (e.g., name@gmail.com).',
+        };
+      }
+      if (
+        cleanEmail &&
+        snapshotRef.current.credentials.some(
+          (c) =>
+            !c.deletedAt &&
+            c.accountId !== accountId &&
+            c.recoveryEmail?.trim().toLowerCase() === cleanEmail,
+        )
+      ) {
+        return {
+          ok: false,
+          message: 'That recovery Gmail address is already linked to another account.',
+        };
+      }
+      const now = new Date().toISOString();
+      const updated: SchoolCredential = {
+        ...target,
+        recoveryEmail: cleanEmail || undefined,
+        updatedAt: now,
+        deviceId: deviceIdRef.current,
+      };
+      snapshotRef.current = {
+        ...snapshotRef.current,
+        credentials: snapshotRef.current.credentials.map((c) =>
+          c.accountId === updated.accountId ? updated : c,
+        ),
+        syncOutbox: enqueueOutbox(
+          snapshotRef.current.syncOutbox,
+          'credentials',
+          updated.accountId,
+          'upsert',
+          updated,
+        ),
+      };
+      setSnapshot(snapshotRef.current);
+      await flushSaveNow();
+
+      const flushRes = await flushPendingCredentialOutbox(undefined, [updated]);
+      if (flushRes.banned) {
+        return {ok: false, message: 'This device has been banned by the school Admin.'};
+      }
+      if (flushRes.attempted && flushRes.ok) {
+        const msg = cleanEmail
+          ? 'Recovery Gmail updated • Synced to cloud'
+          : 'Recovery Gmail cleared • Synced to cloud';
+        showToast(msg);
+        return {ok: true, message: msg};
+      }
+      const msg = cleanEmail
+        ? 'Recovery Gmail updated • Saved offline'
+        : 'Recovery Gmail cleared • Saved offline';
+      showToast(msg);
+      return {ok: true, message: msg};
+    },
+    [flushPendingCredentialOutbox, flushSaveNow, isAdmin, isMasterAdmin, showToast],
+  );
+
   const verifyActiveMasterPassword = useCallback(
     async (password: string): Promise<{ok: boolean; message: string}> => {
       if (
@@ -6084,18 +6221,24 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       newRecoveryPin?: string,
       signOutOtherDevices = false,
       recoveryPhone?: string,
+      recoveryEmail?: string,
     ) => {
       const hasNewPassword = newPassword.trim().length > 0;
       const hasNewPin = Boolean(newRecoveryPin?.trim());
       const hasRecoveryPhone = typeof recoveryPhone === 'string';
+      const hasRecoveryEmail = typeof recoveryEmail === 'string';
+      const cleanEmail = hasRecoveryEmail ? recoveryEmail!.trim().toLowerCase() : '';
 
       if (hasNewPassword && newPassword.trim().length < 8) {
         return {ok: false, message: 'New password must be at least 8 characters.'};
       }
-      if (!hasNewPassword && !hasNewPin && !hasRecoveryPhone) {
+      if (hasRecoveryEmail && cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
+        return {ok: false, message: 'Enter a valid Gmail / email address (e.g., name@gmail.com).'};
+      }
+      if (!hasNewPassword && !hasNewPin && !hasRecoveryPhone && !hasRecoveryEmail) {
         return {
           ok: false,
-          message: 'Enter a new password (min 8 chars) or update your Recovery PIN / Phone.',
+          message: 'Enter a new password (min 8 chars) or update your Recovery PIN / Phone / Gmail.',
         };
       }
 
@@ -6115,6 +6258,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           newPassword: hasNewPassword ? newPassword : '',
           newRecoveryPin: newRecoveryPin?.trim() ? newRecoveryPin.trim() : undefined,
           recoveryPhone: hasRecoveryPhone ? recoveryPhone.trim() : undefined,
+          recoveryEmail: hasRecoveryEmail ? cleanEmail : undefined,
           signOutOtherDevices,
         });
         if (!res.ok) {
@@ -6157,6 +6301,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           newRecoveryPin?.trim() ? newRecoveryPin.trim() : undefined,
           {
             recoveryPhone: hasRecoveryPhone ? recoveryPhone : undefined,
+            recoveryEmail: hasRecoveryEmail ? cleanEmail : undefined,
           },
         );
       } else {
@@ -6167,6 +6312,9 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         const nextRecoveryPhone = hasRecoveryPhone
           ? recoveryPhone!.trim() || undefined
           : cred.recoveryPhone;
+        const nextRecoveryEmail = hasRecoveryEmail
+          ? cleanEmail || undefined
+          : cred.recoveryEmail;
         const nextEpoch = signOutOtherDevices
           ? Math.max(1, Number(cred.sessionEpoch || 1)) + 1
           : Math.max(1, Number(cred.sessionEpoch || 1));
@@ -6174,6 +6322,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
           ...cred,
           recoveryPinHash: nextRecoveryPinHash,
           ...(nextRecoveryPhone ? {recoveryPhone: nextRecoveryPhone} : {recoveryPhone: undefined}),
+          ...(nextRecoveryEmail ? {recoveryEmail: nextRecoveryEmail} : {recoveryEmail: undefined}),
           sessionEpoch: nextEpoch,
           updatedAt: now,
           deviceId: deviceIdRef.current,
@@ -6228,6 +6377,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       newPassword: string;
       newRecoveryPin?: string;
       recoveryPhone?: string;
+      recoveryEmail?: string;
       signOutOtherDevices?: boolean;
     }) => {
       if (!isAdmin) {
@@ -6248,6 +6398,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
         params.newRecoveryPin?.trim() ? params.newRecoveryPin.trim() : undefined,
         {
           recoveryPhone: typeof params.recoveryPhone === 'string' ? params.recoveryPhone : undefined,
+          recoveryEmail: typeof params.recoveryEmail === 'string' ? params.recoveryEmail : undefined,
         },
       );
       if (target.accountId === sessionRef.current.accountId) {
@@ -7273,6 +7424,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
               snapshotRef.current,
               activeOutbox,
               true,
+              {includeArchives: false},
             );
 
         if (result.banned) {
@@ -7534,6 +7686,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
                   currSnap,
                   flightOutbox,
                   trigger !== 'debounce',
+                  {includeArchives: false},
                 );
 
             if (result.banned) {
@@ -7848,6 +8001,35 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     await checkForUpdateAndSync();
   }, [checkForUpdateAndSync]);
 
+  const syncArchivesNow = useCallback(async () => {
+    if (!navigator.onLine) {
+      showToast('Offline — showing locally stored academic archives.');
+      return;
+    }
+    await runSyncWithSingleFlight('sync', async () => {
+      const currSnap = snapshotRef.current;
+      const result = await pushAndPullCloudSync(currSnap, [], false, {
+        includeArchives: true,
+      });
+      if (!result.ok) {
+        showToast(result.message || 'Could not sync academic archives.');
+        return;
+      }
+      if (result.mergedSnapshotPatch) {
+        setSnapshot((curr) => ({
+          ...curr,
+          ...result.mergedSnapshotPatch,
+        }));
+      }
+      const archiveCount = result.mergedSnapshotPatch?.academicArchives?.length;
+      showToast(
+        typeof archiveCount === 'number'
+          ? `Academic archives synced (${archiveCount} record${archiveCount === 1 ? '' : 's'}).`
+          : 'Academic archives are up to date.',
+      );
+    });
+  }, [runSyncWithSingleFlight, showToast]);
+
   // Immediate check-and-upload pass on sign-in / startup unlock (with fresh-device hydration when empty/new)
   useEffect(() => {
     if (!session.isUnlocked) {
@@ -8084,6 +8266,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     signIn,
     lockSession,
     signOut,
+    signOutAndWipeDevice,
     recoverPassword,
     remoteAuthNotice,
     clearRemoteAuthNotice,
@@ -8160,6 +8343,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     upsertStudentPortalCredential,
     toggleAccountDisabled,
     updateAccountRecoveryPhone,
+    updateAccountRecoveryEmail,
     toggleTeacherCanEnrollStudents,
     importCredentialsList,
     changeCurrentPassword,
@@ -8196,6 +8380,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     cloudSyncStatusLine,
     pendingSyncCount,
     triggerSync,
+    syncArchivesNow,
     checkForUpdateAndSync,
     applyPendingUpdate,
     resolveConflict,
