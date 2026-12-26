@@ -60,6 +60,7 @@ export interface Env {
   MASTER_ADMIN_BOOTSTRAP_SALT?: string;
   YOUTUBE_API_KEY?: string;
   TURNSTILE_SECRET_KEY?: string;
+  GMAIL_WEBHOOK_URL?: string;
 }
 
 const DEFAULT_ALLOWED_ORIGINS = [
@@ -10591,6 +10592,15 @@ async function resolveTelegramChatIdForCredential(
   return '';
 }
 
+function escapeResetEmailHtml(raw: unknown): string {
+  return String(raw ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 async function handlePostRequestPasswordReset(
   request: Request,
   env: Env,
@@ -10778,11 +10788,13 @@ async function handlePostRequestPasswordReset(
   }
 
   // Two-Factor Gate 2: Registered contact match (email for GMAIL, 9-digit Ethiopian core phone for TELEGRAM/WHATSAPP)
+  let verifiedEmail = '';
   if (channel === 'GMAIL') {
     const storedEmail = typeof cred.recovery_email === 'string' ? cred.recovery_email.trim().toLowerCase() : '';
     if (!storedEmail || !(await constantTimeEqual(cleanEmail, storedEmail))) {
       return uniformNonEnumeratingResponse();
     }
+    verifiedEmail = storedEmail;
   } else {
     const registeredPhones = await resolveRegisteredCorePhonesForCredential(env, cred);
     if (registeredPhones.size === 0 || !registeredPhones.has(corePhone)) {
@@ -10792,7 +10804,22 @@ async function handlePostRequestPasswordReset(
 
   await clearD1AuthLockout(env.DB, lockoutBuckets);
 
-  // Both PIN and registered phone verified — issue 2-minute single-use token
+  const gmailWebhookUrl =
+    typeof env.GMAIL_WEBHOOK_URL === 'string' ? env.GMAIL_WEBHOOK_URL.trim() : '';
+
+  if (channel === 'GMAIL' && !gmailWebhookUrl) {
+    return jsonResponse(
+      {
+        ok: false,
+        code: 'gmail_not_configured',
+        error: 'Gmail delivery is not configured yet. Ask the Administrator to set GMAIL_WEBHOOK_URL.',
+      },
+      503,
+      corsHeaders,
+    );
+  }
+
+  // Both PIN and registered contact verified — issue 2-minute single-use token
   const resetToken = generateUrlSafeResetToken(32);
   const tokenHash = await sha256HexServer(resetToken);
   const challengeNonceHash = await sha256HexServer(challengeNonce);
@@ -10833,6 +10860,108 @@ async function handlePostRequestPasswordReset(
   });
 
   if (channel === 'GMAIL') {
+    const targetEmail = verifiedEmail || cleanEmail;
+    const subject = 'Biftu Bari Secondary School — Password Reset Link (Expires in 2 Minutes)';
+    const text =
+      'Biftu Bari Secondary School Password Reset\n\nAccount: ' +
+      cred.username +
+      '\nReset Link (valid for 2 minutes, single-use): ' +
+      resetUrl +
+      '\n\nIf you did not request this, ignore this message.';
+    const safeUsernameHtml = escapeResetEmailHtml(cred.username);
+    const safeResetUrlHtml = escapeResetEmailHtml(resetUrl);
+    const html = `<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"></head>
+<body style="margin:0;padding:24px;background-color:#F8FAFC;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#0F172A;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:560px;margin:0 auto;background-color:#FFFFFF;border:1px solid #CBD5E1;border-radius:12px;overflow:hidden;">
+    <tr>
+      <td style="background-color:#0B2545;padding:20px 24px;border-bottom:4px solid #D99B26;">
+        <div style="font-size:11px;letter-spacing:1.2px;text-transform:uppercase;color:#FCD34D;font-weight:700;">Biftu Bari Secondary School</div>
+        <h1 style="margin:6px 0 0;font-size:20px;line-height:1.3;color:#FFFFFF;font-weight:700;">Password Reset Link</h1>
+      </td>
+    </tr>
+    <tr>
+      <td style="padding:24px;">
+        <p style="margin:0 0 12px;font-size:14px;line-height:1.6;color:#334155;">Hello,</p>
+        <p style="margin:0 0 16px;font-size:14px;line-height:1.6;color:#334155;">
+          A password reset was requested for account <strong style="color:#0B2545;">${safeUsernameHtml}</strong>.
+        </p>
+        <div style="margin:24px 0;text-align:center;">
+          <a href="${safeResetUrlHtml}" style="display:inline-block;background-color:#0B3B8C;color:#FFFFFF;text-decoration:none;font-size:15px;font-weight:700;padding:13px 26px;border-radius:8px;border:1px solid #0B2545;">Reset My Password Now</a>
+        </div>
+        <p style="margin:0 0 14px;font-size:12px;line-height:1.5;color:#78350F;background-color:#FEF3C7;border:1px solid #FDE68A;border-radius:8px;padding:10px 12px;font-weight:600;">
+          Expires in 2 minutes &bull; Single-use. Open this link in the same browser where you requested the reset.
+        </p>
+        <p style="margin:0 0 6px;font-size:12px;color:#64748B;">Or copy and paste this reset link:</p>
+        <p style="margin:0;font-size:12px;line-height:1.5;word-break:break-all;color:#0B3B8C;"><a href="${safeResetUrlHtml}" style="color:#0B3B8C;">${safeResetUrlHtml}</a></p>
+        <p style="margin:20px 0 0;font-size:12px;line-height:1.5;color:#64748B;border-top:1px solid #E2E8F0;padding-top:14px;">
+          If you did not request this, ignore this message.
+        </p>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+
+    const cleanupUnusedToken = async () => {
+      await env.DB.prepare(`DELETE FROM password_reset_tokens WHERE token_hash = ?`)
+        .bind(tokenHash)
+        .run()
+        .catch(() => {});
+    };
+
+    let webhookDelivered = false;
+    try {
+      const parsedWebhookUrl = new URL(gmailWebhookUrl);
+      if (parsedWebhookUrl.protocol !== 'https:' && parsedWebhookUrl.protocol !== 'http:') {
+        throw new Error('Invalid GMAIL_WEBHOOK_URL protocol');
+      }
+      const res = await fetch(gmailWebhookUrl, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({to: targetEmail, subject, text, html}),
+        redirect: 'follow',
+      });
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      const rawBody = await res.text().catch(() => '');
+      const trimmedBody = rawBody.trim();
+      const looksLikeHtml =
+        contentType.includes('text/html') ||
+        trimmedBody.startsWith('<') ||
+        /<html|<!doctype\s+html|accounts\.google\.com/i.test(trimmedBody);
+      let parsed: {ok?: unknown} | null = null;
+      if (trimmedBody.startsWith('{')) {
+        try {
+          const candidate = JSON.parse(trimmedBody);
+          if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+            parsed = candidate as {ok?: unknown};
+          }
+        } catch {
+          parsed = null;
+        }
+      }
+      if (res.ok && !looksLikeHtml && parsed !== null && parsed.ok !== false) {
+        webhookDelivered = parsed.ok === true || !('ok' in parsed);
+      }
+    } catch {
+      webhookDelivered = false;
+    }
+
+    if (!webhookDelivered) {
+      await cleanupUnusedToken();
+      return jsonResponse(
+        {
+          ok: false,
+          code: 'gmail_delivery_failed',
+          error:
+            'Gmail webhook failed to deliver the reset link. Confirm GMAIL_WEBHOOK_URL is deployed with Anyone access.',
+        },
+        502,
+        corsHeaders,
+      );
+    }
+
     return jsonResponse(
       {
         ok: true,
