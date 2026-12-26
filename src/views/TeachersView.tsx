@@ -1,7 +1,7 @@
 import React, {useEffect, useMemo, useState} from 'react';
 import QRCode from 'qrcode';
 import * as XLSX from 'xlsx';
-import {Copy, Download, Plus, QrCode, Upload, X} from 'lucide-react';
+import {Copy, Download, Plus, QrCode, Trash2, Upload, X} from 'lucide-react';
 import {EnrollmentModal} from '../components/EnrollmentWorkspace';
 import {TeacherProfileDrawer} from '../components/PersonProfileDrawer';
 import {SearchBox} from '../components/SearchBox';
@@ -38,6 +38,7 @@ export const TeachersView: React.FC = () => {
   const [profileTeacher, setProfileTeacher] = useState<TeacherRecord | null>(null);
   const [qrTeacher, setQrTeacher] = useState<TeacherRecord | null>(null);
   const [qrUrl, setQrUrl] = useState('');
+  const [deleteConfirmTeacher, setDeleteConfirmTeacher] = useState<TeacherRecord | null>(null);
 
   useEffect(() => {
     if (activeTab === 'enroll' && isAdmin) {
@@ -178,10 +179,20 @@ export const TeachersView: React.FC = () => {
               <span>Export Excel</span>
             </button>
             {isAdmin && (
-              <button type="button" onClick={() => setEditing('new')} className="bb-btn-primary inline-flex items-center gap-1.5 text-xs">
-                <Plus className="w-4 h-4" />
-                <span>Add Teacher</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => navigate('recycle-bin')}
+                  className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs"
+                >
+                  <Trash2 className="w-4 h-4" />
+                  <span>Recycle Bin</span>
+                </button>
+                <button type="button" onClick={() => setEditing('new')} className="bb-btn-primary inline-flex items-center gap-1.5 text-xs">
+                  <Plus className="w-4 h-4" />
+                  <span>Add Teacher</span>
+                </button>
+              </>
             )}
           </div>
         </div>
@@ -199,7 +210,9 @@ export const TeachersView: React.FC = () => {
               <th className="py-3 px-3 font-medium hidden xl:table-cell">Assigned Sections</th>
               <th className="py-3 px-3 font-medium hidden xl:table-cell text-right">Weekly Periods</th>
               <th className="py-3 px-3 font-medium text-right">Status</th>
-              <th className="py-3 px-2 font-medium w-12 text-right">QR</th>
+              <th className="py-3 px-2 font-medium text-right whitespace-nowrap">
+                {isAdmin ? 'Actions' : 'QR'}
+              </th>
             </tr>
           </thead>
           <tbody className="divide-y" style={{borderColor: 'var(--border-subtle)'}}>
@@ -252,15 +265,30 @@ export const TeachersView: React.FC = () => {
                       {t.registrationStatus}
                     </span>
                   </td>
-                  <td className="py-2 px-2 text-right">
-                    <button
-                      type="button"
-                      onClick={() => setQrTeacher(t)}
-                      className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg hover:bg-[var(--brand-soft)]"
-                      style={{color: 'var(--brand-primary)'}}
-                    >
-                      <QrCode className="w-4 h-4" />
-                    </button>
+                  <td className="py-2 px-2 text-right whitespace-nowrap">
+                    <div className="inline-flex items-center gap-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setQrTeacher(t)}
+                        aria-label={`View QR ID for ${t.fullName}`}
+                        className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg hover:bg-[var(--brand-soft)]"
+                        style={{color: 'var(--brand-primary)'}}
+                      >
+                        <QrCode className="w-4 h-4" />
+                      </button>
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          onClick={() => setDeleteConfirmTeacher(t)}
+                          aria-label={`Delete ${t.fullName}`}
+                          title="Move to 7-day Recycle Bin"
+                          className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg hover:bg-[var(--status-danger-bg)]"
+                          style={{color: 'var(--status-danger-text)'}}
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      )}
+                    </div>
                   </td>
                 </tr>
               );
@@ -300,6 +328,60 @@ export const TeachersView: React.FC = () => {
           }}
           onOpenTeacherProfile={(tc) => setProfileTeacher(tc)}
         />
+      )}
+
+      {isAdmin && deleteConfirmTeacher && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+          role="alertdialog"
+          aria-modal="true"
+          aria-label="Confirm move teacher to Recycle Bin"
+          onClick={() => setDeleteConfirmTeacher(null)}
+        >
+          <div
+            className="bb-card w-full max-w-sm rounded-2xl p-6 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-base font-bold">Move Teacher to Recycle Bin</h3>
+              <button
+                type="button"
+                onClick={() => setDeleteConfirmTeacher(null)}
+                aria-label="Close"
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl hover:bg-[var(--brand-soft)]"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-xs leading-relaxed" style={{color: 'var(--text-secondary)'}}>
+              Move <strong>{deleteConfirmTeacher.fullName}</strong> ({deleteConfirmTeacher.id}) to the 7-day Recycle Bin? You can restore this teacher or permanently purge them and their linked login from Recycle Bin.
+            </p>
+            <div className="flex gap-2 justify-end">
+              <button
+                type="button"
+                onClick={() => setDeleteConfirmTeacher(null)}
+                className="bb-btn-secondary min-h-[44px] px-4 text-xs"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  deleteTeacher(deleteConfirmTeacher.id);
+                  setDeleteConfirmTeacher(null);
+                }}
+                className="min-h-[44px] px-4 rounded-xl text-xs font-bold border"
+                style={{
+                  backgroundColor: 'var(--status-danger-text)',
+                  color: '#FFFFFF',
+                  borderColor: 'var(--status-danger-text)',
+                }}
+              >
+                Move to Recycle Bin
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {qrTeacher && (

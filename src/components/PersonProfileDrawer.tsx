@@ -56,6 +56,7 @@ export const StudentProfileDrawer: React.FC<StudentDrawerProps> = ({
     useState<StudentConductCategory>('Commendation');
   const [conductNote, setConductNote] = useState('');
   const [selectedHistoryYear, setSelectedHistoryYear] = useState<string>('');
+  const [confirmDeleteStudent, setConfirmDeleteStudent] = useState(false);
   const copyIdValue = async (key: 'enr' | 'oeb' | 'g8', val: string, label: string) => {
     try {
       await navigator.clipboard.writeText(val);
@@ -568,15 +569,42 @@ export const StudentProfileDrawer: React.FC<StudentDrawerProps> = ({
                 <span>{student.isMonitor ? 'Unset Monitor' : 'Set Monitor'}</span>
               </button>
               {onDelete && (
-                <button
-                  type="button"
-                  onClick={onDelete}
-                  className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs"
-                  style={{color: 'var(--status-danger-text)'}}
-                >
-                  <Trash2 className="w-4 h-4" />
-                  <span>Delete</span>
-                </button>
+                confirmDeleteStudent ? (
+                  <div className="inline-flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmDeleteStudent(false);
+                        onDelete();
+                      }}
+                      className="min-h-[40px] px-3 rounded-xl text-xs font-bold border"
+                      style={{
+                        backgroundColor: 'var(--status-danger-text)',
+                        color: '#FFFFFF',
+                        borderColor: 'var(--status-danger-text)',
+                      }}
+                    >
+                      Confirm Delete
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteStudent(false)}
+                      className="bb-btn-secondary min-h-[40px] px-3 text-xs"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteStudent(true)}
+                    className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs"
+                    style={{color: 'var(--status-danger-text)', borderColor: 'var(--status-danger-border)'}}
+                  >
+                    <Trash2 className="w-4 h-4" />
+                    <span>Delete</span>
+                  </button>
+                )
               )}
             </>
           )}
@@ -602,6 +630,7 @@ export const TeacherProfileDrawer: React.FC<TeacherDrawerProps> = ({
   onShowQr,
 }) => {
   const {isAdmin, snapshot, navigateAndScrollTo} = useSchool();
+  const [confirmDeleteTeacher, setConfirmDeleteTeacher] = useState(false);
   const missing = getMissingProfileFields(teacher, 'Teacher');
   const subjectName = (id: string) =>
     snapshot.subjects.find((s) => s.id === id)?.name || id;
@@ -735,10 +764,42 @@ export const TeacherProfileDrawer: React.FC<TeacherDrawerProps> = ({
             </button>
           )}
           {isAdmin && onDelete && (
-            <button type="button" onClick={onDelete} className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs" style={{color: 'var(--status-danger-text)'}}>
-              <Trash2 className="w-4 h-4" />
-              <span>Delete</span>
-            </button>
+            confirmDeleteTeacher ? (
+              <div className="inline-flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmDeleteTeacher(false);
+                    onDelete();
+                  }}
+                  className="min-h-[40px] px-3 rounded-xl text-xs font-bold border"
+                  style={{
+                    backgroundColor: 'var(--status-danger-text)',
+                    color: '#FFFFFF',
+                    borderColor: 'var(--status-danger-text)',
+                  }}
+                >
+                  Confirm Delete
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteTeacher(false)}
+                  className="bb-btn-secondary min-h-[40px] px-3 text-xs"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteTeacher(true)}
+                className="bb-btn-secondary inline-flex items-center gap-1.5 text-xs"
+                style={{color: 'var(--status-danger-text)', borderColor: 'var(--status-danger-border)'}}
+              >
+                <Trash2 className="w-4 h-4" />
+                <span>Delete</span>
+              </button>
+            )
           )}
         </div>
       </div>

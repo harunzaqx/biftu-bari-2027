@@ -1956,6 +1956,7 @@ async function handlePostCredentials(
     const targetMasterUsername = (env.MASTER_ADMIN_USERNAME?.trim() || 'Harun_ZaqX').toLowerCase();
 
     const statements: D1PreparedStatement[] = [];
+    const deletedLinkIds = new Set<string>();
     let savedRecordCount = 0;
     for (const item of rawList) {
       const validated = validateCredentialRecord(item);
@@ -1991,16 +1992,25 @@ async function handlePostCredentials(
         }>();
       const matchedRows = existingMatches.results || [];
 
+      const touchesMaster =
+        validated.role === 'MASTER_ADMIN' ||
+        validated.username === targetMasterUsername ||
+        matchedRows.some(
+          (r) =>
+            r.role === 'MASTER_ADMIN' || r.username.trim().toLowerCase() === targetMasterUsername,
+        );
+
+      // Never allow deleting MASTER_ADMIN even if a caller passes deletedAt
+      if (touchesMaster && validated.deletedAt) {
+        return jsonResponse(
+          {ok: false, error: 'The MASTER_ADMIN account cannot be deleted.'},
+          403,
+          corsHeaders,
+        );
+      }
+
       // Protect MASTER_ADMIN (Harun_ZaqX) strictly from standard Admins
-      if (
-        (validated.role === 'MASTER_ADMIN' ||
-          validated.username === targetMasterUsername ||
-          matchedRows.some(
-            (r) =>
-              r.role === 'MASTER_ADMIN' || r.username.trim().toLowerCase() === targetMasterUsername,
-          )) &&
-        !masterCaller
-      ) {
+      if (touchesMaster && !masterCaller) {
         return jsonResponse(
           {ok: false, error: 'Protected account cannot be modified by standard Admin.'},
           403,
@@ -2031,7 +2041,7 @@ async function handlePostCredentials(
           return jsonResponse(
             {
               ok: false,
-              error: 'Only Master Admin can create or disable Admin accounts.',
+              error: 'Only Master Admin can create, disable, or delete Admin accounts.',
             },
             403,
             corsHeaders,
@@ -2069,11 +2079,22 @@ async function handlePostCredentials(
           )
         : 1;
 
-      const nextCanEnroll = validated.role === 'Teacher' && Boolean(validated.canEnrollStudents);
+      const isDeleted = Boolean(validated.deletedAt);
+      const effectiveDisabled = validated.disabled || isDeleted;
+      const nextCanEnroll =
+        !isDeleted && validated.role === 'Teacher' && Boolean(validated.canEnrollStudents);
       const revokedEnroll = prevCanEnroll && !nextCanEnroll;
-      const nextEpoch = revokedEnroll
-        ? Math.max(Number(validated.sessionEpoch || 1), prevEpoch + 1)
-        : Math.max(Number(validated.sessionEpoch || 1), prevEpoch);
+      const newlyDeleted = isDeleted && !existingAdminRow?.deleted_at;
+      const nextEpoch =
+        revokedEnroll || newlyDeleted
+          ? Math.max(Number(validated.sessionEpoch || 1), prevEpoch + 1)
+          : Math.max(Number(validated.sessionEpoch || 1), prevEpoch);
+
+      if (isDeleted) {
+        deletedLinkIds.add(validated.accountId);
+        if (validated.studentId) deletedLinkIds.add(validated.studentId);
+        if (validated.teacherId) deletedLinkIds.add(validated.teacherId);
+      }
 
       const entries: Array<[string, unknown]> = [
         ['account_id', validated.accountId],
@@ -2088,7 +2109,7 @@ async function handlePostCredentials(
       if (liveCols.has('student_id')) entries.push(['student_id', validated.studentId ?? null]);
       if (liveCols.has('recovery_pin_hash')) entries.push(['recovery_pin_hash', validated.recoveryPinHash]);
       if (liveCols.has('recovery_phone')) entries.push(['recovery_phone', validated.recoveryPhone ?? null]);
-      if (liveCols.has('disabled')) entries.push(['disabled', validated.disabled ? 1 : 0]);
+      if (liveCols.has('disabled')) entries.push(['disabled', effectiveDisabled ? 1 : 0]);
       if (hasCanEnroll) entries.push(['can_enroll_students', nextCanEnroll ? 1 : 0]);
       if (hasSessionEpoch) entries.push(['session_epoch', nextEpoch]);
       if (hasPwdUpdatedAt) entries.push(['password_updated_at', validated.passwordUpdatedAt]);
@@ -2128,12 +2149,27 @@ async function handlePostCredentials(
 
     if (statements.length > 0) {
       await runBatchChunked(env.DB, statements);
+      if (deletedLinkIds.size > 0) {
+        try {
+          const unlinkStmts = Array.from(deletedLinkIds).map((id) =>
+            env.DB.prepare(
+              `DELETE FROM telegram_links WHERE LOWER(TRIM(linked_record_id)) = LOWER(TRIM(?))`,
+            ).bind(id),
+          );
+          await runBatchChunked(env.DB, unlinkStmts);
+        } catch {
+          // Non-fatal if telegram_links table is not yet initialized
+        }
+      }
       const actor = await resolveAuditActor(request, env, null);
       await recordAuditEvent(env, {
         actionType: 'AUTH_EVENT',
         collection: 'school_credentials',
         recordId: `${savedRecordCount}-records`,
-        summary: `Updated ${savedRecordCount} credential record(s)`,
+        summary:
+          deletedLinkIds.size > 0
+            ? `Updated ${savedRecordCount} credential record(s) (revoked deleted account links)`
+            : `Updated ${savedRecordCount} credential record(s)`,
         actorId: actor.actorId,
         actorName: actor.actorName,
         actorRole: actor.actorRole,
@@ -9035,6 +9071,18 @@ async function handlePostRecycleBinPurge(
     stmts.push(env.DB.prepare(`DELETE FROM school_credentials WHERE teacher_id = ?`).bind(recordId));
   }
   await runBatchChunked(env.DB, stmts);
+
+  if (collection === 'students' || collection === 'teachers') {
+    try {
+      await env.DB.prepare(
+        `DELETE FROM telegram_links WHERE LOWER(TRIM(linked_record_id)) = LOWER(TRIM(?))`,
+      )
+        .bind(recordId)
+        .run();
+    } catch {
+      // Non-fatal if telegram_links table is not yet initialized
+    }
+  }
 
   if (row?.payload_json) {
     const r2Keys = extractOrphanedR2KeysFromPayload(collection, recordId, row.payload_json);

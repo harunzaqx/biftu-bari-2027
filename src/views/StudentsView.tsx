@@ -8,6 +8,7 @@ import {
   Download,
   Plus,
   QrCode,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react';
@@ -73,6 +74,7 @@ export const StudentsView: React.FC = () => {
   const [qrStudent, setQrStudent] = useState<StudentRecord | null>(null);
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [scannerOpen, setScannerOpen] = useState(false);
+  const [deleteConfirmStudent, setDeleteConfirmStudent] = useState<StudentRecord | null>(null);
   const [missingReport, setMissingReport] = useState<Array<{id: string; name: string; missing: string[]}>>([]);
   const [importPreview, setImportPreview] = useState<{
     targetFolderId: string;
@@ -522,6 +524,16 @@ export const StudentsView: React.FC = () => {
               <Camera className="w-4 h-4 shrink-0" />
               <span>Scan QR</span>
             </button>
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => navigate('recycle-bin')}
+                className="bb-btn-secondary inline-flex items-center justify-center gap-1.5 text-xs whitespace-nowrap"
+              >
+                <Trash2 className="w-4 h-4 shrink-0" />
+                <span>Recycle Bin</span>
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -655,7 +667,9 @@ export const StudentsView: React.FC = () => {
                         <th className="py-2.5 px-3 font-semibold hidden md:table-cell">Phone</th>
                         <th className="py-2.5 px-3 font-semibold hidden xl:table-cell text-right">Average</th>
                         <th className="py-2.5 px-3 font-semibold text-right whitespace-nowrap">Status / Rank</th>
-                        <th className="py-2.5 px-2.5 font-semibold w-12 text-right">QR</th>
+                        <th className="py-2.5 px-2.5 font-semibold text-right whitespace-nowrap">
+                          {isAdmin ? 'Actions' : 'QR'}
+                        </th>
                       </tr>
                     </thead>
                     <tbody className="divide-y" style={{borderColor: 'var(--border-subtle)'}}>
@@ -755,16 +769,30 @@ export const StudentsView: React.FC = () => {
                                 {rank !== undefined ? `#${rank}` : s.registrationStatus}
                               </span>
                             </td>
-                            <td className="py-2 px-2 text-right">
-                              <button
-                                type="button"
-                                onClick={() => setQrStudent(s)}
-                                aria-label={`View QR ID for ${s.fullName}`}
-                                className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg hover:bg-[var(--brand-soft)]"
-                                style={{color: 'var(--brand-primary)'}}
-                              >
-                                <QrCode className="w-4 h-4" />
-                              </button>
+                            <td className="py-2 px-2 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center gap-0.5">
+                                <button
+                                  type="button"
+                                  onClick={() => setQrStudent(s)}
+                                  aria-label={`View QR ID for ${s.fullName}`}
+                                  className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg hover:bg-[var(--brand-soft)]"
+                                  style={{color: 'var(--brand-primary)'}}
+                                >
+                                  <QrCode className="w-4 h-4" />
+                                </button>
+                                {isAdmin && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setDeleteConfirmStudent(s)}
+                                    aria-label={`Delete ${s.fullName}`}
+                                    title="Move to 7-day Recycle Bin"
+                                    className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg hover:bg-[var(--status-danger-bg)]"
+                                    style={{color: 'var(--status-danger-text)'}}
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                )}
+                              </div>
                             </td>
                           </tr>
                         );
@@ -884,6 +912,60 @@ export const StudentsView: React.FC = () => {
       )}
 
       {scannerOpen && <QrScannerModal onClose={() => setScannerOpen(false)} />}
+
+      {isAdmin && deleteConfirmStudent && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+          role="alertdialog"
+          aria-modal="true"
+          aria-label="Confirm move student to Recycle Bin"
+          onClick={() => setDeleteConfirmStudent(null)}
+        >
+          <div
+            className="bb-card w-full max-w-sm rounded-2xl p-6 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-base font-bold">Move Student to Recycle Bin</h3>
+              <button
+                type="button"
+                onClick={() => setDeleteConfirmStudent(null)}
+                aria-label="Close"
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl hover:bg-[var(--brand-soft)]"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-xs leading-relaxed" style={{color: 'var(--text-secondary)'}}>
+              Move <strong>{deleteConfirmStudent.fullName}</strong> ({deleteConfirmStudent.id}) to the 7-day Recycle Bin? You can restore this record or permanently purge it and its linked login from Recycle Bin.
+            </p>
+            <div className="flex gap-2 justify-end">
+              <button
+                type="button"
+                onClick={() => setDeleteConfirmStudent(null)}
+                className="bb-btn-secondary min-h-[44px] px-4 text-xs"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  deleteStudent(deleteConfirmStudent.id);
+                  setDeleteConfirmStudent(null);
+                }}
+                className="min-h-[44px] px-4 rounded-xl text-xs font-bold border"
+                style={{
+                  backgroundColor: 'var(--status-danger-text)',
+                  color: '#FFFFFF',
+                  borderColor: 'var(--status-danger-text)',
+                }}
+              >
+                Move to Recycle Bin
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
         </>
       )}
 

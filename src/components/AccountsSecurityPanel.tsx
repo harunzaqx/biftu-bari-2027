@@ -15,6 +15,7 @@ import {
   Phone,
   RefreshCw,
   RotateCcw,
+  Search,
   Shield,
   ShieldAlert,
   ShieldCheck,
@@ -173,6 +174,7 @@ export const AccountsSecurityPanel: React.FC = () => {
     upsertCredential,
     upsertStudentPortalCredential,
     toggleAccountDisabled,
+    deleteCredentialAccount,
     updateAccountRecoveryPhone,
     updateAccountRecoveryEmail,
     toggleTeacherCanEnrollStudents,
@@ -340,6 +342,22 @@ export const AccountsSecurityPanel: React.FC = () => {
   const [showAdminResetPin, setShowAdminResetPin] = useState(false);
   const [adminDirBusyId, setAdminDirBusyId] = useState<string | null>(null);
   const [adminDirFeedback, setAdminDirFeedback] = useState<{ok: boolean; message: string} | null>(null);
+  const [deleteAdminConfirmId, setDeleteAdminConfirmId] = useState<string | null>(null);
+  const [deleteTeacherConfirmId, setDeleteTeacherConfirmId] = useState<string | null>(null);
+  const [deleteStudentConfirmId, setDeleteStudentConfirmId] = useState<string | null>(null);
+  const [portalSearchQuery, setPortalSearchQuery] = useState('');
+  const [deletePortalConfirmId, setDeletePortalConfirmId] = useState<string | null>(null);
+  const [portalDirFeedback, setPortalDirFeedback] = useState<{ok: boolean; message: string} | null>(null);
+
+  const filteredPortalAccounts = useMemo(() => {
+    const q = portalSearchQuery.trim().toLowerCase();
+    const list = [...teacherAccounts, ...studentAccounts];
+    if (!q) return list;
+    return list.filter((acc) => {
+      const hay = `${acc.displayName} ${acc.username} ${acc.studentId || ''} ${acc.teacherId || ''} ${acc.role}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [portalSearchQuery, studentAccounts, teacherAccounts]);
 
   const hideAllSensitive = useCallback(() => {
     setShowCurrPwd(false);
@@ -1037,8 +1055,83 @@ export const AccountsSecurityPanel: React.FC = () => {
                           >
                             {acc.disabled ? 'Enable Admin' : 'Disable Admin'}
                           </button>
+                          {isMasterAdmin && acc.role === 'Admin' && acc.accountId !== session.accountId && (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => {
+                                hideAllSensitive();
+                                setAdminDirFeedback(null);
+                                setEditingAdminPhoneId(null);
+                                setEditingAdminEmailId(null);
+                                setAdminResetId(null);
+                                setDeleteAdminConfirmId(
+                                  deleteAdminConfirmId === acc.accountId ? null : acc.accountId,
+                                );
+                              }}
+                              className="bb-btn-secondary min-h-[44px] px-3 text-xs inline-flex items-center gap-1.5"
+                              style={{
+                                color: 'var(--status-danger-text)',
+                                borderColor: 'var(--status-danger-border)',
+                              }}
+                            >
+                              <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                              <span>Delete Admin</span>
+                            </button>
+                          )}
                         </div>
                       </div>
+
+                      {isMasterAdmin && deleteAdminConfirmId === acc.accountId && (
+                        <div
+                          role="alertdialog"
+                          aria-label={`Confirm delete Admin ${acc.username}`}
+                          className="rounded-xl border p-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
+                          style={{
+                            backgroundColor: 'var(--status-danger-bg)',
+                            borderColor: 'var(--status-danger-border)',
+                            color: 'var(--status-danger-text)',
+                          }}
+                        >
+                          <p className="text-xs font-medium">
+                            Permanently delete Admin account <strong>{acc.displayName}</strong> (@{acc.username})? Their active sessions will end immediately.
+                          </p>
+                          <div className="flex gap-2 shrink-0">
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={async () => {
+                                setAdminDirBusyId(acc.accountId);
+                                try {
+                                  const res = await deleteCredentialAccount(acc.accountId);
+                                  setAdminDirFeedback(res);
+                                  if (res.ok) {
+                                    setDeleteAdminConfirmId(null);
+                                  }
+                                } finally {
+                                  setAdminDirBusyId(null);
+                                }
+                              }}
+                              className="min-h-[40px] px-3 rounded-lg text-xs font-bold border"
+                              style={{
+                                backgroundColor: 'var(--status-danger-text)',
+                                color: '#FFFFFF',
+                                borderColor: 'var(--status-danger-text)',
+                              }}
+                            >
+                              {isBusy ? 'Deleting...' : 'Confirm Delete'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => setDeleteAdminConfirmId(null)}
+                              className="bb-btn-secondary min-h-[40px] px-3 text-xs"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      )}
 
                       {isEditingPhone && (
                         <div className="flex flex-col sm:flex-row gap-2 pt-2 border-t" style={{borderColor: 'var(--border-subtle)'}}>
@@ -2650,8 +2743,76 @@ export const AccountsSecurityPanel: React.FC = () => {
                         >
                           Reset Password
                         </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => {
+                            hideAllSensitive();
+                            setLifecycleFeedback(null);
+                            setDeleteTeacherConfirmId(
+                              deleteTeacherConfirmId === acc.accountId ? null : acc.accountId,
+                            );
+                          }}
+                          className="bb-btn-secondary min-h-[44px] px-3 text-xs inline-flex items-center gap-1.5"
+                          style={{
+                            color: 'var(--status-danger-text)',
+                            borderColor: 'var(--status-danger-border)',
+                          }}
+                        >
+                          <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                          <span>Delete Account</span>
+                        </button>
                       </div>
                     </div>
+
+                    {deleteTeacherConfirmId === acc.accountId && (
+                      <div
+                        role="alertdialog"
+                        aria-label={`Confirm delete Teacher account ${acc.username}`}
+                        className="rounded-xl border p-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
+                        style={{
+                          backgroundColor: 'var(--status-danger-bg)',
+                          borderColor: 'var(--status-danger-border)',
+                          color: 'var(--status-danger-text)',
+                        }}
+                      >
+                        <p className="text-xs font-medium">
+                          Delete login account <strong>{acc.displayName}</strong> (@{acc.username})? Their active sessions will end immediately. Teacher profile and historical records are preserved.
+                        </p>
+                        <div className="flex gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={async () => {
+                              setAccountBusyId(acc.accountId);
+                              try {
+                                const res = await deleteCredentialAccount(acc.accountId);
+                                setLifecycleFeedback(res);
+                                if (res.ok) setDeleteTeacherConfirmId(null);
+                              } finally {
+                                setAccountBusyId(null);
+                              }
+                            }}
+                            className="min-h-[40px] px-3 rounded-lg text-xs font-bold border"
+                            style={{
+                              backgroundColor: 'var(--status-danger-text)',
+                              color: '#FFFFFF',
+                              borderColor: 'var(--status-danger-text)',
+                            }}
+                          >
+                            {isBusy ? 'Deleting...' : 'Confirm Delete'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => setDeleteTeacherConfirmId(null)}
+                            className="bb-btn-secondary min-h-[40px] px-3 text-xs"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
                     {editingTeacherEmailId === acc.accountId && (
                       <div className="flex flex-col sm:flex-row gap-2 pt-2 border-t" style={{borderColor: 'var(--border-subtle)'}}>
@@ -2866,34 +3027,104 @@ export const AccountsSecurityPanel: React.FC = () => {
                 return (
                   <div
                     key={acc.accountId}
-                    className="rounded-xl border px-3 py-2.5 flex flex-wrap items-center justify-between gap-2"
+                    className="rounded-xl border px-3 py-2.5 space-y-2"
                     style={{
                       backgroundColor: 'var(--surface-elevated)',
                       borderColor: 'var(--border-subtle)',
                     }}
                   >
-                    <div className="min-w-0">
-                      <div className="text-sm font-semibold truncate">{acc.displayName}</div>
-                      <div className="text-xs tabular-data" style={{color: 'var(--text-secondary)'}}>
-                        {acc.studentId || acc.username} • {acc.disabled ? 'Disabled' : 'Active'}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-sm font-semibold truncate">{acc.displayName}</div>
+                        <div className="text-xs tabular-data" style={{color: 'var(--text-secondary)'}}>
+                          {acc.studentId || acc.username} • {acc.disabled ? 'Disabled' : 'Active'}
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={async () => {
+                            setAccountBusyId(acc.accountId);
+                            try {
+                              const res = await toggleAccountDisabled(acc.accountId, !acc.disabled);
+                              setSFeedback(res);
+                            } finally {
+                              setAccountBusyId(null);
+                            }
+                          }}
+                          className="bb-btn-secondary min-h-[44px] px-3 text-xs"
+                        >
+                          {acc.disabled ? 'Enable' : 'Disable'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => {
+                            setSFeedback(null);
+                            setDeleteStudentConfirmId(
+                              deleteStudentConfirmId === acc.accountId ? null : acc.accountId,
+                            );
+                          }}
+                          className="bb-btn-secondary min-h-[44px] px-3 text-xs inline-flex items-center gap-1.5"
+                          style={{
+                            color: 'var(--status-danger-text)',
+                            borderColor: 'var(--status-danger-border)',
+                          }}
+                        >
+                          <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                          <span>Delete Account</span>
+                        </button>
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={async () => {
-                        setAccountBusyId(acc.accountId);
-                        try {
-                          const res = await toggleAccountDisabled(acc.accountId, !acc.disabled);
-                          setSFeedback(res);
-                        } finally {
-                          setAccountBusyId(null);
-                        }
-                      }}
-                      className="bb-btn-secondary min-h-[44px] px-3 text-xs"
-                    >
-                      {acc.disabled ? 'Enable' : 'Disable'}
-                    </button>
+                    {deleteStudentConfirmId === acc.accountId && (
+                      <div
+                        role="alertdialog"
+                        aria-label={`Confirm delete Student account ${acc.username}`}
+                        className="rounded-xl border p-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
+                        style={{
+                          backgroundColor: 'var(--status-danger-bg)',
+                          borderColor: 'var(--status-danger-border)',
+                          color: 'var(--status-danger-text)',
+                        }}
+                      >
+                        <p className="text-xs font-medium">
+                          Delete login for <strong>{acc.displayName}</strong> ({acc.studentId || acc.username})? Student marks and historical transcripts are safely preserved.
+                        </p>
+                        <div className="flex gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={async () => {
+                              setAccountBusyId(acc.accountId);
+                              try {
+                                const res = await deleteCredentialAccount(acc.accountId);
+                                setSFeedback(res);
+                                if (res.ok) setDeleteStudentConfirmId(null);
+                              } finally {
+                                setAccountBusyId(null);
+                              }
+                            }}
+                            className="min-h-[40px] px-3 rounded-lg text-xs font-bold border"
+                            style={{
+                              backgroundColor: 'var(--status-danger-text)',
+                              color: '#FFFFFF',
+                              borderColor: 'var(--status-danger-text)',
+                            }}
+                          >
+                            {isBusy ? 'Deleting...' : 'Confirm Delete'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => setDeleteStudentConfirmId(null)}
+                            className="bb-btn-secondary min-h-[40px] px-3 text-xs"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -2901,6 +3132,197 @@ export const AccountsSecurityPanel: React.FC = () => {
           </div>
         )}
       </form>
+
+      {/* Searchable Teacher & Student Portal Accounts Directory */}
+      {isAdmin && (
+        <div
+          className="rounded-2xl border p-4 sm:p-5 space-y-3"
+          style={{
+            backgroundColor: 'var(--surface-card)',
+            borderColor: 'var(--border-subtle)',
+          }}
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+            <div>
+              <h4 className="text-sm font-bold" style={{color: 'var(--text-primary)'}}>
+                Teacher &amp; Student Portal Accounts ({filteredPortalAccounts.length})
+              </h4>
+              <p className="text-xs" style={{color: 'var(--text-secondary)'}}>
+                Search by name, username, or ENR / Teacher ID to revoke login access without erasing marks or transcripts.
+              </p>
+            </div>
+          </div>
+
+          <div className="relative flex items-center">
+            <Search
+              className="w-4 h-4 absolute left-3 pointer-events-none"
+              style={{color: 'var(--text-muted)'}}
+              aria-hidden="true"
+            />
+            <input
+              type="search"
+              value={portalSearchQuery}
+              onChange={(e) => setPortalSearchQuery(e.target.value)}
+              placeholder="Search name, username, or ENR ID..."
+              aria-label="Search teacher and student portal accounts"
+              className="bb-input w-full pl-9 text-sm"
+            />
+          </div>
+
+          {portalDirFeedback && (
+            <div
+              role="status"
+              className="px-3 py-2 rounded-xl border text-xs font-medium"
+              style={
+                portalDirFeedback.ok
+                  ? {
+                      backgroundColor: 'var(--status-success-bg)',
+                      color: 'var(--status-success-text)',
+                      borderColor: 'var(--status-success-border)',
+                    }
+                  : {
+                      backgroundColor: 'var(--status-danger-bg)',
+                      color: 'var(--status-danger-text)',
+                      borderColor: 'var(--status-danger-border)',
+                    }
+              }
+            >
+              {portalDirFeedback.message}
+            </div>
+          )}
+
+          {filteredPortalAccounts.length === 0 ? (
+            <p className="text-xs py-2" style={{color: 'var(--text-muted)'}}>
+              No matching Teacher or Student portal accounts found.
+            </p>
+          ) : (
+            <div className="space-y-2 max-h-[380px] overflow-y-auto pr-1">
+              {filteredPortalAccounts.map((acc) => {
+                const isBusy = accountBusyId === acc.accountId;
+                return (
+                  <div
+                    key={`portal-${acc.accountId}`}
+                    className="rounded-xl border p-3 space-y-2"
+                    style={{
+                      backgroundColor: 'var(--surface-elevated)',
+                      borderColor: 'var(--border-subtle)',
+                    }}
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-bold truncate" style={{color: 'var(--text-primary)'}}>
+                            {acc.displayName}
+                          </span>
+                          <span
+                            className="px-2 py-0.5 rounded-md text-[11px] font-bold border"
+                            style={{
+                              backgroundColor: 'var(--brand-soft)',
+                              color: 'var(--brand-primary)',
+                              borderColor: 'var(--border-strong)',
+                            }}
+                          >
+                            {acc.role}
+                          </span>
+                          <span
+                            className="px-2 py-0.5 rounded-md text-[11px] font-bold border"
+                            style={
+                              acc.disabled
+                                ? {
+                                    backgroundColor: 'var(--status-danger-bg)',
+                                    color: 'var(--status-danger-text)',
+                                    borderColor: 'var(--status-danger-border)',
+                                  }
+                                : {
+                                    backgroundColor: 'var(--status-success-bg)',
+                                    color: 'var(--status-success-text)',
+                                    borderColor: 'var(--status-success-border)',
+                                  }
+                            }
+                          >
+                            {acc.disabled ? 'Disabled' : 'Active'}
+                          </span>
+                        </div>
+                        <div className="text-xs tabular-data truncate" style={{color: 'var(--text-secondary)'}}>
+                          @{acc.username}
+                          {acc.studentId ? ` • ${acc.studentId}` : ''}
+                          {acc.teacherId ? ` • ${acc.teacherId}` : ''}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => {
+                          setPortalDirFeedback(null);
+                          setDeletePortalConfirmId(
+                            deletePortalConfirmId === acc.accountId ? null : acc.accountId,
+                          );
+                        }}
+                        className="bb-btn-secondary min-h-[40px] px-3 text-xs inline-flex items-center gap-1.5 shrink-0"
+                        style={{
+                          color: 'var(--status-danger-text)',
+                          borderColor: 'var(--status-danger-border)',
+                        }}
+                      >
+                        <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                        <span>Delete Account</span>
+                      </button>
+                    </div>
+                    {deletePortalConfirmId === acc.accountId && (
+                      <div
+                        role="alertdialog"
+                        aria-label={`Confirm delete portal account ${acc.username}`}
+                        className="rounded-xl border p-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
+                        style={{
+                          backgroundColor: 'var(--status-danger-bg)',
+                          borderColor: 'var(--status-danger-border)',
+                          color: 'var(--status-danger-text)',
+                        }}
+                      >
+                        <p className="text-xs font-medium">
+                          Permanently delete {acc.role} login <strong>{acc.displayName}</strong> (@{acc.username})? Active sessions end immediately, while student transcripts and marks remain intact.
+                        </p>
+                        <div className="flex gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={async () => {
+                              setAccountBusyId(acc.accountId);
+                              try {
+                                const res = await deleteCredentialAccount(acc.accountId);
+                                setPortalDirFeedback(res);
+                                if (res.ok) setDeletePortalConfirmId(null);
+                              } finally {
+                                setAccountBusyId(null);
+                              }
+                            }}
+                            className="min-h-[40px] px-3 rounded-lg text-xs font-bold border"
+                            style={{
+                              backgroundColor: 'var(--status-danger-text)',
+                              color: '#FFFFFF',
+                              borderColor: 'var(--status-danger-text)',
+                            }}
+                          >
+                            {isBusy ? 'Deleting...' : 'Confirm Delete'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => setDeletePortalConfirmId(null)}
+                            className="bb-btn-secondary min-h-[40px] px-3 text-xs"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 };

@@ -773,6 +773,7 @@ interface SchoolContextValue {
   // Academics
   upsertSubject: (sub: Omit<Subject, 'updatedAt'> & {id?: string}) => Subject;
   archiveSubject: (subjectId: string, archived: boolean) => void;
+  deleteSubject: (subjectId: string) => {ok: boolean; hasMarks?: boolean; message: string};
   applySubjectPreset: (key: CurriculumGroup) => {added: number};
   toggleSubjectSectionScope: (
     subjectId: string,
@@ -857,6 +858,9 @@ interface SchoolContextValue {
   toggleAccountDisabled: (
     accountId: string,
     disabled: boolean,
+  ) => Promise<{ok: boolean; message: string}>;
+  deleteCredentialAccount: (
+    accountId: string,
   ) => Promise<{ok: boolean; message: string}>;
   updateAccountRecoveryPhone: (
     accountId: string,
@@ -4099,6 +4103,46 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     [logAudit, showToast],
   );
 
+  const deleteSubject = useCallback(
+    (subjectId: string): {ok: boolean; hasMarks?: boolean; message: string} => {
+      if (!isAdmin) {
+        const msg = 'Only Admin accounts can delete subjects.';
+        showToast(msg);
+        return {ok: false, message: msg};
+      }
+      const target = snapshotRef.current.subjects.find((s) => s.id === subjectId);
+      if (!target) {
+        return {ok: false, message: 'Subject not found.'};
+      }
+      const hasMarks = snapshotRef.current.marks.some(
+        (m) => m.subjectId === subjectId && !m.deletedAt,
+      );
+      if (hasMarks) {
+        const msg = `${target.name} has recorded marks and cannot be deleted. Archive it instead to preserve student transcripts.`;
+        showToast(msg);
+        return {ok: false, hasMarks: true, message: msg};
+      }
+      const now = new Date().toISOString();
+      pushUndo(`Delete subject ${target.name}`, {
+        subjects: snapshotRef.current.subjects,
+      });
+      setSnapshot((curr) => ({
+        ...curr,
+        subjects: curr.subjects.filter((s) => s.id !== subjectId),
+        syncOutbox: enqueueOutbox(curr.syncOutbox, 'subjects', subjectId, 'delete', {
+          ...target,
+          deletedAt: now,
+          updatedAt: now,
+        }),
+      }));
+      logAudit('Subject Deleted', `${target.name} (${target.id})`);
+      const msg = `Deleted subject: ${target.name}`;
+      showToast(msg);
+      return {ok: true, message: msg};
+    },
+    [isAdmin, logAudit, pushUndo, showToast],
+  );
+
   const applySubjectPreset = useCallback(
     (key: CurriculumGroup) => {
       const now = new Date().toISOString();
@@ -5890,6 +5934,74 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       return {ok: true, message: msg};
     },
     [flushPendingCredentialOutbox, flushSaveNow, isAdmin, isMasterAdmin, showToast],
+  );
+
+  const deleteCredentialAccount = useCallback(
+    async (accountId: string): Promise<{ok: boolean; message: string}> => {
+      if (!isAdmin) {
+        return {ok: false, message: 'Only Admin accounts can delete portal accounts.'};
+      }
+      const target = snapshotRef.current.credentials.find(
+        (c) => c.accountId === accountId && !c.deletedAt,
+      );
+      if (!target) {
+        return {ok: false, message: 'Account not found.'};
+      }
+      if (
+        target.role === 'MASTER_ADMIN' ||
+        target.username.trim().toLowerCase() === 'harun_zaqx'
+      ) {
+        return {ok: false, message: 'The MASTER_ADMIN account cannot be deleted.'};
+      }
+      if (target.accountId === sessionRef.current.accountId) {
+        return {ok: false, message: 'You cannot delete the currently signed-in account.'};
+      }
+      if (!isMasterAdmin && target.role === 'Admin') {
+        return {ok: false, message: 'Only Master Admin can delete Admin accounts.'};
+      }
+      const now = new Date().toISOString();
+      const deletedRecord: SchoolCredential = {
+        ...target,
+        disabled: true,
+        deletedAt: now,
+        canEnrollStudents: false,
+        sessionEpoch: Math.max(1, Number(target.sessionEpoch || 1)) + 1,
+        updatedAt: now,
+        deviceId: deviceIdRef.current,
+      };
+      const nextCredentials = snapshotRef.current.credentials.map((c) =>
+        c.accountId === deletedRecord.accountId ? deletedRecord : c,
+      );
+      snapshotRef.current = {
+        ...snapshotRef.current,
+        credentials: nextCredentials,
+        syncOutbox: enqueueOutbox(
+          snapshotRef.current.syncOutbox,
+          'credentials',
+          deletedRecord.accountId,
+          'delete',
+          deletedRecord,
+        ),
+      };
+      setSnapshot(snapshotRef.current);
+      await saveEncryptedCredentialsVault(nextCredentials);
+      await flushSaveNow();
+
+      const flushRes = await flushPendingCredentialOutbox(undefined, [deletedRecord]);
+      logAudit('Account Deleted', `${target.displayName} (@${target.username}, ${target.role})`);
+      if (flushRes.banned) {
+        return {ok: false, message: 'This device has been banned by the school Admin.'};
+      }
+      if (flushRes.attempted && flushRes.ok) {
+        const msg = `Deleted account @${target.username} • Synced to cloud`;
+        showToast(msg);
+        return {ok: true, message: msg};
+      }
+      const msg = `Deleted account @${target.username} • Saved offline (queued for sync)`;
+      showToast(msg);
+      return {ok: true, message: msg};
+    },
+    [flushPendingCredentialOutbox, flushSaveNow, isAdmin, isMasterAdmin, logAudit, showToast],
   );
 
   const updateAccountRecoveryPhone = useCallback(
@@ -8312,6 +8424,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     permanentlyDeleteFromRecycleBin,
     upsertSubject,
     archiveSubject,
+    deleteSubject,
     applySubjectPreset,
     toggleSubjectSectionScope,
     assignTeacherToSubjectSection,
@@ -8342,6 +8455,7 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
     upsertCredential,
     upsertStudentPortalCredential,
     toggleAccountDisabled,
+    deleteCredentialAccount,
     updateAccountRecoveryPhone,
     updateAccountRecoveryEmail,
     toggleTeacherCanEnrollStudents,

@@ -69,6 +69,7 @@ export const SubjectsView: React.FC = () => {
     isAdmin,
     upsertSubject,
     archiveSubject,
+    deleteSubject,
     applySubjectPreset,
     toggleSubjectSectionScope,
     assignTeacherToSubjectSection,
@@ -83,6 +84,7 @@ export const SubjectsView: React.FC = () => {
   const [selectedSectionId, setSelectedSectionId] = useState<string>('ALL');
   const [editing, setEditing] = useState<Subject | 'new' | null>(null);
   const [removePromptSubject, setRemovePromptSubject] = useState<Subject | null>(null);
+  const [deletePromptSubject, setDeletePromptSubject] = useState<Subject | null>(null);
   const [showArchived, setShowArchived] = useState(false);
   const [subjectQuery, setSubjectQuery] = useState('');
 
@@ -488,6 +490,18 @@ export const SubjectsView: React.FC = () => {
                           <><Archive className="w-3.5 h-3.5" />Archive</>
                         )}
                       </button>
+                      <button
+                        type="button"
+                        onClick={() => setDeletePromptSubject(s)}
+                        className="bb-btn-secondary min-h-[40px] px-3 text-xs font-semibold inline-flex items-center justify-center gap-1"
+                        style={{
+                          color: 'var(--status-danger-text)',
+                          borderColor: 'var(--status-danger-border)',
+                        }}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Delete Subject</span>
+                      </button>
                     </div>
                   )}
                 </div>
@@ -642,6 +656,15 @@ export const SubjectsView: React.FC = () => {
                               ) : (
                                 <><Archive className="w-3.5 h-3.5" />Archive</>
                               )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setDeletePromptSubject(s)}
+                              className="min-h-[36px] px-2.5 rounded-lg text-xs font-semibold hover:bg-[var(--status-danger-bg)] inline-flex items-center gap-1"
+                              style={{color: 'var(--status-danger-text)'}}
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>Delete</span>
                             </button>
                           </div>
                         )}
@@ -819,6 +842,98 @@ export const SubjectsView: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* Delete Subject Confirmation Modal (blocks hard delete when marks exist) */}
+      {isAdmin && deletePromptSubject && (() => {
+        const markCount = snapshot.marks.filter(
+          (m) => m.subjectId === deletePromptSubject.id && !m.deletedAt,
+        ).length;
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+            role="alertdialog"
+            aria-modal="true"
+            aria-label="Delete Subject Confirmation"
+            onClick={() => setDeletePromptSubject(null)}
+          >
+            <div
+              className="bb-card w-full max-w-md rounded-2xl p-6 space-y-4"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="font-bold text-base">
+                  Delete Subject: {deletePromptSubject.name}
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setDeletePromptSubject(null)}
+                  className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl hover:bg-[var(--brand-soft)]"
+                  aria-label="Close"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+              {markCount > 0 ? (
+                <>
+                  <p className="text-xs leading-relaxed" style={{color: 'var(--text-secondary)'}}>
+                    <strong>{deletePromptSubject.name}</strong> has <strong>{markCount}</strong> recorded mark entry(ies). To protect historical student transcripts and report cards, it cannot be permanently deleted. Archive it instead to hide it from active rosters while keeping all grades intact.
+                  </p>
+                  <div className="flex gap-2 justify-end">
+                    <button
+                      type="button"
+                      onClick={() => setDeletePromptSubject(null)}
+                      className="bb-btn-secondary min-h-[44px] px-4 text-xs"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        archiveSubject(deletePromptSubject.id, true);
+                        setDeletePromptSubject(null);
+                      }}
+                      className="bb-btn-primary min-h-[44px] px-4 text-xs inline-flex items-center gap-1.5"
+                    >
+                      <Archive className="w-4 h-4" />
+                      <span>Archive Subject</span>
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <p className="text-xs leading-relaxed" style={{color: 'var(--text-secondary)'}}>
+                    No marks are recorded for <strong>{deletePromptSubject.name}</strong> ({deletePromptSubject.code}). Permanently delete this subject from the school catalog?
+                  </p>
+                  <div className="flex gap-2 justify-end">
+                    <button
+                      type="button"
+                      onClick={() => setDeletePromptSubject(null)}
+                      className="bb-btn-secondary min-h-[44px] px-4 text-xs"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        deleteSubject(deletePromptSubject.id);
+                        setDeletePromptSubject(null);
+                      }}
+                      className="min-h-[44px] px-4 rounded-xl text-xs font-bold border"
+                      style={{
+                        backgroundColor: 'var(--status-danger-text)',
+                        color: '#FFFFFF',
+                        borderColor: 'var(--status-danger-text)',
+                      }}
+                    >
+                      Delete Subject
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

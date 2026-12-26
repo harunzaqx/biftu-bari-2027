@@ -224,6 +224,8 @@ export const DirectorOfficeView: React.FC = () => {
   } = useSchool();
 
   const [tab, setTab] = useState<OfficeTab>('overview');
+  const [confirmDeleteLogId, setConfirmDeleteLogId] = useState<string | null>(null);
+  const [confirmDeleteEventId, setConfirmDeleteEventId] = useState<string | null>(null);
   const [title, setTitle] = useState('');
   const [category, setCategory] = useState<DirectorLog['category']>('Notice');
   const [details, setDetails] = useState('');
@@ -624,18 +626,44 @@ export const DirectorOfficeView: React.FC = () => {
                                 <span>Approve</span>
                               </button>
                             )}
-                            <button
-                              type="button"
-                              onClick={() => {
-                                deleteDirectorLog(log.id);
-                                showToast('Moved log entry to 7-day Recycle Bin');
-                              }}
-                              aria-label="Delete log entry"
-                              className="min-h-[36px] min-w-[36px] rounded-lg inline-flex items-center justify-center hover:bg-[var(--status-danger-bg)]"
-                              style={{color: 'var(--status-danger-text)'}}
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
+                            {confirmDeleteLogId === log.id ? (
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    deleteDirectorLog(log.id);
+                                    setConfirmDeleteLogId(null);
+                                    showToast('Moved log entry to 7-day Recycle Bin');
+                                  }}
+                                  className="min-h-[36px] px-2.5 rounded-lg text-[11px] font-bold border"
+                                  style={{
+                                    backgroundColor: 'var(--status-danger-text)',
+                                    color: '#FFFFFF',
+                                    borderColor: 'var(--status-danger-text)',
+                                  }}
+                                >
+                                  Confirm
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteLogId(null)}
+                                  className="bb-btn-secondary min-h-[36px] px-2 text-[11px]"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteLogId(log.id)}
+                                aria-label="Delete log entry"
+                                className="min-h-[36px] px-2 rounded-lg inline-flex items-center gap-1 text-xs font-semibold hover:bg-[var(--status-danger-bg)]"
+                                style={{color: 'var(--status-danger-text)'}}
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                <span>Delete</span>
+                              </button>
+                            )}
                           </div>
                         </div>
                         <p className="text-xs whitespace-pre-line" style={{color: 'var(--text-secondary)'}}>{log.details}</p>
@@ -1239,18 +1267,44 @@ export const DirectorOfficeView: React.FC = () => {
                         >
                           Load
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            deleteDirectorLog(entry.id);
-                            showToast('Moved letter to 7-day Recycle Bin');
-                          }}
-                          aria-label="Delete saved letter"
-                          className="min-h-[38px] min-w-[38px] rounded-lg inline-flex items-center justify-center hover:bg-[var(--status-danger-bg)]"
-                          style={{color: 'var(--status-danger-text)'}}
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
+                        {confirmDeleteLogId === entry.id ? (
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                deleteDirectorLog(entry.id);
+                                setConfirmDeleteLogId(null);
+                                showToast('Moved letter to 7-day Recycle Bin');
+                              }}
+                              className="min-h-[38px] px-2.5 rounded-lg text-[11px] font-bold border"
+                              style={{
+                                backgroundColor: 'var(--status-danger-text)',
+                                color: '#FFFFFF',
+                                borderColor: 'var(--status-danger-text)',
+                              }}
+                            >
+                              Confirm
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteLogId(null)}
+                              className="bb-btn-secondary min-h-[38px] px-2 text-[11px]"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteLogId(entry.id)}
+                            aria-label="Delete saved letter"
+                            className="min-h-[38px] px-2.5 rounded-lg inline-flex items-center gap-1 text-xs font-semibold hover:bg-[var(--status-danger-bg)]"
+                            style={{color: 'var(--status-danger-text)'}}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Delete</span>
+                          </button>
+                        )}
                       </div>
                     </div>
                   ))}
@@ -1456,15 +1510,43 @@ export const DirectorOfficeView: React.FC = () => {
                         {formatDateByMode(ev.date, settings.calendarDisplayMode)} · {ev.category}
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => deleteCalendarEvent(ev.id)}
-                      aria-label="Delete event"
-                      className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg hover:bg-[var(--status-danger-bg)]"
-                      style={{color: 'var(--status-danger-text)'}}
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
+                    {confirmDeleteEventId === ev.id ? (
+                      <div className="inline-flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            deleteCalendarEvent(ev.id);
+                            setConfirmDeleteEventId(null);
+                          }}
+                          className="min-h-[38px] px-2.5 rounded-lg text-[11px] font-bold border"
+                          style={{
+                            backgroundColor: 'var(--status-danger-text)',
+                            color: '#FFFFFF',
+                            borderColor: 'var(--status-danger-text)',
+                          }}
+                        >
+                          Confirm
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteEventId(null)}
+                          className="bb-btn-secondary min-h-[38px] px-2 text-[11px]"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteEventId(ev.id)}
+                        aria-label={`Delete event ${ev.title}`}
+                        className="min-h-[40px] px-2.5 inline-flex items-center gap-1 text-xs font-semibold rounded-lg hover:bg-[var(--status-danger-bg)] shrink-0"
+                        style={{color: 'var(--status-danger-text)'}}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Delete Event</span>
+                      </button>
+                    )}
                   </div>
                 ))}
               </div>
