@@ -31,6 +31,7 @@ import {MasterLockoutOverrideCard} from './MasterLockoutOverrideCard';
 import {
   decryptCredentialBundle,
   encryptCredentialBundle,
+  validateStrongRecoveryPin,
   type EncryptedCredentialBundle,
 } from '../utils/crypto';
 import {formatDualDate, formatShortTime} from '../utils/ethiopianDate';
@@ -81,7 +82,48 @@ interface PasswordInputRowProps {
   minLength?: number;
   required?: boolean;
   autoComplete?: string;
+  helper?: React.ReactNode;
 }
+
+const RecoveryPinChecklist: React.FC<{pin: string}> = ({pin}) => {
+  const clean = pin.trim();
+  if (!clean) return null;
+  const rules = [
+    {label: 'A-Z Uppercase', met: /[A-Z]/.test(clean)},
+    {label: 'a-z Lowercase', met: /[a-z]/.test(clean)},
+    {label: '0-9 Number', met: /[0-9]/.test(clean)},
+    {
+      label: '!@# Symbol (8+ chars)',
+      met: /[^A-Za-z0-9\s]/.test(clean) && clean.length >= 8 && !/\s/.test(clean),
+    },
+  ];
+  return (
+    <div className="mt-1.5 flex flex-wrap gap-1.5" aria-live="polite">
+      {rules.map((rule) => (
+        <span
+          key={rule.label}
+          className="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-semibold transition-colors"
+          style={
+            rule.met
+              ? {
+                  backgroundColor: 'var(--status-success-bg)',
+                  color: 'var(--status-success-text)',
+                  borderColor: 'var(--status-success-border)',
+                }
+              : {
+                  backgroundColor: 'var(--surface-elevated)',
+                  color: 'var(--text-muted)',
+                  borderColor: 'var(--border-subtle)',
+                }
+          }
+        >
+          <span>{rule.met ? '✓' : '○'}</span>
+          <span>{rule.label}</span>
+        </span>
+      ))}
+    </div>
+  );
+};
 
 const PasswordInputRow: React.FC<PasswordInputRowProps> = ({
   id,
@@ -95,6 +137,7 @@ const PasswordInputRow: React.FC<PasswordInputRowProps> = ({
   minLength,
   required,
   autoComplete = 'new-password',
+  helper,
 }) => (
   <div className="min-w-0">
     {label && (
@@ -123,6 +166,9 @@ const PasswordInputRow: React.FC<PasswordInputRowProps> = ({
         minLength={minLength}
         required={required}
         autoComplete={autoComplete}
+        autoCapitalize="none"
+        autoCorrect="off"
+        spellCheck={false}
         className="w-full min-h-[44px] bg-transparent border-0 outline-none pl-3 pr-12 py-2 text-[16px] font-medium not-italic leading-normal text-[var(--text-primary)]"
       />
       <button
@@ -140,6 +186,7 @@ const PasswordInputRow: React.FC<PasswordInputRowProps> = ({
         )}
       </button>
     </div>
+    {helper}
   </div>
 );
 
@@ -451,6 +498,13 @@ export const AccountsSecurityPanel: React.FC = () => {
       setPwdResult({ok: false, message: 'New password must be at least 8 characters.'});
       return;
     }
+    if (trimmedNewPin) {
+      const pinCheck = validateStrongRecoveryPin(trimmedNewPin);
+      if (!pinCheck.ok) {
+        setPwdResult({ok: false, message: pinCheck.message});
+        return;
+      }
+    }
     const cleanPhone = recoveryPhoneDraft.trim() ? normalizePhone(recoveryPhoneDraft) : '';
     if (cleanPhone && !isValidEthiopianPhone(cleanPhone)) {
       setPwdResult({
@@ -512,6 +566,14 @@ export const AccountsSecurityPanel: React.FC = () => {
     if (resetPwd !== resetConfirmPwd) {
       setRestoreResult({ok: false, message: 'New password and confirm password do not match.'});
       return;
+    }
+    const cleanResetPin = resetPin.trim();
+    if (cleanResetPin) {
+      const pinCheck = validateStrongRecoveryPin(cleanResetPin);
+      if (!pinCheck.ok) {
+        setRestoreResult({ok: false, message: pinCheck.message});
+        return;
+      }
     }
     setResetBusy(true);
     try {
@@ -659,9 +721,12 @@ export const AccountsSecurityPanel: React.FC = () => {
                 setAFeedback({ok: false, message: 'Initial password must be at least 8 characters.'});
                 return;
               }
-              if (cleanPin && !/^\d{4,8}$/.test(cleanPin)) {
-                setAFeedback({ok: false, message: 'Recovery PIN must be 4 to 8 digits.'});
-                return;
+              if (cleanPin) {
+                const pinCheck = validateStrongRecoveryPin(cleanPin);
+                if (!pinCheck.ok) {
+                  setAFeedback({ok: false, message: pinCheck.message});
+                  return;
+                }
               }
               if (!cleanPhone || !isValidEthiopianPhone(cleanPhone)) {
                 setAFeedback({
@@ -808,14 +873,14 @@ export const AccountsSecurityPanel: React.FC = () => {
 
               <PasswordInputRow
                 id="create-admin-pin"
-                label="Recovery PIN (4–8 digits)"
+                label="Strong Recovery PIN (A-Z, a-z, 0-9 & Symbol)"
                 value={aPin}
-                onChange={(v) => setAPin(v.replace(/\D/g, '').slice(0, 8))}
+                onChange={setAPin}
                 show={showAPin}
                 onToggleShow={() => setShowAPin((p) => !p)}
                 onBlurReset={hideAllSensitive}
-                placeholder="4 to 8 digits"
-                minLength={4}
+                placeholder="e.g., Biftu@2019"
+                helper={<RecoveryPinChecklist pin={aPin} />}
               />
 
               <div className="min-w-0">
@@ -1247,12 +1312,14 @@ export const AccountsSecurityPanel: React.FC = () => {
                           />
                           <PasswordInputRow
                             id={`admin-reset-pin-${acc.accountId}`}
+                            label="Strong Recovery PIN (A-Z, a-z, 0-9 & Symbol)"
                             value={adminResetPin}
-                            onChange={(v) => setAdminResetPin(v.replace(/\D/g, '').slice(0, 8))}
+                            onChange={setAdminResetPin}
                             show={showAdminResetPin}
                             onToggleShow={() => setShowAdminResetPin((p) => !p)}
                             onBlurReset={hideAllSensitive}
-                            placeholder="New PIN (4-8 digits, optional)"
+                            placeholder="e.g., Biftu@2019"
+                            helper={<RecoveryPinChecklist pin={adminResetPin} />}
                           />
                           <div className="flex gap-2">
                             <button
@@ -1260,9 +1327,12 @@ export const AccountsSecurityPanel: React.FC = () => {
                               disabled={isBusy || adminResetPwd.trim().length < 8}
                               onClick={async () => {
                                 hideAllSensitive();
-                                if (adminResetPin.trim() && !/^\d{4,8}$/.test(adminResetPin.trim())) {
-                                  setAdminDirFeedback({ok: false, message: 'Recovery PIN must be 4 to 8 digits.'});
-                                  return;
+                                if (adminResetPin.trim()) {
+                                  const pinCheck = validateStrongRecoveryPin(adminResetPin);
+                                  if (!pinCheck.ok) {
+                                    setAdminDirFeedback({ok: false, message: pinCheck.message});
+                                    return;
+                                  }
                                 }
                                 setAdminDirBusyId(acc.accountId);
                                 try {
@@ -1876,13 +1946,14 @@ export const AccountsSecurityPanel: React.FC = () => {
           />
           <PasswordInputRow
             id="chg-new-pin"
-            label="New Recovery PIN (optional)"
+            label="Strong Recovery PIN (A-Z, a-z, 0-9 & Symbol)"
             value={newPin}
             onChange={setNewPin}
             show={showNewPin}
             onToggleShow={() => setShowNewPin((p) => !p)}
             onBlurReset={hideAllSensitive}
-            placeholder="Leave blank to keep existing PIN"
+            placeholder="e.g., Biftu@2019 (blank keeps existing)"
+            helper={<RecoveryPinChecklist pin={newPin} />}
           />
           <PasswordInputRow
             id="chg-new-pwd"
@@ -2268,13 +2339,14 @@ export const AccountsSecurityPanel: React.FC = () => {
               />
               <PasswordInputRow
                 id="reset-new-pin"
-                label="New Recovery PIN (optional)"
+                label="Strong Recovery PIN (A-Z, a-z, 0-9 & Symbol)"
                 value={resetPin}
                 onChange={setResetPin}
                 show={showResetPin}
                 onToggleShow={() => setShowResetPin((p) => !p)}
                 onBlurReset={hideAllSensitive}
-                placeholder="Leave blank to keep existing PIN"
+                placeholder="e.g., Biftu@2019 (blank keeps existing)"
+                helper={<RecoveryPinChecklist pin={resetPin} />}
               />
             </div>
 
@@ -2381,6 +2453,13 @@ export const AccountsSecurityPanel: React.FC = () => {
           if (tPwd.length < 8) {
             setTFeedback({ok: false, message: 'Password must be at least 8 characters.'});
             return;
+          }
+          if (tPin.trim()) {
+            const pinCheck = validateStrongRecoveryPin(tPin);
+            if (!pinCheck.ok) {
+              setTFeedback({ok: false, message: pinCheck.message});
+              return;
+            }
           }
           if (cleanEmail && !isValidRecoveryEmail(cleanEmail)) {
             setTFeedback({
@@ -2502,12 +2581,14 @@ export const AccountsSecurityPanel: React.FC = () => {
         />
         <PasswordInputRow
           id="teacher-new-pin"
+          label="Strong Recovery PIN (A-Z, a-z, 0-9 & Symbol)"
           value={tPin}
           onChange={setTPin}
           show={showTPin}
           onToggleShow={() => setShowTPin((p) => !p)}
           onBlurReset={hideAllSensitive}
-          placeholder="e.g., 1234 (optional PIN)"
+          placeholder="e.g., Biftu@2019"
+          helper={<RecoveryPinChecklist pin={tPin} />}
         />
         <input
           type="email"

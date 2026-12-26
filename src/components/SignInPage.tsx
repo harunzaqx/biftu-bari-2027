@@ -155,11 +155,11 @@ const SIGNIN_COPY: Record<
       },
       {
         title: 'Verify PIN & pick a delivery channel',
-        body: `Enter your account identifier and Recovery PIN, then choose Gmail, Telegram (${OFFICIAL_TELEGRAM_BOT_HANDLE}), or WhatsApp.`,
+        body: `Enter your account identifier and Strong Recovery PIN (uppercase, lowercase, number & symbol), then choose Gmail, Telegram (${OFFICIAL_TELEGRAM_BOT_HANDLE}), or WhatsApp.`,
       },
       {
         title: 'Open the 2-minute link & set a new password',
-        body: 'Tap the single-use link within 2 minutes, confirm your Recovery PIN, and save your new password.',
+        body: 'Tap the single-use link within 2 minutes, confirm your Strong Recovery PIN, and save your new password.',
       },
     ],
     resetGuideHelpNote: 'Need help? Visit the School Registrar or IT Office with your ID.',
@@ -201,11 +201,11 @@ const SIGNIN_COPY: Record<
       },
       {
         title: 'PIN mirkaneessii karaa ergaa filadhu',
-        body: `Maqaa herregaa fi Recovery PIN galchi, itti aansuun Gmail, Telegram (${OFFICIAL_TELEGRAM_BOT_HANDLE}), ykn WhatsApp filadhu.`,
+        body: `Maqaa herregaa fi Strong Recovery PIN (qubee guddaa, qubee xiqqaa, lakkoofsa & mallattoo addaa) galchi, itti aansuun Gmail, Telegram (${OFFICIAL_TELEGRAM_BOT_HANDLE}), ykn WhatsApp filadhu.`,
       },
       {
         title: 'Geessituu daqiiqaa 2 baniitii haaraa kaa\'i',
-        body: "Geessituu yeroo tokkoo daqiiqaa 2 keessatti bani, PIN irra deebi'ii mirkaneessiitii jecha icciitii haaraa kuusi.",
+        body: "Geessituu yeroo tokkoo daqiiqaa 2 keessatti bani, Strong Recovery PIN mirkaneessiitii jecha icciitii haaraa kuusi.",
       },
     ],
     resetGuideHelpNote: "Gargaarsa barbaadduu? Waraqaa eenyummaa (ID) keessan qabattanii Waajjira Galmeessaa ykn IT mana barumsaa daawwadhaa.",
@@ -247,11 +247,11 @@ const SIGNIN_COPY: Record<
       },
       {
         title: 'PIN ያረጋግጡ እና መላኪያ ይምረጡ',
-        body: `መለያዎን እና Recovery PIN ያስገቡ፣ ከዚያ Gmail፣ Telegram (${OFFICIAL_TELEGRAM_BOT_HANDLE}) ወይም WhatsApp ይምረጡ።`,
+        body: `መለያዎን እና Strong Recovery PIN (አቢይ ሆሄ፣ ንዑስ ሆሄ፣ ቁጥር እና ልዩ ምልክት) ያስገቡ፣ ከዚያ Gmail፣ Telegram (${OFFICIAL_TELEGRAM_BOT_HANDLE}) ወይም WhatsApp ይምረጡ።`,
       },
       {
         title: 'ባለ 2 ደቂቃ ሊንክ ይክፈቱ',
-        body: 'አንድ ጊዜ የሚያገለግለውን ሊንክ በ2 ደቂቃ ውስጥ ይክፈቱ፣ PIN ያረጋግጡ እና አዲስ የይለፍ ቃል ያስቀምጡ።',
+        body: 'አንድ ጊዜ የሚያገለግለውን ሊንክ በ2 ደቂቃ ውስጥ ይክፈቱ፣ Strong Recovery PIN ያረጋግጡ እና አዲስ የይለፍ ቃል ያስቀምጡ።',
       },
     ],
     resetGuideHelpNote: 'እርዳታ ይፈልጋሉ? መታወቂያዎን ይዘው የትምህርት ቤቱን ሬጅስትራር ወይም አይቲ ቢሮ ይጎብኙ።',
@@ -1866,15 +1866,15 @@ export const SignInPage: React.FC = () => {
                                 <input
                                   id="recover-code"
                                   type={showRecoveryCode ? 'text' : 'password'}
-                                  inputMode="numeric"
-                                  minLength={4}
-                                  maxLength={8}
                                   value={recoveryCode}
                                   onChange={(e) => setRecoveryCode(e.target.value)}
                                   onBlur={hideAllSensitive}
                                   disabled={!isOnline || busy}
+                                  autoCapitalize="none"
+                                  autoCorrect="off"
+                                  spellCheck={false}
                                   className="w-full min-h-[46px] pl-9 pr-12 rounded-lg border border-slate-300 bg-[#F8FAFC] text-[16px] text-slate-900 placeholder:italic placeholder:text-slate-400 outline-none focus:ring-2 focus:ring-[#0B3B8C]/30 focus:border-[#0B3B8C] disabled:opacity-60"
-                                  placeholder="4–8 digit PIN"
+                                  placeholder="e.g., Biftu@2019"
                                   required
                                 />
                                 <button
@@ -2086,8 +2086,11 @@ export const SignInPage: React.FC = () => {
                                   onChange={(e) => setRecoveryCode(e.target.value)}
                                   onBlur={hideAllSensitive}
                                   disabled={busy || !isOnline || isResetLinkExpired}
+                                  autoCapitalize="none"
+                                  autoCorrect="off"
+                                  spellCheck={false}
                                   className="w-full min-h-[46px] pl-3 pr-12 rounded-lg border border-slate-300 bg-[#F8FAFC] text-[16px] text-slate-900 placeholder:italic placeholder:text-slate-400 outline-none focus:ring-2 focus:ring-[#0B3B8C]/30 focus:border-[#0B3B8C] disabled:opacity-60"
-                                  placeholder="e.g., 1234"
+                                  placeholder="e.g., Biftu@2019"
                                   required
                                 />
                                 <button

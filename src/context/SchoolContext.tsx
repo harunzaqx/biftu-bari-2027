@@ -119,6 +119,7 @@ import {
   PBKDF2_ITERATIONS,
   signWithDeviceHmac,
   updateCredentialPassword,
+  validateStrongRecoveryPin,
   verifyCredentialPassword,
   verifyCredentialPasswordWithMatch,
   verifyRecoveryPin,
@@ -5777,6 +5778,12 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       if (params.password.length < 8) {
         return {ok: false, message: 'Password must be at least 8 characters.'};
       }
+      if (params.recoveryPin?.trim()) {
+        const pinCheck = validateStrongRecoveryPin(params.recoveryPin);
+        if (!pinCheck.ok) {
+          return {ok: false, message: pinCheck.message};
+        }
+      }
       const duplicate = snapshotRef.current.credentials.find(
         (c) =>
           !c.deletedAt &&
@@ -6366,6 +6373,12 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       if (hasNewPassword && newPassword.trim().length < 8) {
         return {ok: false, message: 'New password must be at least 8 characters.'};
       }
+      if (hasNewPin) {
+        const pinCheck = validateStrongRecoveryPin(newRecoveryPin!);
+        if (!pinCheck.ok) {
+          return {ok: false, message: pinCheck.message};
+        }
+      }
       if (hasRecoveryEmail && cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
         return {ok: false, message: 'Enter a valid Gmail / email address (e.g., name@gmail.com).'};
       }
@@ -6519,6 +6532,12 @@ export const SchoolProvider: React.FC<{children: React.ReactNode}> = ({
       }
       if (params.newPassword.trim().length < 8) {
         return {ok: false, message: 'New password must be at least 8 characters.'};
+      }
+      if (params.newRecoveryPin?.trim()) {
+        const pinCheck = validateStrongRecoveryPin(params.newRecoveryPin);
+        if (!pinCheck.ok) {
+          return {ok: false, message: pinCheck.message};
+        }
       }
       const target = snapshotRef.current.credentials.find(
         (c) => c.accountId === params.accountId && !c.deletedAt,

@@ -318,6 +318,39 @@ export function constantTimeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
+export function validateStrongRecoveryPin(pin: string): {ok: boolean; message: string} {
+  const clean = pin.trim();
+  if (!clean) {
+    return {ok: false, message: 'Enter a Strong Recovery PIN.'};
+  }
+  if (/\s/.test(clean)) {
+    return {ok: false, message: 'Recovery PIN cannot contain spaces or whitespace.'};
+  }
+  if (clean.length < 8) {
+    return {
+      ok: false,
+      message:
+        'Strong Recovery PIN must be at least 8 characters and include uppercase, lowercase, number, and symbol.',
+    };
+  }
+  if (!/[A-Z]/.test(clean)) {
+    return {ok: false, message: 'Recovery PIN must include at least 1 uppercase letter (A-Z).'};
+  }
+  if (!/[a-z]/.test(clean)) {
+    return {ok: false, message: 'Recovery PIN must include at least 1 lowercase letter (a-z).'};
+  }
+  if (!/[0-9]/.test(clean)) {
+    return {ok: false, message: 'Recovery PIN must include at least 1 number (0-9).'};
+  }
+  if (!/[^A-Za-z0-9\s]/.test(clean)) {
+    return {
+      ok: false,
+      message: 'Recovery PIN must include at least 1 special character (e.g., @, #, $, !).',
+    };
+  }
+  return {ok: true, message: 'Strong Recovery PIN accepted.'};
+}
+
 export async function hashRecoveryPin(pin: string): Promise<string> {
   const trimmed = pin.trim();
   if (!trimmed) return 'NONE';

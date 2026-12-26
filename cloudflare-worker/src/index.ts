@@ -1675,6 +1675,59 @@ async function handleGetCredentials(
   return jsonResponse({ok: true, credentials, adminCount}, 200, corsHeaders);
 }
 
+function validateStrongRecoveryPinServer(pin: string): {ok: boolean; message: string} {
+  const clean = pin.trim();
+  if (!clean) {
+    return {ok: false, message: 'Enter a Strong Recovery PIN.'};
+  }
+  if (/\s/.test(clean)) {
+    return {ok: false, message: 'Recovery PIN cannot contain spaces or whitespace.'};
+  }
+  if (clean.length < 8) {
+    return {
+      ok: false,
+      message:
+        'Strong Recovery PIN must be at least 8 characters and include uppercase, lowercase, number, and symbol.',
+    };
+  }
+  if (!/[A-Z]/.test(clean)) {
+    return {ok: false, message: 'Recovery PIN must include at least 1 uppercase letter (A-Z).'};
+  }
+  if (!/[a-z]/.test(clean)) {
+    return {ok: false, message: 'Recovery PIN must include at least 1 lowercase letter (a-z).'};
+  }
+  if (!/[0-9]/.test(clean)) {
+    return {ok: false, message: 'Recovery PIN must include at least 1 number (0-9).'};
+  }
+  if (!/[^A-Za-z0-9\s]/.test(clean)) {
+    return {
+      ok: false,
+      message: 'Recovery PIN must include at least 1 special character (e.g., @, #, $, !).',
+    };
+  }
+  return {ok: true, message: 'Strong Recovery PIN accepted.'};
+}
+
+function isValidRecoveryPinHashFormat(raw: string): boolean {
+  const val = raw.trim();
+  if (!val || val.toUpperCase() === 'NONE') return true;
+  const parts = val.split(':').map((p) => p.trim());
+  if (parts.length === 2) {
+    return isValidBase64Range(parts[0], 16, 40) && isValidBase64Range(parts[1], 36, 68);
+  }
+  if (parts.length === 3) {
+    if (isValidBase64Range(parts[0], 16, 40) && isValidBase64Range(parts[1], 36, 68) && /^\d+$/.test(parts[2])) {
+      const iter = Number(parts[2]);
+      return iter >= 10000 && iter <= 2000000;
+    }
+    if (/^\d+$/.test(parts[0]) && isValidBase64Range(parts[1], 16, 40) && isValidBase64Range(parts[2], 36, 68)) {
+      const iter = Number(parts[0]);
+      return iter >= 10000 && iter <= 2000000;
+    }
+  }
+  return false;
+}
+
 function validateCredentialRecord(raw: unknown): CredentialPayload | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const record = raw as Record<string, unknown>;
@@ -1716,6 +1769,9 @@ function validateCredentialRecord(raw: unknown): CredentialPayload | null {
   const recoveryPinHashRaw =
     typeof record.recoveryPinHash === 'string' ? record.recoveryPinHash.trim() : '';
   const recoveryPinHash = recoveryPinHashRaw || 'NONE';
+  if (!isValidRecoveryPinHashFormat(recoveryPinHash)) {
+    return null;
+  }
   const recoveryPhone =
     typeof record.recoveryPhone === 'string' && record.recoveryPhone.trim()
       ? record.recoveryPhone.trim().slice(0, 32)
@@ -11953,6 +12009,12 @@ async function handlePostMasterChangePassword(
       400,
       corsHeaders,
     );
+  }
+  if (newRecoveryPin) {
+    const pinCheck = validateStrongRecoveryPinServer(newRecoveryPin);
+    if (!pinCheck.ok) {
+      return jsonResponse({ok: false, error: pinCheck.message}, 400, corsHeaders);
+    }
   }
 
   const configuredMasterName = env.MASTER_ADMIN_USERNAME?.trim() || 'Harun_ZaqX';
